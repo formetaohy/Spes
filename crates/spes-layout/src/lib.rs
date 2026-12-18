@@ -19,6 +19,8 @@ pub struct LayoutEngine {
     nodes: HashMap<NodeId, taffy::NodeId>,
     styles: HashMap<NodeId, TaffyStyle>,
     rects: HashMap<NodeId, Rect>,
+    scroll_offsets: HashMap<NodeId, Point>,
+    scroll_extents: HashMap<NodeId, Size>,
     built: bool,
 }
 
@@ -35,6 +37,8 @@ impl LayoutEngine {
             nodes: HashMap::new(),
             styles: HashMap::new(),
             rects: HashMap::new(),
+            scroll_offsets: HashMap::new(),
+            scroll_extents: HashMap::new(),
             built: false,
         }
     }
@@ -99,6 +103,8 @@ impl LayoutEngine {
             }
             self.styles.remove(id);
             self.rects.remove(id);
+            self.scroll_offsets.remove(id);
+            self.scroll_extents.remove(id);
         }
         self.sync_children(document, parent);
     }
@@ -204,6 +210,30 @@ impl LayoutEngine {
                 },
             )
             .expect("the document tree is valid for taffy");
+        let mut scroll_extents = HashMap::new();
+        for (id, taffy_id) in &self.nodes {
+            let resolved_node = resolved.get(id).expect("every laid out node is resolved");
+            if resolved_node.style.overflow == DocumentOverflow::Scroll {
+                let layout = self
+                    .tree
+                    .layout(*taffy_id)
+                    .expect("every document node has a taffy layout");
+                scroll_extents.insert(
+                    *id,
+                    Size::new(layout.scroll_width(), layout.scroll_height()),
+                );
+            }
+        }
+        self.scroll_extents = scroll_extents;
+        self.refresh_rects(document);
+        &self.rects
+    }
+
+    pub fn refresh_rects(&mut self, document: &Document) {
+        assert!(
+            self.built,
+            "the layout tree is built before collecting rects"
+        );
         self.rects.clear();
         collect_rects(
             &self.tree,
@@ -211,9 +241,33 @@ impl LayoutEngine {
             document,
             document.root(),
             Point::ZERO,
+            &self.scroll_offsets,
             &mut self.rects,
         );
-        &self.rects
+    }
+
+    pub fn set_scroll_offset(&mut self, id: NodeId, offset: Point) -> bool {
+        assert!(
+            self.nodes.contains_key(&id),
+            "only a laid out node carries a scroll offset"
+        );
+        if self.scroll_offsets.get(&id).copied().unwrap_or(Point::ZERO) == offset {
+            return false;
+        }
+        if offset == Point::ZERO {
+            self.scroll_offsets.remove(&id);
+        } else {
+            self.scroll_offsets.insert(id, offset);
+        }
+        true
+    }
+
+    pub fn scroll_offset(&self, id: NodeId) -> Point {
+        self.scroll_offsets.get(&id).copied().unwrap_or(Point::ZERO)
+    }
+
+    pub fn scroll_extent(&self, id: NodeId) -> Size {
+        self.scroll_extents.get(&id).copied().unwrap_or(Size::ZERO)
     }
 
     pub fn rects(&self) -> &HashMap<NodeId, Rect> {
@@ -266,6 +320,7 @@ fn collect_rects(
     document: &Document,
     id: NodeId,
     origin: Point,
+    scroll_offsets: &HashMap<NodeId, Point>,
     rects: &mut HashMap<NodeId, Rect>,
 ) {
     let layout = tree
@@ -274,8 +329,18 @@ fn collect_rects(
     let x = origin.x + layout.location.x;
     let y = origin.y + layout.location.y;
     rects.insert(id, Rect::new(x, y, layout.size.width, layout.size.height));
+    let offset = scroll_offsets.get(&id).copied().unwrap_or(Point::ZERO);
+    let child_origin = Point::new(x - offset.x, y - offset.y);
     for child in document.node(id).children() {
-        collect_rects(tree, mapping, document, *child, Point::new(x, y), rects);
+        collect_rects(
+            tree,
+            mapping,
+            document,
+            *child,
+            child_origin,
+            scroll_offsets,
+            rects,
+        );
     }
 }
 
@@ -367,6 +432,7 @@ fn overflow(value: DocumentOverflow) -> Overflow {
     match value {
         DocumentOverflow::Visible => Overflow::Visible,
         DocumentOverflow::Hidden => Overflow::Hidden,
+        DocumentOverflow::Scroll => Overflow::Scroll,
     }
 }
 

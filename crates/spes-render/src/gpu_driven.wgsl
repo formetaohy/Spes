@@ -2,6 +2,10 @@ struct Uniforms {
     viewport: vec2<f32>,
     scale: f32,
     count: u32,
+    atlas_size: f32,
+    pad0: f32,
+    pad1: f32,
+    pad2: f32,
 };
 
 struct Instance {

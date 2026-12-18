@@ -151,6 +151,18 @@ impl Node {
     }
 
     pub fn with_role(mut self, role: Option<Role>) -> Self {
+        if role == Some(Role::TextInput) {
+            assert!(
+                self.kind == NodeKind::Text,
+                "a text_input role requires a text node"
+            );
+            assert!(
+                self.text
+                    .as_ref()
+                    .is_some_and(|template| template.single_binding().is_some()),
+                "a text_input text must bind a single data path"
+            );
+        }
         self.role = role;
         self
     }

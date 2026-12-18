@@ -83,6 +83,13 @@ impl Template {
             })
             .collect()
     }
+
+    pub fn single_binding(&self) -> Option<&Path> {
+        match self.parts.as_slice() {
+            [Part::Binding(path)] => Some(path),
+            _ => None,
+        }
+    }
 }
 
 #[cfg(test)]

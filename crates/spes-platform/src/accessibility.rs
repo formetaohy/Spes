@@ -1,6 +1,6 @@
 use accesskit::{
-    Action, Node, NodeId as AccessNodeId, Rect as AccessRect, Role as AccessRole, TreeId, TreeInfo,
-    TreeUpdate,
+    Action, ActionData, Node, NodeId as AccessNodeId, Rect as AccessRect, Role as AccessRole,
+    TreeId, TreeInfo, TreeUpdate,
 };
 use spes_document::Role;
 use spes_ui::{SemanticAction, Semantics};
@@ -35,6 +35,9 @@ fn node(node: &spes_ui::SemanticsNode) -> Node {
     if let Some(label) = &node.label {
         accessibility.set_label(label.clone());
     }
+    if let Some(value) = &node.value {
+        accessibility.set_value(value.clone());
+    }
     if node.hidden {
         accessibility.set_hidden();
     }
@@ -48,6 +51,22 @@ fn node(node: &spes_ui::SemanticsNode) -> Node {
     }
     if node.focusable && !node.disabled {
         accessibility.add_action(Action::Focus);
+    }
+    if node.editable && !node.disabled {
+        accessibility.add_action(Action::SetValue);
+    }
+    if node.scrollable {
+        accessibility.add_action(Action::ScrollUp);
+        accessibility.add_action(Action::ScrollDown);
+        accessibility.add_action(Action::ScrollLeft);
+        accessibility.add_action(Action::ScrollRight);
+        accessibility.add_action(Action::ScrollIntoView);
+        accessibility.set_scroll_x(node.scroll.x as f64);
+        accessibility.set_scroll_y(node.scroll.y as f64);
+        accessibility.set_scroll_x_min(0.0);
+        accessibility.set_scroll_y_min(0.0);
+        accessibility.set_scroll_x_max(node.scroll_limit.width as f64);
+        accessibility.set_scroll_y_max(node.scroll_limit.height as f64);
     }
     accessibility
 }
@@ -72,11 +91,20 @@ pub fn tree_update(semantics: &Semantics) -> TreeUpdate {
     }
 }
 
-pub fn action(action: Action) -> Option<SemanticAction> {
+pub fn action(action: Action, data: Option<&ActionData>) -> Option<SemanticAction> {
     match action {
         Action::Click => Some(SemanticAction::Click),
         Action::Focus => Some(SemanticAction::Focus),
         Action::Blur => Some(SemanticAction::Blur),
+        Action::ScrollUp => Some(SemanticAction::ScrollUp),
+        Action::ScrollDown => Some(SemanticAction::ScrollDown),
+        Action::ScrollLeft => Some(SemanticAction::ScrollLeft),
+        Action::ScrollRight => Some(SemanticAction::ScrollRight),
+        Action::ScrollIntoView => Some(SemanticAction::ScrollIntoView),
+        Action::SetValue => match data {
+            Some(ActionData::Value(text)) => Some(SemanticAction::SetValue(text.to_string())),
+            _ => None,
+        },
         _ => None,
     }
 }
@@ -138,8 +166,15 @@ mod tests {
 
     #[test]
     fn maps_actions_and_keys() {
-        assert_eq!(action(Action::Click), Some(SemanticAction::Click));
-        assert_eq!(action(Action::ScrollDown), None);
+        assert_eq!(action(Action::Click, None), Some(SemanticAction::Click));
+        assert_eq!(
+            action(Action::ScrollDown, None),
+            Some(SemanticAction::ScrollDown)
+        );
+        assert_eq!(
+            action(Action::SetValue, Some(&ActionData::Value("text".into()))),
+            Some(SemanticAction::SetValue("text".to_string()))
+        );
         let key = crate::input::key(&winit::keyboard::Key::Named(winit::keyboard::NamedKey::Tab));
         assert_eq!(key, spes_ui::Key::Named(spes_ui::NamedKey::Tab));
     }

@@ -44,11 +44,14 @@ struct Uniforms {
     viewport: [f32; 2],
     scale: f32,
     count: u32,
+    atlas_size: f32,
+    padding: [f32; 3],
 }
 
 struct Resources {
     uniforms: Buffer,
     instances: Buffer,
+    indices: Buffer,
     draw_args: Buffer,
     compute_group: BindGroup,
     render_group: BindGroup,
@@ -120,40 +123,98 @@ impl Resources {
                 },
             ],
         });
-        let render_group = device.create_bind_group(&BindGroupDescriptor {
-            label: Some("spes.render.group"),
-            layout: render_layout,
-            entries: &[
-                BindGroupEntry {
-                    binding: 0,
-                    resource: uniform_buffer.as_entire_binding(),
-                },
-                BindGroupEntry {
-                    binding: 1,
-                    resource: instance_buffer.as_entire_binding(),
-                },
-                BindGroupEntry {
-                    binding: 2,
-                    resource: index_buffer.as_entire_binding(),
-                },
-                BindGroupEntry {
-                    binding: 3,
-                    resource: BindingResource::TextureView(atlas_view),
-                },
-                BindGroupEntry {
-                    binding: 4,
-                    resource: BindingResource::Sampler(sampler),
-                },
-            ],
-        });
+        let render_group = render_bind_group(
+            device,
+            render_layout,
+            &uniform_buffer,
+            &instance_buffer,
+            &index_buffer,
+            atlas_view,
+            sampler,
+        );
         Self {
             uniforms: uniform_buffer,
             instances: instance_buffer,
+            indices: index_buffer,
             draw_args: args_buffer,
             compute_group,
             render_group,
         }
     }
+
+    fn rebind_atlas(
+        &mut self,
+        device: &Device,
+        render_layout: &BindGroupLayout,
+        atlas_view: &TextureView,
+        sampler: &wgpu::Sampler,
+    ) {
+        self.render_group = render_bind_group(
+            device,
+            render_layout,
+            &self.uniforms,
+            &self.instances,
+            &self.indices,
+            atlas_view,
+            sampler,
+        );
+    }
+}
+
+fn render_bind_group(
+    device: &Device,
+    layout: &BindGroupLayout,
+    uniforms: &Buffer,
+    instances: &Buffer,
+    indices: &Buffer,
+    atlas_view: &TextureView,
+    sampler: &wgpu::Sampler,
+) -> BindGroup {
+    device.create_bind_group(&BindGroupDescriptor {
+        label: Some("spes.render.group"),
+        layout,
+        entries: &[
+            BindGroupEntry {
+                binding: 0,
+                resource: uniforms.as_entire_binding(),
+            },
+            BindGroupEntry {
+                binding: 1,
+                resource: instances.as_entire_binding(),
+            },
+            BindGroupEntry {
+                binding: 2,
+                resource: indices.as_entire_binding(),
+            },
+            BindGroupEntry {
+                binding: 3,
+                resource: BindingResource::TextureView(atlas_view),
+            },
+            BindGroupEntry {
+                binding: 4,
+                resource: BindingResource::Sampler(sampler),
+            },
+        ],
+    })
+}
+
+fn atlas_texture(device: &Device, size: u32) -> (wgpu::Texture, TextureView) {
+    let texture = device.create_texture(&TextureDescriptor {
+        label: Some("spes.atlas"),
+        size: Extent3d {
+            width: size,
+            height: size,
+            depth_or_array_layers: 1,
+        },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: TextureDimension::D2,
+        format: TextureFormat::Rgba8Unorm,
+        usage: TextureUsages::TEXTURE_BINDING | TextureUsages::COPY_DST,
+        view_formats: &[],
+    });
+    let view = texture.create_view(&TextureViewDescriptor::default());
+    (texture, view)
 }
 
 pub struct Renderer {
@@ -170,6 +231,7 @@ pub struct Renderer {
     capacity: usize,
     resources: Resources,
     atlas_revision: u64,
+    atlas_size: u32,
 }
 
 impl Renderer {
@@ -311,21 +373,7 @@ impl Renderer {
             multiview_mask: None,
             cache: None,
         });
-        let atlas_texture = device.create_texture(&TextureDescriptor {
-            label: Some("spes.atlas"),
-            size: Extent3d {
-                width: ATLAS_SIZE,
-                height: ATLAS_SIZE,
-                depth_or_array_layers: 1,
-            },
-            mip_level_count: 1,
-            sample_count: 1,
-            dimension: TextureDimension::D2,
-            format: TextureFormat::Rgba8Unorm,
-            usage: TextureUsages::TEXTURE_BINDING | TextureUsages::COPY_DST,
-            view_formats: &[],
-        });
-        let atlas_view = atlas_texture.create_view(&TextureViewDescriptor::default());
+        let (atlas_texture, atlas_view) = atlas_texture(device, ATLAS_SIZE);
         let sampler = device.create_sampler(&SamplerDescriptor {
             label: Some("spes.atlas.sampler"),
             address_mode_u: wgpu::AddressMode::ClampToEdge,
@@ -356,6 +404,7 @@ impl Renderer {
             capacity: INITIAL_CAPACITY,
             resources,
             atlas_revision: 0,
+            atlas_size: ATLAS_SIZE,
         }
     }
 
@@ -377,13 +426,21 @@ impl Renderer {
             "the viewport has a non-zero area"
         );
         assert!(scale > 0.0, "the display scale is positive");
-        assert_eq!(
-            atlas.size(),
-            ATLAS_SIZE,
-            "the glyph atlas matches the renderer texture size"
-        );
         let device = gpu.device();
         let queue = gpu.queue();
+        if atlas.size() != self.atlas_size {
+            let (texture, view) = atlas_texture(device, atlas.size());
+            self.atlas_texture = texture;
+            self.atlas_view = view;
+            self.atlas_size = atlas.size();
+            self.resources.rebind_atlas(
+                device,
+                &self.render_layout,
+                &self.atlas_view,
+                &self.sampler,
+            );
+            self.atlas_revision = 0;
+        }
         let count = scene.instances().len();
         if count > self.capacity {
             self.capacity = count.next_power_of_two().max(INITIAL_CAPACITY);
@@ -400,6 +457,8 @@ impl Renderer {
             viewport: [viewport.width, viewport.height],
             scale,
             count: count as u32,
+            atlas_size: atlas.size() as f32,
+            padding: [0.0; 3],
         };
         queue.write_buffer(&self.resources.uniforms, 0, bytemuck::bytes_of(&uniforms));
         if count > 0 {
@@ -537,7 +596,7 @@ mod tests {
     use spes_document::parse_document;
     use spes_gpu::Backend;
     use spes_layout::LayoutEngine;
-    use spes_paint::Painter;
+    use spes_paint::{PaintInput, Painter};
     use spes_text::TextEngine;
 
     fn paint(text: &str, width: f32, height: f32, scale: f32) -> (Scene, GlyphAtlas) {
@@ -545,23 +604,26 @@ mod tests {
         let store = Store::new(file.data);
         let resolved = file.document.resolve(&store);
         let mut engine = TextEngine::new();
-        let mut atlas = GlyphAtlas::default();
+        let mut atlas = GlyphAtlas::new(512);
         let mut layout = LayoutEngine::new();
-        let rects = layout.rebuild(
+        layout.rebuild(
             &file.document,
             &resolved,
             &mut engine,
             Size::new(width, height),
         );
-        let scene = Painter::new(
-            &file.document,
-            &resolved,
-            rects,
-            &mut engine,
-            &mut atlas,
+        let mut editors = std::collections::HashMap::new();
+        let scene = Painter::new(PaintInput {
+            document: &file.document,
+            resolved: &resolved,
+            layout: &layout,
+            editors: &mut editors,
+            focused: None,
+            text: &mut engine,
+            atlas: &mut atlas,
             scale,
-            Size::new(width, height),
-        )
+            viewport: Size::new(width, height),
+        })
         .paint();
         (scene, atlas)
     }

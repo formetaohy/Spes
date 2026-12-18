@@ -84,8 +84,17 @@ struct ShapeKey {
     max_width_bits: Option<u32>,
 }
 
+pub(crate) enum FamilyChoice {
+    SansSerif,
+    Serif,
+    Monospace,
+    Cursive,
+    Fantasy,
+    Name(String),
+}
+
 pub struct TextEngine {
-    font_system: FontSystem,
+    pub(crate) font_system: FontSystem,
     swash: SwashCache,
     cache: HashMap<ShapeKey, Arc<ShapedText>>,
 }
@@ -132,6 +141,47 @@ impl TextEngine {
         shaped
     }
 
+    pub(crate) fn resolve_family(&self, spec: Option<&str>) -> FamilyChoice {
+        let Some(spec) = spec else {
+            return FamilyChoice::SansSerif;
+        };
+        for candidate in spec
+            .split(',')
+            .map(str::trim)
+            .filter(|name| !name.is_empty())
+        {
+            match candidate.to_ascii_lowercase().as_str() {
+                "sans-serif" | "system-ui" | "ui-sans-serif" => return FamilyChoice::SansSerif,
+                "serif" | "ui-serif" => return FamilyChoice::Serif,
+                "monospace" | "ui-monospace" => return FamilyChoice::Monospace,
+                "cursive" => return FamilyChoice::Cursive,
+                "fantasy" => return FamilyChoice::Fantasy,
+                _ => {}
+            }
+            let available = self.font_system.db().faces().any(|face| {
+                face.families
+                    .iter()
+                    .any(|(name, _)| name.eq_ignore_ascii_case(candidate))
+            });
+            if available {
+                return FamilyChoice::Name(candidate.to_string());
+            }
+        }
+        FamilyChoice::SansSerif
+    }
+
+    pub(crate) fn attrs<'a>(&self, format: &TextFormat, family: &'a FamilyChoice) -> Attrs<'a> {
+        let family = match family {
+            FamilyChoice::SansSerif => Family::SansSerif,
+            FamilyChoice::Serif => Family::Serif,
+            FamilyChoice::Monospace => Family::Monospace,
+            FamilyChoice::Cursive => Family::Cursive,
+            FamilyChoice::Fantasy => Family::Fantasy,
+            FamilyChoice::Name(name) => Family::Name(name.as_str()),
+        };
+        Attrs::new().weight(Weight(format.weight)).family(family)
+    }
+
     fn shape_uncached(
         &mut self,
         text: &str,
@@ -146,24 +196,13 @@ impl TextEngine {
         }
         let line_height = format.line_height.unwrap_or(format.size * 1.25);
         let metrics = Metrics::new(format.size, line_height);
+        let family = self.resolve_family(format.family.as_deref());
+        let attrs = self.attrs(format, &family);
+        let alignment = alignment(format.align);
         let mut buffer = Buffer::new(&mut self.font_system, metrics);
         let mut buffer = buffer.borrow_with(&mut self.font_system);
         buffer.set_size(max_width, None);
-        buffer.set_wrap(match format.wrap {
-            TextWrap::None => Wrap::None,
-            TextWrap::Word => Wrap::Word,
-            TextWrap::Glyph => Wrap::Glyph,
-            TextWrap::WordOrGlyph => Wrap::WordOrGlyph,
-        });
-        let mut attrs = Attrs::new().weight(Weight(format.weight));
-        if let Some(family) = &format.family {
-            attrs = attrs.family(Family::Name(family));
-        }
-        let alignment = match format.align {
-            TextAlign::Left => None,
-            TextAlign::Center => Some(Align::Center),
-            TextAlign::Right => Some(Align::Right),
-        };
+        buffer.set_wrap(wrap(format.wrap));
         buffer.set_text(text, &attrs, Shaping::Advanced, alignment);
         let mut glyphs = Vec::new();
         let mut width = 0.0_f32;
@@ -203,5 +242,22 @@ impl TextEngine {
             content,
             pixels: image.data.clone(),
         }
+    }
+}
+
+pub(crate) fn wrap(value: TextWrap) -> Wrap {
+    match value {
+        TextWrap::None => Wrap::None,
+        TextWrap::Word => Wrap::Word,
+        TextWrap::Glyph => Wrap::Glyph,
+        TextWrap::WordOrGlyph => Wrap::WordOrGlyph,
+    }
+}
+
+pub(crate) fn alignment(value: TextAlign) -> Option<Align> {
+    match value {
+        TextAlign::Left => None,
+        TextAlign::Center => Some(Align::Center),
+        TextAlign::Right => Some(Align::Right),
     }
 }

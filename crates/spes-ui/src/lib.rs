@@ -1,20 +1,22 @@
 mod animation;
 mod input;
+mod scroll;
 mod semantics;
 
 pub use input::{ImeEvent, Key, KeyInput, KeyState, Modifiers, NamedKey, UiEvent};
 pub use semantics::{SemanticAction, Semantics, SemanticsNode};
 
 use animation::VisualAnimation;
+use scroll::ScrollState;
 use spes_data::{Path, Store, Value};
 use spes_document::{
     Display, Document, DocumentChange, NodeId, Overflow, ResolvedNode, Role, StateFlags,
     Transition, VisualStyle,
 };
 use spes_geometry::{Point, Rect, Size};
-use spes_layout::LayoutEngine;
-use spes_paint::{Painter, Scene};
-use spes_text::{GlyphAtlas, TextEngine};
+use spes_layout::{LayoutEngine, text_format};
+use spes_paint::{PaintInput, Painter, Scene};
+use spes_text::{EditorMotion, GlyphAtlas, TextEditor, TextEngine};
 use std::collections::{HashMap, HashSet};
 
 struct ChangeOutcome {
@@ -51,6 +53,9 @@ pub struct Ui {
     key_pressed: Option<NodeId>,
     focused: Option<NodeId>,
     animations: HashMap<NodeId, VisualAnimation>,
+    editors: HashMap<NodeId, TextEditor>,
+    scrolls: HashMap<NodeId, ScrollState>,
+    events: Vec<UiEvent>,
     ime_preedit: Option<(String, Option<(usize, usize)>)>,
 }
 
@@ -79,6 +84,9 @@ impl Ui {
             key_pressed: None,
             focused: None,
             animations: HashMap::new(),
+            editors: HashMap::new(),
+            scrolls: HashMap::new(),
+            events: Vec::new(),
             ime_preedit: None,
         };
         ui.rebuild();
@@ -109,7 +117,11 @@ impl Ui {
         self.pressed = None;
         self.key_pressed = None;
         self.focused = None;
+        self.editors.clear();
+        self.scrolls.clear();
+        self.events.clear();
         self.ime_preedit = None;
+        self.sync_auxiliary();
         self.rebuild_scene();
         self.document.take_changes();
         self.store.take_dirty();
@@ -193,6 +205,14 @@ impl Ui {
             );
             scene_changed = true;
         }
+        let scroll_updated = self.sync_auxiliary();
+        if scroll_updated {
+            self.layout.refresh_rects(&self.document);
+            scene_changed = true;
+        }
+        if layout_changed {
+            scene_changed = true;
+        }
         if scene_changed {
             self.rebuild_scene();
             self.generation += 1;
@@ -201,14 +221,93 @@ impl Ui {
         self.built_scale = self.scale;
     }
 
+    fn sync_auxiliary(&mut self) -> bool {
+        let ids = self.document.preorder();
+        let mut scroll_updated = false;
+        for id in &ids {
+            let Some((editable, text, format, scroll)) = self.resolved.get(id).map(|resolved| {
+                (
+                    self.document.node(*id).role() == Role::TextInput,
+                    resolved.text.clone().unwrap_or_default(),
+                    text_format(&resolved.style.text),
+                    resolved.style.overflow == Overflow::Scroll,
+                )
+            }) else {
+                continue;
+            };
+            if editable {
+                if !self.editors.contains_key(id) {
+                    let editor = TextEditor::new(&mut self.text, &text, &format, None);
+                    self.editors.insert(*id, editor);
+                } else {
+                    self.sync_editor(*id, &text, &format, false);
+                }
+            }
+            if scroll {
+                let extent = self.layout.scroll_extent(*id);
+                let offset = {
+                    let state = self
+                        .scrolls
+                        .entry(*id)
+                        .or_insert_with(|| ScrollState::new(extent));
+                    if state.sync_limit(extent) {
+                        Some(state.offset)
+                    } else {
+                        None
+                    }
+                };
+                if let Some(offset) = offset
+                    && self.layout.set_scroll_offset(*id, offset)
+                {
+                    scroll_updated = true;
+                }
+            }
+        }
+        self.editors.retain(|id, _| {
+            self.document.contains(*id) && self.document.node(*id).role() == Role::TextInput
+        });
+        self.scrolls.retain(|id, _| {
+            self.resolved
+                .get(id)
+                .is_some_and(|resolved| resolved.style.overflow == Overflow::Scroll)
+        });
+        scroll_updated
+    }
+
+    fn sync_editor(
+        &mut self,
+        id: NodeId,
+        text: &str,
+        format: &spes_text::TextFormat,
+        external: bool,
+    ) {
+        let Some(editor) = self.editors.get_mut(&id) else {
+            let editor = TextEditor::new(&mut self.text, text, format, None);
+            self.editors.insert(id, editor);
+            return;
+        };
+        if external {
+            if editor.cancel_preedit() {
+                self.ime_preedit = None;
+            }
+            editor.set_format(&mut self.text, format);
+            editor.set_text(&mut self.text, text);
+            return;
+        }
+        editor.set_format(&mut self.text, format);
+        if editor.has_preedit() {
+            return;
+        }
+        if editor.content() != text {
+            editor.set_text(&mut self.text, text);
+        }
+    }
+
     pub fn advance(&mut self, seconds: f32) -> bool {
         assert!(
             seconds.is_finite() && seconds >= 0.0,
             "the frame delta is a finite non-negative duration"
         );
-        if self.animations.is_empty() {
-            return false;
-        }
         let ids: Vec<NodeId> = self.animations.keys().copied().collect();
         let mut scene_changed = false;
         for id in ids {
@@ -231,15 +330,35 @@ impl Ui {
                 self.animations.remove(&id);
             }
         }
+        let scroll_ids: Vec<NodeId> = self.scrolls.keys().copied().collect();
+        let mut scroll_moved = false;
+        for id in scroll_ids {
+            let Some(state) = self.scrolls.get_mut(&id) else {
+                continue;
+            };
+            if !state.is_active() {
+                continue;
+            }
+            if state.step(seconds) {
+                let offset = state.offset;
+                if self.layout.set_scroll_offset(id, offset) {
+                    scroll_moved = true;
+                }
+            }
+        }
+        if scroll_moved {
+            self.layout.refresh_rects(&self.document);
+            scene_changed = true;
+        }
         if scene_changed {
             self.rebuild_scene();
             self.generation += 1;
         }
-        !self.animations.is_empty()
+        self.is_animating()
     }
 
     pub fn is_animating(&self) -> bool {
-        !self.animations.is_empty()
+        !self.animations.is_empty() || self.scrolls.values().any(ScrollState::is_active)
     }
 
     fn state_flags(&self, id: NodeId, disabled: bool) -> StateFlags {
@@ -286,6 +405,7 @@ impl Ui {
         let label = node.label().map(|template| template.resolve(&self.store));
         let dependencies = node.dependencies();
         let transition = node.transition();
+        let is_text_input = node.role() == Role::TextInput;
         let flags = self.state_flags(id, disabled);
         let target_style = node.resolve_style(flags);
         let target_visual = VisualStyle::of(&target_style);
@@ -337,8 +457,13 @@ impl Ui {
         };
         let text_changed = old.text != resolved.text;
         let scene_changed = old != resolved;
+        let text_value = resolved.text.clone().unwrap_or_default();
+        let format = text_format(&resolved.style.text);
         self.resolved.insert(id, resolved);
         self.dependencies.insert(id, dependencies);
+        if is_text_input {
+            self.sync_editor(id, &text_value, &format, text_changed);
+        }
         let layout_changed = self.layout.update_node(&self.resolved, id, text_changed);
         ChangeOutcome {
             layout_changed,
@@ -381,6 +506,8 @@ impl Ui {
             document,
             resolved,
             layout,
+            editors,
+            focused,
             text,
             atlas,
             scene,
@@ -388,8 +515,18 @@ impl Ui {
             viewport,
             ..
         } = self;
-        let rects = layout.rects();
-        *scene = Painter::new(document, resolved, rects, text, atlas, *scale, *viewport).paint();
+        *scene = Painter::new(PaintInput {
+            document,
+            resolved,
+            layout,
+            editors,
+            focused: *focused,
+            text,
+            atlas,
+            scale: *scale,
+            viewport: *viewport,
+        })
+        .paint();
     }
 
     pub fn document(&self) -> &Document {
@@ -454,12 +591,51 @@ impl Ui {
         self.hit_test_current(point)
     }
 
+    fn is_editable(&self, id: NodeId) -> bool {
+        self.document.contains(id) && self.document.node(id).role() == Role::TextInput
+    }
+
+    fn is_editable_enabled(&self, id: NodeId) -> bool {
+        if !self.is_editable(id) {
+            return false;
+        }
+        self.resolved.get(&id).is_some_and(|resolved| {
+            resolved.visible && !resolved.disabled && resolved.style.display != Display::None
+        })
+    }
+
+    fn is_focusable_node(&self, id: NodeId) -> bool {
+        if !self.document.contains(id) {
+            return false;
+        }
+        let Some(resolved) = self.resolved.get(&id) else {
+            return false;
+        };
+        (self.document.node(id).focusable() || self.is_editable(id))
+            && resolved.visible
+            && !resolved.disabled
+            && resolved.style.display != Display::None
+    }
+
+    fn is_clickable_node(&self, id: NodeId) -> bool {
+        let Some(resolved) = self.resolved.get(&id) else {
+            return false;
+        };
+        (resolved.style.pointer || self.is_editable(id))
+            && resolved.visible
+            && !resolved.disabled
+            && resolved.style.display != Display::None
+    }
+
     fn hit_test_current(&self, point: Point) -> Option<NodeId> {
         for id in self.document.preorder().into_iter().rev() {
             let Some(resolved) = self.resolved.get(&id) else {
                 continue;
             };
-            if !resolved.style.pointer || !resolved.visible || resolved.disabled {
+            if !resolved.style.pointer && !self.is_editable(id) {
+                continue;
+            }
+            if !resolved.visible || resolved.disabled {
                 continue;
             }
             if resolved.style.display == Display::None {
@@ -490,7 +666,7 @@ impl Ui {
             if !resolved.visible || resolved.style.display == Display::None {
                 return true;
             }
-            if resolved.style.overflow == Overflow::Hidden {
+            if matches!(resolved.style.overflow, Overflow::Hidden | Overflow::Scroll) {
                 let rect = self
                     .layout
                     .rect(ancestor)
@@ -504,8 +680,110 @@ impl Ui {
         false
     }
 
+    fn text_input_geometry(&self, id: NodeId) -> Option<(Point, f32)> {
+        let resolved = self.resolved.get(&id)?;
+        let rect = *self.layout.rect(id)?;
+        let style = &resolved.style;
+        let origin = Point::new(
+            rect.origin.x + style.border_width.left + style.padding.left,
+            rect.origin.y + style.border_width.top + style.padding.top,
+        );
+        let width =
+            (rect.size.width - style.border_width.horizontal() - style.padding.horizontal())
+                .max(1.0);
+        Some((origin, width))
+    }
+
+    fn editor_click(&mut self, id: NodeId, point: Point) {
+        let Some((origin, width)) = self.text_input_geometry(id) else {
+            return;
+        };
+        self.cancel_preedit_for(Some(id));
+        if let Some(editor) = self.editors.get_mut(&id) {
+            editor.click(
+                &mut self.text,
+                point.x - origin.x,
+                point.y - origin.y,
+                width,
+            );
+        }
+        self.refresh_editor_scene();
+    }
+
+    fn editor_drag(&mut self, id: NodeId, point: Point) {
+        let Some((origin, width)) = self.text_input_geometry(id) else {
+            return;
+        };
+        self.cancel_preedit_for(Some(id));
+        if let Some(editor) = self.editors.get_mut(&id) {
+            editor.drag(
+                &mut self.text,
+                point.x - origin.x,
+                point.y - origin.y,
+                width,
+            );
+        }
+        self.refresh_editor_scene();
+    }
+
+    fn refresh_editor_scene(&mut self) {
+        self.rebuild_scene();
+        self.generation += 1;
+    }
+
+    fn cancel_preedit_for(&mut self, id: Option<NodeId>) -> bool {
+        let Some(id) = id else {
+            return false;
+        };
+        let cancelled = self
+            .editors
+            .get_mut(&id)
+            .is_some_and(|editor| editor.cancel_preedit());
+        if cancelled {
+            self.ime_preedit = None;
+        }
+        cancelled
+    }
+
+    fn commit_editor(&mut self, id: NodeId) {
+        let Some(content) = self
+            .editors
+            .get(&id)
+            .map(|editor| editor.content().to_string())
+        else {
+            return;
+        };
+        let path = self
+            .document
+            .node(id)
+            .text()
+            .and_then(|template| template.single_binding())
+            .expect("a text input binds a single data path")
+            .clone();
+        let changed = self.store.set(&path, Value::Text(content.clone()));
+        if changed {
+            self.events.push(UiEvent::TextChanged {
+                node: id,
+                text: content,
+            });
+        }
+        self.update();
+        self.refresh_editor_scene();
+    }
+
+    fn finish_edit(&mut self, id: NodeId, changed: bool) {
+        if changed {
+            self.commit_editor(id);
+        } else {
+            self.refresh_editor_scene();
+        }
+    }
+
     pub fn pointer_move(&mut self, point: Point) -> Option<NodeId> {
         self.update();
+        if let Some(pressed) = self.pressed.filter(|id| self.is_editable(*id)) {
+            self.editor_drag(pressed, point);
+        }
         let hovered = self.hit_test_current(point);
         if hovered != self.hovered {
             let old = self.hovered;
@@ -535,15 +813,10 @@ impl Ui {
     fn focus_target(&self, id: NodeId) -> Option<NodeId> {
         let mut current = Some(id);
         while let Some(candidate) = current {
-            let node = self.document.node(candidate);
-            let resolved = self
-                .resolved
-                .get(&candidate)
-                .unwrap_or_else(|| panic!("node {candidate:?} is resolved"));
-            if node.focusable() && resolved.visible && !resolved.disabled {
+            if self.is_focusable_node(candidate) {
                 return Some(candidate);
             }
-            current = node.parent();
+            current = self.document.node(candidate).parent();
         }
         None
     }
@@ -555,10 +828,26 @@ impl Ui {
         let old_hovered = self.hovered;
         let old_pressed = self.pressed;
         let old_focused = self.focused;
+        let cancelled = if old_focused != next_focus {
+            self.cancel_preedit_for(old_focused)
+        } else {
+            false
+        };
         self.hovered = hit;
         self.pressed = hit;
         self.focused = next_focus;
         self.apply_state_change(&[old_hovered, hit, old_pressed, hit, old_focused, next_focus]);
+        let mut editor_used = false;
+        if let Some(hit) = hit
+            && self.is_editable(hit)
+            && next_focus == Some(hit)
+        {
+            self.editor_click(hit, point);
+            editor_used = true;
+        }
+        if (old_focused != next_focus || cancelled) && !editor_used {
+            self.refresh_editor_scene();
+        }
         hit
     }
 
@@ -591,20 +880,17 @@ impl Ui {
     pub fn set_focus(&mut self, focus: Option<NodeId>) {
         self.update();
         if let Some(id) = focus {
-            let node = self.document.node(id);
-            let resolved = self
-                .resolved
-                .get(&id)
-                .unwrap_or_else(|| panic!("node {id:?} is resolved"));
             assert!(
-                node.focusable() && resolved.visible && !resolved.disabled,
+                self.is_focusable_node(id),
                 "only a visible enabled focusable node receives focus"
             );
         }
         if self.focused != focus {
             let old = self.focused;
+            self.cancel_preedit_for(old);
             self.focused = focus;
             self.apply_state_change(&[old, focus]);
+            self.refresh_editor_scene();
         }
     }
 
@@ -612,31 +898,24 @@ impl Ui {
         self.document
             .preorder()
             .into_iter()
-            .filter(|id| {
-                let node = self.document.node(*id);
-                let resolved = self
-                    .resolved
-                    .get(id)
-                    .unwrap_or_else(|| panic!("node {id:?} is resolved"));
-                node.focusable()
-                    && resolved.visible
-                    && !resolved.disabled
-                    && resolved.style.display != Display::None
-            })
+            .filter(|id| self.is_focusable_node(*id))
             .collect()
     }
 
     fn move_focus(&mut self, reverse: bool) -> Option<NodeId> {
         let order = self.focus_order();
         if order.is_empty() {
-            if self.focused.take().is_some() {
-                self.apply_state_change(&[None]);
+            let old = self.focused.take();
+            if old.is_some() {
+                self.cancel_preedit_for(old);
+                self.apply_state_change(&[old]);
+                self.refresh_editor_scene();
             }
             return None;
         }
         let next = match self
             .focused
-            .and_then(|id| order.iter().position(|c| *c == id))
+            .and_then(|id| order.iter().position(|candidate| *candidate == id))
         {
             Some(index) if reverse => order[(index + order.len() - 1) % order.len()],
             Some(index) => order[(index + 1) % order.len()],
@@ -645,14 +924,91 @@ impl Ui {
         };
         if self.focused != Some(next) {
             let old = self.focused;
+            self.cancel_preedit_for(old);
             self.focused = Some(next);
             self.apply_state_change(&[old, Some(next)]);
+            self.scroll_into_view(next);
+            self.refresh_editor_scene();
         }
+        Some(next)
+    }
+
+    fn move_focus_direction(&mut self, key: NamedKey) -> Option<NodeId> {
+        let current = self.focused?;
+        let current_rect = *self.layout.rect(current)?;
+        let current_center = Point::new(
+            current_rect.origin.x + current_rect.size.width * 0.5,
+            current_rect.origin.y + current_rect.size.height * 0.5,
+        );
+        let mut best: Option<(f32, NodeId)> = None;
+        for candidate in self.focus_order() {
+            if candidate == current {
+                continue;
+            }
+            let Some(rect) = self.layout.rect(candidate) else {
+                continue;
+            };
+            let center = Point::new(
+                rect.origin.x + rect.size.width * 0.5,
+                rect.origin.y + rect.size.height * 0.5,
+            );
+            let (primary, secondary) = match key {
+                NamedKey::ArrowRight => {
+                    let delta = center.x - current_center.x;
+                    if delta <= 1.0 {
+                        continue;
+                    }
+                    (delta, (center.y - current_center.y).abs())
+                }
+                NamedKey::ArrowLeft => {
+                    let delta = current_center.x - center.x;
+                    if delta <= 1.0 {
+                        continue;
+                    }
+                    (delta, (center.y - current_center.y).abs())
+                }
+                NamedKey::ArrowDown => {
+                    let delta = center.y - current_center.y;
+                    if delta <= 1.0 {
+                        continue;
+                    }
+                    (delta, (center.x - current_center.x).abs())
+                }
+                NamedKey::ArrowUp => {
+                    let delta = current_center.y - center.y;
+                    if delta <= 1.0 {
+                        continue;
+                    }
+                    (delta, (center.x - current_center.x).abs())
+                }
+                _ => continue,
+            };
+            let score = primary + secondary * 2.0;
+            if best.is_none_or(|(best_score, _)| score < best_score) {
+                best = Some((score, candidate));
+            }
+        }
+        let (_, next) = best?;
+        let old = self.focused;
+        self.cancel_preedit_for(old);
+        self.focused = Some(next);
+        self.apply_state_change(&[old, Some(next)]);
+        self.scroll_into_view(next);
+        self.refresh_editor_scene();
         Some(next)
     }
 
     pub fn key(&mut self, input: KeyInput) -> Option<UiEvent> {
         self.update();
+        if let Some(id) = self.focused.filter(|id| self.is_editable_enabled(*id)) {
+            if input.state == KeyState::Released {
+                return None;
+            }
+            if input.repeat && matches!(input.key, Key::Named(NamedKey::Tab)) {
+                return None;
+            }
+            return self.key_editable(id, input);
+        }
         if input.repeat {
             return None;
         }
@@ -664,8 +1020,26 @@ impl Ui {
             }
             (Key::Named(NamedKey::Escape), KeyState::Pressed) => {
                 let old = self.focused.take()?;
+                self.cancel_preedit_for(Some(old));
                 self.apply_state_change(&[Some(old)]);
+                self.refresh_editor_scene();
                 Some(UiEvent::FocusChanged(None))
+            }
+            (
+                Key::Named(
+                    NamedKey::ArrowLeft
+                    | NamedKey::ArrowRight
+                    | NamedKey::ArrowUp
+                    | NamedKey::ArrowDown,
+                ),
+                KeyState::Pressed,
+            ) => {
+                let Key::Named(key) = input.key else {
+                    return None;
+                };
+                let old = self.focused;
+                let next = self.move_focus_direction(key)?;
+                (Some(next) != old).then_some(UiEvent::FocusChanged(Some(next)))
             }
             (Key::Named(NamedKey::Enter | NamedKey::Space), KeyState::Pressed) => {
                 let id = self.focused?;
@@ -696,6 +1070,313 @@ impl Ui {
         }
     }
 
+    fn key_editable(&mut self, id: NodeId, input: KeyInput) -> Option<UiEvent> {
+        match input.key {
+            Key::Named(NamedKey::Tab) => {
+                let old = self.focused;
+                let next = self.move_focus(input.modifiers.shift);
+                (next != old).then_some(UiEvent::FocusChanged(next))
+            }
+            Key::Named(NamedKey::Escape) => {
+                let has_preedit = self
+                    .editors
+                    .get(&id)
+                    .is_some_and(|editor| editor.has_preedit());
+                if has_preedit {
+                    self.cancel_preedit_for(Some(id));
+                    self.refresh_editor_scene();
+                    return None;
+                }
+                let has_selection = self
+                    .editors
+                    .get(&id)
+                    .is_some_and(|editor| editor.has_selection());
+                if has_selection {
+                    if let Some(editor) = self.editors.get_mut(&id) {
+                        editor.clear_selection(&mut self.text);
+                    }
+                    self.refresh_editor_scene();
+                    return None;
+                }
+                let old = self.focused.take()?;
+                self.apply_state_change(&[Some(old)]);
+                self.refresh_editor_scene();
+                Some(UiEvent::FocusChanged(None))
+            }
+            Key::Named(NamedKey::Enter) => {
+                self.cancel_preedit_for(Some(id));
+                let changed = self
+                    .editors
+                    .get_mut(&id)
+                    .is_some_and(|editor| editor.enter(&mut self.text));
+                self.finish_edit(id, changed);
+                None
+            }
+            Key::Named(NamedKey::Space) => {
+                self.cancel_preedit_for(Some(id));
+                let changed = self
+                    .editors
+                    .get_mut(&id)
+                    .is_some_and(|editor| editor.insert(" "));
+                self.finish_edit(id, changed);
+                None
+            }
+            Key::Named(NamedKey::Backspace) => {
+                self.cancel_preedit_for(Some(id));
+                let changed = self
+                    .editors
+                    .get_mut(&id)
+                    .is_some_and(|editor| editor.backspace(&mut self.text));
+                self.finish_edit(id, changed);
+                None
+            }
+            Key::Named(NamedKey::Delete) => {
+                self.cancel_preedit_for(Some(id));
+                let changed = self
+                    .editors
+                    .get_mut(&id)
+                    .is_some_and(|editor| editor.delete(&mut self.text));
+                self.finish_edit(id, changed);
+                None
+            }
+            Key::Named(
+                NamedKey::Home
+                | NamedKey::End
+                | NamedKey::ArrowLeft
+                | NamedKey::ArrowRight
+                | NamedKey::ArrowUp
+                | NamedKey::ArrowDown,
+            ) => {
+                self.cancel_preedit_for(Some(id));
+                let motion = match input.key {
+                    Key::Named(NamedKey::Home) => EditorMotion::Home,
+                    Key::Named(NamedKey::End) => EditorMotion::End,
+                    Key::Named(NamedKey::ArrowLeft) if input.modifiers.control => {
+                        EditorMotion::WordLeft
+                    }
+                    Key::Named(NamedKey::ArrowRight) if input.modifiers.control => {
+                        EditorMotion::WordRight
+                    }
+                    Key::Named(NamedKey::ArrowLeft) => EditorMotion::Left,
+                    Key::Named(NamedKey::ArrowRight) => EditorMotion::Right,
+                    Key::Named(NamedKey::ArrowUp) => EditorMotion::Up,
+                    Key::Named(NamedKey::ArrowDown) => EditorMotion::Down,
+                    _ => return None,
+                };
+                if let Some(editor) = self.editors.get_mut(&id) {
+                    editor.move_cursor(&mut self.text, motion, input.modifiers.shift);
+                }
+                self.refresh_editor_scene();
+                None
+            }
+            Key::Character(text) => {
+                if input.modifiers.control || input.modifiers.alt || input.modifiers.super_key {
+                    if input.modifiers.control
+                        && !input.modifiers.alt
+                        && !input.modifiers.super_key
+                        && text.eq_ignore_ascii_case("a")
+                    {
+                        if let Some(editor) = self.editors.get_mut(&id) {
+                            editor.select_all();
+                        }
+                        self.refresh_editor_scene();
+                    }
+                    return None;
+                }
+                if self
+                    .editors
+                    .get(&id)
+                    .is_some_and(|editor| editor.has_preedit())
+                {
+                    self.cancel_preedit_for(Some(id));
+                }
+                let changed = self
+                    .editors
+                    .get_mut(&id)
+                    .is_some_and(|editor| editor.insert(&text));
+                self.finish_edit(id, changed);
+                None
+            }
+            _ => None,
+        }
+    }
+
+    pub fn copy_selection(&self) -> Option<String> {
+        self.focused
+            .and_then(|id| self.editors.get(&id))
+            .and_then(|editor| editor.copy_selection())
+    }
+
+    pub fn cut_selection(&mut self) -> Option<String> {
+        self.update();
+        let id = self.focused?;
+        self.cancel_preedit_for(Some(id));
+        let text = self.editors.get_mut(&id)?.cut_selection()?;
+        self.commit_editor(id);
+        Some(text)
+    }
+
+    pub fn paste_text(&mut self, text: &str) -> bool {
+        self.update();
+        let Some(id) = self.focused.filter(|id| self.is_editable_enabled(*id)) else {
+            return false;
+        };
+        let changed = if let Some(editor) = self.editors.get_mut(&id) {
+            if editor.has_preedit() {
+                editor.cancel_preedit();
+                self.ime_preedit = None;
+            }
+            editor.insert(text)
+        } else {
+            false
+        };
+        if changed {
+            self.commit_editor(id);
+        }
+        changed
+    }
+
+    pub fn select_all(&mut self) -> bool {
+        let Some(id) = self.focused.filter(|id| self.is_editable_enabled(*id)) else {
+            return false;
+        };
+        self.cancel_preedit_for(Some(id));
+        if let Some(editor) = self.editors.get_mut(&id) {
+            editor.select_all();
+        }
+        self.refresh_editor_scene();
+        true
+    }
+
+    pub fn take_events(&mut self) -> Vec<UiEvent> {
+        std::mem::take(&mut self.events)
+    }
+
+    fn scroll_target(&self, point: Point) -> Option<NodeId> {
+        for id in self.document.preorder().into_iter().rev() {
+            let Some(resolved) = self.resolved.get(&id) else {
+                continue;
+            };
+            if resolved.style.overflow != Overflow::Scroll
+                || !resolved.visible
+                || resolved.style.display == Display::None
+            {
+                continue;
+            }
+            let Some(rect) = self.layout.rect(id) else {
+                continue;
+            };
+            if !rect.contains(point) || self.clipped_by_ancestor(id, point) {
+                continue;
+            }
+            if self
+                .scrolls
+                .get(&id)
+                .is_some_and(|state| state.limit.width > 0.0 || state.limit.height > 0.0)
+            {
+                return Some(id);
+            }
+        }
+        None
+    }
+
+    pub fn scroll_at(&mut self, point: Point, delta: Point) -> bool {
+        self.update();
+        let Some(id) = self.scroll_target(point) else {
+            return false;
+        };
+        self.scroll_node(id, delta)
+    }
+
+    pub fn scroll_to(&mut self, id: NodeId, offset: Point) -> bool {
+        self.update();
+        let Some(state) = self.scrolls.get_mut(&id) else {
+            return false;
+        };
+        if !state.scroll_to(offset) {
+            return false;
+        }
+        let target = state.offset;
+        self.layout.set_scroll_offset(id, target);
+        self.layout.refresh_rects(&self.document);
+        self.refresh_editor_scene();
+        true
+    }
+
+    pub fn scroll_offset(&self, id: NodeId) -> Option<Point> {
+        self.scrolls.get(&id).map(|state| state.offset)
+    }
+
+    pub fn scroll_limit(&self, id: NodeId) -> Option<Size> {
+        self.scrolls.get(&id).map(|state| state.limit)
+    }
+
+    fn scroll_node(&mut self, id: NodeId, delta: Point) -> bool {
+        let Some(state) = self.scrolls.get_mut(&id) else {
+            return false;
+        };
+        if !state.scroll_by(delta) {
+            return false;
+        }
+        let offset = state.offset;
+        self.layout.set_scroll_offset(id, offset);
+        self.layout.refresh_rects(&self.document);
+        self.refresh_editor_scene();
+        true
+    }
+
+    fn scroll_into_view(&mut self, id: NodeId) -> bool {
+        let mut ancestors = Vec::new();
+        let mut current = self.document.node(id).parent();
+        while let Some(ancestor) = current {
+            if self.scrolls.contains_key(&ancestor) {
+                ancestors.push(ancestor);
+            }
+            current = self.document.node(ancestor).parent();
+        }
+        let mut changed = false;
+        for ancestor in ancestors {
+            let node_rect = *self
+                .layout
+                .rect(id)
+                .expect("the revealed node has a layout rect");
+            let ancestor_rect = *self
+                .layout
+                .rect(ancestor)
+                .expect("the scroll container has a layout rect");
+            let resolved = self
+                .resolved
+                .get(&ancestor)
+                .expect("the scroll container is resolved");
+            let visible = ancestor_rect.inset(resolved.style.border_width);
+            let mut offset = self.scrolls[&ancestor].offset;
+            if node_rect.origin.x < visible.origin.x {
+                offset.x += node_rect.origin.x - visible.origin.x;
+            } else if node_rect.right() > visible.right() {
+                offset.x += node_rect.right() - visible.right();
+            }
+            if node_rect.origin.y < visible.origin.y {
+                offset.y += node_rect.origin.y - visible.origin.y;
+            } else if node_rect.bottom() > visible.bottom() {
+                offset.y += node_rect.bottom() - visible.bottom();
+            }
+            let state = self
+                .scrolls
+                .get_mut(&ancestor)
+                .expect("the scroll state exists");
+            if state.scroll_to(offset) {
+                let target = state.offset;
+                self.layout.set_scroll_offset(ancestor, target);
+                self.layout.refresh_rects(&self.document);
+                changed = true;
+            }
+        }
+        if changed {
+            self.refresh_editor_scene();
+        }
+        changed
+    }
+
     pub fn wants_ime(&self) -> bool {
         self.focused
             .map(|id| self.document.node(id).role() == Role::TextInput)
@@ -703,6 +1384,8 @@ impl Ui {
     }
 
     pub fn ime(&mut self, event: ImeEvent) -> UiEvent {
+        self.update();
+        let focused = self.focused.filter(|id| self.is_editable_enabled(*id));
         match &event {
             ImeEvent::Preedit { text, cursor } => {
                 if text.is_empty() {
@@ -710,9 +1393,31 @@ impl Ui {
                 } else {
                     self.ime_preedit = Some((text.clone(), *cursor));
                 }
+                if let Some(id) = focused
+                    && let Some(editor) = self.editors.get_mut(&id)
+                {
+                    editor.set_preedit(text);
+                    self.refresh_editor_scene();
+                }
             }
-            ImeEvent::Commit(_) | ImeEvent::Disabled => {
+            ImeEvent::Commit(text) => {
                 self.ime_preedit = None;
+                if let Some(id) = focused {
+                    let changed = self.editors.get_mut(&id).is_some_and(|editor| {
+                        editor.cancel_preedit();
+                        editor.insert(text)
+                    });
+                    self.finish_edit(id, changed);
+                }
+            }
+            ImeEvent::Disabled => {
+                self.ime_preedit = None;
+                if let Some(id) = focused
+                    && let Some(editor) = self.editors.get_mut(&id)
+                    && editor.cancel_preedit()
+                {
+                    self.refresh_editor_scene();
+                }
             }
             ImeEvent::Enabled => {}
         }
@@ -729,8 +1434,9 @@ impl Ui {
         semantics::build(
             &self.document,
             &self.resolved,
-            self.layout.rects(),
+            &self.layout,
             self.focused,
+            &self.scrolls,
         )
     }
 
@@ -742,26 +1448,25 @@ impl Ui {
             .unwrap_or_else(|| panic!("node {id:?} is resolved"));
         let visible = resolved.visible && resolved.style.display != Display::None;
         let disabled = resolved.disabled;
-        let pointer = resolved.style.pointer;
-        let focusable = self.document.node(id).focusable();
         if !visible || disabled {
             return None;
         }
         match action {
             SemanticAction::Click => {
-                if !pointer {
+                if !self.is_clickable_node(id) {
                     return None;
                 }
-                if focusable {
+                if self.is_focusable_node(id) {
                     self.set_focus(Some(id));
                 }
                 Some(UiEvent::Click(id))
             }
             SemanticAction::Focus => {
-                if !focusable {
+                if !self.is_focusable_node(id) {
                     return None;
                 }
                 self.set_focus(Some(id));
+                self.scroll_into_view(id);
                 Some(UiEvent::FocusChanged(Some(id)))
             }
             SemanticAction::Blur => {
@@ -770,6 +1475,38 @@ impl Ui {
                 }
                 self.set_focus(None);
                 Some(UiEvent::FocusChanged(None))
+            }
+            SemanticAction::ScrollUp
+            | SemanticAction::ScrollDown
+            | SemanticAction::ScrollLeft
+            | SemanticAction::ScrollRight => {
+                if !self.scrolls.contains_key(&id) {
+                    return None;
+                }
+                let rect = *self.layout.rect(id)?;
+                let delta = match action {
+                    SemanticAction::ScrollUp => Point::new(0.0, -rect.size.height * 0.9),
+                    SemanticAction::ScrollDown => Point::new(0.0, rect.size.height * 0.9),
+                    SemanticAction::ScrollLeft => Point::new(-rect.size.width * 0.9, 0.0),
+                    SemanticAction::ScrollRight => Point::new(rect.size.width * 0.9, 0.0),
+                    _ => Point::ZERO,
+                };
+                self.scroll_node(id, delta);
+                None
+            }
+            SemanticAction::ScrollIntoView => {
+                self.scroll_into_view(id);
+                None
+            }
+            SemanticAction::SetValue(text) => {
+                if !self.is_editable(id) {
+                    return None;
+                }
+                if let Some(editor) = self.editors.get_mut(&id) {
+                    editor.set_text(&mut self.text, &text);
+                }
+                self.commit_editor(id);
+                Some(UiEvent::TextChanged { node: id, text })
             }
         }
     }
@@ -1173,5 +1910,228 @@ mod tests {
         ui.update();
         assert_eq!(ui.hit_test(Point::new(130.0, 20.0)), None);
         assert!(ui.rect(added).is_none());
+    }
+
+    #[test]
+    fn scroll_container_clips_and_settles_with_physics() {
+        let source = r##"
+            [ui]
+            width = 120
+            height = 80
+            direction = "column"
+
+            [[ui.children]]
+            name = "viewport"
+            width = 100
+            height = 60
+            direction = "column"
+            overflow = "scroll"
+            pointer = true
+
+            [[ui.children.children]]
+            name = "content"
+            width = 100
+            height = 200
+            flex_shrink = 0
+            pointer = true
+            background = "#ffffff"
+
+            [[ui.children.children]]
+            name = "tail"
+            width = 100
+            height = 100
+            flex_shrink = 0
+            pointer = true
+            background = "#000000"
+            "##;
+        let mut ui = Ui::from_toml(source, Size::new(120.0, 80.0));
+        let viewport = ui.document().find("viewport").unwrap();
+        let content = ui.document().find("content").unwrap();
+        let tail = ui.document().find("tail").unwrap();
+        let limit = ui.scroll_limit(viewport).unwrap();
+        assert!(
+            limit.height > 200.0,
+            "scroll limit {limit:?} content {:?} tail {:?}",
+            ui.rect(content),
+            ui.rect(tail)
+        );
+        assert_eq!(ui.rect(content).unwrap().origin.y, 0.0);
+        assert_eq!(ui.hit_test(Point::new(20.0, 20.0)), Some(content));
+        assert_eq!(ui.hit_test(Point::new(20.0, 75.0)), None);
+        let before = ui.rect(content).unwrap().origin.y;
+        assert!(ui.scroll_at(Point::new(20.0, 20.0), Point::new(0.0, 40.0)));
+        assert!(ui.rect(content).unwrap().origin.y < before);
+        assert!(ui.advance(1.0 / 60.0));
+        assert!(ui.advance(1.0 / 60.0));
+        let settled_after = ui.rect(content).unwrap().origin.y;
+        for _ in 0..240 {
+            if !ui.advance(1.0 / 60.0) {
+                break;
+            }
+        }
+        assert!(!ui.is_animating());
+        assert!(ui.rect(content).unwrap().origin.y <= settled_after);
+        assert_eq!(
+            ui.rect(content).unwrap().origin.y,
+            -ui.scroll_offset(viewport).unwrap().y
+        );
+        let clipped = ui.hit_test(Point::new(20.0, 75.0));
+        assert_eq!(clipped, None);
+        let offset = ui.scroll_offset(viewport).unwrap();
+        assert!(ui.scroll_at(Point::new(20.0, 20.0), Point::new(0.0, 1000.0)));
+        assert!(ui.scroll_offset(viewport).unwrap().y > limit.height);
+        for _ in 0..240 {
+            if !ui.advance(1.0 / 30.0) {
+                break;
+            }
+        }
+        assert!(
+            !ui.is_animating(),
+            "scroll state {:?} limit {limit:?}",
+            ui.scrolls.get(&viewport)
+        );
+        assert!((ui.scroll_offset(viewport).unwrap().y - limit.height).abs() < 1.0);
+        assert!(ui.scroll_offset(viewport).unwrap().y != offset.y);
+        let semantics = ui.semantics();
+        let viewport_node = semantics
+            .nodes
+            .iter()
+            .find(|node| node.id == viewport)
+            .unwrap();
+        assert!(viewport_node.scrollable);
+        assert!(viewport_node.scroll_limit.height > 200.0);
+        assert!(
+            ui.semantic_action(viewport, SemanticAction::ScrollUp)
+                .is_none()
+        );
+        assert!(ui.scroll_offset(viewport).unwrap().y < limit.height);
+    }
+
+    #[test]
+    fn focus_scrolls_into_view_and_directional_navigation_moves() {
+        let source = r##"
+            [ui]
+            width = 120
+            height = 80
+            direction = "column"
+
+            [[ui.children]]
+            name = "viewport"
+            width = 100
+            height = 60
+            direction = "column"
+            overflow = "scroll"
+
+            [[ui.children.children]]
+            name = "first"
+            width = 100
+            height = 40
+            flex_shrink = 0
+            focusable = true
+            pointer = true
+
+            [[ui.children.children]]
+            name = "second"
+            width = 100
+            height = 40
+            flex_shrink = 0
+            focusable = true
+            pointer = true
+            "##;
+        let mut ui = Ui::from_toml(source, Size::new(120.0, 80.0));
+        let viewport = ui.document().find("viewport").unwrap();
+        let first = ui.document().find("first").unwrap();
+        let second = ui.document().find("second").unwrap();
+        ui.set_focus(Some(first));
+        let down = KeyInput::new(Key::Named(NamedKey::ArrowDown), KeyState::Pressed);
+        assert_eq!(ui.key(down), Some(UiEvent::FocusChanged(Some(second))));
+        assert!(ui.scroll_offset(viewport).unwrap().y > 0.0);
+        let right = KeyInput::new(Key::Named(NamedKey::ArrowRight), KeyState::Pressed);
+        assert_eq!(ui.key(right), None);
+        assert_eq!(ui.focused(), Some(second));
+    }
+
+    #[test]
+    fn text_input_edits_store_with_selection_ime_and_clipboard() {
+        let source = r##"
+            [data]
+            name = "Ada"
+
+            [ui]
+            width = 200
+            height = 100
+
+            [[ui.children]]
+            name = "field"
+            role = "text_input"
+            text = "{name}"
+            width = 120
+            height = 30
+            position = "absolute"
+            left = 10
+            top = 10
+            color = "#ffffff"
+            font_size = 18
+            background = "#000000"
+            pointer = true
+            focusable = true
+            "##;
+        let mut ui = Ui::from_toml(source, Size::new(200.0, 100.0));
+        let field = ui.document().find("field").unwrap();
+        assert_eq!(ui.hit_test(Point::new(20.0, 20.0)), Some(field));
+        assert_eq!(ui.pointer_down(Point::new(20.0, 20.0)), Some(field));
+        assert_eq!(ui.focused(), Some(field));
+        assert!(ui.wants_ime());
+        ui.pointer_up(Point::new(20.0, 20.0));
+        let end = KeyInput::new(Key::Named(NamedKey::End), KeyState::Pressed);
+        assert_eq!(ui.key(end), None);
+        let character = KeyInput::new(Key::Character("!".into()), KeyState::Pressed);
+        assert_eq!(ui.key(character), None);
+        assert_eq!(ui.store().expect(&Path::parse("name")).as_text(), "Ada!");
+        assert_eq!(ui.resolved(field).unwrap().text.as_deref(), Some("Ada!"));
+        assert!(ui.take_events().iter().any(|event| matches!(
+            event,
+            UiEvent::TextChanged { node, text } if *node == field && text == "Ada!"
+        )));
+        let select_all = KeyInput::new(Key::Character("a".into()), KeyState::Pressed)
+            .with_modifiers(Modifiers {
+                control: true,
+                ..Modifiers::default()
+            });
+        assert_eq!(ui.key(select_all), None);
+        assert_eq!(ui.copy_selection().as_deref(), Some("Ada!"));
+        assert_eq!(ui.cut_selection().as_deref(), Some("Ada!"));
+        assert_eq!(ui.store().expect(&Path::parse("name")).as_text(), "");
+        assert!(ui.paste_text("Hi"));
+        assert_eq!(ui.store().expect(&Path::parse("name")).as_text(), "Hi");
+        let preedit = ImeEvent::Preedit {
+            text: "ni".into(),
+            cursor: Some((2, 2)),
+        };
+        assert_eq!(ui.ime(preedit.clone()), UiEvent::Ime(preedit));
+        assert_eq!(ui.ime_preedit().map(|(text, _)| text), Some("ni"));
+        assert_eq!(ui.store().expect(&Path::parse("name")).as_text(), "Hi");
+        let commit = ImeEvent::Commit("你".into());
+        assert_eq!(ui.ime(commit.clone()), UiEvent::Ime(commit));
+        assert_eq!(ui.store().expect(&Path::parse("name")).as_text(), "Hi你");
+        assert_eq!(ui.ime_preedit(), None);
+        ui.set_focus(Some(field));
+        let semantics = ui.semantics();
+        let node = semantics
+            .nodes
+            .iter()
+            .find(|node| node.id == field)
+            .unwrap();
+        assert_eq!(node.value.as_deref(), Some("Hi你"));
+        assert!(node.editable);
+        assert_eq!(
+            ui.semantic_action(field, SemanticAction::SetValue("Reset".into())),
+            Some(UiEvent::TextChanged {
+                node: field,
+                text: "Reset".into()
+            })
+        );
+        assert_eq!(ui.store().expect(&Path::parse("name")).as_text(), "Reset");
+        assert!(!ui.scene().is_empty());
     }
 }

@@ -102,6 +102,7 @@ const NODE_KEYS: &[&str] = &[
     "margin",
     "border_width",
     "border_color",
+    "scrollbar_color",
     "flex_grow",
     "flex_shrink",
     "position",
@@ -282,6 +283,7 @@ fn parse_style_property(patch: &mut StylePatch, key: &str, value: &Toml) {
         "margin" => patch.margin = Some(parse_edges(value)),
         "border_width" => patch.border_width = Some(parse_edges(value)),
         "border_color" => patch.border_color = Some(parse_color(value)),
+        "scrollbar_color" => patch.scrollbar_color = Some(parse_color(value)),
         "flex_grow" => patch.flex_grow = Some(parse_number(value)),
         "flex_shrink" => patch.flex_shrink = Some(parse_number(value)),
         "position" => {
@@ -299,6 +301,7 @@ fn parse_style_property(patch: &mut StylePatch, key: &str, value: &Toml) {
             patch.overflow = Some(match parse_name(value) {
                 "visible" => Overflow::Visible,
                 "hidden" => Overflow::Hidden,
+                "scroll" => Overflow::Scroll,
                 other => panic!("unknown overflow {other:?}"),
             })
         }

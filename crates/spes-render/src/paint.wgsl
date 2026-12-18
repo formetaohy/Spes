@@ -2,6 +2,10 @@ struct Uniforms {
     viewport: vec2<f32>,
     scale: f32,
     count: u32,
+    atlas_size: f32,
+    pad0: f32,
+    pad1: f32,
+    pad2: f32,
 };
 
 struct Instance {
@@ -103,7 +107,12 @@ fn fs_main(input: VertexOut) -> @location(0) vec4<f32> {
         discard;
     }
     if (input.kind == 1u) {
-        let sample = textureSampleLevel(atlas_texture, atlas_sampler, input.texture_uv, 0.0);
+        let sample = textureSampleLevel(
+            atlas_texture,
+            atlas_sampler,
+            input.texture_uv / uniforms.atlas_size,
+            0.0,
+        );
         if ((input.flags & 1u) != 0u) {
             let alpha = sample.a * input.color.a;
             return vec4<f32>(sample.rgb * input.color.rgb * alpha, alpha);

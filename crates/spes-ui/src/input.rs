@@ -82,6 +82,7 @@ pub enum ImeEvent {
 pub enum UiEvent {
     Click(NodeId),
     FocusChanged(Option<NodeId>),
+    TextChanged { node: NodeId, text: String },
     Copy,
     Cut,
     Paste(String),

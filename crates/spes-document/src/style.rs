@@ -50,6 +50,7 @@ pub enum Position {
 pub enum Overflow {
     Visible,
     Hidden,
+    Scroll,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -192,6 +193,7 @@ pub struct Style {
     pub background: Background,
     pub radius: Corners,
     pub border_color: Color,
+    pub scrollbar_color: Color,
     pub text: TextStyle,
     pub pointer: bool,
 }
@@ -221,6 +223,7 @@ impl Default for Style {
             background: Background::None,
             radius: Corners::ZERO,
             border_color: Color::BLACK,
+            scrollbar_color: Color::from_rgba8(128, 128, 128, 140),
             text: TextStyle::default(),
             pointer: false,
         }
@@ -244,6 +247,7 @@ pub struct StylePatch {
     pub margin: Option<Edges>,
     pub border_width: Option<Edges>,
     pub border_color: Option<Color>,
+    pub scrollbar_color: Option<Color>,
     pub flex_grow: Option<f32>,
     pub flex_shrink: Option<f32>,
     pub position: Option<Position>,
@@ -310,6 +314,9 @@ impl StylePatch {
         }
         if let Some(value) = self.border_color {
             style.border_color = value;
+        }
+        if let Some(value) = self.scrollbar_color {
+            style.scrollbar_color = value;
         }
         if let Some(value) = self.flex_grow {
             style.flex_grow = value;

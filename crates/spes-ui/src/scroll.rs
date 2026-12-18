@@ -1,0 +1,180 @@
+use spes_geometry::{Point, Size};
+
+const FRICTION: f32 = 6.0;
+const SPRING_STIFFNESS: f32 = 180.0;
+const SPRING_DAMPING: f32 = 26.0;
+const OVERSCROLL_RESISTANCE: f32 = 0.35;
+const MIN_VELOCITY: f32 = 0.5;
+const IMPULSE: f32 = 6.0;
+
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct ScrollState {
+    pub offset: Point,
+    pub velocity: Point,
+    pub limit: Size,
+}
+
+impl ScrollState {
+    pub fn new(limit: Size) -> Self {
+        Self {
+            offset: Point::ZERO,
+            velocity: Point::ZERO,
+            limit,
+        }
+    }
+
+    pub fn sync_limit(&mut self, limit: Size) -> bool {
+        self.limit = limit;
+        let next = Point::new(
+            clamp_axis(self.offset.x, limit.width),
+            clamp_axis(self.offset.y, limit.height),
+        );
+        let changed = next != self.offset;
+        self.offset = next;
+        if changed {
+            self.velocity = Point::ZERO;
+        }
+        changed
+    }
+
+    pub fn scroll_by(&mut self, delta: Point) -> bool {
+        let before = self.offset;
+        self.offset.x = overscroll(self.offset.x, delta.x, self.limit.width);
+        self.offset.y = overscroll(self.offset.y, delta.y, self.limit.height);
+        let outside_x = self.offset.x < 0.0 || self.offset.x > self.limit.width;
+        let outside_y = self.offset.y < 0.0 || self.offset.y > self.limit.height;
+        if self.limit.width > 0.0 {
+            self.velocity.x = if outside_x {
+                0.0
+            } else {
+                self.velocity.x + delta.x * IMPULSE
+            };
+        } else {
+            self.velocity.x = 0.0;
+        }
+        if self.limit.height > 0.0 {
+            self.velocity.y = if outside_y {
+                0.0
+            } else {
+                self.velocity.y + delta.y * IMPULSE
+            };
+        } else {
+            self.velocity.y = 0.0;
+        }
+        self.offset != before
+    }
+
+    pub fn scroll_to(&mut self, offset: Point) -> bool {
+        let next = Point::new(
+            clamp_axis(offset.x, self.limit.width),
+            clamp_axis(offset.y, self.limit.height),
+        );
+        let changed = next != self.offset;
+        self.offset = next;
+        self.velocity = Point::ZERO;
+        changed
+    }
+
+    pub fn step(&mut self, seconds: f32) -> bool {
+        if seconds <= 0.0 {
+            return false;
+        }
+        let before = self.offset;
+        let steps = (seconds * 120.0).ceil().max(1.0) as u32;
+        let step = seconds / steps as f32;
+        for _ in 0..steps {
+            step_axis(
+                &mut self.offset.x,
+                &mut self.velocity.x,
+                self.limit.width,
+                step,
+            );
+            step_axis(
+                &mut self.offset.y,
+                &mut self.velocity.y,
+                self.limit.height,
+                step,
+            );
+        }
+        self.offset != before
+    }
+
+    pub fn is_active(&self) -> bool {
+        self.velocity.x != 0.0
+            || self.velocity.y != 0.0
+            || self.offset.x < 0.0
+            || self.offset.x > self.limit.width
+            || self.offset.y < 0.0
+            || self.offset.y > self.limit.height
+    }
+}
+
+fn clamp_axis(offset: f32, limit: f32) -> f32 {
+    if limit <= 0.0 {
+        0.0
+    } else {
+        offset.clamp(0.0, limit)
+    }
+}
+
+fn overscroll(current: f32, delta: f32, limit: f32) -> f32 {
+    if limit <= 0.0 {
+        return 0.0;
+    }
+    let next = current + delta;
+    if next < 0.0 {
+        if current < 0.0 {
+            current + delta * OVERSCROLL_RESISTANCE
+        } else {
+            next * OVERSCROLL_RESISTANCE
+        }
+    } else if next > limit {
+        if current > limit {
+            current + delta * OVERSCROLL_RESISTANCE
+        } else {
+            limit + (next - limit) * OVERSCROLL_RESISTANCE
+        }
+    } else {
+        next
+    }
+}
+
+fn step_axis(offset: &mut f32, velocity: &mut f32, limit: f32, step: f32) {
+    if limit <= 0.0 {
+        *offset = 0.0;
+        *velocity = 0.0;
+        return;
+    }
+    if *offset < 0.0 || *offset > limit {
+        let bound = if *offset < 0.0 { 0.0 } else { limit };
+        if (*offset - bound).abs() < 0.01 && velocity.abs() < 1.0 {
+            *offset = bound;
+            *velocity = 0.0;
+            return;
+        }
+        let acceleration = (bound - *offset) * SPRING_STIFFNESS - *velocity * SPRING_DAMPING;
+        *velocity += acceleration * step;
+        let next = *offset + *velocity * step;
+        if (*offset < 0.0 && next >= 0.0) || (*offset > limit && next <= limit) {
+            *offset = bound;
+            *velocity = 0.0;
+        } else {
+            *offset = next;
+        }
+        return;
+    }
+    *velocity *= (-FRICTION * step).exp();
+    let next = *offset + *velocity * step;
+    if next <= 0.0 {
+        *offset = 0.0;
+        *velocity = 0.0;
+    } else if next >= limit {
+        *offset = limit;
+        *velocity = 0.0;
+    } else {
+        *offset = next;
+        if velocity.abs() < MIN_VELOCITY {
+            *velocity = 0.0;
+        }
+    }
+}

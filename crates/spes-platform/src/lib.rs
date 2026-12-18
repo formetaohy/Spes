@@ -13,7 +13,7 @@ use std::sync::Arc;
 use std::time::Instant;
 use winit::application::ApplicationHandler;
 use winit::dpi::{LogicalSize, PhysicalPosition, PhysicalSize};
-use winit::event::{ElementState, MouseButton, WindowEvent};
+use winit::event::{ElementState, MouseButton, MouseScrollDelta, WindowEvent};
 use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop, EventLoopProxy};
 use winit::keyboard::{Key as WinitKey, ModifiersState};
 use winit::window::{Window, WindowId};
@@ -216,6 +216,16 @@ impl<A: Application> Runtime<A> {
             self.application.event(event, &mut self.context);
         }
         self.application.ui().update();
+        loop {
+            let pending = self.application.ui().take_events();
+            if pending.is_empty() {
+                break;
+            }
+            for event in pending {
+                self.application.event(event, &mut self.context);
+            }
+            self.application.ui().update();
+        }
         self.sync_ime();
         if let Some(window) = &self.window {
             window.request_redraw();
@@ -231,15 +241,26 @@ impl<A: Application> Runtime<A> {
         {
             match character.to_ascii_lowercase().as_str() {
                 "c" => {
+                    let copied = self.application.ui().copy_selection();
+                    if let Some(text) = copied {
+                        self.context.clipboard().write_text(&text);
+                    }
                     self.emit(Some(UiEvent::Copy));
                     return;
                 }
                 "x" => {
+                    let cut = self.application.ui().cut_selection();
+                    if let Some(text) = cut {
+                        self.context.clipboard().write_text(&text);
+                    }
                     self.emit(Some(UiEvent::Cut));
                     return;
                 }
                 "v" => {
                     let text = self.context.clipboard().read_text();
+                    if let Some(text) = &text {
+                        self.application.ui().paste_text(text);
+                    }
                     self.emit(text.map(UiEvent::Paste));
                     return;
                 }
@@ -347,7 +368,8 @@ impl<A: Application> Runtime<A> {
                 self.push_accessibility();
             }
             accesskit_winit::WindowEvent::ActionRequested(request) => {
-                let Some(action) = accessibility::action(request.action) else {
+                let Some(action) = accessibility::action(request.action, request.data.as_ref())
+                else {
                     return;
                 };
                 let id = NodeId::from_u64(request.target_node.0);
@@ -448,6 +470,17 @@ impl<A: Application> ApplicationHandler<RuntimeEvent> for Runtime<A> {
             }
             WindowEvent::CursorLeft { .. } => {
                 self.application.ui().pointer_leave();
+                self.emit(None);
+            }
+            WindowEvent::MouseWheel { delta, .. } => {
+                let scale = self.application.ui().scale();
+                let scroll = match delta {
+                    MouseScrollDelta::LineDelta(x, y) => Point::new(-x * 40.0, -y * 40.0),
+                    MouseScrollDelta::PixelDelta(position) => {
+                        Point::new(-position.x as f32 / scale, -position.y as f32 / scale)
+                    }
+                };
+                self.application.ui().scroll_at(self.cursor, scroll);
                 self.emit(None);
             }
             WindowEvent::MouseInput {
