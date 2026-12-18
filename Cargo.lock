@@ -2756,13 +2756,17 @@ dependencies = [
  "accesskit",
  "accesskit_winit",
  "arboard",
+ "objc2-app-kit 0.3.2",
+ "spes-data",
  "spes-document",
  "spes-geometry",
  "spes-gpu",
  "spes-render",
  "spes-ui",
  "toml",
+ "unicode-segmentation",
  "wgpu",
+ "windows-sys 0.59.0",
  "winit",
 ]
 
@@ -2809,6 +2813,7 @@ dependencies = [
  "spes-layout",
  "spes-paint",
  "spes-text",
+ "unicode-segmentation",
 ]
 
 [[package]]

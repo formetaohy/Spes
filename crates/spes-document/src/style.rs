@@ -130,15 +130,72 @@ pub enum TextWrap {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Role {
     Generic,
+    Group,
+    Application,
+    Window,
+    Dialog,
+    AlertDialog,
+    Alert,
+    Status,
+    Tooltip,
     Button,
     Label,
     Paragraph,
+    Heading,
     Image,
     Link,
     TextInput,
+    MultilineTextInput,
+    SearchInput,
     List,
     ListItem,
     Checkbox,
+    Radio,
+    RadioGroup,
+    Switch,
+    Slider,
+    SpinButton,
+    Progress,
+    Meter,
+    Menu,
+    MenuItem,
+    MenuBar,
+    Tab,
+    TabList,
+    TabPanel,
+    Toolbar,
+    Navigation,
+    Form,
+    ScrollView,
+    Table,
+    Row,
+    Cell,
+    Tree,
+    TreeItem,
+    ComboBox,
+    Log,
+    Timer,
+}
+
+impl Role {
+    pub fn is_text_input(self) -> bool {
+        matches!(
+            self,
+            Self::TextInput | Self::MultilineTextInput | Self::SearchInput
+        )
+    }
+
+    pub fn is_toggle(self) -> bool {
+        matches!(self, Self::Checkbox | Self::Radio | Self::Switch)
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum LiveRegion {
+    #[default]
+    Off,
+    Polite,
+    Assertive,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -487,6 +544,9 @@ pub struct Style {
     pub opacity: f32,
     pub blur: f32,
     pub backdrop_blur: f32,
+    pub focus_ring_color: Color,
+    pub focus_ring_width: f32,
+    pub focus_ring_offset: f32,
     pub blend_mode: BlendMode,
     pub pointer: bool,
 }
@@ -539,6 +599,9 @@ impl Default for Style {
             opacity: 1.0,
             blur: 0.0,
             backdrop_blur: 0.0,
+            focus_ring_color: Color::from_rgba8(59, 130, 246, 255),
+            focus_ring_width: 2.0,
+            focus_ring_offset: 2.0,
             blend_mode: BlendMode::Normal,
             pointer: false,
         }
@@ -582,6 +645,9 @@ pub struct StylePatch {
     pub opacity: Option<f32>,
     pub blur: Option<f32>,
     pub backdrop_blur: Option<f32>,
+    pub focus_ring_color: Option<Color>,
+    pub focus_ring_width: Option<f32>,
+    pub focus_ring_offset: Option<f32>,
     pub blend_mode: Option<BlendMode>,
     pub pointer: Option<bool>,
     pub text_color: Option<Color>,
@@ -706,6 +772,15 @@ impl StylePatch {
         }
         if let Some(value) = self.backdrop_blur {
             style.backdrop_blur = value;
+        }
+        if let Some(value) = self.focus_ring_color {
+            style.focus_ring_color = value;
+        }
+        if let Some(value) = self.focus_ring_width {
+            style.focus_ring_width = value;
+        }
+        if let Some(value) = self.focus_ring_offset {
+            style.focus_ring_offset = value;
         }
         if let Some(value) = self.blend_mode {
             style.blend_mode = value;
@@ -850,6 +925,9 @@ pub const STYLE_PROPERTIES: &[&str] = &[
     "opacity",
     "blur",
     "backdrop_blur",
+    "focus_ring_color",
+    "focus_ring_width",
+    "focus_ring_offset",
     "blend_mode",
     "pointer",
     "color",
@@ -906,6 +984,141 @@ pub struct StateStyles {
     pub focus: Option<StyleLayer>,
     pub disabled: Option<StyleLayer>,
     pub invalid: Option<StyleLayer>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct VisualStylePatch {
+    pub background: Option<Background>,
+    pub border_color: Option<Color>,
+    pub radius: Option<Corners>,
+    pub text_color: Option<Color>,
+    pub opacity: Option<f32>,
+    pub blur: Option<f32>,
+    pub translate_x: Option<f32>,
+    pub translate_y: Option<f32>,
+    pub rotate: Option<f32>,
+    pub scale_x: Option<f32>,
+    pub scale_y: Option<f32>,
+}
+
+impl VisualStylePatch {
+    pub fn from_style_patch(patch: &StylePatch) -> Self {
+        Self {
+            background: patch.background.clone(),
+            border_color: patch.border_color,
+            radius: patch.radius,
+            text_color: patch.text_color,
+            opacity: patch.opacity,
+            blur: patch.blur,
+            translate_x: patch.translate_x,
+            translate_y: patch.translate_y,
+            rotate: patch.rotate,
+            scale_x: patch.scale_x,
+            scale_y: patch.scale_y,
+        }
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.background.is_none()
+            && self.border_color.is_none()
+            && self.radius.is_none()
+            && self.text_color.is_none()
+            && self.opacity.is_none()
+            && self.blur.is_none()
+            && self.translate_x.is_none()
+            && self.translate_y.is_none()
+            && self.rotate.is_none()
+            && self.scale_x.is_none()
+            && self.scale_y.is_none()
+    }
+
+    pub fn apply(&self, style: &mut VisualStyle) {
+        if let Some(value) = &self.background {
+            style.background = value.clone();
+        }
+        if let Some(value) = self.border_color {
+            style.border_color = value;
+        }
+        if let Some(value) = self.radius {
+            style.radius = value;
+        }
+        if let Some(value) = self.text_color {
+            style.text_color = value;
+        }
+        if let Some(value) = self.opacity {
+            style.opacity = value;
+        }
+        if let Some(value) = self.blur {
+            style.blur = value;
+        }
+        if let Some(value) = self.translate_x {
+            style.translate_x = value;
+        }
+        if let Some(value) = self.translate_y {
+            style.translate_y = value;
+        }
+        if let Some(value) = self.rotate {
+            style.rotate = value;
+        }
+        if let Some(value) = self.scale_x {
+            style.scale_x = value;
+        }
+        if let Some(value) = self.scale_y {
+            style.scale_y = value;
+        }
+    }
+
+    pub fn overlay(&mut self, other: &Self) {
+        if let Some(value) = &other.background {
+            self.background = Some(value.clone());
+        }
+        if let Some(value) = other.border_color {
+            self.border_color = Some(value);
+        }
+        if let Some(value) = other.radius {
+            self.radius = Some(value);
+        }
+        if let Some(value) = other.text_color {
+            self.text_color = Some(value);
+        }
+        if let Some(value) = other.opacity {
+            self.opacity = Some(value);
+        }
+        if let Some(value) = other.blur {
+            self.blur = Some(value);
+        }
+        if let Some(value) = other.translate_x {
+            self.translate_x = Some(value);
+        }
+        if let Some(value) = other.translate_y {
+            self.translate_y = Some(value);
+        }
+        if let Some(value) = other.rotate {
+            self.rotate = Some(value);
+        }
+        if let Some(value) = other.scale_x {
+            self.scale_x = Some(value);
+        }
+        if let Some(value) = other.scale_y {
+            self.scale_y = Some(value);
+        }
+    }
+
+    pub fn capture(&self, style: &VisualStyle) -> Self {
+        Self {
+            background: self.background.as_ref().map(|_| style.background.clone()),
+            border_color: self.border_color.map(|_| style.border_color),
+            radius: self.radius.map(|_| style.radius),
+            text_color: self.text_color.map(|_| style.text_color),
+            opacity: self.opacity.map(|_| style.opacity),
+            blur: self.blur.map(|_| style.blur),
+            translate_x: self.translate_x.map(|_| style.translate_x),
+            translate_y: self.translate_y.map(|_| style.translate_y),
+            rotate: self.rotate.map(|_| style.rotate),
+            scale_x: self.scale_x.map(|_| style.scale_x),
+            scale_y: self.scale_y.map(|_| style.scale_y),
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq)]

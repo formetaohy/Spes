@@ -251,7 +251,11 @@ impl Ui {
         } else {
             false
         };
+        if old_focused != next_focus || self.focus_visible {
+            self.focus_ring_dirty = true;
+        }
         self.focused = next_focus;
+        self.focus_visible = false;
         self.apply_state_change(
             resources,
             &[old_hovered, hit, old_pressed, hit, old_focused, next_focus],
@@ -719,7 +723,11 @@ impl Ui {
         let Some(state) = self.scrolls.get_mut(&id) else {
             return false;
         };
-        let changed = state.scroll_phase(input.delta, input.phase);
+        let before = state.offset;
+        let changed = state.scroll_phase(input.delta, input.phase) || state.offset != before;
+        if self.reduce_motion {
+            state.finish();
+        }
         let offset = state.offset;
         let active = state.is_active();
         if self.layout.set_scroll_offset(id, offset)

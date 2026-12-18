@@ -1,14 +1,15 @@
 use crate::action::{Action, parse_action};
+use crate::animation::{Animation, AnimationGroup, Keyframe, KeyframeTrack};
 use crate::document::Document;
 use crate::machine::Machine;
 use crate::node::{Binding, Node, NodeId, NodeKind, NodeTemplate, TextSpan};
 use crate::style::{
     Align, Background, BlendMode, BoxShadow, Dimension, Direction, Display, Easing, FontFeature,
     FontStretch, FontStyle, FontVariation, Gradient, GradientDirection, GradientStop,
-    ImageBackground, ImageFit, Justify, Overflow, Position, Role, STYLE_PROPERTIES, Spring,
-    StateStyles, Style, StyleBinding, StyleLayer, StylePatch, TextAlign, TextDecoration,
-    TextDirection, TextStylePatch, TextWrap, Transition, UnderlineStyle, is_style_property,
-    is_text_style_property,
+    ImageBackground, ImageFit, Justify, LiveRegion, Overflow, Position, Role, STYLE_PROPERTIES,
+    Spring, StateStyles, Style, StyleBinding, StyleLayer, StylePatch, TextAlign, TextDecoration,
+    TextDirection, TextStylePatch, TextWrap, Transition, UnderlineStyle, VisualStylePatch,
+    is_style_property, is_text_style_property,
 };
 use crate::validation::Validation;
 use spes_color::Color;
@@ -34,7 +35,14 @@ pub fn parse_document(text: &str) -> DocumentFile {
         assert!(
             matches!(
                 key.as_str(),
-                "data" | "theme" | "ui" | "actions" | "keymap" | "components" | "machines"
+                "data"
+                    | "theme"
+                    | "ui"
+                    | "actions"
+                    | "keymap"
+                    | "components"
+                    | "machines"
+                    | "animations"
             ),
             "unknown document section {key:?}"
         );
@@ -115,6 +123,11 @@ pub fn parse_document(text: &str) -> DocumentFile {
         }
         data_table.insert("machines".to_string(), Value::Table(state_root));
     }
+    let animations = match root.get("animations") {
+        Some(Toml::Table(table)) => parse_animations(table),
+        Some(other) => panic!("animations must be a table, found {other:?}"),
+        None => HashMap::new(),
+    };
     let components = match root.get("components") {
         Some(Toml::Table(table)) => table
             .iter()
@@ -136,7 +149,7 @@ pub fn parse_document(text: &str) -> DocumentFile {
         .expect("the document defines a [ui] table")
         .as_table()
         .expect("the [ui] entry is a table");
-    let document = build_document(ui, &components, actions, keymap, machines);
+    let document = build_document(ui, &components, actions, keymap, machines, animations);
     DocumentFile {
         document,
         data: data_value,
@@ -149,6 +162,7 @@ fn build_document(
     actions: HashMap<String, Action>,
     keymap: HashMap<KeyChord, String>,
     machines: HashMap<String, Machine>,
+    animations: HashMap<String, Animation>,
 ) -> Document {
     let expander = Expander { components };
     let mut stack = Vec::new();
@@ -160,6 +174,7 @@ fn build_document(
     }
     document.set_interactions(actions, keymap);
     document.set_machines(machines);
+    document.set_animations(animations);
     document.validate_interactions();
     document
 }
@@ -457,6 +472,15 @@ const NODE_KEYS: &[&str] = &[
     "focusable",
     "role",
     "label",
+    "description",
+    "placeholder",
+    "checked",
+    "selected",
+    "expanded",
+    "required",
+    "read_only",
+    "live",
+    "animation",
     "states",
     "transition",
     "children",
@@ -495,6 +519,9 @@ const NODE_KEYS: &[&str] = &[
     "opacity",
     "blur",
     "backdrop_blur",
+    "focus_ring_color",
+    "focus_ring_width",
+    "focus_ring_offset",
     "blend_mode",
     "color",
     "font_size",
@@ -588,6 +615,35 @@ fn parse_node(table: &Table, scope: Option<&Scope>, name: Option<String>) -> Nod
         Some(value) => parse_transition(value.as_table().expect("transition is a table")),
         None => Transition::Instant,
     };
+    let description = table
+        .get("description")
+        .map(|value| Template::parse(value.as_str().expect("description is a string template")));
+    let placeholder = table
+        .get("placeholder")
+        .map(|value| Template::parse(value.as_str().expect("placeholder is a string template")));
+    let checked = table.get("checked").map(Binding::parse_toml);
+    let selected = table.get("selected").map(Binding::parse_toml);
+    let expanded = table.get("expanded").map(Binding::parse_toml);
+    let required = table
+        .get("required")
+        .map(|value| value.as_bool().expect("required is a bool"))
+        .unwrap_or(false);
+    let read_only = table
+        .get("read_only")
+        .map(|value| value.as_bool().expect("read_only is a bool"))
+        .unwrap_or(false);
+    let live = match table.get("live") {
+        None => LiveRegion::Off,
+        Some(value) => match value.as_str().expect("live is a string") {
+            "off" => LiveRegion::Off,
+            "polite" => LiveRegion::Polite,
+            "assertive" => LiveRegion::Assertive,
+            other => panic!("unknown live region {other:?}"),
+        },
+    };
+    let animation = table
+        .get("animation")
+        .map(|value| value.as_str().expect("animation is a name").to_string());
     let on_click = table.get("on_click").map(|value| {
         value
             .as_str()
@@ -612,6 +668,15 @@ fn parse_node(table: &Table, scope: Option<&Scope>, name: Option<String>) -> Nod
         .with_focusable(focusable)
         .with_role(role)
         .with_label(label)
+        .with_description(description)
+        .with_placeholder(placeholder)
+        .with_checked(checked)
+        .with_selected(selected)
+        .with_expanded(expanded)
+        .with_required(required)
+        .with_read_only(read_only)
+        .with_live(live)
+        .with_animation(animation)
         .with_on_click(on_click)
         .with_keymap(keymap);
     node.set_scope(scope.cloned());
@@ -707,8 +772,10 @@ fn parse_node_style(table: &Table) -> StyleLayer {
     for (key, value) in table {
         match key.as_str() {
             "name" | "kind" | "text" | "spans" | "visible" | "disabled" | "validate"
-            | "focusable" | "role" | "label" | "states" | "transition" | "children"
-            | "for_each" | "item_extent" | "item_key" | "on_click" | "keys" => {}
+            | "focusable" | "role" | "label" | "description" | "placeholder" | "checked"
+            | "selected" | "expanded" | "required" | "read_only" | "live" | "animation"
+            | "states" | "transition" | "children" | "for_each" | "item_extent" | "item_key"
+            | "on_click" | "keys" => {}
             _ => parse_style_entry(&mut layer, key, value, is_style_property),
         }
     }
@@ -1011,6 +1078,20 @@ pub(crate) fn apply_style_property(patch: &mut StylePatch, key: &str, value: &Va
             );
             patch.backdrop_blur = Some(blur);
         }
+        "focus_ring_color" => patch.focus_ring_color = Some(parse_color(value)),
+        "focus_ring_width" => {
+            let width = parse_number(value);
+            assert!(
+                width.is_finite() && width >= 0.0,
+                "focus ring width is non-negative and finite"
+            );
+            patch.focus_ring_width = Some(width);
+        }
+        "focus_ring_offset" => {
+            let offset = parse_number(value);
+            assert!(offset.is_finite(), "focus ring offset is finite");
+            patch.focus_ring_offset = Some(offset);
+        }
         "blend_mode" => {
             patch.blend_mode = Some(match parse_name_value(value) {
                 "normal" => BlendMode::Normal,
@@ -1186,18 +1267,235 @@ fn parse_text_decoration(value: &Value) -> TextDecoration {
 
 fn parse_role(name: &str) -> Role {
     match name {
-        "generic" => Role::Generic,
+        "generic" | "generic_container" => Role::Generic,
+        "group" => Role::Group,
+        "application" => Role::Application,
+        "window" => Role::Window,
+        "dialog" => Role::Dialog,
+        "alert_dialog" => Role::AlertDialog,
+        "alert" => Role::Alert,
+        "status" => Role::Status,
+        "tooltip" => Role::Tooltip,
         "button" => Role::Button,
         "label" => Role::Label,
         "paragraph" => Role::Paragraph,
+        "heading" => Role::Heading,
         "image" => Role::Image,
         "link" => Role::Link,
         "text_input" => Role::TextInput,
+        "multiline_text_input" => Role::MultilineTextInput,
+        "search_input" => Role::SearchInput,
         "list" => Role::List,
         "list_item" => Role::ListItem,
-        "checkbox" => Role::Checkbox,
+        "checkbox" | "check_box" => Role::Checkbox,
+        "radio" | "radio_button" => Role::Radio,
+        "radio_group" => Role::RadioGroup,
+        "switch" => Role::Switch,
+        "slider" => Role::Slider,
+        "spin_button" => Role::SpinButton,
+        "progress" | "progress_indicator" => Role::Progress,
+        "meter" => Role::Meter,
+        "menu" => Role::Menu,
+        "menu_item" => Role::MenuItem,
+        "menu_bar" => Role::MenuBar,
+        "tab" => Role::Tab,
+        "tab_list" => Role::TabList,
+        "tab_panel" => Role::TabPanel,
+        "toolbar" => Role::Toolbar,
+        "navigation" => Role::Navigation,
+        "form" => Role::Form,
+        "scroll_view" => Role::ScrollView,
+        "table" => Role::Table,
+        "row" => Role::Row,
+        "cell" => Role::Cell,
+        "tree" => Role::Tree,
+        "tree_item" => Role::TreeItem,
+        "combo_box" => Role::ComboBox,
+        "log" => Role::Log,
+        "timer" => Role::Timer,
         other => panic!("unknown role {other:?}"),
     }
+}
+
+fn parse_easing(name: &str) -> Easing {
+    match name {
+        "linear" => Easing::Linear,
+        "ease_in" => Easing::EaseIn,
+        "ease_out" => Easing::EaseOut,
+        "ease_in_out" => Easing::EaseInOut,
+        other => panic!("unknown easing {other:?}"),
+    }
+}
+
+fn parse_animations(table: &Table) -> HashMap<String, Animation> {
+    let mut animations = HashMap::new();
+    for name in table.keys() {
+        let mut stack = Vec::new();
+        let animation = parse_animation(name, table, &mut stack);
+        animations.insert(name.clone(), animation);
+    }
+    animations
+}
+
+fn parse_animation(name: &str, table: &Table, stack: &mut Vec<String>) -> Animation {
+    assert!(
+        !stack.iter().any(|entry| entry == name),
+        "the animation group {name:?} recursively references itself"
+    );
+    let raw = table
+        .get(name)
+        .unwrap_or_else(|| panic!("the animation {name:?} is defined"))
+        .as_table()
+        .unwrap_or_else(|| panic!("the animation {name:?} is a table"));
+    if raw.contains_key("children") {
+        for key in raw.keys() {
+            assert!(
+                matches!(key.as_str(), "children" | "delay_ms" | "stagger_ms"),
+                "unknown animation group property {key:?}"
+            );
+        }
+        let delay_ms = parse_optional_number(raw, "delay_ms", 0.0);
+        let stagger_ms = parse_optional_number(raw, "stagger_ms", 0.0);
+        assert!(
+            delay_ms.is_finite() && delay_ms >= 0.0,
+            "animation delay is non-negative and finite"
+        );
+        assert!(
+            stagger_ms.is_finite() && stagger_ms >= 0.0,
+            "animation stagger is non-negative and finite"
+        );
+        let Toml::Array(items) = raw
+            .get("children")
+            .expect("the animation group declares children")
+        else {
+            panic!("animation group children is an array of names");
+        };
+        assert!(
+            !items.is_empty(),
+            "an animation group contains at least one child"
+        );
+        stack.push(name.to_string());
+        let children = items
+            .iter()
+            .map(|item| {
+                let child = item
+                    .as_str()
+                    .expect("an animation child is an animation name");
+                parse_animation(child, table, stack)
+            })
+            .collect();
+        stack.pop();
+        return Animation::Group(AnimationGroup {
+            delay_ms,
+            stagger_ms,
+            children,
+        });
+    }
+    for key in raw.keys() {
+        assert!(
+            matches!(
+                key.as_str(),
+                "duration_ms" | "delay_ms" | "easing" | "keyframes"
+            ),
+            "unknown animation property {key:?}"
+        );
+    }
+    let duration_ms = parse_optional_number(raw, "duration_ms", 0.0);
+    assert!(
+        duration_ms.is_finite() && duration_ms > 0.0,
+        "animation duration is positive and finite"
+    );
+    let delay_ms = parse_optional_number(raw, "delay_ms", 0.0);
+    assert!(
+        delay_ms.is_finite() && delay_ms >= 0.0,
+        "animation delay is non-negative and finite"
+    );
+    let easing = match raw.get("easing") {
+        Some(value) => parse_easing(value.as_str().expect("easing is a string")),
+        None => Easing::Linear,
+    };
+    let Toml::Array(items) = raw
+        .get("keyframes")
+        .expect("the animation track declares keyframes")
+    else {
+        panic!("animation keyframes is an array of tables");
+    };
+    assert!(
+        !items.is_empty(),
+        "an animation track contains at least one keyframe"
+    );
+    let keyframes: Vec<Keyframe> = items
+        .iter()
+        .map(|item| {
+            let keyframe = item.as_table().expect("a keyframe is a table");
+            let at = parse_optional_number(keyframe, "at", 0.0);
+            assert!(
+                at.is_finite() && (0.0..=1.0).contains(&at),
+                "keyframe offset lies between zero and one"
+            );
+            let easing = keyframe
+                .get("easing")
+                .map(|value| parse_easing(value.as_str().expect("easing is a string")));
+            let mut patch = StylePatch::default();
+            for (key, value) in keyframe {
+                if matches!(key.as_str(), "at" | "easing") {
+                    continue;
+                }
+                assert!(
+                    matches!(
+                        key.as_str(),
+                        "background"
+                            | "border_color"
+                            | "radius"
+                            | "color"
+                            | "opacity"
+                            | "blur"
+                            | "translate_x"
+                            | "translate_y"
+                            | "rotate"
+                            | "scale_x"
+                            | "scale_y"
+                    ),
+                    "keyframe property {key:?} is not animatable"
+                );
+                apply_style_property(&mut patch, key, &Value::from_toml(value.clone()));
+            }
+            let style = VisualStylePatch::from_style_patch(&patch);
+            assert!(
+                !style.is_empty(),
+                "a keyframe declares at least one animatable property"
+            );
+            Keyframe { at, style, easing }
+        })
+        .collect();
+    for pair in keyframes.windows(2) {
+        assert!(
+            pair[0].at < pair[1].at,
+            "keyframe offsets strictly increase"
+        );
+    }
+    assert_eq!(
+        keyframes.first().expect("keyframes are non-empty").at,
+        0.0,
+        "a keyframe track starts at offset zero"
+    );
+    assert_eq!(
+        keyframes.last().expect("keyframes are non-empty").at,
+        1.0,
+        "a keyframe track ends at offset one"
+    );
+    Animation::Track(KeyframeTrack {
+        duration_ms,
+        delay_ms,
+        easing,
+        keyframes,
+    })
+}
+
+fn parse_optional_number(table: &Table, key: &str, default: f32) -> f32 {
+    table.get(key).map_or(default, |value| {
+        parse_number(&Value::from_toml(value.clone()))
+    })
 }
 
 fn parse_transition(table: &Table) -> Transition {

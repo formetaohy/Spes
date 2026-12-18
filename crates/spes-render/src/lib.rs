@@ -2403,6 +2403,7 @@ mod tests {
             layout: &layout,
             editors: &mut editors,
             focused: None,
+            focus_visible: false,
             text: &mut engine,
             atlas,
             images: &mut images,

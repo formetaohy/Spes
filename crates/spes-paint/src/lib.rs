@@ -2,7 +2,7 @@ use bytemuck::{Pod, Zeroable};
 use spes_color::Color;
 use spes_document::{
     Background, BlendMode, BoxShadow, Document, Gradient, GradientDirection, ImageBackground,
-    ImageFit, NodeId, NodeKind, Overflow, ResolvedNode, ResolvedSpan, Role, Style,
+    ImageFit, NodeId, NodeKind, Overflow, ResolvedNode, ResolvedSpan, Style,
 };
 use spes_geometry::{Corners, Edges, Point, Rect, Size, Transform};
 use spes_image::{AtlasImage, ImageAtlas, ImageIntrinsic, ImageStore};
@@ -280,6 +280,7 @@ pub struct PaintInput<'a> {
     pub layout: &'a LayoutEngine,
     pub editors: &'a mut HashMap<NodeId, TextEditor>,
     pub focused: Option<NodeId>,
+    pub focus_visible: bool,
     pub text: &'a mut TextEngine,
     pub atlas: &'a mut GlyphAtlas,
     pub images: &'a mut ImageStore,
@@ -400,6 +401,7 @@ impl ScenePainter {
             layout,
             editors,
             focused,
+            focus_visible,
             text,
             atlas,
             images,
@@ -421,6 +423,7 @@ impl ScenePainter {
             layout,
             editors,
             focused,
+            focus_visible,
             text,
             atlas,
             images,
@@ -463,6 +466,7 @@ struct Assembler<'a> {
     layout: &'a LayoutEngine,
     editors: &'a mut HashMap<NodeId, TextEditor>,
     focused: Option<NodeId>,
+    focus_visible: bool,
     text: &'a mut TextEngine,
     atlas: &'a mut GlyphAtlas,
     images: &'a mut ImageStore,
@@ -555,7 +559,7 @@ impl Assembler<'_> {
             return;
         }
         let node = self.document.node(id);
-        let is_editor = node.role() == Role::TextInput
+        let is_editor = node.role().is_text_input()
             && self.focused == Some(id)
             && self.editors.contains_key(&id);
         let editor_revision = if is_editor {
@@ -692,6 +696,57 @@ impl Assembler<'_> {
             self.paint_node(child, content_clip, active_layer);
         }
         self.emit_ops(&fragment.post, active_layer, body_clip, transform);
+        if self.focus_visible && self.focused == Some(id) {
+            let style = &self
+                .resolved
+                .get(&id)
+                .unwrap_or_else(|| panic!("node {id:?} is resolved"))
+                .style;
+            let width = style.focus_ring_width;
+            if width > 0.0 && !rect.is_empty() {
+                let offset = style.focus_ring_offset;
+                let ring = Rect::new(
+                    rect.origin.x - offset,
+                    rect.origin.y - offset,
+                    rect.size.width + offset * 2.0,
+                    rect.size.height + offset * 2.0,
+                );
+                if !ring.is_empty() {
+                    let radii = Corners {
+                        top_left: (style.radius.top_left + offset).max(0.0),
+                        top_right: (style.radius.top_right + offset).max(0.0),
+                        bottom_right: (style.radius.bottom_right + offset).max(0.0),
+                        bottom_left: (style.radius.bottom_left + offset).max(0.0),
+                    };
+                    let op = DrawOp {
+                        instance: Instance {
+                            rect: ring.as_array(),
+                            shape: ring.as_array(),
+                            clip: [0.0; 4],
+                            radii: radii.as_array(),
+                            color: [0.0; 4],
+                            border_color: style.focus_ring_color.linear_array(),
+                            uv: [0.0; 4],
+                            params: [0.0; 4],
+                            border_width: width,
+                            kind: KIND_RECT,
+                            gradient: 0,
+                            flags: 0,
+                            clip_index: 0,
+                            page: 0,
+                            pad: [0; 2],
+                            bounds: [0.0; 4],
+                            transform: [1.0, 0.0, 0.0, 1.0],
+                            translate: [0.0; 4],
+                            inverse: [1.0, 0.0, 0.0, 1.0],
+                            inverse_translate: [0.0; 4],
+                        },
+                        gradient: None,
+                    };
+                    self.emit_ops(&[op], active_layer, body_clip, transform);
+                }
+            }
+        }
     }
 
     fn emit_ops(&mut self, ops: &[DrawOp], layer: usize, clip: ClipState, transform: Transform) {
@@ -1570,6 +1625,7 @@ mod tests {
             layout: &layout,
             editors: &mut editors,
             focused: None,
+            focus_visible: false,
             text: &mut text_engine,
             atlas: &mut atlas,
             images: &mut images,
@@ -1626,6 +1682,7 @@ mod tests {
             layout: &layout,
             editors: &mut editors,
             focused: None,
+            focus_visible: false,
             text: &mut text,
             atlas: &mut atlas,
             images: &mut images,
@@ -1804,6 +1861,7 @@ mod tests {
             layout: &layout,
             editors: &mut editors,
             focused: None,
+            focus_visible: false,
             text: &mut text,
             atlas: &mut atlas,
             images: &mut images,
@@ -1935,6 +1993,7 @@ mod tests {
                 layout,
                 editors: &mut self.editors,
                 focused: None,
+                focus_visible: false,
                 text: &mut self.text,
                 atlas: &mut self.atlas,
                 images: &mut self.images,
@@ -1958,6 +2017,7 @@ mod tests {
             layout,
             editors: &mut HashMap::new(),
             focused: None,
+            focus_visible: false,
             text: &mut TextEngine::new(),
             atlas: &mut GlyphAtlas::new(256),
             images: &mut images,

@@ -209,6 +209,27 @@ impl TextEditor {
         self.anchor != self.focus
     }
 
+    pub fn selection_offsets(&self) -> (usize, usize) {
+        (self.anchor, self.focus)
+    }
+
+    pub fn set_selection_offsets(&mut self, anchor: usize, focus: usize) {
+        assert!(
+            anchor <= self.content.len()
+                && focus <= self.content.len()
+                && self.content.is_char_boundary(anchor)
+                && self.content.is_char_boundary(focus),
+            "selection offsets lie on text boundaries"
+        );
+        if self.anchor != anchor || self.focus != focus {
+            self.anchor = anchor;
+            self.focus = focus;
+            self.anchor_affinity = Affinity::Downstream;
+            self.focus_affinity = Affinity::Downstream;
+            self.touch();
+        }
+    }
+
     pub fn selection_range(&self) -> Option<Range<usize>> {
         (self.anchor != self.focus)
             .then(|| self.anchor.min(self.focus)..self.anchor.max(self.focus))

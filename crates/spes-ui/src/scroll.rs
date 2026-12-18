@@ -112,6 +112,15 @@ impl ScrollState {
         self.velocity = Point::ZERO;
     }
 
+    pub fn finish(&mut self) {
+        self.tracking = false;
+        self.velocity = Point::ZERO;
+        self.offset = Point::new(
+            clamp_axis(self.offset.x, self.limit.width),
+            clamp_axis(self.offset.y, self.limit.height),
+        );
+    }
+
     fn move_direct(&mut self, delta: Point) {
         self.offset.x = overscroll(self.offset.x, delta.x, self.limit.width);
         self.offset.y = overscroll(self.offset.y, delta.y, self.limit.height);
@@ -129,16 +138,14 @@ impl ScrollState {
         changed
     }
 
-    pub fn step(&mut self, seconds: f32) -> bool {
-        if seconds <= 0.0 {
+    pub fn step_fixed(&mut self, step: f32, steps: u32) -> bool {
+        if steps == 0 {
             return false;
         }
         let before = self.offset;
         if self.tracking {
             return false;
         }
-        let steps = (seconds * 120.0).ceil().max(1.0) as u32;
-        let step = seconds / steps as f32;
         for _ in 0..steps {
             step_axis(
                 &mut self.offset.x,

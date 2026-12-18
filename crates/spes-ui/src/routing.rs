@@ -181,6 +181,8 @@ impl Ui {
                     return Some(UiEvent::UnhandledKey(input));
                 };
                 self.cancel_preedit_for(Some(old));
+                self.focus_visible = false;
+                self.focus_ring_dirty = true;
                 self.apply_state_change(resources, &[Some(old)]);
                 self.refresh_editor_scene(resources);
                 Some(UiEvent::FocusChanged(None))

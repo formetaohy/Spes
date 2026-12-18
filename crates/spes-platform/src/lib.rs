@@ -1,6 +1,7 @@
 mod accessibility;
 mod clipboard;
 mod input;
+mod motion;
 pub mod schedule;
 pub mod state;
 
@@ -54,6 +55,7 @@ pub struct WindowOptions {
     pub debug_stats: bool,
     pub color_space: ColorSpacePreference,
     pub state_file: Option<PathBuf>,
+    pub reduce_motion: Option<bool>,
 }
 
 impl Default for WindowOptions {
@@ -65,6 +67,7 @@ impl Default for WindowOptions {
             debug_stats: false,
             color_space: ColorSpacePreference::Auto,
             state_file: None,
+            reduce_motion: None,
         }
     }
 }
@@ -97,7 +100,8 @@ enum FrameOutcome {
 struct ViewEntry {
     window: Arc<Window>,
     accessibility: accesskit_winit::Adapter,
-    accessibility_state: Option<(u64, Option<NodeId>)>,
+    accessibility_key: Option<(u64, Option<NodeId>, u32)>,
+    accessibility_snapshot: Option<accessibility::Snapshot>,
     surface: Option<spes_gpu::Surface>,
     color_space: ColorSpacePreference,
     state_file: Option<PathBuf>,
@@ -262,6 +266,10 @@ impl<A: Application> Runtime<A> {
         let id = ViewId(self.next_view);
         self.next_view += 1;
         self.application.open(id, &options);
+        let reduce_motion = options
+            .reduce_motion
+            .unwrap_or_else(motion::system_reduce_motion);
+        self.application.ui(id).set_reduce_motion(reduce_motion);
         let proxy = self.proxy.clone();
         self.application
             .ui(id)
@@ -295,7 +303,8 @@ impl<A: Application> Runtime<A> {
         let entry = ViewEntry {
             window: Arc::clone(&window),
             accessibility,
-            accessibility_state: None,
+            accessibility_key: None,
+            accessibility_snapshot: None,
             surface: Some(surface),
             color_space: options.color_space,
             state_file: options.state_file.clone(),
@@ -402,23 +411,38 @@ impl<A: Application> Runtime<A> {
     fn sync_accessibility(&mut self, id: ViewId) {
         let key = {
             let ui = self.application.ui(id);
-            (ui.generation(), ui.focused())
+            (ui.generation(), ui.focused(), ui.scale().to_bits())
         };
         let changed = self
             .views
             .get(&id)
-            .is_some_and(|entry| entry.accessibility_state != Some(key));
+            .is_some_and(|entry| entry.accessibility_key != Some(key));
         if !changed {
             return;
         }
         let semantics = self.application.ui(id).semantics();
+        let scale = self.application.ui(id).scale();
         let Some(entry) = self.views.get_mut(&id) else {
             return;
         };
-        entry.accessibility_state = Some(key);
-        entry
-            .accessibility
-            .update_if_active(|| accessibility::tree_update(&semantics));
+        let previous = entry.accessibility_snapshot.take();
+        let mut next = None;
+        entry.accessibility.update_if_active(|| {
+            let (update, snapshot) =
+                accessibility::update_tree(previous.as_ref(), &semantics, scale, false);
+            next = Some(snapshot);
+            update
+        });
+        if let Some(snapshot) = next {
+            entry.accessibility_key = Some(key);
+            entry.accessibility_snapshot = Some(snapshot);
+        } else {
+            entry.accessibility_snapshot = previous;
+        }
+    }
+
+    fn sync_motion_preference(&mut self, id: ViewId, reduce: bool) {
+        self.application.ui(id).set_reduce_motion(reduce);
     }
 
     fn sync_ime(&mut self, id: ViewId) {
@@ -722,30 +746,42 @@ impl<A: Application> Runtime<A> {
             accesskit_winit::WindowEvent::InitialTreeRequested => {
                 let key = {
                     let ui = self.application.ui(id);
-                    (ui.generation(), ui.focused())
+                    (ui.generation(), ui.focused(), ui.scale().to_bits())
                 };
                 let semantics = self.application.ui(id).semantics();
+                let scale = self.application.ui(id).scale();
+                let (update, snapshot) = accessibility::update_tree(None, &semantics, scale, true);
                 let Some(entry) = self.views.get_mut(&id) else {
                     return;
                 };
-                entry.accessibility_state = Some(key);
-                entry
-                    .accessibility
-                    .update_if_active(|| accessibility::tree_update(&semantics));
+                let mut stored = None;
+                entry.accessibility.update_if_active(|| {
+                    stored = Some(snapshot);
+                    update
+                });
+                if let Some(snapshot) = stored {
+                    entry.accessibility_key = Some(key);
+                    entry.accessibility_snapshot = Some(snapshot);
+                }
             }
             accesskit_winit::WindowEvent::ActionRequested(request) => {
                 let Some(action) = accessibility::action(request.action, request.data.as_ref())
                 else {
                     return;
                 };
-                let node = NodeId::from_u64(request.target_node.0);
+                let node = accessibility::document_node_id(request.target_node);
                 if !self.application.ui(id).document().contains(node) {
                     return;
                 }
                 let produced = self.application.ui(id).semantic_action(node, action);
                 self.emit(id, produced);
             }
-            accesskit_winit::WindowEvent::AccessibilityDeactivated => {}
+            accesskit_winit::WindowEvent::AccessibilityDeactivated => {
+                if let Some(entry) = self.views.get_mut(&id) {
+                    entry.accessibility_key = None;
+                    entry.accessibility_snapshot = None;
+                }
+            }
         }
     }
 }
@@ -1033,6 +1069,8 @@ impl<A: Application> ApplicationHandler<RuntimeEvent> for Runtime<A> {
                 if let Some(entry) = self.views.get_mut(&id) {
                     entry.ime_allowed = false;
                 }
+                let reduce_motion = motion::system_reduce_motion();
+                self.sync_motion_preference(id, reduce_motion);
                 self.sync_monitor(id);
                 self.sync_surface_display(id);
                 self.sync_ime(id);

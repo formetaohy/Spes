@@ -1,4 +1,5 @@
 use crate::action::{Action, ActionOp};
+use crate::animation::Animation;
 use crate::machine::Machine;
 use crate::node::{Binding, Node, NodeId, NodeKind, NodeTemplate};
 use crate::style::{Align, Dimension, Direction, Insets, Justify, Position, StateStyles, Style};
@@ -31,6 +32,7 @@ pub struct Document {
     actions: HashMap<String, Action>,
     keymap: HashMap<KeyChord, String>,
     machines: HashMap<String, Machine>,
+    animations: HashMap<String, Animation>,
     list_contents: HashMap<NodeId, NodeId>,
 }
 
@@ -47,6 +49,7 @@ impl Document {
             actions: HashMap::new(),
             keymap: HashMap::new(),
             machines: HashMap::new(),
+            animations: HashMap::new(),
             list_contents: HashMap::new(),
         };
         document.register_name(root_id);
@@ -153,6 +156,14 @@ impl Document {
         self.machines = machines;
     }
 
+    pub fn set_animations(&mut self, animations: HashMap<String, Animation>) {
+        self.animations = animations;
+    }
+
+    pub fn animation(&self, name: &str) -> Option<&Animation> {
+        self.animations.get(name)
+    }
+
     pub fn machine(&self, name: &str) -> Option<&Machine> {
         self.machines.get(name)
     }
@@ -173,6 +184,12 @@ impl Document {
                     "the click handler {name:?} refers to an unknown action"
                 );
             }
+            if let Some(animation) = node.animation() {
+                assert!(
+                    document.animation(animation).is_some(),
+                    "the animation {animation:?} is not defined"
+                );
+            }
             for target in node.keymap().values() {
                 assert!(
                     document.has_action(target),
@@ -188,6 +205,12 @@ impl Document {
                 assert!(
                     document.has_action(name),
                     "the click handler {name:?} refers to an unknown action"
+                );
+            }
+            if let Some(animation) = template.node.animation() {
+                assert!(
+                    document.animation(animation).is_some(),
+                    "the animation {animation:?} is not defined"
                 );
             }
             for target in template.node.keymap().values() {

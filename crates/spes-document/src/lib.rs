@@ -1,4 +1,5 @@
 mod action;
+mod animation;
 mod document;
 mod machine;
 mod node;
@@ -7,6 +8,7 @@ mod style;
 mod validation;
 
 pub use action::{Action, ActionOp, ValueExpr};
+pub use animation::{Animation, AnimationGroup, Keyframe, KeyframeTrack};
 pub use document::{Document, DocumentChange};
 pub use machine::Machine;
 pub use node::{Binding, Node, NodeId, NodeKind, ResolvedNode, ResolvedSpan, TextSpan};
@@ -16,8 +18,9 @@ pub use parse::{
 pub use style::{
     Align, Background, BlendMode, BoxShadow, Dimension, Direction, Display, Easing, FontFeature,
     FontStretch, FontStyle, FontVariation, Gradient, GradientDirection, GradientStop,
-    ImageBackground, ImageFit, Insets, Justify, Overflow, Position, Role, Spring, StateFlags,
-    StateStyles, Style, StyleBinding, StyleLayer, StylePatch, TextAlign, TextDecoration,
-    TextDirection, TextStyle, TextStylePatch, TextWrap, Transition, UnderlineStyle, VisualStyle,
+    ImageBackground, ImageFit, Insets, Justify, LiveRegion, Overflow, Position, Role, Spring,
+    StateFlags, StateStyles, Style, StyleBinding, StyleLayer, StylePatch, TextAlign,
+    TextDecoration, TextDirection, TextStyle, TextStylePatch, TextWrap, Transition, UnderlineStyle,
+    VisualStyle, VisualStylePatch,
 };
 pub use validation::Validation;

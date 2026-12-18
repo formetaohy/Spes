@@ -1,4 +1,50 @@
-use spes_document::{Easing, Spring, Transition, VisualStyle};
+use spes_document::{Animation, Easing, Spring, Transition, VisualStyle};
+
+pub(crate) const FIXED_STEP_SECONDS: f64 = 1.0 / 240.0;
+
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub(crate) struct ClockDelta {
+    pub elapsed_ms: f32,
+    pub fixed_steps: u32,
+    pub fixed_step: f32,
+}
+
+#[derive(Debug, Default)]
+pub(crate) struct MotionClock {
+    elapsed_ms: f64,
+    accumulator: f64,
+}
+
+impl MotionClock {
+    pub fn advance(&mut self, seconds: f32) -> ClockDelta {
+        assert!(
+            seconds.is_finite() && seconds >= 0.0,
+            "the frame delta is a finite non-negative duration"
+        );
+        let seconds_f64 = f64::from(seconds);
+        self.elapsed_ms += seconds_f64 * 1000.0;
+        self.accumulator += seconds_f64;
+        let steps = ((self.accumulator / FIXED_STEP_SECONDS) + 1e-5).floor() as u32;
+        self.accumulator -= f64::from(steps) * FIXED_STEP_SECONDS;
+        if self.accumulator < 0.0 {
+            self.accumulator = 0.0;
+        }
+        ClockDelta {
+            elapsed_ms: (seconds_f64 * 1000.0) as f32,
+            fixed_steps: steps,
+            fixed_step: FIXED_STEP_SECONDS as f32,
+        }
+    }
+
+    pub fn elapsed_ms(&self) -> f64 {
+        self.elapsed_ms
+    }
+
+    pub fn reset(&mut self) {
+        self.elapsed_ms = 0.0;
+        self.accumulator = 0.0;
+    }
+}
 
 pub(crate) struct VisualAnimation {
     pub from: VisualStyle,
@@ -50,7 +96,7 @@ impl VisualAnimation {
         self.from.lerp(&self.to, t)
     }
 
-    pub fn step(&mut self, dt_seconds: f32) {
+    pub fn step(&mut self, delta: ClockDelta) {
         if self.done {
             return;
         }
@@ -59,13 +105,20 @@ impl VisualAnimation {
                 self.done = true;
             }
             Transition::Tween { duration_ms, .. } => {
-                self.elapsed_ms += dt_seconds * 1000.0;
+                self.elapsed_ms += delta.elapsed_ms;
                 if self.elapsed_ms >= duration_ms {
                     self.elapsed_ms = duration_ms;
                     self.done = true;
                 }
             }
-            Transition::Spring(spring) => self.step_spring(spring, dt_seconds),
+            Transition::Spring(spring) => {
+                for _ in 0..delta.fixed_steps {
+                    self.step_spring(spring, delta.fixed_step);
+                    if self.done {
+                        break;
+                    }
+                }
+            }
         }
     }
 
@@ -73,25 +126,141 @@ impl VisualAnimation {
         if dt_seconds <= 0.0 {
             return;
         }
-        let steps = (dt_seconds * 240.0).ceil().max(1.0) as u32;
-        let step = dt_seconds / steps as f32;
-        for _ in 0..steps {
-            let acceleration = (spring.stiffness * (1.0 - self.progress)
-                - spring.damping * self.velocity)
-                / spring.mass;
-            self.velocity += acceleration * step;
-            self.progress += self.velocity * step;
-            if (1.0 - self.progress).abs() < 1e-4 && self.velocity.abs() < 1e-4 {
-                self.progress = 1.0;
-                self.velocity = 0.0;
-                self.done = true;
-                break;
-            }
+        let acceleration = (spring.stiffness * (1.0 - self.progress)
+            - spring.damping * self.velocity)
+            / spring.mass;
+        self.velocity += acceleration * dt_seconds;
+        self.progress += self.velocity * dt_seconds;
+        if (1.0 - self.progress).abs() < 1e-4 && self.velocity.abs() < 1e-4 {
+            self.progress = 1.0;
+            self.velocity = 0.0;
+            self.done = true;
+        }
+    }
+
+    pub fn finish(&mut self) {
+        self.done = true;
+        self.progress = 1.0;
+        self.velocity = 0.0;
+        if let Transition::Tween { duration_ms, .. } = self.spec {
+            self.elapsed_ms = duration_ms;
         }
     }
 
     pub fn is_done(&self) -> bool {
         self.done
+    }
+}
+
+pub(crate) struct KeyframeAnimation {
+    specification: Animation,
+    base: VisualStyle,
+    elapsed_ms: f32,
+    done: bool,
+}
+
+impl KeyframeAnimation {
+    pub fn new(specification: Animation, base: VisualStyle) -> Self {
+        let done = specification.end_ms() <= 0.0;
+        Self {
+            specification,
+            base,
+            elapsed_ms: 0.0,
+            done,
+        }
+    }
+
+    pub fn current(&self) -> VisualStyle {
+        self.specification.sample_style(&self.base, self.elapsed_ms)
+    }
+
+    pub fn end_style(&self) -> VisualStyle {
+        self.specification
+            .sample_style(&self.base, self.specification.end_ms())
+    }
+
+    pub fn step(&mut self, delta: ClockDelta) {
+        if self.done {
+            return;
+        }
+        self.elapsed_ms += delta.elapsed_ms;
+        let end = self.specification.end_ms();
+        if self.elapsed_ms >= end {
+            self.elapsed_ms = end;
+            self.done = true;
+        }
+    }
+
+    pub fn finish(&mut self) {
+        self.elapsed_ms = self.specification.end_ms();
+        self.done = true;
+    }
+
+    pub fn set_base(&mut self, base: VisualStyle) {
+        self.base = base;
+    }
+
+    pub fn is_done(&self) -> bool {
+        self.done
+    }
+}
+
+pub(crate) enum NodeAnimation {
+    Transition(VisualAnimation),
+    Keyframes(KeyframeAnimation),
+}
+
+impl NodeAnimation {
+    pub fn current(&self) -> VisualStyle {
+        match self {
+            Self::Transition(animation) => animation.current(),
+            Self::Keyframes(animation) => animation.current(),
+        }
+    }
+
+    pub fn step(&mut self, delta: ClockDelta) {
+        match self {
+            Self::Transition(animation) => animation.step(delta),
+            Self::Keyframes(animation) => animation.step(delta),
+        }
+    }
+
+    pub fn finish(&mut self) {
+        match self {
+            Self::Transition(animation) => animation.finish(),
+            Self::Keyframes(animation) => animation.finish(),
+        }
+    }
+
+    pub fn end_style(&self) -> VisualStyle {
+        match self {
+            Self::Transition(animation) => animation.to.clone(),
+            Self::Keyframes(animation) => animation.end_style(),
+        }
+    }
+
+    pub fn is_done(&self) -> bool {
+        match self {
+            Self::Transition(animation) => animation.is_done(),
+            Self::Keyframes(animation) => animation.is_done(),
+        }
+    }
+
+    pub fn transition_target(&self) -> Option<&VisualStyle> {
+        match self {
+            Self::Transition(animation) => Some(&animation.to),
+            Self::Keyframes(_) => None,
+        }
+    }
+
+    pub fn set_keyframe_base(&mut self, base: VisualStyle) -> bool {
+        match self {
+            Self::Transition(_) => false,
+            Self::Keyframes(animation) => {
+                animation.set_base(base);
+                true
+            }
+        }
     }
 }
 

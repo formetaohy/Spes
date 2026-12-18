@@ -1,10 +1,19 @@
 use crate::scroll::ScrollState;
-use spes_document::{Display, Document, NodeId, NodeKind, Overflow, ResolvedNode, Role};
+use spes_document::{
+    Display, Document, LiveRegion, NodeId, NodeKind, Overflow, ResolvedNode, Role, TextDirection,
+};
 use spes_geometry::{Point, Rect, Size};
 use spes_layout::LayoutEngine;
+use spes_text::TextEditor;
 use std::collections::HashMap;
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SemanticsTextSelection {
+    pub anchor: usize,
+    pub focus: usize,
+}
+
+#[derive(Clone, Debug, PartialEq)]
 pub enum SemanticAction {
     Click,
     Focus,
@@ -14,7 +23,10 @@ pub enum SemanticAction {
     ScrollLeft,
     ScrollRight,
     ScrollIntoView,
+    SetScrollOffset(Point),
     SetValue(String),
+    SetTextSelection { anchor: usize, focus: usize },
+    ReplaceSelectedText(String),
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -24,11 +36,21 @@ pub struct SemanticsNode {
     pub role: Role,
     pub label: Option<String>,
     pub value: Option<String>,
+    pub description: Option<String>,
+    pub placeholder: Option<String>,
+    pub text_selection: Option<SemanticsTextSelection>,
+    pub text_direction: TextDirection,
     pub bounds: Rect,
     pub hidden: bool,
     pub disabled: bool,
     pub invalid: bool,
     pub validation_error: Option<String>,
+    pub required: bool,
+    pub read_only: bool,
+    pub checked: Option<bool>,
+    pub selected: Option<bool>,
+    pub expanded: Option<bool>,
+    pub live: LiveRegion,
     pub focusable: bool,
     pub focused: bool,
     pub clickable: bool,
@@ -51,6 +73,7 @@ struct Builder<'a> {
     resolved: &'a HashMap<NodeId, ResolvedNode>,
     layout: &'a LayoutEngine,
     scrolls: &'a HashMap<NodeId, ScrollState>,
+    editors: &'a HashMap<NodeId, TextEditor>,
     focused: Option<NodeId>,
     nodes: Vec<SemanticsNode>,
 }
@@ -61,12 +84,14 @@ pub fn build(
     layout: &LayoutEngine,
     focused: Option<NodeId>,
     scrolls: &HashMap<NodeId, ScrollState>,
+    editors: &HashMap<NodeId, TextEditor>,
 ) -> Semantics {
     let mut builder = Builder {
         document,
         resolved,
         layout,
         scrolls,
+        editors,
         focused,
         nodes: Vec::new(),
     };
@@ -100,21 +125,53 @@ impl Builder<'_> {
             }
         }
         let role = node.role();
-        let editable = role == Role::TextInput;
+        let editable = role.is_text_input();
+        let value_bearing = matches!(
+            role,
+            Role::Slider | Role::SpinButton | Role::Progress | Role::Meter
+        );
         let label = value.label.clone().or_else(|| {
-            if editable {
+            if editable || value_bearing {
                 None
             } else {
                 match node.kind() {
                     NodeKind::Text => value.text.clone(),
-                    NodeKind::Container => {
+                    NodeKind::Container if role != Role::Generic => {
                         let mut text = String::new();
                         self.collect_text(id, &mut text);
                         (!text.is_empty()).then_some(text)
                     }
+                    NodeKind::Container => None,
                 }
             }
         });
+        let editor = if editable {
+            self.editors.get(&id)
+        } else {
+            None
+        };
+        let node_value = if editable {
+            Some(editor.map_or_else(
+                || value.text.clone().unwrap_or_default(),
+                |editor| editor.content().to_string(),
+            ))
+        } else if value_bearing {
+            value.text.clone()
+        } else {
+            None
+        };
+        let text_selection = if editable {
+            let (anchor, focus) = editor.map_or_else(
+                || {
+                    let end = node_value.as_deref().map_or(0, str::len);
+                    (end, end)
+                },
+                TextEditor::selection_offsets,
+            );
+            Some(SemanticsTextSelection { anchor, focus })
+        } else {
+            None
+        };
         let bounds = *self
             .layout
             .visual_bounds(id)
@@ -128,12 +185,22 @@ impl Builder<'_> {
             parent,
             role,
             label,
-            value: editable.then(|| value.text.clone().unwrap_or_default()),
+            value: node_value,
+            description: value.description.clone(),
+            placeholder: value.placeholder.clone(),
+            text_selection,
+            text_direction: value.style.text.direction,
             bounds,
             hidden,
             disabled: value.disabled,
             invalid: value.validation_error.is_some(),
             validation_error: value.validation_error.clone(),
+            required: value.required,
+            read_only: value.read_only,
+            checked: value.checked,
+            selected: value.selected,
+            expanded: value.expanded,
+            live: value.live,
             focusable: node.focusable() || editable,
             focused: self.focused == Some(id),
             clickable: (value.style.pointer || editable) && !value.disabled,

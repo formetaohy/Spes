@@ -24,6 +24,7 @@ slotmap = "1"
 swash = "0.2"
 taffy = { version = "0.17", default-features = false, features = ["std", "taffy_tree", "flexbox", "grid", "block_layout", "content_size"] }
 toml = "1"
+unicode-segmentation = "1"
 wgpu = { version = "30", default-features = false, features = ["std", "dx12", "vulkan", "metal", "wgsl"] }
 winit = "0.30"
 spes-color = { version = "0.1.0", path = "crates/spes-color" }

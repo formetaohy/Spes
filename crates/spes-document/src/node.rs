@@ -1,5 +1,5 @@
 use crate::style::{
-    Role, StateFlags, StateStyles, Style, StyleBinding, TextStylePatch, Transition,
+    LiveRegion, Role, StateFlags, StateStyles, Style, StyleBinding, TextStylePatch, Transition,
 };
 use crate::validation::Validation;
 use spes_data::{Path, Scope, Store, Template, Value, path_dependencies, resolve_value};
@@ -55,6 +55,14 @@ pub struct ResolvedNode {
     pub text: Option<String>,
     pub spans: Vec<ResolvedSpan>,
     pub label: Option<String>,
+    pub description: Option<String>,
+    pub placeholder: Option<String>,
+    pub checked: Option<bool>,
+    pub selected: Option<bool>,
+    pub expanded: Option<bool>,
+    pub required: bool,
+    pub read_only: bool,
+    pub live: LiveRegion,
     pub visible: bool,
     pub disabled: bool,
     pub validation_error: Option<String>,
@@ -126,8 +134,16 @@ pub struct Node {
     kind: NodeKind,
     text: Vec<TextSpan>,
     label: Option<Template>,
+    description: Option<Template>,
+    placeholder: Option<Template>,
     visible: Binding,
     disabled: Binding,
+    checked: Option<Binding>,
+    selected: Option<Binding>,
+    expanded: Option<Binding>,
+    required: bool,
+    read_only: bool,
+    live: LiveRegion,
     validation: Option<Validation>,
     focusable: bool,
     role: Option<Role>,
@@ -135,6 +151,7 @@ pub struct Node {
     style_bindings: Vec<StyleBinding>,
     states: StateStyles,
     transition: Transition,
+    animation: Option<String>,
     scope: Option<Scope>,
     list: Option<ListSpec>,
     on_click: Option<String>,
@@ -150,8 +167,16 @@ impl Node {
             kind: NodeKind::Container,
             text: Vec::new(),
             label: None,
+            description: None,
+            placeholder: None,
             visible: Binding::Literal(Value::Bool(true)),
             disabled: Binding::Literal(Value::Bool(false)),
+            checked: None,
+            selected: None,
+            expanded: None,
+            required: false,
+            read_only: false,
+            live: LiveRegion::Off,
             validation: None,
             focusable: false,
             role: None,
@@ -159,6 +184,7 @@ impl Node {
             style_bindings: Vec::new(),
             states: StateStyles::default(),
             transition: Transition::Instant,
+            animation: None,
             scope: None,
             list: None,
             on_click: None,
@@ -194,6 +220,51 @@ impl Node {
         self
     }
 
+    pub fn with_animation(mut self, animation: Option<String>) -> Self {
+        self.animation = animation;
+        self
+    }
+
+    pub fn with_description(mut self, description: Option<Template>) -> Self {
+        self.description = description;
+        self
+    }
+
+    pub fn with_placeholder(mut self, placeholder: Option<Template>) -> Self {
+        self.placeholder = placeholder;
+        self
+    }
+
+    pub fn with_checked(mut self, checked: Option<Binding>) -> Self {
+        self.checked = checked;
+        self
+    }
+
+    pub fn with_selected(mut self, selected: Option<Binding>) -> Self {
+        self.selected = selected;
+        self
+    }
+
+    pub fn with_expanded(mut self, expanded: Option<Binding>) -> Self {
+        self.expanded = expanded;
+        self
+    }
+
+    pub fn with_required(mut self, required: bool) -> Self {
+        self.required = required;
+        self
+    }
+
+    pub fn with_read_only(mut self, read_only: bool) -> Self {
+        self.read_only = read_only;
+        self
+    }
+
+    pub fn with_live(mut self, live: LiveRegion) -> Self {
+        self.live = live;
+        self
+    }
+
     pub fn with_visible(mut self, visible: Binding) -> Self {
         self.visible = visible;
         self
@@ -221,7 +292,7 @@ impl Node {
     }
 
     pub fn with_role(mut self, role: Option<Role>) -> Self {
-        if role == Some(Role::TextInput) {
+        if role.is_some_and(Role::is_text_input) {
             assert!(
                 self.kind == NodeKind::Text,
                 "a text_input role requires a text node"
@@ -385,6 +456,14 @@ impl Node {
         self.transition
     }
 
+    pub fn animation(&self) -> Option<&str> {
+        self.animation.as_deref()
+    }
+
+    pub fn live(&self) -> LiveRegion {
+        self.live
+    }
+
     pub fn scope(&self) -> Option<&Scope> {
         self.scope.as_ref()
     }
@@ -498,6 +577,27 @@ impl Node {
             .label
             .as_ref()
             .map(|template| template.resolve_scoped(store, scope));
+        let description = self
+            .description
+            .as_ref()
+            .map(|template| template.resolve_scoped(store, scope));
+        let placeholder = self
+            .placeholder
+            .as_ref()
+            .map(|template| template.resolve_scoped(store, scope));
+        let role = self.role();
+        let checked = match &self.checked {
+            Some(binding) => Some(binding.resolve_scoped(store, scope).as_bool()),
+            None => role.is_toggle().then_some(false),
+        };
+        let selected = self
+            .selected
+            .as_ref()
+            .map(|binding| binding.resolve_scoped(store, scope).as_bool());
+        let expanded = self
+            .expanded
+            .as_ref()
+            .map(|binding| binding.resolve_scoped(store, scope).as_bool());
         let validation_error = self.validate(text.as_deref().unwrap_or(""));
         flags.disabled = disabled;
         flags.invalid = validation_error.is_some();
@@ -506,6 +606,14 @@ impl Node {
             text,
             spans,
             label,
+            description,
+            placeholder,
+            checked,
+            selected,
+            expanded,
+            required: self.required,
+            read_only: self.read_only,
+            live: self.live,
             visible,
             disabled,
             validation_error,
@@ -523,13 +631,22 @@ impl Node {
         let scope = self.scope.as_ref();
         let mut paths = self.visible.dependencies_scoped(scope);
         paths.extend(self.disabled.dependencies_scoped(scope));
+        for binding in [&self.checked, &self.selected, &self.expanded]
+            .into_iter()
+            .flatten()
+        {
+            paths.extend(binding.dependencies_scoped(scope));
+        }
         for span in &self.text {
             paths.extend(span.text.dependencies_scoped(scope));
             for binding in &span.bindings {
                 paths.extend(binding.dependencies(scope));
             }
         }
-        if let Some(template) = &self.label {
+        for template in [&self.label, &self.description, &self.placeholder]
+            .into_iter()
+            .flatten()
+        {
             paths.extend(template.dependencies_scoped(scope));
         }
         for binding in &self.style_bindings {

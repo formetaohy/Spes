@@ -1,42 +1,130 @@
 use accesskit::{
-    Action, ActionData, Node, NodeId as AccessNodeId, Rect as AccessRect, Role as AccessRole,
-    TreeId, TreeInfo, TreeUpdate,
+    Action, ActionData, Live, Node, NodeId as AccessNodeId, Rect as AccessRect, Role as AccessRole,
+    TextDirection as AccessTextDirection, TextPosition, TextSelection, Toggled, TreeId, TreeInfo,
+    TreeUpdate,
 };
-use spes_document::Role;
-use spes_ui::{SemanticAction, Semantics};
+use spes_document::{LiveRegion, NodeId, Role, TextDirection};
+use spes_geometry::Point;
+use spes_ui::{SemanticAction, Semantics, SemanticsNode};
+use std::collections::HashMap;
+use unicode_segmentation::UnicodeSegmentation;
+
+#[derive(Clone, Debug)]
+pub struct Snapshot {
+    semantics: Semantics,
+    scale: f32,
+}
+
+pub fn access_node_id(id: NodeId) -> AccessNodeId {
+    AccessNodeId(id.as_u64() << 1)
+}
+
+pub fn text_run_node_id(id: NodeId) -> AccessNodeId {
+    AccessNodeId((id.as_u64() << 1) | 1)
+}
+
+pub fn document_node_id(id: AccessNodeId) -> NodeId {
+    NodeId::from_u64(id.0 >> 1)
+}
 
 fn role(role: Role) -> AccessRole {
     match role {
         Role::Generic => AccessRole::GenericContainer,
+        Role::Group => AccessRole::Group,
+        Role::Application => AccessRole::Application,
+        Role::Window => AccessRole::Window,
+        Role::Dialog => AccessRole::Dialog,
+        Role::AlertDialog => AccessRole::AlertDialog,
+        Role::Alert => AccessRole::Alert,
+        Role::Status => AccessRole::Status,
+        Role::Tooltip => AccessRole::Tooltip,
         Role::Button => AccessRole::Button,
         Role::Label => AccessRole::Label,
         Role::Paragraph => AccessRole::Paragraph,
+        Role::Heading => AccessRole::Heading,
         Role::Image => AccessRole::Image,
         Role::Link => AccessRole::Link,
         Role::TextInput => AccessRole::TextInput,
+        Role::MultilineTextInput => AccessRole::MultilineTextInput,
+        Role::SearchInput => AccessRole::SearchInput,
         Role::List => AccessRole::List,
         Role::ListItem => AccessRole::ListItem,
         Role::Checkbox => AccessRole::CheckBox,
+        Role::Radio => AccessRole::RadioButton,
+        Role::RadioGroup => AccessRole::RadioGroup,
+        Role::Switch => AccessRole::Switch,
+        Role::Slider => AccessRole::Slider,
+        Role::SpinButton => AccessRole::SpinButton,
+        Role::Progress => AccessRole::ProgressIndicator,
+        Role::Meter => AccessRole::Meter,
+        Role::Menu => AccessRole::Menu,
+        Role::MenuItem => AccessRole::MenuItem,
+        Role::MenuBar => AccessRole::MenuBar,
+        Role::Tab => AccessRole::Tab,
+        Role::TabList => AccessRole::TabList,
+        Role::TabPanel => AccessRole::TabPanel,
+        Role::Toolbar => AccessRole::Toolbar,
+        Role::Navigation => AccessRole::Navigation,
+        Role::Form => AccessRole::Form,
+        Role::ScrollView => AccessRole::ScrollView,
+        Role::Table => AccessRole::Table,
+        Role::Row => AccessRole::Row,
+        Role::Cell => AccessRole::Cell,
+        Role::Tree => AccessRole::Tree,
+        Role::TreeItem => AccessRole::TreeItem,
+        Role::ComboBox => AccessRole::ComboBox,
+        Role::Log => AccessRole::Log,
+        Role::Timer => AccessRole::Timer,
     }
 }
 
-fn node_id(id: spes_document::NodeId) -> AccessNodeId {
-    AccessNodeId(id.as_u64())
+fn scaled_rect(node: &SemanticsNode, scale: f32) -> AccessRect {
+    let scale = f64::from(scale);
+    AccessRect {
+        x0: f64::from(node.bounds.origin.x) * scale,
+        y0: f64::from(node.bounds.origin.y) * scale,
+        x1: f64::from(node.bounds.right()) * scale,
+        y1: f64::from(node.bounds.bottom()) * scale,
+    }
 }
 
-fn node(node: &spes_ui::SemanticsNode) -> Node {
+fn cluster_index(text: &str, byte_offset: usize) -> usize {
+    assert!(
+        text.is_char_boundary(byte_offset),
+        "a text selection offset lies on a character boundary"
+    );
+    let mut index = 0;
+    for (start, grapheme) in text.grapheme_indices(true) {
+        if byte_offset <= start {
+            return index;
+        }
+        if byte_offset < start + grapheme.len() {
+            return index;
+        }
+        index += 1;
+    }
+    assert_eq!(
+        byte_offset,
+        text.len(),
+        "a text selection offset lies within the text"
+    );
+    index
+}
+
+fn build_node(node: &SemanticsNode, scale: f32) -> (Node, Option<(AccessNodeId, Node)>) {
     let mut accessibility = Node::new(role(node.role));
-    accessibility.set_bounds(AccessRect {
-        x0: f64::from(node.bounds.origin.x),
-        y0: f64::from(node.bounds.origin.y),
-        x1: f64::from(node.bounds.right()),
-        y1: f64::from(node.bounds.bottom()),
-    });
+    accessibility.set_bounds(scaled_rect(node, scale));
     if let Some(label) = &node.label {
         accessibility.set_label(label.clone());
     }
     if let Some(value) = &node.value {
         accessibility.set_value(value.clone());
+    }
+    if let Some(description) = &node.description {
+        accessibility.set_description(description.clone());
+    }
+    if let Some(placeholder) = &node.placeholder {
+        accessibility.set_placeholder(placeholder.clone());
     }
     if node.hidden {
         accessibility.set_hidden();
@@ -47,7 +135,68 @@ fn node(node: &spes_ui::SemanticsNode) -> Node {
     if node.invalid {
         accessibility.set_invalid(accesskit::Invalid::True);
     }
-    let children: Vec<AccessNodeId> = node.children.iter().copied().map(node_id).collect();
+    if node.required {
+        accessibility.set_required();
+    }
+    if node.read_only {
+        accessibility.set_read_only();
+    }
+    if let Some(checked) = node.checked {
+        accessibility.set_toggled(Toggled::from(checked));
+    }
+    if let Some(selected) = node.selected {
+        accessibility.set_selected(selected);
+    }
+    if let Some(expanded) = node.expanded {
+        accessibility.set_expanded(expanded);
+    }
+    match node.live {
+        LiveRegion::Off => {}
+        LiveRegion::Polite => {
+            accessibility.set_live(Live::Polite);
+            accessibility.set_live_atomic();
+        }
+        LiveRegion::Assertive => {
+            accessibility.set_live(Live::Assertive);
+            accessibility.set_live_atomic();
+        }
+    }
+    let mut children: Vec<AccessNodeId> =
+        node.children.iter().copied().map(access_node_id).collect();
+    let mut text_run = None;
+    if node.editable {
+        let run_id = text_run_node_id(node.id);
+        children.push(run_id);
+        let text = node.value.as_deref().unwrap_or("");
+        let mut lengths = Vec::new();
+        for grapheme in text.graphemes(true) {
+            lengths.push(
+                u8::try_from(grapheme.len())
+                    .expect("a grapheme cluster fits in an AccessKit character length"),
+            );
+        }
+        let mut run = Node::new(AccessRole::TextRun);
+        run.set_bounds(scaled_rect(node, scale));
+        run.set_value(text.to_string());
+        run.set_character_lengths(lengths);
+        run.set_text_direction(match node.text_direction {
+            TextDirection::Auto | TextDirection::Ltr => AccessTextDirection::LeftToRight,
+            TextDirection::Rtl => AccessTextDirection::RightToLeft,
+        });
+        text_run = Some((run_id, run));
+        if let Some(selection) = node.text_selection {
+            accessibility.set_text_selection(TextSelection {
+                anchor: TextPosition {
+                    node: run_id,
+                    character_index: cluster_index(text, selection.anchor),
+                },
+                focus: TextPosition {
+                    node: run_id,
+                    character_index: cluster_index(text, selection.focus),
+                },
+            });
+        }
+    }
     accessibility.set_children(children);
     if node.clickable {
         accessibility.add_action(Action::Click);
@@ -55,8 +204,12 @@ fn node(node: &spes_ui::SemanticsNode) -> Node {
     if node.focusable && !node.disabled {
         accessibility.add_action(Action::Focus);
     }
-    if node.editable && !node.disabled {
+    if node.editable {
+        accessibility.add_action(Action::SetTextSelection);
+    }
+    if node.editable && !node.disabled && !node.read_only {
         accessibility.add_action(Action::SetValue);
+        accessibility.add_action(Action::ReplaceSelectedText);
     }
     if node.scrollable {
         accessibility.add_action(Action::ScrollUp);
@@ -64,6 +217,7 @@ fn node(node: &spes_ui::SemanticsNode) -> Node {
         accessibility.add_action(Action::ScrollLeft);
         accessibility.add_action(Action::ScrollRight);
         accessibility.add_action(Action::ScrollIntoView);
+        accessibility.add_action(Action::SetScrollOffset);
         accessibility.set_scroll_x(node.scroll.x as f64);
         accessibility.set_scroll_y(node.scroll.y as f64);
         accessibility.set_scroll_x_min(0.0);
@@ -71,27 +225,70 @@ fn node(node: &spes_ui::SemanticsNode) -> Node {
         accessibility.set_scroll_x_max(node.scroll_limit.width as f64);
         accessibility.set_scroll_y_max(node.scroll_limit.height as f64);
     }
-    accessibility
+    (accessibility, text_run)
 }
 
-pub fn tree_update(semantics: &Semantics) -> TreeUpdate {
-    let root = node_id(semantics.root);
-    let focus = semantics.focus.map(node_id).unwrap_or(root);
-    let nodes = semantics
-        .nodes
-        .iter()
-        .map(|item| (node_id(item.id), node(item)))
-        .collect();
-    TreeUpdate {
-        nodes,
-        tree: Some(TreeInfo {
+fn push_node(nodes: &mut Vec<(AccessNodeId, Node)>, node: &SemanticsNode, scale: f32) {
+    let (accessibility, text_run) = build_node(node, scale);
+    nodes.push((access_node_id(node.id), accessibility));
+    if let Some(run) = text_run {
+        nodes.push(run);
+    }
+}
+
+pub fn update_tree(
+    previous: Option<&Snapshot>,
+    semantics: &Semantics,
+    scale: f32,
+    force_full: bool,
+) -> (TreeUpdate, Snapshot) {
+    let root = access_node_id(semantics.root);
+    let current: HashMap<NodeId, &SemanticsNode> =
+        semantics.nodes.iter().map(|node| (node.id, node)).collect();
+    let focus = semantics
+        .focus
+        .filter(|id| current.contains_key(id))
+        .map_or(root, access_node_id);
+    let full = force_full
+        || previous.is_none()
+        || previous.is_some_and(|snapshot| {
+            snapshot.semantics.root != semantics.root || snapshot.scale != scale
+        });
+    let mut nodes = Vec::new();
+    let mut tree = None;
+    if full {
+        for node in &semantics.nodes {
+            push_node(&mut nodes, node, scale);
+        }
+        tree = Some(TreeInfo {
             root,
             toolkit_name: Some("Spes".to_string()),
             toolkit_version: Some(env!("CARGO_PKG_VERSION").to_string()),
-        }),
+        });
+    } else if let Some(previous) = previous {
+        let previous_nodes: HashMap<NodeId, &SemanticsNode> = previous
+            .semantics
+            .nodes
+            .iter()
+            .map(|node| (node.id, node))
+            .collect();
+        for node in &semantics.nodes {
+            if previous_nodes.get(&node.id).copied() != Some(node) {
+                push_node(&mut nodes, node, scale);
+            }
+        }
+    }
+    let update = TreeUpdate {
+        nodes,
+        tree,
         tree_id: TreeId::ROOT,
         focus,
-    }
+    };
+    let snapshot = Snapshot {
+        semantics: semantics.clone(),
+        scale,
+    };
+    (update, snapshot)
 }
 
 pub fn action(action: Action, data: Option<&ActionData>) -> Option<SemanticAction> {
@@ -104,8 +301,29 @@ pub fn action(action: Action, data: Option<&ActionData>) -> Option<SemanticActio
         Action::ScrollLeft => Some(SemanticAction::ScrollLeft),
         Action::ScrollRight => Some(SemanticAction::ScrollRight),
         Action::ScrollIntoView => Some(SemanticAction::ScrollIntoView),
+        Action::SetScrollOffset => match data {
+            Some(ActionData::SetScrollOffset(point)) => Some(SemanticAction::SetScrollOffset(
+                Point::new(point.x as f32, point.y as f32),
+            )),
+            _ => None,
+        },
         Action::SetValue => match data {
             Some(ActionData::Value(text)) => Some(SemanticAction::SetValue(text.to_string())),
+            _ => None,
+        },
+        Action::ReplaceSelectedText => match data {
+            Some(ActionData::Value(text)) => {
+                Some(SemanticAction::ReplaceSelectedText(text.to_string()))
+            }
+            _ => None,
+        },
+        Action::SetTextSelection => match data {
+            Some(ActionData::SetTextSelection(selection)) => {
+                Some(SemanticAction::SetTextSelection {
+                    anchor: selection.anchor.character_index,
+                    focus: selection.focus.character_index,
+                })
+            }
             _ => None,
         },
         _ => None,
@@ -117,6 +335,19 @@ mod tests {
     use super::*;
     use spes_geometry::Size;
     use spes_ui::Ui;
+
+    fn full_update(ui: &Ui) -> (TreeUpdate, Snapshot) {
+        update_tree(None, &ui.semantics(), ui.scale(), true)
+    }
+
+    fn find(update: &TreeUpdate, id: NodeId) -> &Node {
+        &update
+            .nodes
+            .iter()
+            .find(|(node_id, _)| *node_id == access_node_id(id))
+            .unwrap()
+            .1
+    }
 
     #[test]
     fn builds_accessibility_tree() {
@@ -139,20 +370,15 @@ mod tests {
             Size::new(200.0, 100.0),
         );
         let semantics = ui.semantics();
-        let update = tree_update(&semantics);
+        let (update, _) = full_update(&ui);
         let tree = update.tree.as_ref().unwrap();
-        assert_eq!(tree.root, AccessNodeId(ui.document().root().as_u64()));
+        assert_eq!(tree.root, access_node_id(ui.document().root()));
         let button = semantics
             .nodes
             .iter()
             .find(|node| node.label.as_deref() == Some("Save"))
             .unwrap();
-        let accessibility = &update
-            .nodes
-            .iter()
-            .find(|(id, _)| *id == node_id(button.id))
-            .unwrap()
-            .1;
+        let accessibility = find(&update, button.id);
         assert_eq!(accessibility.role(), AccessRole::Button);
         assert!(accessibility.supports_action(Action::Click));
         assert!(accessibility.supports_action(Action::Focus));
@@ -168,7 +394,252 @@ mod tests {
     }
 
     #[test]
-    fn maps_actions_and_keys() {
+    fn sends_incremental_updates_and_live_regions() {
+        let mut ui = Ui::from_toml(
+            r##"
+            [data]
+            message = "Ready"
+            show = true
+
+            [ui]
+            width = 200
+            height = 100
+
+            [[ui.children]]
+            name = "status"
+            role = "status"
+            live = "polite"
+            text = "{message}"
+            width = 120
+            height = 24
+
+            [[ui.children]]
+            name = "extra"
+            label = "Extra"
+            visible = "{show}"
+            width = 60
+            height = 20
+            "##,
+            Size::new(200.0, 100.0),
+        );
+        let (initial, _) = full_update(&ui);
+        assert!(initial.tree.is_some());
+        let status = ui.document().find("status").unwrap();
+        let status_node = find(&initial, status);
+        assert_eq!(status_node.live(), Some(Live::Polite));
+        assert_eq!(status_node.label(), Some("Ready"));
+        let (_, snapshot) = update_tree(None, &ui.semantics(), ui.scale(), true);
+        ui.store_mut().set(
+            &spes_data::Path::parse("message"),
+            spes_data::Value::Text("Done".into()),
+        );
+        ui.update();
+        let semantics = ui.semantics();
+        let (update, snapshot) = update_tree(Some(&snapshot), &semantics, ui.scale(), false);
+        assert!(update.tree.is_none());
+        assert_eq!(update.nodes.len(), 1);
+        assert_eq!(update.nodes[0].0, access_node_id(status));
+        assert_eq!(update.nodes[0].1.label(), Some("Done"));
+        assert_eq!(update.nodes[0].1.live(), Some(Live::Polite));
+        ui.store_mut().set(
+            &spes_data::Path::parse("show"),
+            spes_data::Value::Bool(false),
+        );
+        ui.update();
+        let semantics = ui.semantics();
+        let (update, _) = update_tree(Some(&snapshot), &semantics, ui.scale(), false);
+        let root = ui.document().root();
+        assert!(
+            update
+                .nodes
+                .iter()
+                .any(|(id, _)| *id == access_node_id(root))
+        );
+        assert!(
+            !update
+                .nodes
+                .iter()
+                .any(|(id, _)| *id == access_node_id(ui.document().find("extra").unwrap()))
+        );
+    }
+
+    #[test]
+    fn exposes_text_selection_and_value_actions() {
+        let mut ui = Ui::from_toml(
+            r##"
+            [data]
+            name = "Hello"
+
+            [ui]
+            width = 240
+            height = 80
+
+            [[ui.children]]
+            name = "field"
+            role = "text_input"
+            text = "{name}"
+            label = "Name"
+            description = "Your name"
+            placeholder = "Type here"
+            required = true
+            width = 160
+            height = 30
+            pointer = true
+            focusable = true
+            "##,
+            Size::new(240.0, 80.0),
+        );
+        let field = ui.document().find("field").unwrap();
+        ui.set_focus(Some(field));
+        assert!(ui.select_all());
+        let semantics = ui.semantics();
+        let field_node = semantics
+            .nodes
+            .iter()
+            .find(|node| node.id == field)
+            .unwrap();
+        assert_eq!(field_node.value.as_deref(), Some("Hello"));
+        assert_eq!(
+            field_node.text_selection,
+            Some(spes_ui::SemanticsTextSelection {
+                anchor: 0,
+                focus: 5
+            })
+        );
+        let (update, _) = full_update(&ui);
+        let accessibility = find(&update, field);
+        assert_eq!(accessibility.role(), AccessRole::TextInput);
+        assert_eq!(accessibility.description(), Some("Your name"));
+        assert_eq!(accessibility.placeholder(), Some("Type here"));
+        assert!(accessibility.is_required());
+        assert!(accessibility.supports_action(Action::SetValue));
+        assert!(accessibility.supports_action(Action::SetTextSelection));
+        assert!(accessibility.supports_action(Action::ReplaceSelectedText));
+        let selection = accessibility.text_selection().unwrap();
+        assert_eq!(selection.anchor.node, text_run_node_id(field));
+        assert_eq!(selection.anchor.character_index, 0);
+        assert_eq!(selection.focus.character_index, 5);
+        let run = &update
+            .nodes
+            .iter()
+            .find(|(id, _)| *id == text_run_node_id(field))
+            .unwrap()
+            .1;
+        assert_eq!(run.role(), AccessRole::TextRun);
+        assert_eq!(run.value(), Some("Hello"));
+        assert_eq!(run.character_lengths(), &[1, 1, 1, 1, 1]);
+        let replace = action(
+            Action::ReplaceSelectedText,
+            Some(&ActionData::Value("Hi".into())),
+        );
+        assert_eq!(
+            replace,
+            Some(SemanticAction::ReplaceSelectedText("Hi".to_string()))
+        );
+        let selection_action = action(
+            Action::SetTextSelection,
+            Some(&ActionData::SetTextSelection(TextSelection {
+                anchor: TextPosition {
+                    node: text_run_node_id(field),
+                    character_index: 1,
+                },
+                focus: TextPosition {
+                    node: text_run_node_id(field),
+                    character_index: 3,
+                },
+            })),
+        );
+        assert_eq!(
+            selection_action,
+            Some(SemanticAction::SetTextSelection {
+                anchor: 1,
+                focus: 3
+            })
+        );
+        assert_eq!(
+            ui.semantic_action(
+                field,
+                SemanticAction::SetTextSelection {
+                    anchor: 1,
+                    focus: 3
+                }
+            ),
+            None
+        );
+        let semantics = ui.semantics();
+        let selection = semantics
+            .nodes
+            .iter()
+            .find(|node| node.id == field)
+            .unwrap()
+            .text_selection
+            .unwrap();
+        assert_eq!(
+            selection,
+            spes_ui::SemanticsTextSelection {
+                anchor: 1,
+                focus: 3
+            }
+        );
+        assert_eq!(
+            ui.semantic_action(field, SemanticAction::ReplaceSelectedText("i".into())),
+            Some(spes_ui::UiEvent::TextChanged {
+                node: field,
+                text: "Hilo".to_string()
+            })
+        );
+    }
+
+    #[test]
+    fn maps_roles_states_and_actions() {
+        let ui = Ui::from_toml(
+            r##"
+            [data]
+            agree = true
+            open = false
+
+            [ui]
+            width = 200
+            height = 100
+
+            [[ui.children]]
+            name = "check"
+            role = "checkbox"
+            label = "Agree"
+            checked = "{agree}"
+            width = 20
+            height = 20
+
+            [[ui.children]]
+            name = "expander"
+            role = "menu_item"
+            label = "More"
+            expanded = "{open}"
+            width = 40
+            height = 20
+
+            [[ui.children]]
+            name = "slider"
+            role = "slider"
+            text = "42"
+            width = 80
+            height = 20
+            "##,
+            Size::new(200.0, 100.0),
+        );
+        let check = ui.document().find("check").unwrap();
+        let expander = ui.document().find("expander").unwrap();
+        let slider = ui.document().find("slider").unwrap();
+        let (update, _) = full_update(&ui);
+        let check_node = find(&update, check);
+        assert_eq!(check_node.role(), AccessRole::CheckBox);
+        assert_eq!(check_node.toggled(), Some(Toggled::True));
+        let expander_node = find(&update, expander);
+        assert_eq!(expander_node.role(), AccessRole::MenuItem);
+        assert_eq!(expander_node.is_expanded(), Some(false));
+        let slider_node = find(&update, slider);
+        assert_eq!(slider_node.role(), AccessRole::Slider);
+        assert_eq!(slider_node.value(), Some("42"));
         assert_eq!(action(Action::Click, None), Some(SemanticAction::Click));
         assert_eq!(
             action(Action::ScrollDown, None),

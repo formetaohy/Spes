@@ -529,6 +529,8 @@ impl Ui {
             }
             if self.focused == Some(*id) {
                 self.focused = None;
+                self.focus_visible = false;
+                self.focus_ring_dirty = true;
                 focus_cleared = true;
             }
         }

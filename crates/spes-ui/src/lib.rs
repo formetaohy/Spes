@@ -14,18 +14,18 @@ pub use input::{
     ScrollPhase, ScrollSource, UiEvent,
 };
 pub use resources::UiResources;
-pub use semantics::{SemanticAction, Semantics, SemanticsNode};
+pub use semantics::{SemanticAction, Semantics, SemanticsNode, SemanticsTextSelection};
 pub use spes_input::KeyChord;
 
-use animation::VisualAnimation;
+use animation::{KeyframeAnimation, MotionClock, NodeAnimation, VisualAnimation};
 use dependencies::DependencyIndex;
 use lists::ListView;
 use pointer::{PointerState, TouchGesture};
 use scroll::ScrollState;
 use spes_data::{Path, RichText, RichTextSpan, Store, Template, Value, resolve_path};
 use spes_document::{
-    Display, Document, DocumentChange, NodeId, Overflow, ResolvedNode, Role, StateFlags,
-    Transition, VisualStyle,
+    Display, Document, DocumentChange, NodeId, Overflow, ResolvedNode, StateFlags, Transition,
+    VisualStyle,
 };
 use spes_geometry::{Corners, Edges, Point, Rect, Size};
 use spes_image::{ImageSource, ImageStore};
@@ -34,22 +34,11 @@ use spes_paint::{PaintInput, Scene, ScenePainter};
 use spes_text::TextEditor;
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex, MutexGuard};
+use unicode_segmentation::UnicodeSegmentation;
 
 struct ChangeOutcome {
     layout_changed: bool,
     scene_changed: bool,
-}
-
-struct AnimationStart {
-    from: VisualStyle,
-    to: VisualStyle,
-    transition: Transition,
-}
-
-enum AnimationDecision {
-    Snap,
-    Keep,
-    Start(Box<AnimationStart>),
 }
 
 pub struct Ui {
@@ -80,7 +69,12 @@ pub struct Ui {
     touch_gesture: Option<TouchGesture>,
     key_pressed: Option<NodeId>,
     focused: Option<NodeId>,
-    animations: HashMap<NodeId, VisualAnimation>,
+    focus_visible: bool,
+    focus_ring_dirty: bool,
+    animations: HashMap<NodeId, NodeAnimation>,
+    clock: MotionClock,
+    paused: bool,
+    reduce_motion: bool,
     editors: HashMap<NodeId, TextEditor>,
     scrolls: HashMap<NodeId, ScrollState>,
     lists: HashMap<NodeId, ListView>,
@@ -132,7 +126,12 @@ impl Ui {
             touch_gesture: None,
             key_pressed: None,
             focused: None,
+            focus_visible: false,
+            focus_ring_dirty: false,
             animations: HashMap::new(),
+            clock: MotionClock::default(),
+            paused: false,
+            reduce_motion: false,
             editors: HashMap::new(),
             scrolls: HashMap::new(),
             lists: HashMap::new(),
@@ -224,10 +223,28 @@ impl Ui {
         self.pending_editable.clear();
         self.pending_scrolls.clear();
         self.dirty_lists.clear();
+        self.animations.clear();
         for id in self.document.preorder() {
             let node = self.document.node(id);
-            let resolved = node.resolve(&self.store);
-            if node.role() == Role::TextInput {
+            let mut resolved = node.resolve(&self.store);
+            if let Some(name) = node.animation() {
+                let specification = self
+                    .document
+                    .animation(name)
+                    .unwrap_or_else(|| panic!("the animation {name:?} is defined"))
+                    .clone();
+                let base = VisualStyle::of(&resolved.style);
+                let mut animation = KeyframeAnimation::new(specification, base);
+                if self.reduce_motion {
+                    animation.finish();
+                }
+                animation.current().apply(&mut resolved.style);
+                if !self.reduce_motion && !animation.is_done() {
+                    self.animations
+                        .insert(id, NodeAnimation::Keyframes(animation));
+                }
+            }
+            if node.role().is_text_input() {
                 self.editable_nodes.insert(id);
                 self.pending_editable.insert(id);
             }
@@ -250,10 +267,13 @@ impl Ui {
         );
         self.layout.take_changed_rects();
         self.layout.take_scroll_range_changed();
-        self.animations.clear();
         self.initialize_pointer();
         self.key_pressed = None;
         self.focused = None;
+        self.focus_visible = false;
+        self.focus_ring_dirty = false;
+        self.clock.reset();
+        self.paused = false;
         self.editors.clear();
         self.scrolls.clear();
         self.lists.clear();
@@ -317,6 +337,8 @@ impl Ui {
         }
         if self.focused == Some(id) {
             self.focused = None;
+            self.focus_visible = false;
+            self.focus_ring_dirty = true;
         }
     }
 
@@ -445,6 +467,7 @@ impl Ui {
                 scene_changed |= outcome.scene_changed;
             }
         }
+        scene_changed |= std::mem::take(&mut self.focus_ring_dirty);
         if self.reconcile_layout(resources, layout_changed, scene_changed) {
             self.paint_scene(resources);
             self.generation += 1;
@@ -567,17 +590,24 @@ impl Ui {
             seconds.is_finite() && seconds >= 0.0,
             "the frame delta is a finite non-negative duration"
         );
+        if seconds == 0.0 {
+            return self.is_animating();
+        }
+        if self.paused {
+            return false;
+        }
         resources.poll_images();
+        let delta = self.clock.advance(seconds);
         let ids: Vec<NodeId> = self.animations.keys().copied().collect();
         let mut scene_changed = self.sync_shared(resources);
         let mut transform_changed = false;
         for id in ids {
             let animation = self.animations.get_mut(&id).expect("the animation exists");
             let before = animation.current();
-            animation.step(seconds);
+            animation.step(delta);
             let done = animation.is_done();
             let after = if done {
-                animation.to.clone()
+                animation.end_style()
             } else {
                 animation.current()
             };
@@ -590,12 +620,12 @@ impl Ui {
                 scene_changed = true;
                 updated = true;
             }
+            if done {
+                self.animations.remove(&id);
+            }
             if updated {
                 self.layout.update_node(&self.resolved, id, false);
                 transform_changed = true;
-            }
-            if done {
-                self.animations.remove(&id);
             }
         }
         let scroll_ids: Vec<NodeId> = self.scrolls.keys().copied().collect();
@@ -607,7 +637,7 @@ impl Ui {
             if !state.is_active() {
                 continue;
             }
-            if state.step(seconds) {
+            if state.step_fixed(delta.fixed_step, delta.fixed_steps) {
                 let offset = state.offset;
                 if self.layout.set_scroll_offset(id, offset) {
                     scroll_moved = true;
@@ -628,7 +658,121 @@ impl Ui {
     }
 
     pub fn is_animating(&self) -> bool {
+        if self.paused {
+            return false;
+        }
         !self.animations.is_empty() || self.scrolls.values().any(ScrollState::is_active)
+    }
+
+    pub fn motion_time(&self) -> f32 {
+        (self.clock.elapsed_ms() / 1000.0) as f32
+    }
+
+    pub fn paused(&self) -> bool {
+        self.paused
+    }
+
+    pub fn set_paused(&mut self, paused: bool) {
+        self.paused = paused;
+    }
+
+    pub fn reduce_motion(&self) -> bool {
+        self.reduce_motion
+    }
+
+    pub fn set_reduce_motion(&mut self, reduce: bool) {
+        self.with_resources(|ui, resources| ui.set_reduce_motion_with(resources, reduce));
+    }
+
+    fn set_reduce_motion_with(&mut self, resources: &mut UiResources, reduce: bool) {
+        if self.reduce_motion == reduce {
+            return;
+        }
+        self.reduce_motion = reduce;
+        if !reduce {
+            return;
+        }
+        self.update_with(resources);
+        let animation_ids: Vec<NodeId> = self.animations.keys().copied().collect();
+        let mut changed = false;
+        for id in animation_ids {
+            let mut animation = self.animations.remove(&id).expect("the animation exists");
+            animation.finish();
+            let style = animation.end_style();
+            if let Some(resolved) = self.resolved.get_mut(&id) {
+                style.apply(&mut resolved.style);
+                self.scene_painter.invalidate(id);
+                self.layout.update_node(&self.resolved, id, false);
+                changed = true;
+            }
+        }
+        let scroll_ids: Vec<NodeId> = self.scrolls.keys().copied().collect();
+        let mut scroll_moved = false;
+        for id in scroll_ids {
+            let Some(state) = self.scrolls.get_mut(&id) else {
+                continue;
+            };
+            let before = state.offset;
+            state.finish();
+            if state.offset != before && self.layout.set_scroll_offset(id, state.offset) {
+                scroll_moved = true;
+            }
+        }
+        if scroll_moved {
+            self.layout.refresh_scrolled(&self.document);
+        }
+        if changed || scroll_moved {
+            self.reconcile_layout(resources, false, true);
+            self.paint_scene(resources);
+            self.generation += 1;
+        }
+    }
+
+    pub fn play_animation(&mut self, node: NodeId, name: &str) -> bool {
+        self.with_resources(|ui, resources| ui.play_animation_with(resources, node, name))
+    }
+
+    fn play_animation_with(
+        &mut self,
+        resources: &mut UiResources,
+        node: NodeId,
+        name: &str,
+    ) -> bool {
+        self.update_with(resources);
+        assert!(
+            self.document.contains(node),
+            "the animated node {node:?} is part of the document"
+        );
+        let specification = self
+            .document
+            .animation(name)
+            .unwrap_or_else(|| panic!("the animation {name:?} is defined"))
+            .clone();
+        let Some(resolved) = self.resolved.get(&node) else {
+            return false;
+        };
+        let base = VisualStyle::of(&resolved.style);
+        let mut animation = KeyframeAnimation::new(specification, base);
+        if self.reduce_motion {
+            animation.finish();
+        }
+        let style = animation.current();
+        if let Some(resolved) = self.resolved.get_mut(&node) {
+            style.apply(&mut resolved.style);
+        }
+        self.scene_painter.invalidate(node);
+        if self.reduce_motion || animation.is_done() {
+            self.animations.remove(&node);
+        } else {
+            self.animations
+                .insert(node, NodeAnimation::Keyframes(animation));
+        }
+        self.layout.update_node(&self.resolved, node, false);
+        self.mark_containing_list(node);
+        self.reconcile_layout(resources, false, true);
+        self.paint_scene(resources);
+        self.generation += 1;
+        true
     }
 
     fn state_flags(&self, id: NodeId) -> StateFlags {
@@ -643,10 +787,35 @@ impl Ui {
 
     fn resolve_fresh(&mut self, id: NodeId) {
         let flags = self.state_flags(id);
-        let node = self.document.node(id);
-        let resolved = node.resolve_with_flags(&self.store, flags);
-        let dependencies = node_dependencies(node);
-        if node.role() == Role::TextInput {
+        let (mut resolved, dependencies, is_text_input, has_list, animation_name) = {
+            let node = self.document.node(id);
+            (
+                node.resolve_with_flags(&self.store, flags),
+                node_dependencies(node),
+                node.role().is_text_input(),
+                node.list_source().is_some(),
+                node.animation().map(str::to_string),
+            )
+        };
+        self.animations.remove(&id);
+        if let Some(name) = animation_name {
+            let specification = self
+                .document
+                .animation(&name)
+                .unwrap_or_else(|| panic!("the animation {name:?} is defined"))
+                .clone();
+            let base = VisualStyle::of(&resolved.style);
+            let mut animation = KeyframeAnimation::new(specification, base);
+            if self.reduce_motion {
+                animation.finish();
+            }
+            animation.current().apply(&mut resolved.style);
+            if !self.reduce_motion && !animation.is_done() {
+                self.animations
+                    .insert(id, NodeAnimation::Keyframes(animation));
+            }
+        }
+        if is_text_input {
             self.editable_nodes.insert(id);
             self.pending_editable.insert(id);
         }
@@ -658,13 +827,12 @@ impl Ui {
             self.pending_scrolls.remove(&id);
             self.scrolls.remove(&id);
         }
-        if node.list_source().is_some() {
+        if has_list {
             self.list_nodes.insert(id);
             self.dirty_lists.insert(id);
         }
         self.dependencies.replace(id, dependencies);
         self.resolved.insert(id, resolved);
-        self.animations.remove(&id);
         self.scene_painter.invalidate(id);
         self.mark_containing_list(id);
     }
@@ -676,12 +844,16 @@ impl Ui {
             .unwrap_or_else(|| panic!("node {id:?} is resolved"))
             .clone();
         let flags = self.state_flags(id);
-        let node = self.document.node(id);
-        let mut resolved = node.resolve_with_flags(&self.store, flags);
-        let dependencies = node_dependencies(node);
-        let transition = node.transition();
-        let is_text_input = node.role() == Role::TextInput;
-        let is_list = node.list_source().is_some();
+        let (mut resolved, dependencies, transition, is_text_input, is_list) = {
+            let node = self.document.node(id);
+            (
+                node.resolve_with_flags(&self.store, flags),
+                node_dependencies(node),
+                node.transition(),
+                node.role().is_text_input(),
+                node.list_source().is_some(),
+            )
+        };
         let target_visual = VisualStyle::of(&resolved.style);
         let current_visual = VisualStyle::of(&old.style);
         let animatable = match transition {
@@ -689,34 +861,30 @@ impl Ui {
             Transition::Tween { duration_ms, .. } => duration_ms > 0.0,
             Transition::Spring(_) => true,
         };
-        let decision = if !animatable || current_visual == target_visual {
-            AnimationDecision::Snap
-        } else if self
-            .animations
-            .get(&id)
-            .is_some_and(|animation| animation.to == target_visual)
-        {
-            AnimationDecision::Keep
-        } else {
-            AnimationDecision::Start(Box::new(AnimationStart {
-                from: current_visual.clone(),
-                to: target_visual,
-                transition,
-            }))
-        };
-        match decision {
-            AnimationDecision::Snap => {
+        if let Some(animation) = self.animations.get_mut(&id) {
+            let keep = animation.set_keyframe_base(target_visual.clone())
+                || animation.transition_target() == Some(&target_visual);
+            if keep {
+                let current = animation.current();
+                current.apply(&mut resolved.style);
+            } else if self.reduce_motion || !animatable {
                 self.animations.remove(&id);
+            } else {
+                let from = animation.current();
+                let next = VisualAnimation::new(from, target_visual, transition);
+                if next.is_done() {
+                    self.animations.remove(&id);
+                } else {
+                    next.current().apply(&mut resolved.style);
+                    self.animations.insert(id, NodeAnimation::Transition(next));
+                }
             }
-            AnimationDecision::Keep => {
-                current_visual.apply(&mut resolved.style);
-            }
-            AnimationDecision::Start(start) => {
-                current_visual.apply(&mut resolved.style);
-                self.animations.insert(
-                    id,
-                    VisualAnimation::new(start.from, start.to, start.transition),
-                );
+        } else if animatable && !self.reduce_motion && current_visual != target_visual {
+            let animation = VisualAnimation::new(current_visual.clone(), target_visual, transition);
+            if !animation.is_done() {
+                animation.current().apply(&mut resolved.style);
+                self.animations
+                    .insert(id, NodeAnimation::Transition(animation));
             }
         }
         let text_changed = old.text != resolved.text
@@ -788,7 +956,7 @@ impl Ui {
             }
         }
         let mut layout_changed = false;
-        let mut scene_changed = false;
+        let mut scene_changed = std::mem::take(&mut self.focus_ring_dirty);
         for id in ids {
             let outcome = self.recompute_node(resources, id);
             layout_changed |= outcome.layout_changed;
@@ -807,6 +975,7 @@ impl Ui {
             layout,
             editors,
             focused,
+            focus_visible,
             scene,
             scene_painter,
             scale,
@@ -826,6 +995,7 @@ impl Ui {
             layout,
             editors,
             focused: *focused,
+            focus_visible: *focus_visible,
             text,
             atlas,
             images,
@@ -1015,7 +1185,7 @@ impl Ui {
     }
 
     fn is_editable(&self, id: NodeId) -> bool {
-        self.document.contains(id) && self.document.node(id).role() == Role::TextInput
+        self.document.contains(id) && self.document.node(id).role().is_text_input()
     }
 
     fn is_editable_enabled(&self, id: NodeId) -> bool {
@@ -1023,7 +1193,10 @@ impl Ui {
             return false;
         }
         self.resolved.get(&id).is_some_and(|resolved| {
-            resolved.visible && !resolved.disabled && resolved.style.display != Display::None
+            resolved.visible
+                && !resolved.disabled
+                && !resolved.read_only
+                && resolved.style.display != Display::None
         })
     }
 
@@ -1288,6 +1461,10 @@ impl Ui {
         self.focused
     }
 
+    pub fn focus_visible(&self) -> bool {
+        self.focus_visible
+    }
+
     pub fn set_focus(&mut self, focus: Option<NodeId>) {
         self.with_resources(|ui, resources| ui.set_focus_with(resources, focus));
     }
@@ -1300,10 +1477,13 @@ impl Ui {
                 "only a visible enabled focusable node receives focus"
             );
         }
-        if self.focused != focus {
+        let next_visible = focus.is_some();
+        if self.focused != focus || self.focus_visible != next_visible {
             let old = self.focused;
             self.cancel_preedit_for(old);
             self.focused = focus;
+            self.focus_visible = next_visible;
+            self.focus_ring_dirty = true;
             self.apply_state_change(resources, &[old, focus]);
             self.refresh_editor_scene(resources);
         }
@@ -1323,6 +1503,8 @@ impl Ui {
             let old = self.focused.take();
             if old.is_some() {
                 self.cancel_preedit_for(old);
+                self.focus_visible = false;
+                self.focus_ring_dirty = true;
                 self.apply_state_change(resources, &[old]);
                 self.refresh_editor_scene(resources);
             }
@@ -1337,10 +1519,12 @@ impl Ui {
             None if reverse => order[order.len() - 1],
             None => order[0],
         };
-        if self.focused != Some(next) {
+        if self.focused != Some(next) || !self.focus_visible {
             let old = self.focused;
             self.cancel_preedit_for(old);
             self.focused = Some(next);
+            self.focus_visible = true;
+            self.focus_ring_dirty = true;
             self.apply_state_change(resources, &[old, Some(next)]);
             self.scroll_into_view(resources, next);
             self.refresh_editor_scene(resources);
@@ -1411,6 +1595,8 @@ impl Ui {
         let old = self.focused;
         self.cancel_preedit_for(old);
         self.focused = Some(next);
+        self.focus_visible = true;
+        self.focus_ring_dirty = true;
         self.apply_state_change(resources, &[old, Some(next)]);
         self.scroll_into_view(resources, next);
         self.refresh_editor_scene(resources);
@@ -1427,6 +1613,9 @@ impl Ui {
         self.with_resources(|ui, resources| {
             ui.update_with(resources);
             let id = ui.focused?;
+            if !ui.is_editable_enabled(id) {
+                return None;
+            }
             ui.cancel_preedit_for(Some(id));
             let text = ui.editors.get_mut(&id)?.cut_selection()?;
             ui.commit_editor(resources, id);
@@ -1665,10 +1854,15 @@ impl Ui {
         let Some(state) = self.scrolls.get_mut(&id) else {
             return false;
         };
-        if !state.scroll_by(delta) {
-            return false;
+        let before = state.offset;
+        state.scroll_by(delta);
+        if self.reduce_motion {
+            state.finish();
         }
         let offset = state.offset;
+        if offset == before {
+            return false;
+        }
         self.layout.set_scroll_offset(id, offset);
         self.settle_scroll(resources);
         true
@@ -1790,6 +1984,7 @@ impl Ui {
             &self.layout,
             self.focused,
             &self.scrolls,
+            &self.editors,
         )
     }
 
@@ -1909,8 +2104,18 @@ impl Ui {
                     ui.scroll_into_view(resources, id);
                     None
                 }
+                SemanticAction::SetScrollOffset(offset) => {
+                    let state = ui.scrolls.get_mut(&id)?;
+                    if !state.scroll_to(offset) {
+                        return None;
+                    }
+                    let target = state.offset;
+                    ui.layout.set_scroll_offset(id, target);
+                    ui.settle_scroll(resources);
+                    None
+                }
                 SemanticAction::SetValue(text) => {
-                    if !ui.is_editable(id) {
+                    if !ui.is_editable_enabled(id) {
                         return None;
                     }
                     if let Some(editor) = ui.editors.get_mut(&id) {
@@ -1919,9 +2124,67 @@ impl Ui {
                     ui.commit_editor(resources, id);
                     Some(UiEvent::TextChanged { node: id, text })
                 }
+                SemanticAction::SetTextSelection { anchor, focus } => {
+                    if !ui.is_editable(id) {
+                        return None;
+                    }
+                    let content = ui
+                        .editors
+                        .get(&id)
+                        .map(|editor| editor.content().to_string())?;
+                    let anchor = grapheme_byte_offset(&content, anchor);
+                    let focus = grapheme_byte_offset(&content, focus);
+                    if ui.is_focusable_node(id) && ui.focused != Some(id) {
+                        ui.set_focus_with(resources, Some(id));
+                    }
+                    if let Some(editor) = ui.editors.get_mut(&id) {
+                        editor.set_selection_offsets(anchor, focus);
+                    }
+                    ui.refresh_editor_scene(resources);
+                    None
+                }
+                SemanticAction::ReplaceSelectedText(text) => {
+                    if !ui.is_editable_enabled(id) {
+                        return None;
+                    }
+                    ui.cancel_preedit_for(Some(id));
+                    let changed = ui
+                        .editors
+                        .get_mut(&id)
+                        .is_some_and(|editor| editor.insert(&text));
+                    if !changed {
+                        return None;
+                    }
+                    let content = ui
+                        .editors
+                        .get(&id)
+                        .expect("the edited field exists")
+                        .content()
+                        .to_string();
+                    ui.commit_editor(resources, id);
+                    Some(UiEvent::TextChanged {
+                        node: id,
+                        text: content,
+                    })
+                }
             }
         })
     }
+}
+
+fn grapheme_byte_offset(text: &str, index: usize) -> usize {
+    let mut count = 0;
+    for (offset, _) in text.grapheme_indices(true) {
+        if count == index {
+            return offset;
+        }
+        count += 1;
+    }
+    assert_eq!(
+        count, index,
+        "a text selection index lies within the grapheme clusters"
+    );
+    text.len()
 }
 
 fn text_style_patch_from_text(patch: &spes_text::TextFormatPatch) -> spes_document::TextStylePatch {
@@ -2045,6 +2308,7 @@ fn text_format_patch(patch: &spes_document::TextStylePatch) -> spes_text::TextFo
 mod tests {
     use super::*;
     use spes_data::{Path, Value};
+    use spes_document::Role;
 
     const DOCUMENT: &str = r##"
         [data]
@@ -4405,5 +4669,276 @@ mod tests {
         let shared = resources.lock().unwrap();
         assert!(shared.images().contains("swatch"));
         assert!(shared.image_revision() > 1);
+    }
+
+    #[test]
+    fn keyframe_timeline_group_pause_and_declarative_start() {
+        let source = r##"
+            [animations.slide]
+            duration_ms = 200
+            easing = "linear"
+            keyframes = [
+                { at = 0.0, opacity = 0.0 },
+                { at = 1.0, opacity = 1.0 },
+            ]
+
+            [animations.shift]
+            duration_ms = 100
+            easing = "linear"
+            keyframes = [
+                { at = 0.0, translate_x = 0.0 },
+                { at = 1.0, translate_x = 20.0 },
+            ]
+
+            [animations.fade]
+            duration_ms = 100
+            easing = "linear"
+            keyframes = [
+                { at = 0.0, opacity = 0.0 },
+                { at = 1.0, opacity = 1.0 },
+            ]
+
+            [animations.intro]
+            stagger_ms = 50
+            children = ["shift", "fade"]
+
+            [ui]
+            width = 100
+            height = 100
+            direction = "column"
+
+            [[ui.children]]
+            name = "box"
+            width = 40
+            height = 20
+            animation = "slide"
+            opacity = 1
+            background = "#000000"
+
+            [[ui.children]]
+            name = "target"
+            width = 40
+            height = 20
+            opacity = 1
+            background = "#000000"
+            "##;
+        let mut ui = Ui::from_toml(source, Size::new(100.0, 100.0));
+        let box_node = ui.document().find("box").unwrap();
+        let target = ui.document().find("target").unwrap();
+        assert_eq!(ui.resolved(box_node).unwrap().style.opacity, 0.0);
+        assert!(ui.is_animating());
+        ui.advance(0.1);
+        assert!((ui.resolved(box_node).unwrap().style.opacity - 0.5).abs() < 0.02);
+        ui.advance(0.1);
+        assert_eq!(ui.resolved(box_node).unwrap().style.opacity, 1.0);
+        assert!(!ui.is_animating());
+        assert!((ui.motion_time() - 0.2).abs() < 1e-4);
+        assert!(ui.play_animation(target, "intro"));
+        assert_eq!(ui.resolved(target).unwrap().style.opacity, 0.0);
+        assert_eq!(ui.resolved(target).unwrap().style.translate_x, 0.0);
+        ui.advance(0.05);
+        assert!((ui.resolved(target).unwrap().style.translate_x - 10.0).abs() < 0.05);
+        assert_eq!(ui.resolved(target).unwrap().style.opacity, 0.0);
+        ui.advance(0.05);
+        assert_eq!(ui.resolved(target).unwrap().style.translate_x, 20.0);
+        assert!((ui.resolved(target).unwrap().style.opacity - 0.5).abs() < 0.02);
+        ui.advance(0.05);
+        assert_eq!(ui.resolved(target).unwrap().style.opacity, 1.0);
+        assert!(!ui.is_animating());
+        assert!(ui.play_animation(target, "slide"));
+        ui.advance(0.05);
+        assert!((ui.resolved(target).unwrap().style.opacity - 0.25).abs() < 0.02);
+        ui.set_paused(true);
+        assert!(!ui.is_animating());
+        assert!(!ui.advance(0.1));
+        assert!((ui.resolved(target).unwrap().style.opacity - 0.25).abs() < 0.02);
+        ui.set_paused(false);
+        assert!(ui.is_animating());
+        ui.advance(0.15);
+        assert_eq!(ui.resolved(target).unwrap().style.opacity, 1.0);
+        assert!(!ui.is_animating());
+    }
+
+    #[test]
+    fn reduced_motion_snaps_animation_transitions_and_scroll() {
+        let source = r##"
+            [animations.fade]
+            duration_ms = 500
+            easing = "linear"
+            keyframes = [
+                { at = 0.0, opacity = 0.0 },
+                { at = 1.0, opacity = 1.0 },
+            ]
+
+            [ui]
+            width = 120
+            height = 100
+            direction = "column"
+
+            [[ui.children]]
+            name = "banner"
+            width = 100
+            height = 20
+            flex_shrink = 0
+            animation = "fade"
+            opacity = 1
+            background = "#000000"
+
+            [[ui.children]]
+            name = "button"
+            width = 60
+            height = 20
+            flex_shrink = 0
+            pointer = true
+            background = "#000000"
+            transition = { duration_ms = 200, easing = "linear" }
+
+            [ui.children.states.hover]
+            background = "#ffffff"
+
+            [[ui.children]]
+            name = "viewport"
+            width = 100
+            height = 40
+            flex_shrink = 0
+            overflow = "scroll"
+            pointer = true
+
+            [[ui.children.children]]
+            name = "content"
+            width = 100
+            height = 200
+            flex_shrink = 0
+            "##;
+        let mut ui = Ui::from_toml(source, Size::new(120.0, 100.0));
+        let banner = ui.document().find("banner").unwrap();
+        let button = ui.document().find("button").unwrap();
+        let viewport = ui.document().find("viewport").unwrap();
+        assert_eq!(ui.resolved(banner).unwrap().style.opacity, 0.0);
+        ui.set_reduce_motion(true);
+        assert_eq!(ui.resolved(banner).unwrap().style.opacity, 1.0);
+        assert!(!ui.is_animating());
+        ui.pointer_move(Point::new(10.0, 30.0));
+        assert_eq!(ui.hovered(), Some(button));
+        match ui.resolved(button).unwrap().style.background {
+            spes_document::Background::Solid(color) => {
+                assert_eq!(color.to_rgba8()[0], 255);
+            }
+            _ => panic!("expected a solid background"),
+        }
+        assert!(!ui.is_animating());
+        let limit = ui.scroll_limit(viewport).unwrap();
+        assert!(ui.scroll_at(Point::new(10.0, 50.0), Point::new(0.0, 1000.0)));
+        assert_eq!(ui.scroll_offset(viewport).unwrap().y, limit.height);
+        assert!(!ui.is_animating());
+    }
+
+    #[test]
+    fn motion_matches_across_refresh_rates() {
+        let source = r##"
+            [animations.slide]
+            duration_ms = 1000
+            easing = "linear"
+            keyframes = [
+                { at = 0.0, opacity = 0.0 },
+                { at = 1.0, opacity = 1.0 },
+            ]
+
+            [ui]
+            width = 100
+            height = 100
+            direction = "column"
+
+            [[ui.children]]
+            name = "box"
+            width = 40
+            height = 20
+            animation = "slide"
+            opacity = 1
+
+            [[ui.children]]
+            name = "spring"
+            width = 40
+            height = 20
+            opacity = 1
+            transition = { stiffness = 320, damping = 32, mass = 1 }
+
+            [ui.children.states.hover]
+            opacity = 0.5
+            "##;
+        let mut sixty = Ui::from_toml(source, Size::new(100.0, 100.0));
+        let mut hundred = Ui::from_toml(source, Size::new(100.0, 100.0));
+        let box_sixty = sixty.document().find("box").unwrap();
+        let box_hundred = hundred.document().find("box").unwrap();
+        let spring_sixty = sixty.document().find("spring").unwrap();
+        let spring_hundred = hundred.document().find("spring").unwrap();
+        sixty.pointer_move(Point::new(10.0, 30.0));
+        hundred.pointer_move(Point::new(10.0, 30.0));
+        for _ in 0..30 {
+            sixty.advance(1.0 / 60.0);
+        }
+        for _ in 0..72 {
+            hundred.advance(1.0 / 144.0);
+        }
+        let opacity_sixty = sixty.resolved(box_sixty).unwrap().style.opacity;
+        let opacity_hundred = hundred.resolved(box_hundred).unwrap().style.opacity;
+        assert!((opacity_sixty - 0.5).abs() < 1e-3);
+        assert!((opacity_sixty - opacity_hundred).abs() < 1e-4);
+        let spring_sixty_opacity = sixty.resolved(spring_sixty).unwrap().style.opacity;
+        let spring_hundred_opacity = hundred.resolved(spring_hundred).unwrap().style.opacity;
+        assert!((spring_sixty_opacity - spring_hundred_opacity).abs() < 1e-4);
+        assert!((sixty.motion_time() - 0.5).abs() < 1e-3);
+        assert!((hundred.motion_time() - 0.5).abs() < 1e-3);
+    }
+
+    #[test]
+    fn keyboard_focus_ring_renders_and_pointer_hides_it() {
+        let source = r##"
+            [ui]
+            width = 100
+            height = 100
+            background = "#000000"
+
+            [[ui.children]]
+            name = "button"
+            position = "absolute"
+            left = 10
+            top = 10
+            width = 40
+            height = 20
+            focusable = true
+            pointer = true
+            background = "#112233"
+            focus_ring_color = "#ff0000"
+            focus_ring_width = 3
+            focus_ring_offset = 4
+            "##;
+        let mut ui = Ui::from_toml(source, Size::new(100.0, 100.0));
+        assert!(
+            !ui.scene()
+                .instances()
+                .iter()
+                .any(|instance| instance.border_width == 3.0)
+        );
+        let tab = KeyInput::new(Key::Named(NamedKey::Tab), KeyState::Pressed);
+        assert!(matches!(ui.key(tab), Some(UiEvent::FocusChanged(Some(_)))));
+        assert!(ui.focus_visible());
+        let ring = ui
+            .scene()
+            .instances()
+            .iter()
+            .find(|instance| instance.border_width == 3.0)
+            .expect("the focus ring draws on keyboard focus");
+        assert_eq!(ring.shape, [6.0, 6.0, 48.0, 28.0]);
+        assert!(ring.border_color[0] > 0.9 && ring.border_color[1] < 0.05);
+        assert_eq!(ring.color[3], 0.0);
+        ui.pointer_down(Point::new(20.0, 20.0));
+        assert!(!ui.focus_visible());
+        assert!(
+            !ui.scene()
+                .instances()
+                .iter()
+                .any(|instance| instance.border_width == 3.0)
+        );
     }
 }
