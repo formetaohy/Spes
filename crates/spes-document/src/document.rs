@@ -159,6 +159,12 @@ impl Document {
         self.changed(id);
     }
 
+    pub fn set_expanded(&mut self, id: NodeId, expanded: Option<Binding>) {
+        self.node(id);
+        self.nodes[id].set_expanded(expanded);
+        self.changed(id);
+    }
+
     pub fn set_interactions(
         &mut self,
         actions: HashMap<String, Action>,

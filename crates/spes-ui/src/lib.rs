@@ -35,6 +35,7 @@ use spes_paint::{PaintInput, Scene, ScenePainter};
 use spes_text::TextEditor;
 use spes_transfer::{DropEffect, TransferData};
 use std::collections::{HashMap, HashSet};
+use std::path::PathBuf;
 use std::sync::{Arc, Mutex, MutexGuard};
 use unicode_segmentation::UnicodeSegmentation;
 
@@ -87,6 +88,9 @@ pub struct Ui {
     drag_target: Option<NodeId>,
     diagnostic_markers: bool,
     menu_overlay: Option<menu::MenuOverlay>,
+    client_menu_bar_enabled: bool,
+    menu_bar: Option<menu::ClientMenuBar>,
+    menu_bar_revision: Option<u64>,
 }
 
 impl Ui {
@@ -158,6 +162,9 @@ impl Ui {
             drag_target: None,
             diagnostic_markers: false,
             menu_overlay: None,
+            client_menu_bar_enabled: false,
+            menu_bar: None,
+            menu_bar_revision: None,
         };
         ui.initialize_lists();
         let handle = Arc::clone(&ui.resources);
@@ -300,6 +307,8 @@ impl Ui {
         self.events.clear();
         self.ime_preedit = None;
         self.menu_overlay = None;
+        self.menu_bar = None;
+        self.menu_bar_revision = None;
         self.reconcile_layout(resources, false, false);
         self.scene_painter.invalidate_all();
         self.paint_scene(resources);
@@ -415,6 +424,7 @@ impl Ui {
 
     fn update_with(&mut self, resources: &mut UiResources) {
         resources.poll_images();
+        self.sync_client_menu_bar();
         let changes = self.document.take_changes();
         let dirty_paths = self.store.take_dirty();
         let viewport_changed = self.viewport != self.built_viewport;
@@ -619,6 +629,7 @@ impl Ui {
         }
         resources.poll_images();
         let delta = self.clock.advance(seconds);
+        self.advance_menu_with(resources);
         let ids: Vec<NodeId> = self.animations.keys().copied().collect();
         let mut scene_changed = self.sync_shared(resources);
         let mut transform_changed = false;
@@ -682,7 +693,9 @@ impl Ui {
         if self.paused {
             return false;
         }
-        !self.animations.is_empty() || self.scrolls.values().any(ScrollState::is_active)
+        !self.animations.is_empty()
+            || self.scrolls.values().any(ScrollState::is_active)
+            || self.menu_pending()
     }
 
     pub fn motion_time(&self) -> f32 {
@@ -1577,6 +1590,62 @@ impl Ui {
         });
     }
 
+    pub fn drag_source_at(&mut self, point: Point) -> Option<(NodeId, TransferData)> {
+        self.with_resources(|ui, resources| {
+            ui.update_with(resources);
+            let hit = ui.hit_node_any(point)?;
+            let mut current = Some(hit);
+            while let Some(candidate) = current {
+                let node = ui.document.node(candidate);
+                let resolved = ui
+                    .resolved
+                    .get(&candidate)
+                    .unwrap_or_else(|| panic!("drag source node {candidate:?} is resolved"));
+                if !resolved.visible
+                    || resolved.style.display == Display::None
+                    || resolved.disabled
+                {
+                    return None;
+                }
+                if let Some(spec) = node.drag_source() {
+                    let scope = node.scope();
+                    let text = spec
+                        .text()
+                        .map(|template| template.resolve_scoped(&ui.store, scope))
+                        .filter(|value| !value.is_empty());
+                    let html = spec
+                        .html()
+                        .map(|template| template.resolve_scoped(&ui.store, scope))
+                        .filter(|value| !value.is_empty());
+                    let markdown = spec
+                        .markdown()
+                        .map(|template| template.resolve_scoped(&ui.store, scope))
+                        .filter(|value| !value.is_empty());
+                    let files = match spec.files() {
+                        None => Vec::new(),
+                        Some(binding) => match binding.resolve_scoped(&ui.store, scope).as_ref() {
+                            Value::Text(path) => vec![PathBuf::from(path)],
+                            Value::List(items) => items
+                                .iter()
+                                .map(|item| PathBuf::from(item.as_text()))
+                                .collect(),
+                            other => panic!(
+                                "a drag source files binding resolves to text or a list, found {other:?}"
+                            ),
+                        },
+                    };
+                    let data = TransferData::from_parts(text, html, markdown, files, None)?;
+                    if data.validate().is_err() {
+                        return None;
+                    }
+                    return Some((candidate, data));
+                }
+                current = node.parent();
+            }
+            None
+        })
+    }
+
     pub fn drop_data(
         &mut self,
         point: Point,
@@ -2059,6 +2128,9 @@ impl Ui {
 
     fn scroll_target(&self, point: Point) -> Option<NodeId> {
         for id in self.document.preorder().into_iter().rev() {
+            if self.menu_overlay.is_some() && !self.overlay_contains(id) {
+                continue;
+            }
             let Some(resolved) = self.resolved.get(&id) else {
                 continue;
             };
@@ -2338,6 +2410,9 @@ impl Ui {
                 SemanticAction::Click => {
                     if !ui.is_clickable_node(id) {
                         return None;
+                    }
+                    if ui.menu_click_with(resources, id) {
+                        return Some(UiEvent::Click(id));
                     }
                     if ui.is_focusable_node(id) {
                         ui.set_focus_with(resources, Some(id));
@@ -5520,5 +5595,335 @@ mod tests {
         ));
         assert!(!ui.menu_open());
         assert_eq!(ui.document().preorder().len(), menu_nodes);
+    }
+
+    fn semantic_label(ui: &Ui, id: NodeId) -> Option<String> {
+        ui.semantics()
+            .nodes
+            .into_iter()
+            .find(|node| node.id == id)
+            .and_then(|node| node.label)
+    }
+
+    fn menu_roles(ui: &Ui, role: Role) -> Vec<crate::SemanticsNode> {
+        ui.semantics()
+            .nodes
+            .into_iter()
+            .filter(|node| node.role == role)
+            .collect()
+    }
+
+    fn menu_panel_item(ui: &Ui, label: &str) -> crate::SemanticsNode {
+        let semantics = ui.semantics();
+        let by_id: HashMap<NodeId, &crate::SemanticsNode> =
+            semantics.nodes.iter().map(|node| (node.id, node)).collect();
+        semantics
+            .nodes
+            .iter()
+            .find(|node| {
+                if node.role != Role::MenuItem || node.label.as_deref() != Some(label) {
+                    return false;
+                }
+                let mut parent = node.parent;
+                while let Some(id) = parent {
+                    let Some(ancestor) = by_id.get(&id) else {
+                        return false;
+                    };
+                    if ancestor.role == Role::Menu {
+                        return true;
+                    }
+                    parent = ancestor.parent;
+                }
+                false
+            })
+            .cloned()
+            .unwrap_or_else(|| panic!("the menu panel row {label:?} exists"))
+    }
+
+    #[test]
+    fn menus_expand_on_hover_mnemonics_scroll_icons_and_client_bar() {
+        let source = r##"
+            app_menu = "main"
+
+            [data]
+            count = 0
+
+            [actions]
+            increment = { add = { path = "count", by = 1 } }
+            reset = { set = { path = "count", value = 0 } }
+
+            [menus.main]
+            items = [
+              { label = "&File", icon = "file-icon", items = [
+                { label = "&New", action = "increment", icon = "new-icon" },
+                { label = "&Quit", action = "reset" },
+              ] },
+              { label = "&Edit", items = [
+                { label = "&Reset", action = "reset" },
+              ] },
+            ]
+
+            [menus.long]
+            items = [
+              { label = "Alpha", action = "increment" },
+              { label = "Bravo", action = "increment" },
+              { label = "Charlie", action = "increment" },
+              { label = "Delta", action = "increment" },
+              { label = "Echo", action = "increment" },
+              { label = "Foxtrot", action = "increment" },
+              { label = "Golf", action = "increment" },
+              { label = "Hotel", action = "increment" },
+              { label = "India", action = "increment" },
+              { label = "Juliet", action = "increment" },
+              { label = "Kilo", action = "increment" },
+              { label = "Lima", action = "increment" },
+            ]
+
+            [ui]
+            width = 300
+            height = 180
+
+            [[ui.children]]
+            name = "open"
+            pointer = true
+            position = "absolute"
+            left = 10
+            top = 10
+            width = 80
+            height = 30
+            menu = "main"
+            "##;
+        let mut ui = Ui::from_toml(source, Size::new(300.0, 180.0));
+        for name in ["file-icon", "new-icon"] {
+            ui.define_image(
+                name,
+                ImageSource::Raster(spes_image::ImageData::new(1, 1, vec![255, 255, 255, 255])),
+            );
+        }
+        let state = ui.menu_state("main").expect("the main menu resolves");
+        let spes_document::ResolvedMenuEntry::Submenu(file) = &state.items[0] else {
+            panic!("the first entry is the File submenu");
+        };
+        assert_eq!(file.icon.as_deref(), Some("file-icon"));
+        let spes_document::ResolvedMenuEntry::Item(new) = &file.items[0] else {
+            panic!("the first File entry is an item");
+        };
+        assert_eq!(new.label, "&New");
+        assert_eq!(spes_document::menu_label_plain(&new.label), "New");
+        assert_eq!(spes_document::menu_mnemonic(&new.label), Some('N'));
+        assert_eq!(new.icon.as_deref(), Some("new-icon"));
+        ui.set_client_menu_bar(true);
+        assert!(ui.client_menu_bar_visible());
+        let bars = menu_roles(&ui, Role::MenuBar);
+        assert_eq!(bars.len(), 1);
+        assert!(bars[0].bounds.size.height > 0.0);
+        let bar_labels: Vec<String> = ui
+            .semantics()
+            .nodes
+            .into_iter()
+            .filter(|node| node.role == Role::MenuItem)
+            .filter_map(|node| node.label)
+            .collect();
+        assert_eq!(bar_labels, vec!["File".to_string(), "Edit".to_string()]);
+        let alt_f = KeyInput::new(Key::Character("f".into()), KeyState::Pressed).with_modifiers(
+            Modifiers {
+                alt: true,
+                ..Modifiers::default()
+            },
+        );
+        ui.key(alt_f);
+        assert!(ui.menu_open());
+        let file_bar = ui
+            .semantics()
+            .nodes
+            .into_iter()
+            .find(|node| node.role == Role::MenuItem && node.label.as_deref() == Some("File"))
+            .expect("the File bar entry exists");
+        assert_eq!(file_bar.expanded, Some(true));
+        let menu_labels: Vec<String> = ui
+            .semantics()
+            .nodes
+            .into_iter()
+            .filter(|node| node.role == Role::MenuItem)
+            .filter_map(|node| node.label)
+            .collect();
+        assert!(menu_labels.contains(&"New".to_string()));
+        assert!(ui.document().preorder().into_iter().any(|id| {
+            matches!(
+                &ui.resolved(id).expect("nodes resolve").style.background,
+                spes_document::Background::Image(image) if image.source == "new-icon"
+            )
+        }));
+        let alt_n = KeyInput::new(Key::Character("n".into()), KeyState::Pressed).with_modifiers(
+            Modifiers {
+                alt: true,
+                ..Modifiers::default()
+            },
+        );
+        ui.key(alt_n);
+        assert!(!ui.menu_open());
+        assert_eq!(ui.store().expect(&Path::parse("count")).as_int(), 1);
+        assert!(ui.open_menu_bar());
+        assert!(ui.menu_open());
+        ui.key(KeyInput::new(
+            Key::Named(NamedKey::Escape),
+            KeyState::Pressed,
+        ));
+        assert!(!ui.menu_open());
+        assert!(ui.open_menu("main", Point::new(60.0, 40.0)));
+        assert!(ui.menu_open());
+        let file_row = menu_panel_item(&ui, "File");
+        let center = Point::new(
+            file_row.bounds.origin.x + file_row.bounds.size.width / 2.0,
+            file_row.bounds.origin.y + file_row.bounds.size.height / 2.0,
+        );
+        ui.pointer_move(center);
+        assert!(ui.is_animating());
+        assert_eq!(menu_roles(&ui, Role::Menu).len(), 1);
+        ui.advance(0.06);
+        assert_eq!(menu_roles(&ui, Role::Menu).len(), 1);
+        ui.advance(0.08);
+        assert_eq!(menu_roles(&ui, Role::Menu).len(), 2);
+        assert_eq!(menu_panel_item(&ui, "File").expanded, Some(true));
+        assert_eq!(
+            ui.focused().and_then(|id| semantic_label(&ui, id)),
+            Some("New".to_string())
+        );
+        let alt_q = KeyInput::new(Key::Character("q".into()), KeyState::Pressed).with_modifiers(
+            Modifiers {
+                alt: true,
+                ..Modifiers::default()
+            },
+        );
+        ui.key(alt_q);
+        assert!(!ui.menu_open());
+        assert_eq!(ui.store().expect(&Path::parse("count")).as_int(), 0);
+        assert!(ui.open_menu("long", Point::new(40.0, 30.0)));
+        let scroll_menu = ui
+            .semantics()
+            .nodes
+            .into_iter()
+            .find(|node| node.scrollable && node.scroll_limit.height > 0.0)
+            .expect("the long menu scrolls");
+        let scroll_id = scroll_menu.id;
+        assert!(scroll_menu.scroll_limit.height > 0.0);
+        ui.key(KeyInput::new(Key::Named(NamedKey::End), KeyState::Pressed));
+        assert_eq!(
+            ui.focused().and_then(|id| semantic_label(&ui, id)),
+            Some("Lima".to_string())
+        );
+        let end_offset = ui
+            .scroll_offset(scroll_id)
+            .expect("the menu scroll exists")
+            .y;
+        assert!(end_offset > 0.0);
+        ui.key(KeyInput::new(Key::Character("c".into()), KeyState::Pressed));
+        assert_eq!(
+            ui.focused().and_then(|id| semantic_label(&ui, id)),
+            Some("Charlie".to_string())
+        );
+        let charlie_offset = ui
+            .scroll_offset(scroll_id)
+            .expect("the menu scroll exists")
+            .y;
+        assert!(charlie_offset < end_offset);
+    }
+
+    #[test]
+    fn drag_sources_resolve_payloads_and_content_drops_route_media() {
+        let source = r##"
+            [data]
+            caption = "hello"
+            files = ["a.txt", "b.txt"]
+            dropped = false
+
+            [actions]
+            mark = { set = { path = "dropped", value = true } }
+
+            [ui]
+            width = 300
+            height = 200
+
+            [[ui.children]]
+            name = "source"
+            pointer = true
+            position = "absolute"
+            left = 10
+            top = 10
+            width = 80
+            height = 40
+            drag_source = { text = "{caption}", html = "<b>{caption}</b>", files = "{files}" }
+
+            [[ui.children]]
+            name = "target"
+            position = "absolute"
+            left = 100
+            top = 10
+            width = 120
+            height = 80
+            drop_target = true
+            on_drop = "mark"
+            "##;
+        let mut ui = Ui::from_toml(source, Size::new(300.0, 200.0));
+        let (_, data) = ui
+            .drag_source_at(Point::new(20.0, 20.0))
+            .expect("the source node resolves drag data");
+        let target_id = ui
+            .document()
+            .find("target")
+            .expect("the drop target exists");
+        assert_eq!(
+            data.formats(),
+            spes_transfer::TransferFormats::TEXT
+                | spes_transfer::TransferFormats::HTML
+                | spes_transfer::TransferFormats::FILES
+        );
+        assert_eq!(data.raw_text(), Some("hello"));
+        assert_eq!(data.raw_html(), Some("<b>hello</b>".to_string()).as_deref());
+        assert_eq!(
+            data.files(),
+            &[PathBuf::from("a.txt"), PathBuf::from("b.txt")]
+        );
+        assert!(ui.drag_source_at(Point::new(200.0, 150.0)).is_none());
+        ui.take_events();
+        let allowed = DropEffect::COPY | DropEffect::MOVE;
+        let effect = ui.drag_hover(Point::new(120.0, 30.0), &data, allowed);
+        assert_eq!(effect, DropEffect::COPY);
+        assert!(ui.take_events().iter().any(|event| matches!(
+            event,
+            UiEvent::DragOver {
+                target: Some(target),
+                effect: DropEffect::COPY,
+            } if *target == target_id
+        )));
+        let image =
+            spes_transfer::TransferImage::from_rgba(2, 1, vec![255, 0, 0, 255, 0, 255, 0, 255]);
+        let dropped = spes_transfer::TransferData::from_parts(
+            Some("caption".to_string()),
+            Some("<b>rich</b>".to_string()),
+            Some("**markdown**".to_string()),
+            Vec::new(),
+            Some(image),
+        )
+        .expect("the mixed drop payload exists");
+        let effect = ui.drop_data(Point::new(120.0, 30.0), dropped.clone(), allowed);
+        assert_eq!(effect, DropEffect::COPY);
+        assert!(ui.store().expect(&Path::parse("dropped")).as_bool());
+        let events = ui.take_events();
+        assert!(events.iter().any(|event| matches!(
+            event,
+            UiEvent::Drop {
+                target: Some(target),
+                data,
+                effect: DropEffect::COPY,
+            } if *target == target_id && *data == dropped
+        )));
+        assert_eq!(
+            dropped.select_available(
+                spes_transfer::TransferFormats::TEXT | spes_transfer::TransferFormats::HTML
+            ),
+            Some(spes_transfer::TransferFormat::Html)
+        );
+        assert_eq!(dropped.validate(), Ok(()));
     }
 }

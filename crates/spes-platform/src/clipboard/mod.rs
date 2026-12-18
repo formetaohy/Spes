@@ -3,12 +3,19 @@ use spes_render::RenderDiagnosticsConfig;
 use spes_transfer::{
     TransferData, TransferError, TransferFormats, TransferImage, html_to_markdown,
 };
-use std::borrow::Cow;
+use std::io::Cursor;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use winit::event_loop::EventLoopProxy;
+
+#[cfg(target_os = "linux")]
+mod linux;
+#[cfg(target_os = "macos")]
+mod macos;
+#[cfg(target_os = "windows")]
+pub(crate) mod windows;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct ClipboardRequestId(u64);
@@ -275,7 +282,39 @@ fn read_transfer(
     TransferData::from_parts(text, html, markdown, files, image)
 }
 
+fn encode_png(image: &TransferImage) -> Vec<u8> {
+    let pixels = image::RgbaImage::from_raw(image.width(), image.height(), image.pixels().to_vec())
+        .expect("the transfer image pixels match its dimensions");
+    let mut bytes = Cursor::new(Vec::new());
+    image::DynamicImage::ImageRgba8(pixels)
+        .write_to(&mut bytes, image::ImageFormat::Png)
+        .expect("the transfer image encodes as PNG");
+    bytes.into_inner()
+}
+
 fn write_transfer(clipboard: &mut arboard::Clipboard, data: &TransferData) {
+    #[cfg(target_os = "windows")]
+    {
+        let _ = clipboard;
+        windows::write_transfer(data);
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let _ = clipboard;
+        macos::write_transfer(data);
+    }
+    #[cfg(target_os = "linux")]
+    {
+        let _ = clipboard;
+        linux::write_transfer(data);
+    }
+    #[cfg(not(any(target_os = "windows", target_os = "macos", target_os = "linux")))]
+    write_fallback(clipboard, data);
+}
+
+#[cfg(not(any(target_os = "windows", target_os = "macos", target_os = "linux")))]
+fn write_fallback(clipboard: &mut arboard::Clipboard, data: &TransferData) {
+    use std::borrow::Cow;
     if !data.files().is_empty() {
         clipboard
             .set()
@@ -295,7 +334,8 @@ fn write_transfer(clipboard: &mut arboard::Clipboard, data: &TransferData) {
             .expect("the system clipboard accepts images");
         return;
     }
-    if let Some(html) = data.html() {
+    if data.raw_html().is_some() || data.raw_markdown().is_some() {
+        let html = data.html().expect("rich transfer data exposes HTML");
         let plain = data.plain_text();
         clipboard
             .set()

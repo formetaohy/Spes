@@ -1,3 +1,4 @@
+use crate::drag::DragSourceSpec;
 use crate::style::{
     LiveRegion, Role, StateFlags, StateStyles, Style, StyleBinding, TextStylePatch, Transition,
 };
@@ -160,6 +161,7 @@ pub struct Node {
     keymap: HashMap<KeyChord, String>,
     window_action: WindowAction,
     drop_target: bool,
+    drag_source: Option<DragSourceSpec>,
     menu: Option<String>,
     context_menu: Option<String>,
 }
@@ -198,6 +200,7 @@ impl Node {
             keymap: HashMap::new(),
             window_action: WindowAction::None,
             drop_target: false,
+            drag_source: None,
             menu: None,
             context_menu: None,
         }
@@ -383,6 +386,11 @@ impl Node {
         self
     }
 
+    pub(crate) fn with_drag_source(mut self, drag_source: Option<DragSourceSpec>) -> Self {
+        self.drag_source = drag_source;
+        self
+    }
+
     pub(crate) fn with_keymap(mut self, keymap: HashMap<KeyChord, String>) -> Self {
         self.keymap = keymap;
         self
@@ -541,6 +549,10 @@ impl Node {
 
     pub fn drop_target(&self) -> bool {
         self.drop_target
+    }
+
+    pub fn drag_source(&self) -> Option<&DragSourceSpec> {
+        self.drag_source.as_ref()
     }
 
     pub fn keymap(&self) -> &HashMap<KeyChord, String> {
@@ -754,6 +766,10 @@ impl Node {
 
     pub(crate) fn set_disabled(&mut self, disabled: Binding) {
         self.disabled = disabled;
+    }
+
+    pub(crate) fn set_expanded(&mut self, expanded: Option<Binding>) {
+        self.expanded = expanded;
     }
 
     pub(crate) fn set_scope(&mut self, scope: Option<Scope>) {

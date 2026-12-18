@@ -623,6 +623,7 @@ const NODE_KEYS: &[&str] = &[
     "on_drop",
     "window_action",
     "drop_target",
+    "drag_source",
     "keys",
     "menu",
     "context_menu",
@@ -747,6 +748,9 @@ fn parse_node(table: &Table, scope: Option<&Scope>, name: Option<String>) -> Nod
         .get("drop_target")
         .map(|value| value.as_bool().expect("drop_target is a bool"))
         .unwrap_or(false);
+    let drag_source = table.get("drag_source").map(|value| {
+        crate::drag::parse_drag_source(value.as_table().expect("drag_source is a table"))
+    });
     let menu = table
         .get("menu")
         .map(|value| value.as_str().expect("menu is a menu name").to_string());
@@ -787,6 +791,7 @@ fn parse_node(table: &Table, scope: Option<&Scope>, name: Option<String>) -> Nod
         .with_on_drop(on_drop)
         .with_window_action(window_action)
         .with_drop_target(drop_target)
+        .with_drag_source(drag_source)
         .with_keymap(keymap)
         .with_menu(menu)
         .with_context_menu(context_menu);
@@ -886,8 +891,8 @@ fn parse_node_style(table: &Table) -> StyleLayer {
             | "focusable" | "role" | "label" | "description" | "placeholder" | "checked"
             | "selected" | "expanded" | "required" | "read_only" | "live" | "animation"
             | "states" | "transition" | "children" | "for_each" | "item_extent" | "item_key"
-            | "on_click" | "on_drop" | "window_action" | "drop_target" | "keys" | "menu"
-            | "context_menu" => {}
+            | "on_click" | "on_drop" | "window_action" | "drop_target" | "drag_source" | "keys"
+            | "menu" | "context_menu" => {}
             _ => parse_style_entry(&mut layer, key, value, is_style_property),
         }
     }

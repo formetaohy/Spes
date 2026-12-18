@@ -2,6 +2,59 @@ use crate::node::Binding;
 use spes_data::{Store, Template, Value};
 use spes_input::KeyChord;
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MenuLabelSegment {
+    pub text: String,
+    pub underlined: bool,
+}
+
+pub fn menu_label_segments(label: &str) -> Vec<MenuLabelSegment> {
+    fn push(segments: &mut Vec<MenuLabelSegment>, character: char, underlined: bool) {
+        if let Some(last) = segments.last_mut()
+            && last.underlined == underlined
+        {
+            last.text.push(character);
+            return;
+        }
+        segments.push(MenuLabelSegment {
+            text: character.to_string(),
+            underlined,
+        });
+    }
+    let mut segments = Vec::new();
+    let mut characters = label.chars();
+    while let Some(character) = characters.next() {
+        if character == '&' {
+            match characters.next() {
+                Some('&') => push(&mut segments, '&', false),
+                Some(mnemonic) => push(&mut segments, mnemonic, true),
+                None => {}
+            }
+        } else {
+            push(&mut segments, character, false);
+        }
+    }
+    segments
+}
+
+pub fn menu_label_plain(label: &str) -> String {
+    menu_label_segments(label)
+        .into_iter()
+        .map(|segment| segment.text)
+        .collect()
+}
+
+pub fn menu_mnemonic(label: &str) -> Option<char> {
+    menu_label_segments(label)
+        .iter()
+        .find(|segment| segment.underlined)
+        .and_then(|segment| segment.text.chars().next())
+}
+
+pub fn menu_first_char(label: &str) -> Option<char> {
+    menu_label_plain(label).chars().next()
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct Menu {
     items: Vec<MenuEntry>,
@@ -34,6 +87,7 @@ pub enum MenuEntry {
 #[derive(Clone, Debug, PartialEq)]
 pub struct MenuItemSpec {
     label: Template,
+    icon: Option<Template>,
     action: String,
     shortcut: Option<KeyChord>,
     enabled: Binding,
@@ -43,6 +97,7 @@ pub struct MenuItemSpec {
 impl MenuItemSpec {
     pub(crate) fn new(
         label: Template,
+        icon: Option<Template>,
         action: String,
         shortcut: Option<KeyChord>,
         enabled: Binding,
@@ -50,6 +105,7 @@ impl MenuItemSpec {
     ) -> Self {
         Self {
             label,
+            icon,
             action,
             shortcut,
             enabled,
@@ -59,6 +115,10 @@ impl MenuItemSpec {
 
     pub fn label(&self) -> &Template {
         &self.label
+    }
+
+    pub fn icon(&self) -> Option<&Template> {
+        self.icon.as_ref()
     }
 
     pub fn action(&self) -> &str {
@@ -81,15 +141,22 @@ impl MenuItemSpec {
 #[derive(Clone, Debug, PartialEq)]
 pub struct SubmenuSpec {
     label: Template,
+    icon: Option<Template>,
     enabled: Binding,
     items: Vec<MenuEntry>,
 }
 
 impl SubmenuSpec {
-    pub(crate) fn new(label: Template, enabled: Binding, items: Vec<MenuEntry>) -> Self {
+    pub(crate) fn new(
+        label: Template,
+        icon: Option<Template>,
+        enabled: Binding,
+        items: Vec<MenuEntry>,
+    ) -> Self {
         assert!(!items.is_empty(), "a submenu declares at least one entry");
         Self {
             label,
+            icon,
             enabled,
             items,
         }
@@ -97,6 +164,10 @@ impl SubmenuSpec {
 
     pub fn label(&self) -> &Template {
         &self.label
+    }
+
+    pub fn icon(&self) -> Option<&Template> {
+        self.icon.as_ref()
     }
 
     pub fn enabled(&self) -> &Binding {
@@ -123,6 +194,7 @@ pub enum ResolvedMenuEntry {
 #[derive(Clone, Debug, PartialEq)]
 pub struct ResolvedMenuItem {
     pub label: String,
+    pub icon: Option<String>,
     pub action: String,
     pub shortcut: Option<KeyChord>,
     pub enabled: bool,
@@ -132,6 +204,7 @@ pub struct ResolvedMenuItem {
 #[derive(Clone, Debug, PartialEq)]
 pub struct ResolvedSubmenu {
     pub label: String,
+    pub icon: Option<String>,
     pub enabled: bool,
     pub items: Vec<ResolvedMenuEntry>,
 }
@@ -168,6 +241,7 @@ fn resolve_entries(entries: &[MenuEntry], store: &Store) -> Vec<ResolvedMenuEntr
             MenuEntry::Separator => ResolvedMenuEntry::Separator,
             MenuEntry::Item(item) => ResolvedMenuEntry::Item(ResolvedMenuItem {
                 label: item.label.resolve(store),
+                icon: item.icon.as_ref().map(|icon| icon.resolve(store)),
                 action: item.action.clone(),
                 shortcut: item.shortcut.clone(),
                 enabled: item.enabled.resolve_scoped(store, None).as_bool(),
@@ -178,6 +252,7 @@ fn resolve_entries(entries: &[MenuEntry], store: &Store) -> Vec<ResolvedMenuEntr
             }),
             MenuEntry::Submenu(submenu) => ResolvedMenuEntry::Submenu(ResolvedSubmenu {
                 label: submenu.label.resolve(store),
+                icon: submenu.icon.as_ref().map(|icon| icon.resolve(store)),
                 enabled: submenu.enabled.resolve_scoped(store, None).as_bool(),
                 items: resolve_entries(&submenu.items, store),
             }),
@@ -218,7 +293,7 @@ fn parse_entries(items: &[toml::Value]) -> Vec<MenuEntry> {
                 assert!(
                     matches!(
                         key.as_str(),
-                        "label" | "action" | "shortcut" | "enabled" | "checked" | "items"
+                        "label" | "icon" | "action" | "shortcut" | "enabled" | "checked" | "items"
                     ),
                     "unknown menu item property {key:?}"
                 );
@@ -230,6 +305,9 @@ fn parse_entries(items: &[toml::Value]) -> Vec<MenuEntry> {
                     .as_str()
                     .expect("a menu label is a string template"),
             );
+            let icon = table.get("icon").map(|value| {
+                Template::parse(value.as_str().expect("a menu icon is a string template"))
+            });
             let enabled = match table.get("enabled") {
                 Some(value) => Binding::parse_toml(value),
                 None => Binding::Literal(Value::Bool(true)),
@@ -244,7 +322,12 @@ fn parse_entries(items: &[toml::Value]) -> Vec<MenuEntry> {
                 let items = items
                     .as_array()
                     .expect("submenu items are an array of tables");
-                return MenuEntry::Submenu(SubmenuSpec::new(label, enabled, parse_entries(items)));
+                return MenuEntry::Submenu(SubmenuSpec::new(
+                    label,
+                    icon,
+                    enabled,
+                    parse_entries(items),
+                ));
             }
             let action = table
                 .get("action")
@@ -256,7 +339,9 @@ fn parse_entries(items: &[toml::Value]) -> Vec<MenuEntry> {
                 .get("shortcut")
                 .map(|value| KeyChord::parse(value.as_str().expect("a shortcut is a string")));
             let checked = table.get("checked").map(Binding::parse_toml);
-            MenuEntry::Item(MenuItemSpec::new(label, action, shortcut, enabled, checked))
+            MenuEntry::Item(MenuItemSpec::new(
+                label, icon, action, shortcut, enabled, checked,
+            ))
         })
         .collect()
 }

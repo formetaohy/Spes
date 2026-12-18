@@ -1,6 +1,7 @@
 mod action;
 mod animation;
 mod document;
+mod drag;
 mod machine;
 mod menu;
 mod node;
@@ -13,10 +14,12 @@ mod window;
 pub use action::{Action, ActionOp, ValueExpr};
 pub use animation::{Animation, AnimationGroup, Keyframe, KeyframeTrack};
 pub use document::{Document, DocumentChange};
+pub use drag::DragSourceSpec;
 pub use machine::Machine;
 pub use menu::{
-    Menu, MenuEntry, MenuItemSpec, ResolvedMenu, ResolvedMenuEntry, ResolvedMenuItem,
-    ResolvedSubmenu, SubmenuSpec,
+    Menu, MenuEntry, MenuItemSpec, MenuLabelSegment, ResolvedMenu, ResolvedMenuEntry,
+    ResolvedMenuItem, ResolvedSubmenu, SubmenuSpec, menu_first_char, menu_label_plain,
+    menu_label_segments, menu_mnemonic,
 };
 pub use node::{Binding, Node, NodeId, NodeKind, ResolvedNode, ResolvedSpan, TextSpan};
 pub use parse::{

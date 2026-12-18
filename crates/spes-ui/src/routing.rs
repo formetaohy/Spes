@@ -130,6 +130,9 @@ impl Ui {
         if self.menu_overlay.is_some() {
             return self.menu_key_with(resources, input);
         }
+        if input.state == KeyState::Pressed && self.menu_bar_mnemonic_with(resources, &input) {
+            return None;
+        }
         let editable = self.focused.filter(|id| self.is_editable_enabled(*id));
         if let Some(id) = editable {
             match input.state {

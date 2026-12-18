@@ -63,6 +63,10 @@ pub enum UiEvent {
         data: TransferData,
         effect: DropEffect,
     },
+    DragEnded {
+        target: NodeId,
+        effect: DropEffect,
+    },
 }
 
 impl UiEvent {

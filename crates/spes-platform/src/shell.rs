@@ -1,5 +1,7 @@
 use muda::accelerator::KeyAccelerator;
-use muda::{CheckMenuItem, IsMenuItem, Menu, MenuId, MenuItem, PredefinedMenuItem, Submenu};
+use muda::{
+    CheckMenuItem, IconMenuItem, IsMenuItem, Menu, MenuId, MenuItem, PredefinedMenuItem, Submenu,
+};
 use spes_document::{ResolvedMenu, ResolvedMenuEntry, ResolvedMenuItem, ResolvedSubmenu};
 use spes_ui::{Key, KeyChord, NamedKey, Ui};
 use std::collections::HashMap;
@@ -84,6 +86,7 @@ impl TrayOptions {
 
 enum NativeItem {
     Item(MenuItem),
+    Icon(IconMenuItem),
     Check(CheckMenuItem),
     Submenu(Submenu),
 }
@@ -91,15 +94,20 @@ enum NativeItem {
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct NativeSnapshot {
     label: String,
+    icon: Option<String>,
     enabled: bool,
     checked: Option<bool>,
 }
 
-struct NativeMenu {
-    menu: Menu,
+struct MenuTables {
     items: HashMap<String, NativeItem>,
     snapshots: HashMap<String, NativeSnapshot>,
     actions: HashMap<String, String>,
+}
+
+struct NativeMenu {
+    menu: Menu,
+    tables: MenuTables,
 }
 
 trait MenuContainer {
@@ -119,8 +127,8 @@ impl MenuContainer for Submenu {
     }
 }
 
-fn escape_mnemonic(label: &str) -> String {
-    label.replace('&', "&&")
+fn icon_from_data(data: spes_image::ImageData) -> Option<muda::Icon> {
+    muda::Icon::from_rgba(data.pixels().to_vec(), data.width(), data.height()).ok()
 }
 
 fn native_accelerator(shortcut: &KeyChord) -> KeyAccelerator {
@@ -174,21 +182,21 @@ fn build_item(
     prefix: &str,
     path: &[usize],
     item: &ResolvedMenuItem,
-    items: &mut HashMap<String, NativeItem>,
-    snapshots: &mut HashMap<String, NativeSnapshot>,
-    actions: &mut HashMap<String, String>,
+    icons: &dyn Fn(&str) -> Option<muda::Icon>,
+    tables: &mut MenuTables,
 ) -> Box<dyn IsMenuItem> {
     let id = item_id(prefix, path);
-    actions.insert(id.clone(), item.action.clone());
-    snapshots.insert(
+    tables.actions.insert(id.clone(), item.action.clone());
+    tables.snapshots.insert(
         id.clone(),
         NativeSnapshot {
             label: item.label.clone(),
+            icon: item.icon.clone(),
             enabled: item.enabled,
             checked: item.checked,
         },
     );
-    let label = escape_mnemonic(&item.label);
+    let label = item.label.as_str();
     if let Some(checked) = item.checked {
         let entry =
             CheckMenuItem::with_id(MenuId::new(id.clone()), label, item.enabled, checked, None);
@@ -197,7 +205,22 @@ fn build_item(
                 .set_key_accelerator(Some(native_accelerator(shortcut)))
                 .expect("the check menu item accepts its accelerator");
         }
-        items.insert(id, NativeItem::Check(entry.clone()));
+        tables.items.insert(id, NativeItem::Check(entry.clone()));
+        Box::new(entry)
+    } else if let Some(icon) = item.icon.as_deref().and_then(icons) {
+        let entry = IconMenuItem::with_id(
+            MenuId::new(id.clone()),
+            label,
+            item.enabled,
+            Some(icon),
+            None,
+        );
+        if let Some(shortcut) = &item.shortcut {
+            entry
+                .set_key_accelerator(Some(native_accelerator(shortcut)))
+                .expect("the icon menu item accepts its accelerator");
+        }
+        tables.items.insert(id, NativeItem::Icon(entry.clone()));
         Box::new(entry)
     } else {
         let entry = MenuItem::with_id(MenuId::new(id.clone()), label, item.enabled, None);
@@ -206,7 +229,7 @@ fn build_item(
                 .set_key_accelerator(Some(native_accelerator(shortcut)))
                 .expect("the menu item accepts its accelerator");
         }
-        items.insert(id, NativeItem::Item(entry.clone()));
+        tables.items.insert(id, NativeItem::Item(entry.clone()));
         Box::new(entry)
     }
 }
@@ -215,37 +238,28 @@ fn build_submenu(
     prefix: &str,
     path: &[usize],
     submenu: &ResolvedSubmenu,
-    items: &mut HashMap<String, NativeItem>,
-    snapshots: &mut HashMap<String, NativeSnapshot>,
-    actions: &mut HashMap<String, String>,
+    icons: &dyn Fn(&str) -> Option<muda::Icon>,
+    tables: &mut MenuTables,
 ) -> Submenu {
     let id = item_id(prefix, path);
-    let handle = Submenu::with_id(
-        MenuId::new(id.clone()),
-        escape_mnemonic(&submenu.label),
-        submenu.enabled,
-    );
-    snapshots.insert(
+    let handle = Submenu::with_id(MenuId::new(id.clone()), &submenu.label, submenu.enabled);
+    if let Some(icon) = submenu.icon.as_deref().and_then(icons) {
+        handle.set_icon(Some(icon));
+    }
+    tables.snapshots.insert(
         id.clone(),
         NativeSnapshot {
             label: submenu.label.clone(),
+            icon: submenu.icon.clone(),
             enabled: submenu.enabled,
             checked: None,
         },
     );
-    items.insert(id, NativeItem::Submenu(handle.clone()));
+    tables.items.insert(id, NativeItem::Submenu(handle.clone()));
     for (index, entry) in submenu.items.iter().enumerate() {
         let mut child_path = path.to_vec();
         child_path.push(index);
-        append_entry(
-            &handle,
-            prefix,
-            &child_path,
-            entry,
-            items,
-            snapshots,
-            actions,
-        );
+        append_entry(&handle, prefix, &child_path, entry, icons, tables);
     }
     handle
 }
@@ -255,9 +269,8 @@ fn append_entry(
     prefix: &str,
     path: &[usize],
     entry: &ResolvedMenuEntry,
-    items: &mut HashMap<String, NativeItem>,
-    snapshots: &mut HashMap<String, NativeSnapshot>,
-    actions: &mut HashMap<String, String>,
+    icons: &dyn Fn(&str) -> Option<muda::Icon>,
+    tables: &mut MenuTables,
 ) {
     match entry {
         ResolvedMenuEntry::Separator => {
@@ -265,11 +278,11 @@ fn append_entry(
             container.attach(&separator);
         }
         ResolvedMenuEntry::Item(item) => {
-            let handle = build_item(prefix, path, item, items, snapshots, actions);
+            let handle = build_item(prefix, path, item, icons, tables);
             container.attach(handle.as_ref());
         }
         ResolvedMenuEntry::Submenu(submenu) => {
-            let handle = build_submenu(prefix, path, submenu, items, snapshots, actions);
+            let handle = build_submenu(prefix, path, submenu, icons, tables);
             container.attach(&handle);
         }
     }
@@ -279,44 +292,59 @@ fn sync_entry(
     prefix: &str,
     path: &[usize],
     entry: &ResolvedMenuEntry,
-    items: &HashMap<String, NativeItem>,
-    snapshots: &mut HashMap<String, NativeSnapshot>,
-    actions: &mut HashMap<String, String>,
+    icons: &dyn Fn(&str) -> Option<muda::Icon>,
+    tables: &mut MenuTables,
 ) {
     match entry {
         ResolvedMenuEntry::Separator => {}
         ResolvedMenuEntry::Item(item) => {
             let id = item_id(prefix, path);
-            actions.insert(id.clone(), item.action.clone());
+            tables.actions.insert(id.clone(), item.action.clone());
             let next = NativeSnapshot {
                 label: item.label.clone(),
+                icon: item.icon.clone(),
                 enabled: item.enabled,
                 checked: item.checked,
             };
-            let previous = snapshots
+            let previous = tables
+                .snapshots
                 .get(&id)
                 .unwrap_or_else(|| panic!("the native menu item {id:?} exists"));
             if *previous == next {
                 return;
             }
-            let handle = items
+            let handle = tables
+                .items
                 .get(&id)
                 .unwrap_or_else(|| panic!("the native menu item {id:?} exists"));
             let label_changed = previous.label != next.label;
             let enabled_changed = previous.enabled != next.enabled;
             let checked_changed = previous.checked != next.checked;
+            let icon_changed = previous.icon != next.icon;
             match handle {
                 NativeItem::Item(entry) => {
                     if label_changed {
-                        entry.set_text(escape_mnemonic(&item.label));
+                        entry.set_text(&item.label);
                     }
                     if enabled_changed {
                         entry.set_enabled(item.enabled);
                     }
                 }
+                NativeItem::Icon(entry) => {
+                    if label_changed {
+                        entry.set_text(&item.label);
+                    }
+                    if enabled_changed {
+                        entry.set_enabled(item.enabled);
+                    }
+                    if icon_changed {
+                        let icon = item.icon.as_deref().and_then(icons);
+                        entry.set_icon(icon);
+                    }
+                }
                 NativeItem::Check(entry) => {
                     if label_changed {
-                        entry.set_text(escape_mnemonic(&item.label));
+                        entry.set_text(&item.label);
                     }
                     if enabled_changed {
                         entry.set_enabled(item.enabled);
@@ -327,78 +355,76 @@ fn sync_entry(
                 }
                 NativeItem::Submenu(_) => panic!("the id {id:?} names a menu item"),
             }
-            snapshots.insert(id, next);
+            tables.snapshots.insert(id, next);
         }
         ResolvedMenuEntry::Submenu(submenu) => {
             let id = item_id(prefix, path);
             let next = NativeSnapshot {
                 label: submenu.label.clone(),
+                icon: submenu.icon.clone(),
                 enabled: submenu.enabled,
                 checked: None,
             };
-            let previous = snapshots
+            let previous = tables
+                .snapshots
                 .get(&id)
                 .unwrap_or_else(|| panic!("the native submenu {id:?} exists"));
             if *previous != next {
-                let handle = items
+                let handle = tables
+                    .items
                     .get(&id)
                     .unwrap_or_else(|| panic!("the native submenu {id:?} exists"));
                 let NativeItem::Submenu(handle) = handle else {
                     panic!("the id {id:?} names a submenu");
                 };
                 if previous.label != next.label {
-                    handle.set_text(escape_mnemonic(&submenu.label));
+                    handle.set_text(&submenu.label);
                 }
                 if previous.enabled != next.enabled {
                     handle.set_enabled(submenu.enabled);
                 }
-                snapshots.insert(id, next);
+                if previous.icon != next.icon {
+                    let icon = submenu.icon.as_deref().and_then(icons);
+                    handle.set_icon(icon);
+                }
+                tables.snapshots.insert(id, next);
             }
             for (index, entry) in submenu.items.iter().enumerate() {
                 let mut child_path = path.to_vec();
                 child_path.push(index);
-                sync_entry(prefix, &child_path, entry, items, snapshots, actions);
+                sync_entry(prefix, &child_path, entry, icons, tables);
             }
         }
     }
 }
 
 impl NativeMenu {
-    fn build(prefix: &str, resolved: &ResolvedMenu) -> Self {
+    fn build(
+        prefix: &str,
+        resolved: &ResolvedMenu,
+        icons: &dyn Fn(&str) -> Option<muda::Icon>,
+    ) -> Self {
         let menu = Menu::new();
-        let mut items = HashMap::new();
-        let mut snapshots = HashMap::new();
-        let mut actions = HashMap::new();
+        let mut tables = MenuTables {
+            items: HashMap::new(),
+            snapshots: HashMap::new(),
+            actions: HashMap::new(),
+        };
         for (index, entry) in resolved.items.iter().enumerate() {
-            append_entry(
-                &menu,
-                prefix,
-                &[index],
-                entry,
-                &mut items,
-                &mut snapshots,
-                &mut actions,
-            );
+            append_entry(&menu, prefix, &[index], entry, icons, &mut tables);
         }
-        Self {
-            menu,
-            items,
-            snapshots,
-            actions,
-        }
+        Self { menu, tables }
     }
 
-    fn sync(&mut self, prefix: &str, resolved: &ResolvedMenu) {
-        self.actions.clear();
+    fn sync(
+        &mut self,
+        prefix: &str,
+        resolved: &ResolvedMenu,
+        icons: &dyn Fn(&str) -> Option<muda::Icon>,
+    ) {
+        self.tables.actions.clear();
         for (index, entry) in resolved.items.iter().enumerate() {
-            sync_entry(
-                prefix,
-                &[index],
-                entry,
-                &self.items,
-                &mut self.snapshots,
-                &mut self.actions,
-            );
+            sync_entry(prefix, &[index], entry, icons, &mut self.tables);
         }
     }
 }
@@ -456,7 +482,8 @@ impl Shell {
                 .menu_state(name)
                 .unwrap_or_else(|| panic!("the application menu {name:?} resolves"));
             let prefix = format!("app:{name}");
-            let menu = NativeMenu::build(&prefix, &resolved);
+            let icons = |name: &str| ui.menu_icon(name).and_then(icon_from_data);
+            let menu = NativeMenu::build(&prefix, &resolved, &icons);
             #[cfg(target_os = "macos")]
             menu.menu.init_for_nsapp();
             self.app_menu = Some(AppMenu {
@@ -488,16 +515,17 @@ impl Shell {
         let _ = window;
     }
 
-    pub fn set_tray(&mut self, options: TrayOptions, resolved: Option<&ResolvedMenu>) {
+    pub fn set_tray(&mut self, ui: &Ui, options: TrayOptions, resolved: Option<&ResolvedMenu>) {
         self.tray = None;
         self.tray_state = None;
         self.tray_revision = None;
+        let icons = |name: &str| ui.menu_icon(name).and_then(icon_from_data);
         let menu = options.menu.as_ref().map(|name| {
             let resolved = resolved.unwrap_or_else(|| {
                 panic!("the tray menu {name:?} resolves from the active document")
             });
             let prefix = format!("tray:{name}");
-            NativeMenu::build(&prefix, resolved)
+            NativeMenu::build(&prefix, resolved, &icons)
         });
         self.tray_state = resolved.cloned();
         let icon = tray_icon::Icon::from_rgba(
@@ -532,11 +560,12 @@ impl Shell {
         {
             if self.app_state.as_ref() != Some(&resolved) {
                 let prefix = format!("app:{}", app.name);
+                let icons = |name: &str| ui.menu_icon(name).and_then(icon_from_data);
                 self.app_menu
                     .as_mut()
                     .expect("the application menu exists")
                     .menu
-                    .sync(&prefix, &resolved);
+                    .sync(&prefix, &resolved, &icons);
                 self.app_state = Some(resolved);
             }
             self.app_revision = Some(revision);
@@ -551,10 +580,11 @@ impl Shell {
                 && self.tray_state.as_ref() != Some(&resolved)
             {
                 let prefix = format!("tray:{name}");
+                let icons = |name: &str| ui.menu_icon(name).and_then(icon_from_data);
                 if let Some(tray) = self.tray.as_mut()
                     && let Some(menu) = tray.menu.as_mut()
                 {
-                    menu.sync(&prefix, &resolved);
+                    menu.sync(&prefix, &resolved, &icons);
                 }
                 self.tray_state = Some(resolved);
             }
@@ -566,14 +596,14 @@ impl Shell {
         if let Some(action) = self
             .app_menu
             .as_ref()
-            .and_then(|menu| menu.menu.actions.get(id))
+            .and_then(|menu| menu.menu.tables.actions.get(id))
         {
             return Some(action.clone());
         }
         self.tray
             .as_ref()
             .and_then(|tray| tray.menu.as_ref())
-            .and_then(|menu| menu.actions.get(id))
+            .and_then(|menu| menu.tables.actions.get(id))
             .cloned()
     }
 
@@ -634,6 +664,7 @@ mod tests {
     fn item(label: &str, action: &str, enabled: bool, checked: Option<bool>) -> ResolvedMenuEntry {
         ResolvedMenuEntry::Item(ResolvedMenuItem {
             label: label.to_string(),
+            icon: None,
             action: action.to_string(),
             shortcut: None,
             enabled,
@@ -650,15 +681,19 @@ mod tests {
                 item("Wrap", "wrap", true, Some(false)),
                 ResolvedMenuEntry::Submenu(ResolvedSubmenu {
                     label: "More".to_string(),
+                    icon: None,
                     enabled: true,
                     items: vec![item("Nested", "nested", true, None)],
                 }),
             ],
         };
-        let mut menu = NativeMenu::build("test", &initial);
-        assert_eq!(menu.actions.get("test/0").map(String::as_str), Some("run"));
+        let mut menu = NativeMenu::build("test", &initial, &|_| None);
         assert_eq!(
-            menu.actions.get("test/2/0").map(String::as_str),
+            menu.tables.actions.get("test/0").map(String::as_str),
+            Some("run")
+        );
+        assert_eq!(
+            menu.tables.actions.get("test/2/0").map(String::as_str),
             Some("nested")
         );
         let updated = ResolvedMenu {
@@ -667,29 +702,32 @@ mod tests {
                 item("Wrap!", "wrap", false, Some(true)),
                 ResolvedMenuEntry::Submenu(ResolvedSubmenu {
                     label: "More!".to_string(),
+                    icon: None,
                     enabled: false,
                     items: vec![item("Nested", "nested", false, None)],
                 }),
             ],
         };
-        menu.sync("test", &updated);
-        let NativeItem::Item(run) = menu.items.get("test/0").expect("run exists") else {
+        menu.sync("test", &updated, &|_| None);
+        let NativeItem::Item(run) = menu.tables.items.get("test/0").expect("run exists") else {
             panic!("run is an item");
         };
         assert_eq!(run.text(), "Run!");
         assert!(!run.is_enabled());
-        let NativeItem::Check(wrap) = menu.items.get("test/1").expect("wrap exists") else {
+        let NativeItem::Check(wrap) = menu.tables.items.get("test/1").expect("wrap exists") else {
             panic!("wrap is a check item");
         };
         assert_eq!(wrap.text(), "Wrap!");
         assert!(!wrap.is_enabled());
         assert!(wrap.is_checked());
-        let NativeItem::Submenu(more) = menu.items.get("test/2").expect("more exists") else {
+        let NativeItem::Submenu(more) = menu.tables.items.get("test/2").expect("more exists")
+        else {
             panic!("more is a submenu");
         };
         assert_eq!(more.text(), "More!");
         assert!(!more.is_enabled());
-        let NativeItem::Item(nested) = menu.items.get("test/2/0").expect("nested exists") else {
+        let NativeItem::Item(nested) = menu.tables.items.get("test/2/0").expect("nested exists")
+        else {
             panic!("nested is an item");
         };
         assert!(!nested.is_enabled());

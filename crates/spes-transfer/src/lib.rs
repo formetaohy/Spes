@@ -398,19 +398,15 @@ impl TransferData {
 
     pub fn select_available(&self, requested: TransferFormats) -> Option<TransferFormat> {
         let available = self.formats().intersect(requested);
-        if available.contains(TransferFormats::TEXT) {
-            Some(TransferFormat::Text)
-        } else if available.contains(TransferFormats::HTML) {
-            Some(TransferFormat::Html)
-        } else if available.contains(TransferFormats::MARKDOWN) {
-            Some(TransferFormat::Markdown)
-        } else if available.contains(TransferFormats::FILES) {
-            Some(TransferFormat::Files)
-        } else if available.contains(TransferFormats::IMAGE) {
-            Some(TransferFormat::Image)
-        } else {
-            None
-        }
+        [
+            TransferFormat::Html,
+            TransferFormat::Markdown,
+            TransferFormat::Text,
+            TransferFormat::Image,
+            TransferFormat::Files,
+        ]
+        .into_iter()
+        .find(|format| available.contains(format.bit()))
     }
 
     pub fn raw_text(&self) -> Option<&str> {
@@ -655,6 +651,14 @@ mod tests {
                 TransferFormat::Text
             ]),
             Some(TransferFormat::Html)
+        );
+        assert_eq!(
+            rich.select_available(TransferFormats::TEXT | TransferFormats::HTML),
+            Some(TransferFormat::Html)
+        );
+        assert_eq!(
+            rich.select_available(TransferFormats::TEXT | TransferFormats::FILES),
+            Some(TransferFormat::Text)
         );
         let merged = TransferData::from_parts(
             Some("caption".to_string()),

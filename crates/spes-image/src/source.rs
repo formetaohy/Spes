@@ -538,6 +538,10 @@ impl ImageStore {
         Some((progress.received(), progress.total))
     }
 
+    pub fn image_data(&mut self, name: &str) -> Option<ImageData> {
+        self.raster_data(name, None).map(|data| (*data).clone())
+    }
+
     pub(crate) fn asset(&self, name: &str) -> Option<&ImageAsset> {
         self.assets.get(name)
     }

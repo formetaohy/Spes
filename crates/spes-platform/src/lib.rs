@@ -2,6 +2,7 @@ mod accessibility;
 mod chrome;
 mod clipboard;
 mod drag;
+mod drag_source;
 mod input;
 mod motion;
 pub mod schedule;
@@ -121,6 +122,12 @@ enum FrameOutcome {
     Skipped,
 }
 
+struct PendingDrag {
+    origin: Point,
+    target: NodeId,
+    data: TransferData,
+}
+
 struct ViewEntry {
     _drop_target: Option<drag::DropTarget>,
     window: Arc<Window>,
@@ -145,6 +152,7 @@ struct ViewEntry {
     alt_used: bool,
     drag_shared: Arc<DragShared>,
     drag_files: Vec<PathBuf>,
+    pending_drag: Option<PendingDrag>,
     pending_drop: Option<Vec<PathBuf>>,
 }
 
@@ -321,6 +329,9 @@ impl<A: Application> Runtime<A> {
         let color_scheme = chrome::effective_scheme(options.chrome.theme, &window);
         self.application.open(id, &options);
         self.application.ui(id).set_color_scheme(color_scheme);
+        if !shell::Shell::native_app_menu_supported() {
+            self.application.ui(id).set_client_menu_bar(true);
+        }
         let reduce_motion = options
             .reduce_motion
             .unwrap_or_else(motion::system_reduce_motion);
@@ -382,6 +393,7 @@ impl<A: Application> Runtime<A> {
             alt_used: false,
             drag_shared,
             drag_files: Vec::new(),
+            pending_drag: None,
             pending_drop: None,
         };
         self.windows.insert(window_id, id);
@@ -748,6 +760,10 @@ impl<A: Application> Runtime<A> {
     }
 
     fn open_app_menu_popup(&mut self, id: ViewId) {
+        if self.application.ui(id).open_menu_bar() {
+            self.emit(id, None);
+            return;
+        }
         let Some(name) = self
             .application
             .ui(id)
@@ -1003,14 +1019,14 @@ impl<A: Application> Runtime<A> {
         match event {
             DragEvent::Enter {
                 view,
-                files,
+                data,
                 x,
                 y,
                 allowed,
             }
             | DragEvent::Over {
                 view,
-                files,
+                data,
                 x,
                 y,
                 allowed,
@@ -1022,7 +1038,6 @@ impl<A: Application> Runtime<A> {
                     entry.cursor = PhysicalPosition::new(f64::from(x), f64::from(y));
                 }
                 let point = self.cursor_point(view);
-                let data = TransferData::from_files(files);
                 let effect = self.application.ui(view).drag_hover(point, &data, allowed);
                 if let Some(entry) = self.views.get_mut(&view) {
                     entry.drag_shared.set_effect(effect);
@@ -1042,7 +1057,7 @@ impl<A: Application> Runtime<A> {
             }
             DragEvent::Drop {
                 view,
-                files,
+                data,
                 x,
                 y,
                 allowed,
@@ -1055,11 +1070,7 @@ impl<A: Application> Runtime<A> {
                     entry.cursor = PhysicalPosition::new(f64::from(x), f64::from(y));
                 }
                 let point = self.cursor_point(view);
-                let actual = self.application.ui(view).drop_data(
-                    point,
-                    TransferData::from_files(files),
-                    allowed,
-                );
+                let actual = self.application.ui(view).drop_data(point, data, allowed);
                 let _ = effect;
                 if let Some(entry) = self.views.get_mut(&view) {
                     entry.drag_shared.set_effect(actual);
@@ -1253,16 +1264,17 @@ impl<A: Application> ApplicationHandler<RuntimeEvent> for Runtime<A> {
                 }
             }
             RuntimeEvent::SetTray(options) => {
+                let id = self
+                    .active_view()
+                    .expect("a window exists for the tray menu");
                 let resolved = options.menu.as_ref().map(|name| {
-                    let id = self
-                        .active_view()
-                        .expect("a window exists for the tray menu");
                     self.application
                         .ui(id)
                         .menu_state(name)
                         .unwrap_or_else(|| panic!("the tray menu {name:?} is defined"))
                 });
-                self.shell.set_tray(options, resolved.as_ref());
+                let ui = self.application.ui(id);
+                self.shell.set_tray(ui, options, resolved.as_ref());
                 self.sync_shell();
             }
             RuntimeEvent::Drag(event) => self.handle_drag_event(event),
@@ -1343,6 +1355,38 @@ impl<A: Application> ApplicationHandler<RuntimeEvent> for Runtime<A> {
                 if let Some(entry) = self.views.get_mut(&id) {
                     entry.cursor = position;
                 }
+                let drag_point = self.cursor_point(id);
+                let drag_trigger = self
+                    .views
+                    .get(&id)
+                    .and_then(|entry| entry.pending_drag.as_ref())
+                    .is_some_and(|pending| {
+                        let dx = drag_point.x - pending.origin.x;
+                        let dy = drag_point.y - pending.origin.y;
+                        dx * dx + dy * dy >= 16.0
+                    });
+                if drag_trigger {
+                    if let Some(pending) = self
+                        .views
+                        .get_mut(&id)
+                        .and_then(|entry| entry.pending_drag.take())
+                    {
+                        let effect = drag_source::start_drag(&window, &pending.data);
+                        let produced = self.application.ui(id).pointer_event(PointerEvent::mouse(
+                            PointerPhase::Cancelled,
+                            drag_point,
+                        ));
+                        self.emit_many(id, produced);
+                        self.emit(
+                            id,
+                            Some(UiEvent::DragEnded {
+                                target: pending.target,
+                                effect,
+                            }),
+                        );
+                    }
+                    return;
+                }
                 if let Some(direction) = self.resize_direction(id) {
                     window.set_cursor(CursorIcon::from(direction));
                 } else if self
@@ -1382,6 +1426,9 @@ impl<A: Application> ApplicationHandler<RuntimeEvent> for Runtime<A> {
                 }
                 if button != MouseButton::Left {
                     return;
+                }
+                if let Some(entry) = self.views.get_mut(&id) {
+                    entry.pending_drag = None;
                 }
                 if state == ElementState::Pressed && !self.application.ui(id).menu_open() {
                     if let Some(direction) = self.resize_direction(id) {
@@ -1436,6 +1483,17 @@ impl<A: Application> ApplicationHandler<RuntimeEvent> for Runtime<A> {
                     ElementState::Pressed => PointerPhase::Started,
                     ElementState::Released => PointerPhase::Ended,
                 };
+                if state == ElementState::Pressed
+                    && !self.application.ui(id).menu_open()
+                    && let Some((target, data)) = self.application.ui(id).drag_source_at(cursor)
+                    && let Some(entry) = self.views.get_mut(&id)
+                {
+                    entry.pending_drag = Some(PendingDrag {
+                        origin: cursor,
+                        target,
+                        data,
+                    });
+                }
                 let produced = self
                     .application
                     .ui(id)
@@ -1591,6 +1649,7 @@ impl<A: Application> ApplicationHandler<RuntimeEvent> for Runtime<A> {
                     entry.modifiers = ModifiersState::empty();
                     entry.primary_touch = None;
                     entry.alt_armed = false;
+                    entry.pending_drag = None;
                 }
                 self.application.ui(id).window_blur();
                 if self.application.ui(id).menu_open() {

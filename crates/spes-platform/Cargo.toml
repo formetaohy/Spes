@@ -13,12 +13,14 @@ workspace = true
 accesskit = { workspace = true }
 accesskit_winit = { workspace = true }
 arboard = { workspace = true }
+image = { workspace = true }
 muda = { workspace = true }
 spes-color = { workspace = true }
 spes-data = { workspace = true }
 spes-document = { workspace = true }
 spes-geometry = { workspace = true }
 spes-gpu = { workspace = true }
+spes-image = { workspace = true }
 spes-render = { workspace = true }
 spes-transfer = { workspace = true }
 spes-ui = { workspace = true }
@@ -31,6 +33,7 @@ winit = { workspace = true }
 tray-icon = { workspace = true }
 
 [target.'cfg(target_os = "linux")'.dependencies]
+clipboard-rs = { version = "0.3", default-features = false }
 tray-icon = { workspace = true, features = ["ksni"] }
 
 [target.'cfg(target_os = "windows")'.dependencies]
@@ -40,10 +43,13 @@ windows-sys = { version = "0.52", features = [
     "Win32_System_Com",
     "Win32_System_Com_StructuredStorage",
     "Win32_System_DataExchange",
+    "Win32_System_Memory",
     "Win32_System_Ole",
     "Win32_UI_Shell",
     "Win32_UI_WindowsAndMessaging",
 ] }
 
 [target.'cfg(target_os = "macos")'.dependencies]
-objc2-app-kit = { version = "0.3", default-features = false, features = ["NSAccessibility", "NSPasteboard", "NSWorkspace"] }
+objc2 = "0.6"
+objc2-app-kit = { version = "0.3", default-features = false, features = ["std", "NSAccessibility", "NSPasteboard", "NSPasteboardItem", "NSWorkspace"] }
+objc2-foundation = { version = "0.3", default-features = false, features = ["std", "NSArray", "NSData", "NSEnumerator", "NSGeometry", "NSString", "NSURL", "NSValue"] }
