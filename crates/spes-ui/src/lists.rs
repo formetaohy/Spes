@@ -1,4 +1,4 @@
-use super::{ChangeOutcome, Ui};
+use super::{ChangeOutcome, Ui, UiResources};
 use spes_data::{Path, Scope, resolve_path, resolve_value};
 use spes_document::{Direction, NodeId};
 use spes_geometry::{Edges, Point, Rect};
@@ -168,7 +168,7 @@ impl Ui {
         self.document.take_changes();
     }
 
-    pub(crate) fn sync_lists(&mut self) -> ChangeOutcome {
+    pub(crate) fn sync_lists(&mut self, resources: &mut UiResources) -> ChangeOutcome {
         let mut list_ids: Vec<NodeId> = std::mem::take(&mut self.dirty_lists)
             .into_iter()
             .filter(|id| {
@@ -248,7 +248,7 @@ impl Ui {
                 for (index, root) in existing {
                     let nodes = self.document.rebind_list_item(list_id, root, index);
                     for node in &nodes {
-                        let outcome = self.recompute_node(*node);
+                        let outcome = self.recompute_node(resources, *node);
                         layout_changed |= outcome.layout_changed;
                         scene_changed |= outcome.scene_changed;
                     }
@@ -287,7 +287,7 @@ impl Ui {
                 .document
                 .set_list_layout(list_id, total, leading, trailing)
             {
-                let outcome = self.recompute_node(content);
+                let outcome = self.recompute_node(resources, content);
                 layout_changed |= outcome.layout_changed;
                 scene_changed |= outcome.scene_changed;
             }
@@ -311,7 +311,7 @@ impl Ui {
                     let nodes = self.document.rebind_list_item(list_id, root, index);
                     self.clear_subtree_state(&nodes);
                     for node in &nodes {
-                        let outcome = self.recompute_node(*node);
+                        let outcome = self.recompute_node(resources, *node);
                         layout_changed |= outcome.layout_changed;
                         scene_changed |= outcome.scene_changed;
                     }
@@ -387,13 +387,15 @@ impl Ui {
                 for (index, root) in current {
                     let nodes = self.document.rebind_list_item(list_id, root, index);
                     for node in &nodes {
-                        let outcome = self.recompute_node(*node);
+                        let outcome = self.recompute_node(resources, *node);
                         layout_changed |= outcome.layout_changed;
                         scene_changed |= outcome.scene_changed;
                     }
                 }
             }
-            if extent.is_none() && self.measure_items(list_id, geometry, &mut view, content) {
+            if extent.is_none()
+                && self.measure_items(resources, list_id, geometry, &mut view, content)
+            {
                 layout_changed = true;
                 scene_changed = true;
             }
@@ -408,6 +410,7 @@ impl Ui {
 
     fn measure_items(
         &mut self,
+        resources: &mut UiResources,
         list_id: NodeId,
         geometry: ListGeometry,
         view: &mut ListView,
@@ -468,7 +471,7 @@ impl Ui {
             .document
             .set_list_layout(list_id, total, leading, trailing)
         {
-            let outcome = self.recompute_node(content);
+            let outcome = self.recompute_node(resources, content);
             scene_changed |= outcome.scene_changed;
         }
         scene_changed

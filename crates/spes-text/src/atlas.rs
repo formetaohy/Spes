@@ -1,6 +1,7 @@
 use crate::engine::GlyphKey;
 use crate::engine::{GlyphContent, TextEngine};
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 pub const ATLAS_SIZE: u32 = 2048;
 pub const MAX_ATLAS_SIZE: u32 = 4096;
@@ -99,6 +100,7 @@ impl Page {
 }
 
 pub struct GlyphAtlas {
+    id: u64,
     size: u32,
     max_pages: u32,
     pages: Vec<Page>,
@@ -118,7 +120,9 @@ impl GlyphAtlas {
             size <= MAX_ATLAS_SIZE,
             "the atlas page size does not exceed the maximum"
         );
+        static NEXT_ID: AtomicU64 = AtomicU64::new(1);
         Self {
+            id: NEXT_ID.fetch_add(1, Ordering::Relaxed),
             size,
             max_pages: MAX_ATLAS_PAGES,
             pages: vec![Page::new(size)],
@@ -127,6 +131,10 @@ impl GlyphAtlas {
             placement: 0,
             frame: 0,
         }
+    }
+
+    pub fn id(&self) -> u64 {
+        self.id
     }
 
     pub fn begin_frame(&mut self) {

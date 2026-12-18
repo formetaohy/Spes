@@ -59,7 +59,7 @@ mod tests {
         let viewport = Size::new(192.0, 120.0);
         for backend in Backend::ALL {
             let gpu = match GpuDevice::open_backend(backend)
-                .or_else(|_| GpuDevice::open_fallback(backend))
+                .or_else(|_| GpuDevice::open_software(backend))
             {
                 Ok(gpu) => gpu,
                 Err(_) => continue,
@@ -79,18 +79,23 @@ mod tests {
                 Some(UiEvent::Click(label))
             );
             let target = Offscreen::new(gpu.device(), 192, 120);
-            let mut renderer = Renderer::new(&gpu, Offscreen::format());
+            let mut renderer = Renderer::new(&gpu);
+            let resource_handle = ui.resources();
+            let resources = resource_handle
+                .lock()
+                .expect("ui resources are not borrowed recursively");
             renderer.render_with_images(
                 &gpu,
-                target.view(),
+                target.target(),
                 viewport,
                 1.0,
                 crate::render::RenderFrame {
                     scene: ui.scene(),
-                    atlas: ui.atlas(),
-                    images: Some(ui.image_atlas()),
+                    atlas: resources.atlas(),
+                    images: Some(resources.image_atlas()),
                 },
             );
+            drop(resources);
             let first = target.read_rgba8(&gpu);
             let background = pixel(&first, 192, 180, 110);
             assert!(
@@ -118,33 +123,43 @@ mod tests {
                 ui.resolved(label).unwrap().text.as_deref(),
                 Some("100 items")
             );
+            let resource_handle = ui.resources();
+            let resources = resource_handle
+                .lock()
+                .expect("ui resources are not borrowed recursively");
             renderer.render_with_images(
                 &gpu,
-                target.view(),
+                target.target(),
                 viewport,
                 1.0,
                 crate::render::RenderFrame {
                     scene: ui.scene(),
-                    atlas: ui.atlas(),
-                    images: Some(ui.image_atlas()),
+                    atlas: resources.atlas(),
+                    images: Some(resources.image_atlas()),
                 },
             );
+            drop(resources);
             let second = target.read_rgba8(&gpu);
             assert_ne!(first, second, "the second frame reflects the new data");
             ui.store_mut()
                 .set(&Path::parse("show_panel"), Value::Bool(false));
             ui.update();
+            let resource_handle = ui.resources();
+            let resources = resource_handle
+                .lock()
+                .expect("ui resources are not borrowed recursively");
             renderer.render_with_images(
                 &gpu,
-                target.view(),
+                target.target(),
                 viewport,
                 1.0,
                 crate::render::RenderFrame {
                     scene: ui.scene(),
-                    atlas: ui.atlas(),
-                    images: Some(ui.image_atlas()),
+                    atlas: resources.atlas(),
+                    images: Some(resources.image_atlas()),
                 },
             );
+            drop(resources);
             let third = target.read_rgba8(&gpu);
             let hidden = pixel(&third, 192, 24, 20);
             assert!(hidden[0] < 40, "panel hidden {hidden:?}");

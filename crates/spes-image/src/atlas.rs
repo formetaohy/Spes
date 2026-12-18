@@ -1,6 +1,7 @@
 use crate::source::{ImageData, ImageSource, ImageStore, rasterize_svg};
 use spes_geometry::Size;
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 pub const IMAGE_ATLAS_SIZE: u32 = 1024;
 pub const MAX_IMAGE_ATLAS_SIZE: u32 = 4096;
@@ -32,6 +33,7 @@ impl Default for ImageAtlas {
 }
 
 pub struct ImageAtlas {
+    id: u64,
     size: u32,
     pixels: Vec<u8>,
     cursor_x: u32,
@@ -56,7 +58,9 @@ impl ImageAtlas {
             size <= MAX_IMAGE_ATLAS_SIZE,
             "the image atlas initial size does not exceed the maximum"
         );
+        static NEXT_ID: AtomicU64 = AtomicU64::new(1);
         Self {
+            id: NEXT_ID.fetch_add(1, Ordering::Relaxed),
             size,
             pixels: vec![0; size as usize * size as usize * 4],
             cursor_x: 0,
@@ -86,6 +90,10 @@ impl ImageAtlas {
                 self.clear();
             }
         }
+    }
+
+    pub fn id(&self) -> u64 {
+        self.id
     }
 
     pub fn size(&self) -> u32 {

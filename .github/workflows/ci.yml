@@ -87,6 +87,12 @@ jobs:
         with:
           tool: cargo-nextest
 
+      - name: Install Vulkan software renderer
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y mesa-vulkan-drivers
+
       - name: Cache
         uses: Swatinem/rust-cache@v2
         with:
@@ -94,7 +100,7 @@ jobs:
           save-if: ${{ github.ref == 'refs/heads/main' }}
           cache-on-failure: true
 
-      - name: Run tests
+      - name: Run tests and backend validation
         run: cargo nextest run --workspace --all-features --locked --status-level fail
 
   check:

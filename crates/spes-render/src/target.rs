@@ -1,20 +1,57 @@
 use spes_gpu::GpuDevice;
-use wgpu::{BufferUsages, Extent3d, TextureFormat, TextureUsages};
+use wgpu::{BufferUsages, Extent3d, TextureFormat, TextureUsages, TextureView};
 
 pub const OFFSCREEN_FORMAT: TextureFormat = TextureFormat::Rgba8UnormSrgb;
+
+#[derive(Clone, Copy)]
+pub struct RenderTarget<'a> {
+    view: &'a TextureView,
+    format: TextureFormat,
+}
+
+impl<'a> RenderTarget<'a> {
+    pub fn new(view: &'a TextureView, format: TextureFormat) -> Self {
+        Self { view, format }
+    }
+
+    pub fn view(&self) -> &'a TextureView {
+        self.view
+    }
+
+    pub fn format(&self) -> TextureFormat {
+        self.format
+    }
+}
 
 pub struct Offscreen {
     texture: wgpu::Texture,
     view: wgpu::TextureView,
     width: u32,
     height: u32,
+    format: TextureFormat,
 }
 
 impl Offscreen {
     pub fn new(device: &wgpu::Device, width: u32, height: u32) -> Self {
+        Self::with_format(device, width, height, OFFSCREEN_FORMAT)
+    }
+
+    pub fn with_format(
+        device: &wgpu::Device,
+        width: u32,
+        height: u32,
+        format: TextureFormat,
+    ) -> Self {
         assert!(
             width > 0 && height > 0,
             "an offscreen target has a non-zero size"
+        );
+        assert!(
+            matches!(
+                format,
+                TextureFormat::Rgba8UnormSrgb | TextureFormat::Rgba8Unorm
+            ),
+            "an offscreen target uses an RGBA8 format"
         );
         let texture = device.create_texture(&wgpu::TextureDescriptor {
             label: Some("spes.offscreen"),
@@ -26,7 +63,7 @@ impl Offscreen {
             mip_level_count: 1,
             sample_count: 1,
             dimension: wgpu::TextureDimension::D2,
-            format: OFFSCREEN_FORMAT,
+            format,
             usage: TextureUsages::RENDER_ATTACHMENT | TextureUsages::COPY_SRC,
             view_formats: &[],
         });
@@ -36,11 +73,16 @@ impl Offscreen {
             view,
             width,
             height,
+            format,
         }
     }
 
-    pub fn format() -> TextureFormat {
-        OFFSCREEN_FORMAT
+    pub fn target(&self) -> RenderTarget<'_> {
+        RenderTarget::new(&self.view, self.format)
+    }
+
+    pub fn format(&self) -> TextureFormat {
+        self.format
     }
 
     pub fn view(&self) -> &wgpu::TextureView {

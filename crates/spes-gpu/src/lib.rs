@@ -42,6 +42,23 @@ pub const MODERN_BACKENDS: wgpu::Backends = wgpu::Backends::DX12
     .union(wgpu::Backends::VULKAN)
     .union(wgpu::Backends::METAL);
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum AdapterKind {
+    Hardware,
+    Software,
+}
+
+impl AdapterKind {
+    pub const ALL: [Self; 2] = [Self::Hardware, Self::Software];
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Hardware => "hardware",
+            Self::Software => "software",
+        }
+    }
+}
+
 #[derive(Debug)]
 pub enum GpuError {
     NoAdapter(String),
@@ -72,29 +89,52 @@ pub struct GpuDevice {
 
 impl GpuDevice {
     pub fn open() -> Self {
-        Self::open_with(
+        Self::request(
             MODERN_BACKENDS,
             wgpu::PowerPreference::HighPerformance,
+            AdapterKind::Hardware,
             false,
         )
+        .or_else(|_| {
+            Self::request(
+                MODERN_BACKENDS,
+                wgpu::PowerPreference::HighPerformance,
+                AdapterKind::Software,
+                true,
+            )
+        })
         .expect("a modern graphics backend is available")
     }
 
     pub fn open_backend(backend: Backend) -> Result<Self, GpuError> {
-        Self::open_with(
-            backend.wgpu(),
-            wgpu::PowerPreference::HighPerformance,
-            false,
-        )
+        Self::open_adapter(backend, AdapterKind::Hardware)
     }
 
-    pub fn open_fallback(backend: Backend) -> Result<Self, GpuError> {
-        Self::open_with(backend.wgpu(), wgpu::PowerPreference::HighPerformance, true)
+    pub fn open_software(backend: Backend) -> Result<Self, GpuError> {
+        Self::open_adapter(backend, AdapterKind::Software)
     }
 
-    pub fn open_with(
+    pub fn open_adapter(backend: Backend, kind: AdapterKind) -> Result<Self, GpuError> {
+        match kind {
+            AdapterKind::Hardware => Self::request(
+                backend.wgpu(),
+                wgpu::PowerPreference::HighPerformance,
+                AdapterKind::Hardware,
+                false,
+            ),
+            AdapterKind::Software => Self::request(
+                backend.wgpu(),
+                wgpu::PowerPreference::HighPerformance,
+                AdapterKind::Software,
+                true,
+            ),
+        }
+    }
+
+    fn request(
         backends: wgpu::Backends,
         power: wgpu::PowerPreference,
+        kind: AdapterKind,
         fallback: bool,
     ) -> Result<Self, GpuError> {
         let backends = backends & MODERN_BACKENDS;
@@ -122,6 +162,18 @@ impl GpuDevice {
             "the adapter uses a modern backend: {:?}",
             info.backend
         );
+        let software = info.device_type == wgpu::DeviceType::Cpu;
+        let matched = match kind {
+            AdapterKind::Hardware => !software,
+            AdapterKind::Software => software,
+        };
+        if !matched {
+            return Err(GpuError::NoAdapter(format!(
+                "the {} adapter selection returned {}",
+                kind.name(),
+                info.name
+            )));
+        }
         let required_features = wgpu::Features::INDIRECT_FIRST_INSTANCE;
         assert!(
             adapter.features().contains(required_features),

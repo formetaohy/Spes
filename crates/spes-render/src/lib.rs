@@ -1,7 +1,7 @@
 mod pool;
 mod target;
 
-pub use target::{OFFSCREEN_FORMAT, Offscreen};
+pub use target::{OFFSCREEN_FORMAT, Offscreen, RenderTarget};
 
 use bytemuck::{Pod, Zeroable};
 use pool::{PooledTexture, TexturePool};
@@ -13,7 +13,7 @@ use spes_paint::{
     Backdrop, ClipData, GradientInfo, GradientStopData, Instance, KIND_IMAGE, LayerItem, Scene,
 };
 use spes_text::GlyphAtlas;
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::mem::size_of;
 use std::num::NonZeroU64;
 use std::sync::mpsc::{Receiver, TryRecvError, channel};
@@ -505,12 +505,14 @@ pub struct RenderFrame<'a> {
 }
 
 pub struct Renderer {
-    format: TextureFormat,
     compute_layout: BindGroupLayout,
     render_layout: BindGroupLayout,
     composite_layout: BindGroupLayout,
     blur_layout: BindGroupLayout,
     blit_layout: BindGroupLayout,
+    blit_pipeline_layout: PipelineLayout,
+    blit_shader: wgpu::ShaderModule,
+    blit_pipelines: HashMap<TextureFormat, RenderPipeline>,
     cull_pipeline: ComputePipeline,
     scan_pipeline: ComputePipeline,
     batch_pipeline: ComputePipeline,
@@ -518,14 +520,15 @@ pub struct Renderer {
     render_pipeline: RenderPipeline,
     composite_pipeline: RenderPipeline,
     blur_pipeline: RenderPipeline,
-    blit_pipeline: RenderPipeline,
     atlas_texture: wgpu::Texture,
     atlas_view: TextureView,
+    atlas_id: u64,
     atlas_size: u32,
     atlas_pages: u32,
     atlas_page_revisions: Vec<u64>,
     image_texture: wgpu::Texture,
     image_view: TextureView,
+    image_id: u64,
     sampler: wgpu::Sampler,
     capacities: Capacities,
     resources: Resources,
@@ -545,7 +548,7 @@ pub struct Renderer {
 }
 
 impl Renderer {
-    pub fn new(gpu: &GpuDevice, format: TextureFormat) -> Self {
+    pub fn new(gpu: &GpuDevice) -> Self {
         let device = gpu.device();
         let compute_shader = device.create_shader_module(ShaderModuleDescriptor {
             label: Some("spes.gpu_driven"),
@@ -776,20 +779,6 @@ impl Renderer {
             "fs_main",
             OFFSCREEN_FORMAT,
         );
-        let encode_blit = !format.is_srgb()
-            && matches!(
-                format,
-                TextureFormat::Rgba8Unorm | TextureFormat::Bgra8Unorm
-            );
-        let blit_pipeline = fullscreen_pipeline(
-            device,
-            &blit_pipeline_layout,
-            &blit_shader,
-            "spes.blit",
-            "vs_main",
-            if encode_blit { "fs_encode" } else { "fs_main" },
-            format,
-        );
         let (atlas_texture, atlas_view) = glyph_texture(device, spes_text::ATLAS_SIZE, 1);
         let (image_texture, image_view) =
             texture(device, "spes.image_atlas", 1, TextureFormat::Rgba8UnormSrgb);
@@ -856,12 +845,14 @@ impl Renderer {
             })
             .collect();
         Self {
-            format,
             compute_layout,
             render_layout,
             composite_layout,
             blur_layout,
             blit_layout,
+            blit_pipeline_layout,
+            blit_shader,
+            blit_pipelines: HashMap::new(),
             cull_pipeline,
             scan_pipeline,
             batch_pipeline,
@@ -869,14 +860,15 @@ impl Renderer {
             render_pipeline,
             composite_pipeline,
             blur_pipeline,
-            blit_pipeline,
             atlas_texture,
             atlas_view,
+            atlas_id: 0,
             atlas_size: spes_text::ATLAS_SIZE,
             atlas_pages: 1,
             atlas_page_revisions: vec![0],
             image_texture,
             image_view,
+            image_id: 0,
             sampler,
             capacities,
             resources,
@@ -894,10 +886,6 @@ impl Renderer {
             image_revision: 0,
             image_size: 1,
         }
-    }
-
-    pub fn format(&self) -> TextureFormat {
-        self.format
     }
 
     pub fn stats(&self) -> &FrameStats {
@@ -1041,7 +1029,7 @@ impl Renderer {
     pub fn render(
         &mut self,
         gpu: &GpuDevice,
-        target: &TextureView,
+        target: RenderTarget<'_>,
         viewport: Size,
         scale: f32,
         scene: &Scene,
@@ -1063,7 +1051,7 @@ impl Renderer {
     pub fn render_with_images(
         &mut self,
         gpu: &GpuDevice,
-        target: &TextureView,
+        target: RenderTarget<'_>,
         viewport: Size,
         scale: f32,
         frame: RenderFrame<'_>,
@@ -1074,7 +1062,7 @@ impl Renderer {
     fn render_frame(
         &mut self,
         gpu: &GpuDevice,
-        target: &TextureView,
+        target: RenderTarget<'_>,
         viewport: Size,
         scale: f32,
         frame: RenderFrame<'_>,
@@ -1101,18 +1089,47 @@ impl Renderer {
         );
         let device = gpu.device();
         let queue = gpu.queue();
+        let target_format = target.format();
+        let blit_pipeline = if let Some(pipeline) = self.blit_pipelines.get(&target_format) {
+            pipeline.clone()
+        } else {
+            let encode_blit = !target_format.is_srgb()
+                && matches!(
+                    target_format,
+                    TextureFormat::Rgba8Unorm | TextureFormat::Bgra8Unorm
+                );
+            let pipeline = fullscreen_pipeline(
+                device,
+                &self.blit_pipeline_layout,
+                &self.blit_shader,
+                "spes.blit",
+                "vs_main",
+                if encode_blit { "fs_encode" } else { "fs_main" },
+                target_format,
+            );
+            self.blit_pipelines.insert(target_format, pipeline.clone());
+            pipeline
+        };
         let mut textures_changed = false;
         let pages = atlas.page_count().max(1);
-        if atlas.size() != self.atlas_size || pages != self.atlas_pages {
-            let (created, view) = glyph_texture(device, atlas.size(), pages);
-            self.atlas_texture = created;
-            self.atlas_view = view;
-            self.atlas_size = atlas.size();
-            self.atlas_pages = pages;
-            self.atlas_page_revisions = vec![0; pages as usize];
-            textures_changed = true;
+        let atlas_switched = atlas.id() != self.atlas_id;
+        let same_atlas_shape = atlas.size() == self.atlas_size && pages == self.atlas_pages;
+        if atlas_switched || !same_atlas_shape {
+            if same_atlas_shape {
+                self.atlas_page_revisions = vec![0; pages as usize];
+            } else {
+                let (created, view) = glyph_texture(device, atlas.size(), pages);
+                self.atlas_texture = created;
+                self.atlas_view = view;
+                self.atlas_size = atlas.size();
+                self.atlas_pages = pages;
+                self.atlas_page_revisions = vec![0; pages as usize];
+                textures_changed = true;
+            }
+            self.atlas_id = atlas.id();
         }
         let image_atlas_size = if let Some(images) = images {
+            let image_switched = images.id() != self.image_id;
             if images.size() != self.image_size {
                 let (created, view) = texture(
                     device,
@@ -1123,8 +1140,12 @@ impl Renderer {
                 self.image_texture = created;
                 self.image_view = view;
                 self.image_size = images.size();
+                self.image_revision = 0;
                 textures_changed = true;
+            } else if image_switched {
+                self.image_revision = 0;
             }
+            self.image_id = images.id();
             images.size() as f32
         } else {
             self.image_size as f32
@@ -1396,7 +1417,7 @@ impl Renderer {
             let mut pass = encoder.begin_render_pass(&RenderPassDescriptor {
                 label: Some("spes.present"),
                 color_attachments: &[Some(RenderPassColorAttachment {
-                    view: target,
+                    view: target.view(),
                     depth_slice: None,
                     resolve_target: None,
                     ops: Operations {
@@ -1406,7 +1427,7 @@ impl Renderer {
                 })],
                 ..Default::default()
             });
-            pass.set_pipeline(&self.blit_pipeline);
+            pass.set_pipeline(&blit_pipeline);
             pass.set_bind_group(0, &blit_group, &[]);
             pass.draw(0..3, 0..1);
         }
@@ -2292,12 +2313,13 @@ mod tests {
     use super::*;
     use spes_data::Store;
     use spes_document::parse_document;
-    use spes_gpu::Backend;
+    use spes_gpu::{AdapterKind, Backend};
     use spes_image::{ImageData, ImageSource, ImageStore};
     use spes_layout::LayoutEngine;
     use spes_paint::{PaintInput, Painter};
     use spes_text::TextEngine;
-    use spes_ui::Ui;
+    use spes_ui::{Ui, UiResources};
+    use std::sync::Arc;
 
     fn paint_with_atlas(
         text: &str,
@@ -2343,13 +2365,32 @@ mod tests {
     }
 
     fn open_backend(backend: Backend) -> Option<GpuDevice> {
-        match GpuDevice::open_backend(backend).or_else(|_| GpuDevice::open_fallback(backend)) {
+        match GpuDevice::open_backend(backend).or_else(|_| GpuDevice::open_software(backend)) {
             Ok(gpu) => {
                 eprintln!("rendering with {:?} on {}", gpu.backend(), gpu.info().name);
                 Some(gpu)
             }
             Err(_) => None,
         }
+    }
+
+    fn available_devices() -> Vec<GpuDevice> {
+        let mut devices = Vec::new();
+        for backend in Backend::ALL {
+            for kind in AdapterKind::ALL {
+                if let Ok(gpu) = GpuDevice::open_adapter(backend, kind) {
+                    eprintln!(
+                        "validating {:?} {} adapter on {} ({:?})",
+                        backend,
+                        kind.name(),
+                        gpu.info().name,
+                        gpu.info().device_type
+                    );
+                    devices.push(gpu);
+                }
+            }
+        }
+        devices
     }
 
     fn pixel(pixels: &[u8], width: u32, x: u32, y: u32) -> [u8; 4] {
@@ -2362,19 +2403,41 @@ mod tests {
         ]
     }
 
-    fn render_ui(ui: &mut Ui, gpu: &GpuDevice, width: u32, height: u32) -> Vec<u8> {
-        let target = Offscreen::new(gpu.device(), width, height);
-        let mut renderer = Renderer::new(gpu, Offscreen::format());
+    fn render_ui_target(
+        renderer: &mut Renderer,
+        ui: &Ui,
+        gpu: &GpuDevice,
+        target: RenderTarget<'_>,
+        viewport: Size,
+        scale: f32,
+    ) {
+        let resource_handle = ui.resources();
+        let resources = resource_handle
+            .lock()
+            .expect("ui resources are not borrowed recursively");
         renderer.render_with_images(
             gpu,
-            target.view(),
-            Size::new(width as f32, height as f32),
-            1.0,
+            target,
+            viewport,
+            scale,
             RenderFrame {
                 scene: ui.scene(),
-                atlas: ui.atlas(),
-                images: Some(ui.image_atlas()),
+                atlas: resources.atlas(),
+                images: Some(resources.image_atlas()),
             },
+        );
+    }
+
+    fn render_ui(ui: &mut Ui, gpu: &GpuDevice, width: u32, height: u32) -> Vec<u8> {
+        let target = Offscreen::new(gpu.device(), width, height);
+        let mut renderer = Renderer::new(gpu);
+        render_ui_target(
+            &mut renderer,
+            ui,
+            gpu,
+            target.target(),
+            Size::new(width as f32, height as f32),
+            1.0,
         );
         target.read_rgba8(gpu)
     }
@@ -2597,10 +2660,10 @@ mod tests {
                 continue;
             };
             let target = Offscreen::new(gpu.device(), 160, 96);
-            let mut renderer = Renderer::new(&gpu, Offscreen::format());
+            let mut renderer = Renderer::new(&gpu);
             renderer.render(
                 &gpu,
-                target.view(),
+                target.target(),
                 Size::new(160.0, 96.0),
                 1.0,
                 &scene,
@@ -2882,10 +2945,10 @@ mod tests {
                 continue;
             };
             let target = Offscreen::new(gpu.device(), 800, 80);
-            let mut renderer = Renderer::new(&gpu, Offscreen::format());
+            let mut renderer = Renderer::new(&gpu);
             renderer.render(
                 &gpu,
-                target.view(),
+                target.target(),
                 Size::new(800.0, 80.0),
                 1.0,
                 &scene,
@@ -2971,18 +3034,23 @@ mod tests {
             };
             let ui = Ui::from_toml(source, Size::new(240.0, 180.0));
             let target = Offscreen::new(gpu.device(), 240, 180);
-            let mut renderer = Renderer::new(&gpu, Offscreen::format());
+            let mut renderer = Renderer::new(&gpu);
+            let resource_handle = ui.resources();
+            let resources = resource_handle
+                .lock()
+                .expect("ui resources are not borrowed recursively");
             renderer.render_with_images(
                 &gpu,
-                target.view(),
+                target.target(),
                 Size::new(240.0, 180.0),
                 1.0,
                 RenderFrame {
                     scene: ui.scene(),
-                    atlas: ui.atlas(),
-                    images: Some(ui.image_atlas()),
+                    atlas: resources.atlas(),
+                    images: Some(resources.image_atlas()),
                 },
             );
+            drop(resources);
             let stats = renderer.stats();
             let full = 240u64 * 180u64;
             assert!(stats.layers == 2, "layer count on {backend:?}: {stats:?}");
@@ -3037,10 +3105,10 @@ mod tests {
                 continue;
             };
             let target = Offscreen::new(gpu.device(), 64, 64);
-            let mut renderer = Renderer::new(&gpu, Offscreen::format());
+            let mut renderer = Renderer::new(&gpu);
             renderer.render(
                 &gpu,
-                target.view(),
+                target.target(),
                 Size::new(64.0, 64.0),
                 1.0,
                 &scene,
@@ -3067,7 +3135,7 @@ mod tests {
             }
             renderer.render(
                 &gpu,
-                target.view(),
+                target.target(),
                 Size::new(64.0, 64.0),
                 1.0,
                 &scene,
@@ -3104,10 +3172,10 @@ mod tests {
                 continue;
             };
             let target = Offscreen::new(gpu.device(), 64, 64);
-            let mut renderer = Renderer::new(&gpu, Offscreen::format());
+            let mut renderer = Renderer::new(&gpu);
             renderer.render(
                 &gpu,
-                target.view(),
+                target.target(),
                 Size::new(64.0, 64.0),
                 1.0,
                 &scene,
@@ -3123,6 +3191,229 @@ mod tests {
             assert!(
                 background[3] > 240 && background[0] < 20,
                 "background on {backend:?}: {background:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn renders_shared_resources_into_multiple_views_and_formats() {
+        let source_a = r##"
+            [ui]
+            width = 160
+            height = 96
+            background = "#000000"
+
+            [[ui.children]]
+            position = "absolute"
+            left = 12
+            top = 30
+            width = 140
+            height = 36
+            text = "View A"
+            color = "#ffffff"
+            font_size = 24
+            "##;
+        let source_b = r##"
+            [ui]
+            width = 120
+            height = 140
+            background = "#000000"
+
+            [[ui.children]]
+            name = "card"
+            position = "absolute"
+            left = 16
+            top = 16
+            width = 88
+            height = 40
+            background = "#ff0000"
+
+            [[ui.children]]
+            position = "absolute"
+            left = 16
+            top = 76
+            width = 100
+            height = 36
+            text = "View B"
+            color = "#00ff00"
+            font_size = 22
+            "##;
+        let devices = available_devices();
+        assert!(
+            !devices.is_empty(),
+            "at least one modern hardware or software adapter is available"
+        );
+        for gpu in devices {
+            let resources = UiResources::shared();
+            let first = Ui::from_toml_with_resources(
+                Arc::clone(&resources),
+                source_a,
+                Size::new(160.0, 96.0),
+            );
+            let second = Ui::from_toml_with_resources(
+                Arc::clone(&resources),
+                source_b,
+                Size::new(120.0, 140.0),
+            );
+            let mut renderer = Renderer::new(&gpu);
+            let target_a = Offscreen::new(gpu.device(), 160, 96);
+            let target_b = Offscreen::new(gpu.device(), 120, 140);
+            render_ui_target(
+                &mut renderer,
+                &first,
+                &gpu,
+                target_a.target(),
+                Size::new(160.0, 96.0),
+                1.0,
+            );
+            render_ui_target(
+                &mut renderer,
+                &second,
+                &gpu,
+                target_b.target(),
+                Size::new(120.0, 140.0),
+                1.0,
+            );
+            let pixels_a = target_a.read_rgba8(&gpu);
+            let pixels_b = target_b.read_rgba8(&gpu);
+            let white_text = pixels_a
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .filter(|pixel| pixel[0] > 200 && pixel[1] > 200 && pixel[2] > 200)
+                .count();
+            assert!(
+                white_text > 20,
+                "first view text on {:?}: {white_text}",
+                gpu.info().name
+            );
+            let card = pixel(&pixels_b, 120, 60, 36);
+            assert!(
+                card[0] > 230 && card[1] < 30 && card[2] < 30,
+                "second view card on {:?}: {card:?}",
+                gpu.info().name
+            );
+            let green_text = pixels_b
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .filter(|pixel| pixel[1] > 180 && pixel[0] < 80 && pixel[2] < 80)
+                .count();
+            assert!(
+                green_text > 20,
+                "second view text on {:?}: {green_text}",
+                gpu.info().name
+            );
+            let encoded = Offscreen::with_format(gpu.device(), 160, 96, TextureFormat::Rgba8Unorm);
+            render_ui_target(
+                &mut renderer,
+                &first,
+                &gpu,
+                encoded.target(),
+                Size::new(160.0, 96.0),
+                1.0,
+            );
+            let encoded_pixels = encoded.read_rgba8(&gpu);
+            let encoded_text = encoded_pixels
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .filter(|pixel| pixel[0] > 200 && pixel[1] > 200 && pixel[2] > 200)
+                .count();
+            assert!(
+                encoded_text > 20,
+                "encoded blit target on {:?}: {encoded_text}",
+                gpu.info().name
+            );
+        }
+    }
+
+    #[test]
+    fn validates_adapters_target_recreation_and_device_loss_recovery() {
+        let source = r##"
+            [data]
+            label = "Spes"
+
+            [ui]
+            width = "100%"
+            height = "100%"
+            background = { from = "#223355", to = "#aa3300", direction = "horizontal" }
+
+            [[ui.children]]
+            position = "absolute"
+            left = 12
+            top = 18
+            width = 96
+            height = 42
+            text = "{label}"
+            color = "#ffffff"
+            font_size = 24
+            "##;
+        let devices = available_devices();
+        assert!(
+            !devices.is_empty(),
+            "at least one modern hardware or software adapter is available"
+        );
+        for gpu in devices {
+            let backend = gpu.backend();
+            let name = gpu.info().name.clone();
+            let kind = if gpu.info().device_type == wgpu::DeviceType::Cpu {
+                AdapterKind::Software
+            } else {
+                AdapterKind::Hardware
+            };
+            let resources = UiResources::shared();
+            let mut ui = Ui::from_toml_with_resources(
+                Arc::clone(&resources),
+                source,
+                Size::new(120.0, 80.0),
+            );
+            let mut renderer = Renderer::new(&gpu);
+            for iteration in 0..16 {
+                let width = 96 + (iteration % 4) * 16;
+                let height = 64 + (iteration % 3) * 16;
+                ui.set_viewport(Size::new(width as f32, height as f32));
+                ui.update();
+                let target = if iteration % 2 == 0 {
+                    Offscreen::new(gpu.device(), width, height)
+                } else {
+                    Offscreen::with_format(gpu.device(), width, height, TextureFormat::Rgba8Unorm)
+                };
+                render_ui_target(
+                    &mut renderer,
+                    &ui,
+                    &gpu,
+                    target.target(),
+                    Size::new(width as f32, height as f32),
+                    1.0,
+                );
+                let pixels = target.read_rgba8(&gpu);
+                let sample = pixel(&pixels, width, width / 2, height - 4);
+                assert!(
+                    sample[3] > 240,
+                    "target recreation on {backend:?} {name} iteration {iteration}: {sample:?}"
+                );
+            }
+            gpu.device().destroy();
+            let _ = gpu.device().poll(PollType::wait_indefinitely());
+            assert!(gpu.is_lost(), "device loss callback on {backend:?} {name}");
+            let recovered = GpuDevice::open_adapter(backend, kind)
+                .expect("the adapter reopens after device loss");
+            let mut renderer = Renderer::new(&recovered);
+            let target = Offscreen::new(recovered.device(), 120, 80);
+            render_ui_target(
+                &mut renderer,
+                &ui,
+                &recovered,
+                target.target(),
+                Size::new(120.0, 80.0),
+                1.0,
+            );
+            let pixels = target.read_rgba8(&recovered);
+            let center = pixel(&pixels, 120, 60, 40);
+            assert!(
+                center[3] > 240,
+                "recovered render on {backend:?} {name}: {center:?}"
             );
         }
     }

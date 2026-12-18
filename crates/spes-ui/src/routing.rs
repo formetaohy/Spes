@@ -1,4 +1,4 @@
-use super::{Ui, UiEvent};
+use super::{Ui, UiEvent, UiResources};
 use crate::input::{Key, KeyInput, KeyState, NamedKey};
 use spes_data::{Path, Value};
 use spes_document::{ActionOp, NodeId};
@@ -11,6 +11,15 @@ enum EditableOutcome {
 
 impl Ui {
     pub fn invoke_action(&mut self, name: &str, target: Option<NodeId>) -> bool {
+        self.with_resources(|ui, resources| ui.invoke_action_with(resources, name, target))
+    }
+
+    fn invoke_action_with(
+        &mut self,
+        resources: &mut UiResources,
+        name: &str,
+        target: Option<NodeId>,
+    ) -> bool {
         let operations = self
             .document
             .action(name)
@@ -36,7 +45,7 @@ impl Ui {
             name: name.to_string(),
             target,
         });
-        self.update();
+        self.update_with(resources);
         changed
     }
 
@@ -66,7 +75,7 @@ impl Ui {
         changed
     }
 
-    fn click_event(&mut self, id: NodeId) -> UiEvent {
+    fn click_event_with(&mut self, resources: &mut UiResources, id: NodeId) -> UiEvent {
         let mut current = Some(id);
         let mut action = None;
         while let Some(candidate) = current {
@@ -77,13 +86,17 @@ impl Ui {
             current = self.document.node(candidate).parent();
         }
         if let Some(name) = action {
-            self.invoke_action(&name, Some(id));
+            self.invoke_action_with(resources, &name, Some(id));
         }
         UiEvent::Click(id)
     }
 
-    pub(crate) fn trigger_click(&mut self, id: NodeId) -> UiEvent {
-        self.click_event(id)
+    pub(crate) fn trigger_click_with(
+        &mut self,
+        resources: &mut UiResources,
+        id: NodeId,
+    ) -> UiEvent {
+        self.click_event_with(resources, id)
     }
 
     fn node_binding(&self, input: &KeyInput) -> Option<String> {
@@ -109,12 +122,18 @@ impl Ui {
     }
 
     pub fn key(&mut self, input: KeyInput) -> Option<UiEvent> {
-        self.update();
+        self.with_resources(|ui, resources| ui.key_with(resources, input))
+    }
+
+    fn key_with(&mut self, resources: &mut UiResources, input: KeyInput) -> Option<UiEvent> {
+        self.update_with(resources);
         let editable = self.focused.filter(|id| self.is_editable_enabled(*id));
         if let Some(id) = editable {
             match input.state {
                 KeyState::Pressed => {
-                    if let EditableOutcome::Consumed(event) = self.key_editable(id, &input) {
+                    if let EditableOutcome::Consumed(event) =
+                        self.key_editable(resources, id, &input)
+                    {
                         return event;
                     }
                 }
@@ -123,26 +142,26 @@ impl Ui {
         }
         if input.state == KeyState::Released {
             let active = self.key_pressed.take()?;
-            self.apply_state_change(&[Some(active)]);
+            self.apply_state_change(resources, &[Some(active)]);
             if self.focused == Some(active)
                 && self
                     .resolved
                     .get(&active)
                     .is_some_and(|resolved| !resolved.disabled)
             {
-                return Some(self.click_event(active));
+                return Some(self.click_event_with(resources, active));
             }
             return None;
         }
         if let Some(action) = self.node_binding(&input) {
             if !input.repeat {
-                self.invoke_action(&action, self.focused);
+                self.invoke_action_with(resources, &action, self.focused);
             }
             return None;
         }
         if let Some(action) = self.global_binding(&input) {
             if !input.repeat {
-                self.invoke_action(&action, self.focused);
+                self.invoke_action_with(resources, &action, self.focused);
             }
             return None;
         }
@@ -152,7 +171,7 @@ impl Ui {
         match (&input.key, input.state) {
             (Key::Named(NamedKey::Tab), KeyState::Pressed) => {
                 let old = self.focused;
-                let next = self.move_focus(input.modifiers.shift);
+                let next = self.move_focus(resources, input.modifiers.shift);
                 (next != old)
                     .then_some(UiEvent::FocusChanged(next))
                     .or(Some(UiEvent::UnhandledKey(input)))
@@ -162,8 +181,8 @@ impl Ui {
                     return Some(UiEvent::UnhandledKey(input));
                 };
                 self.cancel_preedit_for(Some(old));
-                self.apply_state_change(&[Some(old)]);
-                self.refresh_editor_scene();
+                self.apply_state_change(resources, &[Some(old)]);
+                self.refresh_editor_scene(resources);
                 Some(UiEvent::FocusChanged(None))
             }
             (
@@ -179,7 +198,7 @@ impl Ui {
                     return Some(UiEvent::UnhandledKey(input));
                 };
                 let old = self.focused;
-                let Some(next) = self.move_focus_direction(key) else {
+                let Some(next) = self.move_focus_direction(resources, key) else {
                     return Some(UiEvent::UnhandledKey(input));
                 };
                 (Some(next) != old)
@@ -200,7 +219,7 @@ impl Ui {
                 let old = self.key_pressed;
                 self.key_pressed = Some(id);
                 if old != Some(id) {
-                    self.apply_state_change(&[old, Some(id)]);
+                    self.apply_state_change(resources, &[old, Some(id)]);
                 }
                 None
             }
@@ -208,7 +227,12 @@ impl Ui {
         }
     }
 
-    fn key_editable(&mut self, id: NodeId, input: &KeyInput) -> EditableOutcome {
+    fn key_editable(
+        &mut self,
+        resources: &mut UiResources,
+        id: NodeId,
+        input: &KeyInput,
+    ) -> EditableOutcome {
         match &input.key {
             Key::Named(NamedKey::Tab) => EditableOutcome::Unhandled,
             Key::Named(NamedKey::Escape) => {
@@ -218,7 +242,7 @@ impl Ui {
                     .is_some_and(|editor| editor.has_preedit());
                 if has_preedit {
                     self.cancel_preedit_for(Some(id));
-                    self.refresh_editor_scene();
+                    self.refresh_editor_scene(resources);
                     return EditableOutcome::Consumed(None);
                 }
                 let has_selection = self
@@ -227,9 +251,9 @@ impl Ui {
                     .is_some_and(|editor| editor.has_selection());
                 if has_selection {
                     if let Some(editor) = self.editors.get_mut(&id) {
-                        editor.clear_selection(&mut self.text);
+                        editor.clear_selection(&mut resources.text);
                     }
-                    self.refresh_editor_scene();
+                    self.refresh_editor_scene(resources);
                     return EditableOutcome::Consumed(None);
                 }
                 EditableOutcome::Unhandled
@@ -239,8 +263,8 @@ impl Ui {
                 let changed = self
                     .editors
                     .get_mut(&id)
-                    .is_some_and(|editor| editor.enter(&mut self.text));
-                self.finish_edit(id, changed);
+                    .is_some_and(|editor| editor.enter(&mut resources.text));
+                self.finish_edit(resources, id, changed);
                 EditableOutcome::Consumed(None)
             }
             Key::Named(NamedKey::Space) => {
@@ -249,7 +273,7 @@ impl Ui {
                     .editors
                     .get_mut(&id)
                     .is_some_and(|editor| editor.insert(" "));
-                self.finish_edit(id, changed);
+                self.finish_edit(resources, id, changed);
                 EditableOutcome::Consumed(None)
             }
             Key::Named(NamedKey::Backspace) => {
@@ -260,8 +284,8 @@ impl Ui {
                 let changed = self
                     .editors
                     .get_mut(&id)
-                    .is_some_and(|editor| editor.backspace(&mut self.text));
-                self.finish_edit(id, changed);
+                    .is_some_and(|editor| editor.backspace(&mut resources.text));
+                self.finish_edit(resources, id, changed);
                 EditableOutcome::Consumed(None)
             }
             Key::Named(NamedKey::Delete) => {
@@ -272,8 +296,8 @@ impl Ui {
                 let changed = self
                     .editors
                     .get_mut(&id)
-                    .is_some_and(|editor| editor.delete(&mut self.text));
-                self.finish_edit(id, changed);
+                    .is_some_and(|editor| editor.delete(&mut resources.text));
+                self.finish_edit(resources, id, changed);
                 EditableOutcome::Consumed(None)
             }
             Key::Named(
@@ -304,9 +328,9 @@ impl Ui {
                     _ => return EditableOutcome::Unhandled,
                 };
                 if let Some(editor) = self.editors.get_mut(&id) {
-                    editor.move_cursor(&mut self.text, motion, input.modifiers.shift);
+                    editor.move_cursor(&mut resources.text, motion, input.modifiers.shift);
                 }
-                self.refresh_editor_scene();
+                self.refresh_editor_scene(resources);
                 EditableOutcome::Consumed(None)
             }
             Key::Character(text) => {
@@ -326,23 +350,23 @@ impl Ui {
                                 if let Some(editor) = self.editors.get_mut(&id) {
                                     editor.select_all();
                                 }
-                                self.refresh_editor_scene();
+                                self.refresh_editor_scene(resources);
                                 return EditableOutcome::Consumed(None);
                             }
                             'b' | 'i' | 'u' => {
-                                self.toggle_selection_style(id, shortcut);
+                                self.toggle_selection_style(resources, id, shortcut);
                                 return EditableOutcome::Consumed(None);
                             }
                             'z' => {
                                 if input.modifiers.shift {
-                                    self.redo();
+                                    self.redo_with(resources);
                                 } else {
-                                    self.undo();
+                                    self.undo_with(resources);
                                 }
                                 return EditableOutcome::Consumed(None);
                             }
                             'y' => {
-                                self.redo();
+                                self.redo_with(resources);
                                 return EditableOutcome::Consumed(None);
                             }
                             _ => {}
@@ -361,7 +385,7 @@ impl Ui {
                     .editors
                     .get_mut(&id)
                     .is_some_and(|editor| editor.insert(text));
-                self.finish_edit(id, changed);
+                self.finish_edit(resources, id, changed);
                 EditableOutcome::Consumed(None)
             }
             _ => EditableOutcome::Unhandled,

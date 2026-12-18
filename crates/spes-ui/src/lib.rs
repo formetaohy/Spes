@@ -2,11 +2,13 @@ mod animation;
 mod dependencies;
 mod input;
 mod lists;
+mod resources;
 mod routing;
 mod scroll;
 mod semantics;
 
 pub use input::{ImeEvent, Key, KeyInput, KeyState, Modifiers, NamedKey, UiEvent};
+pub use resources::UiResources;
 pub use semantics::{SemanticAction, Semantics, SemanticsNode};
 pub use spes_input::KeyChord;
 
@@ -20,11 +22,12 @@ use spes_document::{
     Transition, VisualStyle,
 };
 use spes_geometry::{Corners, Edges, Point, Rect, Size};
-use spes_image::{ImageAtlas, ImageSource, ImageStore};
+use spes_image::{ImageSource, ImageStore};
 use spes_layout::{LayoutEngine, text_format, text_format_with_patch};
 use spes_paint::{PaintInput, Scene, ScenePainter};
-use spes_text::{GlyphAtlas, TextEditor, TextEngine};
+use spes_text::TextEditor;
 use std::collections::{HashMap, HashSet};
+use std::sync::{Arc, Mutex, MutexGuard};
 
 struct ChangeOutcome {
     layout_changed: bool,
@@ -55,16 +58,16 @@ pub struct Ui {
     pending_scrolls: HashSet<NodeId>,
     dirty_lists: HashSet<NodeId>,
     layout: LayoutEngine,
-    text: TextEngine,
-    atlas: GlyphAtlas,
-    images: ImageStore,
-    image_atlas: ImageAtlas,
+    resources: Arc<Mutex<UiResources>>,
     scene: Scene,
     scene_painter: ScenePainter,
     viewport: Size,
     scale: f32,
     built_viewport: Size,
     built_scale: f32,
+    image_revision: u64,
+    atlas_placement: u64,
+    image_placement: u64,
     generation: u64,
     hovered: Option<NodeId>,
     pressed: Option<NodeId>,
@@ -81,14 +84,14 @@ pub struct Ui {
 
 impl Ui {
     pub fn new(document: Document, data: Value, viewport: Size) -> Self {
-        Self::new_with_images(document, data, viewport, ImageStore::new())
+        Self::new_with_resources(UiResources::shared(), document, data, viewport)
     }
 
-    pub fn new_with_images(
+    pub fn new_with_resources(
+        resources: Arc<Mutex<UiResources>>,
         document: Document,
         data: Value,
         viewport: Size,
-        images: ImageStore,
     ) -> Self {
         assert!(
             viewport.width > 0.0 && viewport.height > 0.0,
@@ -106,16 +109,16 @@ impl Ui {
             pending_scrolls: HashSet::new(),
             dirty_lists: HashSet::new(),
             layout: LayoutEngine::new(),
-            text: TextEngine::new(),
-            atlas: GlyphAtlas::default(),
-            images,
-            image_atlas: ImageAtlas::default(),
+            resources,
             scene: Scene::new(),
             scene_painter: ScenePainter::new(),
             viewport,
             scale: 1.0,
             built_viewport: Size::ZERO,
             built_scale: 0.0,
+            image_revision: 0,
+            atlas_placement: 0,
+            image_placement: 0,
             generation: 0,
             hovered: None,
             pressed: None,
@@ -130,8 +133,26 @@ impl Ui {
             debug_overlay: None,
         };
         ui.initialize_lists();
-        ui.rebuild();
+        let handle = Arc::clone(&ui.resources);
+        let mut resources = handle
+            .lock()
+            .expect("ui resources are not borrowed recursively");
+        ui.rebuild(&mut resources);
         ui
+    }
+
+    pub fn new_with_images(
+        document: Document,
+        data: Value,
+        viewport: Size,
+        images: ImageStore,
+    ) -> Self {
+        Self::new_with_resources(
+            UiResources::shared_with_images(images),
+            document,
+            data,
+            viewport,
+        )
     }
 
     pub fn from_toml(source: &str, viewport: Size) -> Self {
@@ -139,12 +160,54 @@ impl Ui {
         Self::new(file.document, file.data, viewport)
     }
 
+    pub fn from_toml_with_resources(
+        resources: Arc<Mutex<UiResources>>,
+        source: &str,
+        viewport: Size,
+    ) -> Self {
+        let file = spes_document::parse_document(source);
+        Self::new_with_resources(resources, file.document, file.data, viewport)
+    }
+
     pub fn from_toml_with_images(source: &str, viewport: Size, images: ImageStore) -> Self {
         let file = spes_document::parse_document(source);
         Self::new_with_images(file.document, file.data, viewport, images)
     }
 
-    fn rebuild(&mut self) {
+    fn with_resources<R>(&mut self, f: impl FnOnce(&mut Self, &mut UiResources) -> R) -> R {
+        let handle = Arc::clone(&self.resources);
+        let mut resources = handle
+            .lock()
+            .expect("ui resources are not borrowed recursively");
+        f(self, &mut resources)
+    }
+
+    pub fn resources(&self) -> Arc<Mutex<UiResources>> {
+        Arc::clone(&self.resources)
+    }
+
+    pub fn lock_resources(&self) -> MutexGuard<'_, UiResources> {
+        self.resources
+            .lock()
+            .expect("ui resources are not borrowed recursively")
+    }
+
+    fn sync_shared(&mut self, resources: &UiResources) -> bool {
+        let mut changed = false;
+        if resources.image_revision != self.image_revision {
+            self.image_revision = resources.image_revision;
+            self.scene_painter.invalidate_images();
+            changed = true;
+        }
+        if resources.atlas.placement() != self.atlas_placement
+            || resources.image_atlas.placement() != self.image_placement
+        {
+            changed = true;
+        }
+        changed
+    }
+
+    fn rebuild(&mut self, resources: &mut UiResources) {
         self.resolved.clear();
         self.dependencies.clear();
         self.editable_nodes.clear();
@@ -174,7 +237,7 @@ impl Ui {
         self.layout.rebuild(
             &self.document,
             &self.resolved,
-            &mut self.text,
+            &mut resources.text,
             self.viewport,
         );
         self.layout.take_changed_rects();
@@ -189,13 +252,14 @@ impl Ui {
         self.lists.clear();
         self.events.clear();
         self.ime_preedit = None;
-        self.reconcile_layout(false, false);
+        self.reconcile_layout(resources, false, false);
         self.scene_painter.invalidate_all();
-        self.paint_scene();
+        self.paint_scene(resources);
         self.document.take_changes();
         self.store.take_dirty();
         self.built_viewport = self.viewport;
         self.built_scale = self.scale;
+        self.image_revision = resources.image_revision;
         self.generation = 1;
     }
 
@@ -254,14 +318,19 @@ impl Ui {
         }
     }
 
-    fn reconcile_layout(&mut self, mut layout_changed: bool, mut scene_changed: bool) -> bool {
+    fn reconcile_layout(
+        &mut self,
+        resources: &mut UiResources,
+        mut layout_changed: bool,
+        mut scene_changed: bool,
+    ) -> bool {
         self.mark_lists_for_rects();
         for _ in 0..8 {
             if layout_changed {
                 self.layout.compute(
                     &self.document,
                     &self.resolved,
-                    &mut self.text,
+                    &mut resources.text,
                     self.viewport,
                 );
                 layout_changed = false;
@@ -273,12 +342,12 @@ impl Ui {
                 }
                 self.mark_lists_for_rects();
             }
-            if self.sync_auxiliary() {
+            if self.sync_auxiliary(resources) {
                 self.layout.refresh_scrolled(&self.document);
                 scene_changed = true;
                 self.mark_lists_for_rects();
             }
-            let outcome = self.sync_lists();
+            let outcome = self.sync_lists(resources);
             layout_changed |= outcome.layout_changed;
             scene_changed |= outcome.scene_changed;
             self.mark_lists_for_rects();
@@ -296,6 +365,10 @@ impl Ui {
     }
 
     pub fn update(&mut self) {
+        self.with_resources(|ui, resources| ui.update_with(resources));
+    }
+
+    fn update_with(&mut self, resources: &mut UiResources) {
         let changes = self.document.take_changes();
         let dirty_paths = self.store.take_dirty();
         let viewport_changed = self.viewport != self.built_viewport;
@@ -307,7 +380,7 @@ impl Ui {
             self.dirty_lists.extend(self.list_nodes.iter().copied());
         }
         let mut layout_changed = viewport_changed;
-        let mut scene_changed = viewport_changed || scale_changed;
+        let mut scene_changed = viewport_changed || scale_changed || self.sync_shared(resources);
         for change in changes {
             match change {
                 DocumentChange::Added { parent, id } => {
@@ -330,7 +403,7 @@ impl Ui {
                     self.mark_containing_list(parent);
                 }
                 DocumentChange::NodeChanged(id) => {
-                    let outcome = self.recompute_node(id);
+                    let outcome = self.recompute_node(resources, id);
                     layout_changed |= outcome.layout_changed;
                     scene_changed |= outcome.scene_changed;
                 }
@@ -349,12 +422,12 @@ impl Ui {
                 if !self.resolved.contains_key(id) {
                     continue;
                 }
-                let outcome = self.recompute_node(*id);
+                let outcome = self.recompute_node(resources, *id);
                 layout_changed |= outcome.layout_changed;
                 scene_changed |= outcome.scene_changed;
             }
             if !lists.is_empty() {
-                scene_changed |= self.reconcile_layout(layout_changed, scene_changed);
+                scene_changed |= self.reconcile_layout(resources, layout_changed, scene_changed);
                 layout_changed = false;
             }
             for id in affected {
@@ -364,20 +437,20 @@ impl Ui {
                 {
                     continue;
                 }
-                let outcome = self.recompute_node(id);
+                let outcome = self.recompute_node(resources, id);
                 layout_changed |= outcome.layout_changed;
                 scene_changed |= outcome.scene_changed;
             }
         }
-        if self.reconcile_layout(layout_changed, scene_changed) {
-            self.paint_scene();
+        if self.reconcile_layout(resources, layout_changed, scene_changed) {
+            self.paint_scene(resources);
             self.generation += 1;
         }
         self.built_viewport = self.viewport;
         self.built_scale = self.scale;
     }
 
-    fn sync_auxiliary(&mut self) -> bool {
+    fn sync_auxiliary(&mut self, resources: &mut UiResources) -> bool {
         let editable: Vec<NodeId> = self.pending_editable.drain().collect();
         for id in editable {
             if !self.document.contains(id) || !self.editable_nodes.contains(&id) {
@@ -398,15 +471,18 @@ impl Ui {
             }) else {
                 continue;
             };
-            if self.editors.contains_key(&id) {
-                self.sync_editor(id, &text, &rich, &format, false);
-            } else {
-                let editor = if rich.is_empty() {
-                    TextEditor::new(&mut self.text, &text, &format, None)
-                } else {
-                    TextEditor::new_rich(&mut self.text, &rich, &format, None)
-                };
-                self.editors.insert(id, editor);
+            match self.editors.entry(id) {
+                std::collections::hash_map::Entry::Vacant(entry) => {
+                    let editor = if rich.is_empty() {
+                        TextEditor::new(&mut resources.text, &text, &format, None)
+                    } else {
+                        TextEditor::new_rich(&mut resources.text, &rich, &format, None)
+                    };
+                    entry.insert(editor);
+                }
+                std::collections::hash_map::Entry::Occupied(_) => {
+                    self.sync_editor(resources, id, &text, &rich, &format, false);
+                }
             }
         }
         let scrolls: Vec<NodeId> = self.pending_scrolls.drain().collect();
@@ -438,6 +514,7 @@ impl Ui {
 
     fn sync_editor(
         &mut self,
+        resources: &mut UiResources,
         id: NodeId,
         text: &str,
         rich: &[(String, spes_text::TextFormat)],
@@ -446,9 +523,9 @@ impl Ui {
     ) {
         let Some(editor) = self.editors.get_mut(&id) else {
             let editor = if rich.is_empty() {
-                TextEditor::new(&mut self.text, text, format, None)
+                TextEditor::new(&mut resources.text, text, format, None)
             } else {
-                TextEditor::new_rich(&mut self.text, rich, format, None)
+                TextEditor::new_rich(&mut resources.text, rich, format, None)
             };
             self.editors.insert(id, editor);
             return;
@@ -458,20 +535,20 @@ impl Ui {
                 self.ime_preedit = None;
             }
             if rich.is_empty() {
-                editor.set_format(&mut self.text, format);
-                editor.set_text(&mut self.text, text);
+                editor.set_format(&mut resources.text, format);
+                editor.set_text(&mut resources.text, text);
             } else {
                 editor.set_rich_text(rich, format);
             }
             return;
         }
-        editor.set_format(&mut self.text, format);
+        editor.set_format(&mut resources.text, format);
         if editor.has_preedit() {
             return;
         }
         if editor.content() != text {
             if rich.is_empty() {
-                editor.set_text(&mut self.text, text);
+                editor.set_text(&mut resources.text, text);
             } else {
                 editor.set_rich_text(rich, format);
             }
@@ -479,12 +556,16 @@ impl Ui {
     }
 
     pub fn advance(&mut self, seconds: f32) -> bool {
+        self.with_resources(|ui, resources| ui.advance_with(resources, seconds))
+    }
+
+    fn advance_with(&mut self, resources: &mut UiResources, seconds: f32) -> bool {
         assert!(
             seconds.is_finite() && seconds >= 0.0,
             "the frame delta is a finite non-negative duration"
         );
         let ids: Vec<NodeId> = self.animations.keys().copied().collect();
-        let mut scene_changed = false;
+        let mut scene_changed = self.sync_shared(resources);
         let mut transform_changed = false;
         for id in ids {
             let animation = self.animations.get_mut(&id).expect("the animation exists");
@@ -533,10 +614,10 @@ impl Ui {
             self.layout.refresh_scrolled(&self.document);
         }
         if scroll_moved || transform_changed {
-            scene_changed = self.reconcile_layout(false, scene_changed);
+            scene_changed = self.reconcile_layout(resources, false, scene_changed);
         }
         if scene_changed {
-            self.paint_scene();
+            self.paint_scene(resources);
             self.generation += 1;
         }
         self.is_animating()
@@ -584,7 +665,7 @@ impl Ui {
         self.mark_containing_list(id);
     }
 
-    fn recompute_node(&mut self, id: NodeId) -> ChangeOutcome {
+    fn recompute_node(&mut self, resources: &mut UiResources, id: NodeId) -> ChangeOutcome {
         let old = self
             .resolved
             .get(&id)
@@ -681,7 +762,7 @@ impl Ui {
             self.scene_painter.invalidate(id);
         }
         if is_text_input {
-            self.sync_editor(id, &text_value, &rich, &format, text_changed);
+            self.sync_editor(resources, id, &text_value, &rich, &format, text_changed);
         }
         if let Some(event) = validation_event {
             self.events.push(event);
@@ -694,7 +775,7 @@ impl Ui {
         }
     }
 
-    fn apply_state_change(&mut self, candidates: &[Option<NodeId>]) {
+    fn apply_state_change(&mut self, resources: &mut UiResources, candidates: &[Option<NodeId>]) {
         let mut seen = HashSet::new();
         let mut ids = Vec::new();
         for id in candidates.iter().flatten().copied() {
@@ -705,27 +786,23 @@ impl Ui {
         let mut layout_changed = false;
         let mut scene_changed = false;
         for id in ids {
-            let outcome = self.recompute_node(id);
+            let outcome = self.recompute_node(resources, id);
             layout_changed |= outcome.layout_changed;
             scene_changed |= outcome.scene_changed;
         }
-        if self.reconcile_layout(layout_changed, scene_changed) {
-            self.paint_scene();
+        if self.reconcile_layout(resources, layout_changed, scene_changed) {
+            self.paint_scene(resources);
             self.generation += 1;
         }
     }
 
-    fn paint_scene(&mut self) {
+    fn paint_scene(&mut self, resources: &mut UiResources) {
         let Self {
             document,
             resolved,
             layout,
             editors,
             focused,
-            text,
-            atlas,
-            images,
-            image_atlas,
             scene,
             scene_painter,
             scale,
@@ -738,13 +815,15 @@ impl Ui {
             layout,
             editors,
             focused: *focused,
-            text,
-            atlas,
-            images,
-            image_atlas,
+            text: &mut resources.text,
+            atlas: &mut resources.atlas,
+            images: &resources.images,
+            image_atlas: &mut resources.image_atlas,
             scale: *scale,
             viewport: *viewport,
         });
+        self.atlas_placement = resources.atlas.placement();
+        self.image_placement = resources.image_atlas.placement();
     }
 
     pub fn document(&self) -> &Document {
@@ -767,33 +846,27 @@ impl Ui {
         &self.scene
     }
 
-    pub fn atlas(&self) -> &GlyphAtlas {
-        &self.atlas
-    }
-
-    pub fn images(&self) -> &ImageStore {
-        &self.images
-    }
-
-    pub fn image_atlas(&self) -> &ImageAtlas {
-        &self.image_atlas
-    }
-
     pub fn define_image(&mut self, name: impl Into<String>, source: ImageSource) {
-        self.images.insert(name, source);
-        self.scene_painter.invalidate_images();
-        self.paint_scene();
-        self.generation += 1;
+        self.with_resources(|ui, resources| {
+            resources.define_image(name, source);
+            ui.image_revision = resources.image_revision;
+            ui.scene_painter.invalidate_images();
+            ui.paint_scene(resources);
+            ui.generation += 1;
+        });
     }
 
     pub fn remove_image(&mut self, name: &str) -> bool {
-        if !self.images.remove(name) {
-            return false;
-        }
-        self.scene_painter.invalidate_images();
-        self.paint_scene();
-        self.generation += 1;
-        true
+        self.with_resources(|ui, resources| {
+            if !resources.remove_image(name) {
+                return false;
+            }
+            ui.image_revision = resources.image_revision;
+            ui.scene_painter.invalidate_images();
+            ui.paint_scene(resources);
+            ui.generation += 1;
+            true
+        })
     }
 
     pub fn viewport(&self) -> Size {
@@ -863,8 +936,10 @@ impl Ui {
     }
 
     pub fn hit_test(&mut self, point: Point) -> Option<NodeId> {
-        self.update();
-        self.hit_test_current(point)
+        self.with_resources(|ui, resources| {
+            ui.update_with(resources);
+            ui.hit_test_current(point)
+        })
     }
 
     fn is_editable(&self, id: NodeId) -> bool {
@@ -975,7 +1050,7 @@ impl Ui {
         Some((origin, width))
     }
 
-    fn editor_click(&mut self, id: NodeId, point: Point) {
+    fn editor_click(&mut self, resources: &mut UiResources, id: NodeId, point: Point) {
         let Some((origin, width)) = self.text_input_geometry(id) else {
             return;
         };
@@ -983,16 +1058,16 @@ impl Ui {
         self.cancel_preedit_for(Some(id));
         if let Some(editor) = self.editors.get_mut(&id) {
             editor.click(
-                &mut self.text,
+                &mut resources.text,
                 local.x - origin.x,
                 local.y - origin.y,
                 width,
             );
         }
-        self.refresh_editor_scene();
+        self.refresh_editor_scene(resources);
     }
 
-    fn editor_drag(&mut self, id: NodeId, point: Point) {
+    fn editor_drag(&mut self, resources: &mut UiResources, id: NodeId, point: Point) {
         let Some((origin, width)) = self.text_input_geometry(id) else {
             return;
         };
@@ -1000,17 +1075,17 @@ impl Ui {
         self.cancel_preedit_for(Some(id));
         if let Some(editor) = self.editors.get_mut(&id) {
             editor.drag(
-                &mut self.text,
+                &mut resources.text,
                 local.x - origin.x,
                 local.y - origin.y,
                 width,
             );
         }
-        self.refresh_editor_scene();
+        self.refresh_editor_scene(resources);
     }
 
-    fn refresh_editor_scene(&mut self) {
-        self.paint_scene();
+    fn refresh_editor_scene(&mut self, resources: &mut UiResources) {
+        self.paint_scene(resources);
         self.generation += 1;
     }
 
@@ -1028,7 +1103,7 @@ impl Ui {
         cancelled
     }
 
-    fn commit_editor(&mut self, id: NodeId) {
+    fn commit_editor(&mut self, resources: &mut UiResources, id: NodeId) {
         let Some((content, runs)) = self
             .editors
             .get(&id)
@@ -1064,47 +1139,53 @@ impl Ui {
                 text: content,
             });
         }
-        self.update();
-        self.refresh_editor_scene();
+        self.update_with(resources);
+        self.refresh_editor_scene(resources);
     }
 
-    fn finish_edit(&mut self, id: NodeId, changed: bool) {
+    fn finish_edit(&mut self, resources: &mut UiResources, id: NodeId, changed: bool) {
         if changed {
-            self.commit_editor(id);
+            self.commit_editor(resources, id);
         } else {
-            self.refresh_editor_scene();
+            self.refresh_editor_scene(resources);
         }
     }
 
     pub fn pointer_move(&mut self, point: Point) -> Option<NodeId> {
-        self.update();
-        if let Some(pressed) = self.pressed.filter(|id| self.is_editable(*id)) {
-            self.editor_drag(pressed, point);
-        }
-        let hovered = self.hit_test_current(point);
-        if hovered != self.hovered {
-            let old = self.hovered;
-            self.hovered = hovered;
-            self.apply_state_change(&[old, hovered]);
-        }
-        hovered
+        self.with_resources(|ui, resources| {
+            ui.update_with(resources);
+            if let Some(pressed) = ui.pressed.filter(|id| ui.is_editable(*id)) {
+                ui.editor_drag(resources, pressed, point);
+            }
+            let hovered = ui.hit_test_current(point);
+            if hovered != ui.hovered {
+                let old = ui.hovered;
+                ui.hovered = hovered;
+                ui.apply_state_change(resources, &[old, hovered]);
+            }
+            hovered
+        })
     }
 
     pub fn pointer_leave(&mut self) {
-        self.update();
-        if let Some(old) = self.hovered.take() {
-            self.apply_state_change(&[Some(old)]);
-        }
+        self.with_resources(|ui, resources| {
+            ui.update_with(resources);
+            if let Some(old) = ui.hovered.take() {
+                ui.apply_state_change(resources, &[Some(old)]);
+            }
+        });
     }
 
     pub fn window_blur(&mut self) {
-        self.update();
-        let old_hovered = self.hovered.take();
-        let old_pressed = self.pressed.take();
-        let old_key = self.key_pressed.take();
-        if old_hovered.is_some() || old_pressed.is_some() || old_key.is_some() {
-            self.apply_state_change(&[old_hovered, old_pressed, old_key]);
-        }
+        self.with_resources(|ui, resources| {
+            ui.update_with(resources);
+            let old_hovered = ui.hovered.take();
+            let old_pressed = ui.pressed.take();
+            let old_key = ui.key_pressed.take();
+            if old_hovered.is_some() || old_pressed.is_some() || old_key.is_some() {
+                ui.apply_state_change(resources, &[old_hovered, old_pressed, old_key]);
+            }
+        });
     }
 
     fn focus_target(&self, id: NodeId) -> Option<NodeId> {
@@ -1119,47 +1200,56 @@ impl Ui {
     }
 
     pub fn pointer_down(&mut self, point: Point) -> Option<NodeId> {
-        self.update();
-        let hit = self.hit_test_current(point);
-        let next_focus = hit.and_then(|id| self.focus_target(id));
-        let old_hovered = self.hovered;
-        let old_pressed = self.pressed;
-        let old_focused = self.focused;
-        let cancelled = if old_focused != next_focus {
-            self.cancel_preedit_for(old_focused)
-        } else {
-            false
-        };
-        self.hovered = hit;
-        self.pressed = hit;
-        self.focused = next_focus;
-        self.apply_state_change(&[old_hovered, hit, old_pressed, hit, old_focused, next_focus]);
-        let mut editor_used = false;
-        if let Some(hit) = hit
-            && self.is_editable(hit)
-            && next_focus == Some(hit)
-        {
-            self.editor_click(hit, point);
-            editor_used = true;
-        }
-        if (old_focused != next_focus || cancelled) && !editor_used {
-            self.refresh_editor_scene();
-        }
-        hit
+        self.with_resources(|ui, resources| {
+            ui.update_with(resources);
+            let hit = ui.hit_test_current(point);
+            let next_focus = hit.and_then(|id| ui.focus_target(id));
+            let old_hovered = ui.hovered;
+            let old_pressed = ui.pressed;
+            let old_focused = ui.focused;
+            let cancelled = if old_focused != next_focus {
+                ui.cancel_preedit_for(old_focused)
+            } else {
+                false
+            };
+            ui.hovered = hit;
+            ui.pressed = hit;
+            ui.focused = next_focus;
+            ui.apply_state_change(
+                resources,
+                &[old_hovered, hit, old_pressed, hit, old_focused, next_focus],
+            );
+            let mut editor_used = false;
+            if let Some(hit) = hit
+                && ui.is_editable(hit)
+                && next_focus == Some(hit)
+            {
+                ui.editor_click(resources, hit, point);
+                editor_used = true;
+            }
+            if (old_focused != next_focus || cancelled) && !editor_used {
+                ui.refresh_editor_scene(resources);
+            }
+            hit
+        })
     }
 
     pub fn pointer_up(&mut self, point: Point) -> Option<UiEvent> {
-        self.update();
-        let hit = self.hit_test_current(point);
-        let old_hovered = self.hovered;
-        let old_pressed = self.pressed;
-        let pressed = self.pressed.take();
-        self.hovered = hit;
-        self.apply_state_change(&[old_hovered, hit, old_pressed, pressed]);
-        match (pressed, hit) {
-            (Some(pressed), Some(hit)) if pressed == hit => Some(self.trigger_click(pressed)),
-            _ => None,
-        }
+        self.with_resources(|ui, resources| {
+            ui.update_with(resources);
+            let hit = ui.hit_test_current(point);
+            let old_hovered = ui.hovered;
+            let old_pressed = ui.pressed;
+            let pressed = ui.pressed.take();
+            ui.hovered = hit;
+            ui.apply_state_change(resources, &[old_hovered, hit, old_pressed, pressed]);
+            match (pressed, hit) {
+                (Some(pressed), Some(hit)) if pressed == hit => {
+                    Some(ui.trigger_click_with(resources, pressed))
+                }
+                _ => None,
+            }
+        })
     }
 
     pub fn hovered(&self) -> Option<NodeId> {
@@ -1175,7 +1265,11 @@ impl Ui {
     }
 
     pub fn set_focus(&mut self, focus: Option<NodeId>) {
-        self.update();
+        self.with_resources(|ui, resources| ui.set_focus_with(resources, focus));
+    }
+
+    fn set_focus_with(&mut self, resources: &mut UiResources, focus: Option<NodeId>) {
+        self.update_with(resources);
         if let Some(id) = focus {
             assert!(
                 self.is_focusable_node(id),
@@ -1186,8 +1280,8 @@ impl Ui {
             let old = self.focused;
             self.cancel_preedit_for(old);
             self.focused = focus;
-            self.apply_state_change(&[old, focus]);
-            self.refresh_editor_scene();
+            self.apply_state_change(resources, &[old, focus]);
+            self.refresh_editor_scene(resources);
         }
     }
 
@@ -1199,14 +1293,14 @@ impl Ui {
             .collect()
     }
 
-    fn move_focus(&mut self, reverse: bool) -> Option<NodeId> {
+    fn move_focus(&mut self, resources: &mut UiResources, reverse: bool) -> Option<NodeId> {
         let order = self.focus_order();
         if order.is_empty() {
             let old = self.focused.take();
             if old.is_some() {
                 self.cancel_preedit_for(old);
-                self.apply_state_change(&[old]);
-                self.refresh_editor_scene();
+                self.apply_state_change(resources, &[old]);
+                self.refresh_editor_scene(resources);
             }
             return None;
         }
@@ -1223,14 +1317,18 @@ impl Ui {
             let old = self.focused;
             self.cancel_preedit_for(old);
             self.focused = Some(next);
-            self.apply_state_change(&[old, Some(next)]);
-            self.scroll_into_view(next);
-            self.refresh_editor_scene();
+            self.apply_state_change(resources, &[old, Some(next)]);
+            self.scroll_into_view(resources, next);
+            self.refresh_editor_scene(resources);
         }
         Some(next)
     }
 
-    fn move_focus_direction(&mut self, key: NamedKey) -> Option<NodeId> {
+    fn move_focus_direction(
+        &mut self,
+        resources: &mut UiResources,
+        key: NamedKey,
+    ) -> Option<NodeId> {
         let current = self.focused?;
         let current_rect = *self.layout.visual_bounds(current)?;
         let current_center = Point::new(
@@ -1289,9 +1387,9 @@ impl Ui {
         let old = self.focused;
         self.cancel_preedit_for(old);
         self.focused = Some(next);
-        self.apply_state_change(&[old, Some(next)]);
-        self.scroll_into_view(next);
-        self.refresh_editor_scene();
+        self.apply_state_change(resources, &[old, Some(next)]);
+        self.scroll_into_view(resources, next);
+        self.refresh_editor_scene(resources);
         Some(next)
     }
 
@@ -1302,16 +1400,22 @@ impl Ui {
     }
 
     pub fn cut_selection(&mut self) -> Option<String> {
-        self.update();
-        let id = self.focused?;
-        self.cancel_preedit_for(Some(id));
-        let text = self.editors.get_mut(&id)?.cut_selection()?;
-        self.commit_editor(id);
-        Some(text)
+        self.with_resources(|ui, resources| {
+            ui.update_with(resources);
+            let id = ui.focused?;
+            ui.cancel_preedit_for(Some(id));
+            let text = ui.editors.get_mut(&id)?.cut_selection()?;
+            ui.commit_editor(resources, id);
+            Some(text)
+        })
     }
 
     pub fn undo(&mut self) -> bool {
-        self.update();
+        self.with_resources(|ui, resources| ui.undo_with(resources))
+    }
+
+    fn undo_with(&mut self, resources: &mut UiResources) -> bool {
+        self.update_with(resources);
         let Some(id) = self.focused.filter(|id| self.is_editable_enabled(*id)) else {
             return false;
         };
@@ -1321,15 +1425,19 @@ impl Ui {
             .get_mut(&id)
             .is_some_and(|editor| editor.undo());
         if changed {
-            self.commit_editor(id);
+            self.commit_editor(resources, id);
         } else if cancelled {
-            self.refresh_editor_scene();
+            self.refresh_editor_scene(resources);
         }
         changed
     }
 
     pub fn redo(&mut self) -> bool {
-        self.update();
+        self.with_resources(|ui, resources| ui.redo_with(resources))
+    }
+
+    fn redo_with(&mut self, resources: &mut UiResources) -> bool {
+        self.update_with(resources);
         let Some(id) = self.focused.filter(|id| self.is_editable_enabled(*id)) else {
             return false;
         };
@@ -1339,51 +1447,57 @@ impl Ui {
             .get_mut(&id)
             .is_some_and(|editor| editor.redo());
         if changed {
-            self.commit_editor(id);
+            self.commit_editor(resources, id);
         } else if cancelled {
-            self.refresh_editor_scene();
+            self.refresh_editor_scene(resources);
         }
         changed
     }
 
     pub fn paste_text(&mut self, text: &str) -> bool {
-        self.update();
-        let Some(id) = self.focused.filter(|id| self.is_editable_enabled(*id)) else {
-            return false;
-        };
-        let changed = if let Some(editor) = self.editors.get_mut(&id) {
-            if editor.has_preedit() {
-                editor.cancel_preedit();
-                self.ime_preedit = None;
+        self.with_resources(|ui, resources| {
+            ui.update_with(resources);
+            let Some(id) = ui.focused.filter(|id| ui.is_editable_enabled(*id)) else {
+                return false;
+            };
+            let changed = if let Some(editor) = ui.editors.get_mut(&id) {
+                if editor.has_preedit() {
+                    editor.cancel_preedit();
+                    ui.ime_preedit = None;
+                }
+                editor.insert(text)
+            } else {
+                false
+            };
+            if changed {
+                ui.commit_editor(resources, id);
             }
-            editor.insert(text)
-        } else {
-            false
-        };
-        if changed {
-            self.commit_editor(id);
-        }
-        changed
+            changed
+        })
     }
 
     pub fn select_all(&mut self) -> bool {
-        let Some(id) = self.focused.filter(|id| self.is_editable_enabled(*id)) else {
-            return false;
-        };
-        self.cancel_preedit_for(Some(id));
-        if let Some(editor) = self.editors.get_mut(&id) {
-            editor.select_all();
-        }
-        self.refresh_editor_scene();
-        true
+        self.with_resources(|ui, resources| {
+            let Some(id) = ui.focused.filter(|id| ui.is_editable_enabled(*id)) else {
+                return false;
+            };
+            ui.cancel_preedit_for(Some(id));
+            if let Some(editor) = ui.editors.get_mut(&id) {
+                editor.select_all();
+            }
+            ui.refresh_editor_scene(resources);
+            true
+        })
     }
 
     pub fn style_selection(&mut self, patch: spes_document::TextStylePatch) -> bool {
-        self.update();
-        let Some(id) = self.focused.filter(|id| self.is_editable_enabled(*id)) else {
-            return false;
-        };
-        self.apply_editor_patch(id, &patch)
+        self.with_resources(|ui, resources| {
+            ui.update_with(resources);
+            let Some(id) = ui.focused.filter(|id| ui.is_editable_enabled(*id)) else {
+                return false;
+            };
+            ui.apply_editor_patch(resources, id, &patch)
+        })
     }
 
     pub fn selected_spans(&self) -> Option<Vec<(String, spes_text::TextFormat)>> {
@@ -1394,6 +1508,7 @@ impl Ui {
 
     pub(crate) fn apply_editor_patch(
         &mut self,
+        resources: &mut UiResources,
         id: NodeId,
         patch: &spes_document::TextStylePatch,
     ) -> bool {
@@ -1404,11 +1519,16 @@ impl Ui {
         if !editor.apply_patch(&converted) {
             return false;
         }
-        self.commit_editor(id);
+        self.commit_editor(resources, id);
         true
     }
 
-    pub(crate) fn toggle_selection_style(&mut self, id: NodeId, shortcut: char) -> bool {
+    pub(crate) fn toggle_selection_style(
+        &mut self,
+        resources: &mut UiResources,
+        id: NodeId,
+        shortcut: char,
+    ) -> bool {
         let Some(editor) = self.editors.get(&id) else {
             return false;
         };
@@ -1440,7 +1560,7 @@ impl Ui {
             },
             _ => return false,
         };
-        self.apply_editor_patch(id, &patch)
+        self.apply_editor_patch(resources, id, &patch)
     }
 
     pub fn take_events(&mut self) -> Vec<UiEvent> {
@@ -1477,31 +1597,35 @@ impl Ui {
     }
 
     pub fn scroll_at(&mut self, point: Point, delta: Point) -> bool {
-        self.update();
-        let Some(id) = self.scroll_target(point) else {
-            return false;
-        };
-        self.scroll_node(id, delta)
+        self.with_resources(|ui, resources| {
+            ui.update_with(resources);
+            let Some(id) = ui.scroll_target(point) else {
+                return false;
+            };
+            ui.scroll_node(resources, id, delta)
+        })
     }
 
     pub fn scroll_to(&mut self, id: NodeId, offset: Point) -> bool {
-        self.update();
-        let Some(state) = self.scrolls.get_mut(&id) else {
-            return false;
-        };
-        if !state.scroll_to(offset) {
-            return false;
-        }
-        let target = state.offset;
-        self.layout.set_scroll_offset(id, target);
-        self.settle_scroll();
-        true
+        self.with_resources(|ui, resources| {
+            ui.update_with(resources);
+            let Some(state) = ui.scrolls.get_mut(&id) else {
+                return false;
+            };
+            if !state.scroll_to(offset) {
+                return false;
+            }
+            let target = state.offset;
+            ui.layout.set_scroll_offset(id, target);
+            ui.settle_scroll(resources);
+            true
+        })
     }
 
-    fn settle_scroll(&mut self) {
+    fn settle_scroll(&mut self, resources: &mut UiResources) {
         self.layout.refresh_scrolled(&self.document);
-        self.reconcile_layout(false, true);
-        self.refresh_editor_scene();
+        self.reconcile_layout(resources, false, true);
+        self.refresh_editor_scene(resources);
     }
 
     pub fn scroll_offset(&self, id: NodeId) -> Option<Point> {
@@ -1512,7 +1636,7 @@ impl Ui {
         self.scrolls.get(&id).map(|state| state.limit)
     }
 
-    fn scroll_node(&mut self, id: NodeId, delta: Point) -> bool {
+    fn scroll_node(&mut self, resources: &mut UiResources, id: NodeId, delta: Point) -> bool {
         let Some(state) = self.scrolls.get_mut(&id) else {
             return false;
         };
@@ -1521,11 +1645,11 @@ impl Ui {
         }
         let offset = state.offset;
         self.layout.set_scroll_offset(id, offset);
-        self.settle_scroll();
+        self.settle_scroll(resources);
         true
     }
 
-    fn scroll_into_view(&mut self, id: NodeId) -> bool {
+    fn scroll_into_view(&mut self, resources: &mut UiResources, id: NodeId) -> bool {
         let mut ancestors = Vec::new();
         let mut current = self.document.node(id).parent();
         while let Some(ancestor) = current {
@@ -1572,7 +1696,7 @@ impl Ui {
             }
         }
         if changed {
-            self.settle_scroll();
+            self.settle_scroll(resources);
         }
         changed
     }
@@ -1586,44 +1710,46 @@ impl Ui {
     }
 
     pub fn ime(&mut self, event: ImeEvent) -> UiEvent {
-        self.update();
-        let focused = self.focused.filter(|id| self.is_editable_enabled(*id));
-        match &event {
-            ImeEvent::Preedit { text, cursor } => {
-                if text.is_empty() {
-                    self.ime_preedit = None;
-                } else {
-                    self.ime_preedit = Some((text.clone(), *cursor));
+        self.with_resources(|ui, resources| {
+            ui.update_with(resources);
+            let focused = ui.focused.filter(|id| ui.is_editable_enabled(*id));
+            match &event {
+                ImeEvent::Preedit { text, cursor } => {
+                    if text.is_empty() {
+                        ui.ime_preedit = None;
+                    } else {
+                        ui.ime_preedit = Some((text.clone(), *cursor));
+                    }
+                    if let Some(id) = focused
+                        && let Some(editor) = ui.editors.get_mut(&id)
+                    {
+                        editor.set_preedit(text);
+                        ui.refresh_editor_scene(resources);
+                    }
                 }
-                if let Some(id) = focused
-                    && let Some(editor) = self.editors.get_mut(&id)
-                {
-                    editor.set_preedit(text);
-                    self.refresh_editor_scene();
+                ImeEvent::Commit(text) => {
+                    ui.ime_preedit = None;
+                    if let Some(id) = focused {
+                        let changed = ui.editors.get_mut(&id).is_some_and(|editor| {
+                            editor.cancel_preedit();
+                            editor.insert(text)
+                        });
+                        ui.finish_edit(resources, id, changed);
+                    }
                 }
+                ImeEvent::Disabled => {
+                    ui.ime_preedit = None;
+                    if let Some(id) = focused
+                        && let Some(editor) = ui.editors.get_mut(&id)
+                        && editor.cancel_preedit()
+                    {
+                        ui.refresh_editor_scene(resources);
+                    }
+                }
+                ImeEvent::Enabled => {}
             }
-            ImeEvent::Commit(text) => {
-                self.ime_preedit = None;
-                if let Some(id) = focused {
-                    let changed = self.editors.get_mut(&id).is_some_and(|editor| {
-                        editor.cancel_preedit();
-                        editor.insert(text)
-                    });
-                    self.finish_edit(id, changed);
-                }
-            }
-            ImeEvent::Disabled => {
-                self.ime_preedit = None;
-                if let Some(id) = focused
-                    && let Some(editor) = self.editors.get_mut(&id)
-                    && editor.cancel_preedit()
-                {
-                    self.refresh_editor_scene();
-                }
-            }
-            ImeEvent::Enabled => {}
-        }
-        UiEvent::Ime(event)
+            UiEvent::Ime(event)
+        })
     }
 
     pub fn ime_preedit(&self) -> Option<(&str, Option<(usize, usize)>)> {
@@ -1643,129 +1769,133 @@ impl Ui {
     }
 
     pub fn debug_overlay(&mut self, text: Option<&str>) {
-        if let Some(text) = text {
-            let template = Template::literal(text);
-            if let Some(id) = self.debug_overlay {
-                if !self.document.contains(id) {
-                    self.debug_overlay = None;
-                } else if self.document.node(id).text() != Some(&template) {
-                    self.document.set_text(id, template.clone());
-                } else {
-                    return;
+        self.with_resources(|ui, resources| {
+            if let Some(text) = text {
+                let template = Template::literal(text);
+                if let Some(id) = ui.debug_overlay {
+                    if !ui.document.contains(id) {
+                        ui.debug_overlay = None;
+                    } else if ui.document.node(id).text() != Some(&template) {
+                        ui.document.set_text(id, template.clone());
+                    } else {
+                        return;
+                    }
                 }
+                if ui.debug_overlay.is_none() {
+                    let style = spes_document::Style {
+                        position: spes_document::Position::Absolute,
+                        inset: spes_document::Insets {
+                            left: spes_document::Dimension::Length(8.0),
+                            top: spes_document::Dimension::Length(8.0),
+                            ..spes_document::Insets::default()
+                        },
+                        padding: Edges::new(6.0, 10.0, 6.0, 10.0),
+                        background: spes_document::Background::Solid(
+                            spes_color::Color::from_rgba8(0, 0, 0, 180),
+                        ),
+                        radius: Corners {
+                            top_left: 4.0,
+                            top_right: 4.0,
+                            bottom_right: 4.0,
+                            bottom_left: 4.0,
+                        },
+                        text: spes_document::TextStyle {
+                            color: spes_color::Color::from_rgba8(255, 255, 255, 255),
+                            size: 12.0,
+                            line_height: Some(16.0),
+                            family: Some("monospace".to_string()),
+                            ..spes_document::TextStyle::default()
+                        },
+                        width: spes_document::Dimension::Auto,
+                        height: spes_document::Dimension::Auto,
+                        ..spes_document::Style::default()
+                    };
+                    let node = spes_document::Node::new_text(None, template).with_style(style);
+                    let root = ui.document.root();
+                    let id = ui.document.add_node(root, node);
+                    ui.debug_overlay = Some(id);
+                }
+                ui.update_with(resources);
+            } else if let Some(id) = ui.debug_overlay.take()
+                && ui.document.contains(id)
+            {
+                ui.document.remove_node(id);
+                ui.update_with(resources);
             }
-            if self.debug_overlay.is_none() {
-                let style = spes_document::Style {
-                    position: spes_document::Position::Absolute,
-                    inset: spes_document::Insets {
-                        left: spes_document::Dimension::Length(8.0),
-                        top: spes_document::Dimension::Length(8.0),
-                        ..spes_document::Insets::default()
-                    },
-                    padding: Edges::new(6.0, 10.0, 6.0, 10.0),
-                    background: spes_document::Background::Solid(spes_color::Color::from_rgba8(
-                        0, 0, 0, 180,
-                    )),
-                    radius: Corners {
-                        top_left: 4.0,
-                        top_right: 4.0,
-                        bottom_right: 4.0,
-                        bottom_left: 4.0,
-                    },
-                    text: spes_document::TextStyle {
-                        color: spes_color::Color::from_rgba8(255, 255, 255, 255),
-                        size: 12.0,
-                        line_height: Some(16.0),
-                        family: Some("monospace".to_string()),
-                        ..spes_document::TextStyle::default()
-                    },
-                    width: spes_document::Dimension::Auto,
-                    height: spes_document::Dimension::Auto,
-                    ..spes_document::Style::default()
-                };
-                let node = spes_document::Node::new_text(None, template).with_style(style);
-                let root = self.document.root();
-                let id = self.document.add_node(root, node);
-                self.debug_overlay = Some(id);
-            }
-            self.update();
-        } else if let Some(id) = self.debug_overlay.take()
-            && self.document.contains(id)
-        {
-            self.document.remove_node(id);
-            self.update();
-        }
+        });
     }
 
     pub fn semantic_action(&mut self, id: NodeId, action: SemanticAction) -> Option<UiEvent> {
-        self.update();
-        let resolved = self
-            .resolved
-            .get(&id)
-            .unwrap_or_else(|| panic!("node {id:?} is resolved"));
-        let visible = resolved.visible && resolved.style.display != Display::None;
-        let disabled = resolved.disabled;
-        if !visible || disabled {
-            return None;
-        }
-        match action {
-            SemanticAction::Click => {
-                if !self.is_clickable_node(id) {
-                    return None;
-                }
-                if self.is_focusable_node(id) {
-                    self.set_focus(Some(id));
-                }
-                Some(self.trigger_click(id))
+        self.with_resources(|ui, resources| {
+            ui.update_with(resources);
+            let resolved = ui
+                .resolved
+                .get(&id)
+                .unwrap_or_else(|| panic!("node {id:?} is resolved"));
+            let visible = resolved.visible && resolved.style.display != Display::None;
+            let disabled = resolved.disabled;
+            if !visible || disabled {
+                return None;
             }
-            SemanticAction::Focus => {
-                if !self.is_focusable_node(id) {
-                    return None;
+            match action {
+                SemanticAction::Click => {
+                    if !ui.is_clickable_node(id) {
+                        return None;
+                    }
+                    if ui.is_focusable_node(id) {
+                        ui.set_focus_with(resources, Some(id));
+                    }
+                    Some(ui.trigger_click_with(resources, id))
                 }
-                self.set_focus(Some(id));
-                self.scroll_into_view(id);
-                Some(UiEvent::FocusChanged(Some(id)))
-            }
-            SemanticAction::Blur => {
-                if self.focused != Some(id) {
-                    return None;
+                SemanticAction::Focus => {
+                    if !ui.is_focusable_node(id) {
+                        return None;
+                    }
+                    ui.set_focus_with(resources, Some(id));
+                    ui.scroll_into_view(resources, id);
+                    Some(UiEvent::FocusChanged(Some(id)))
                 }
-                self.set_focus(None);
-                Some(UiEvent::FocusChanged(None))
-            }
-            SemanticAction::ScrollUp
-            | SemanticAction::ScrollDown
-            | SemanticAction::ScrollLeft
-            | SemanticAction::ScrollRight => {
-                if !self.scrolls.contains_key(&id) {
-                    return None;
+                SemanticAction::Blur => {
+                    if ui.focused != Some(id) {
+                        return None;
+                    }
+                    ui.set_focus_with(resources, None);
+                    Some(UiEvent::FocusChanged(None))
                 }
-                let rect = *self.layout.rect(id)?;
-                let delta = match action {
-                    SemanticAction::ScrollUp => Point::new(0.0, -rect.size.height * 0.9),
-                    SemanticAction::ScrollDown => Point::new(0.0, rect.size.height * 0.9),
-                    SemanticAction::ScrollLeft => Point::new(-rect.size.width * 0.9, 0.0),
-                    SemanticAction::ScrollRight => Point::new(rect.size.width * 0.9, 0.0),
-                    _ => Point::ZERO,
-                };
-                self.scroll_node(id, delta);
-                None
-            }
-            SemanticAction::ScrollIntoView => {
-                self.scroll_into_view(id);
-                None
-            }
-            SemanticAction::SetValue(text) => {
-                if !self.is_editable(id) {
-                    return None;
+                SemanticAction::ScrollUp
+                | SemanticAction::ScrollDown
+                | SemanticAction::ScrollLeft
+                | SemanticAction::ScrollRight => {
+                    if !ui.scrolls.contains_key(&id) {
+                        return None;
+                    }
+                    let rect = *ui.layout.rect(id)?;
+                    let delta = match action {
+                        SemanticAction::ScrollUp => Point::new(0.0, -rect.size.height * 0.9),
+                        SemanticAction::ScrollDown => Point::new(0.0, rect.size.height * 0.9),
+                        SemanticAction::ScrollLeft => Point::new(-rect.size.width * 0.9, 0.0),
+                        SemanticAction::ScrollRight => Point::new(rect.size.width * 0.9, 0.0),
+                        _ => Point::ZERO,
+                    };
+                    ui.scroll_node(resources, id, delta);
+                    None
                 }
-                if let Some(editor) = self.editors.get_mut(&id) {
-                    editor.set_text(&mut self.text, &text);
+                SemanticAction::ScrollIntoView => {
+                    ui.scroll_into_view(resources, id);
+                    None
                 }
-                self.commit_editor(id);
-                Some(UiEvent::TextChanged { node: id, text })
+                SemanticAction::SetValue(text) => {
+                    if !ui.is_editable(id) {
+                        return None;
+                    }
+                    if let Some(editor) = ui.editors.get_mut(&id) {
+                        editor.set_text(&mut resources.text, &text);
+                    }
+                    ui.commit_editor(resources, id);
+                    Some(UiEvent::TextChanged { node: id, text })
+                }
             }
-        }
+        })
     }
 }
 
@@ -3832,5 +3962,53 @@ mod tests {
         assert_eq!(ui.valid(field), Some(false));
         assert!(!ui.form_valid(root));
         assert!(!ui.scene().is_empty());
+    }
+
+    #[test]
+    fn shared_resources_share_atlases_and_publish_image_changes() {
+        let resources = UiResources::shared();
+        let source = r##"
+            [ui]
+            width = 160
+            height = 80
+            background = "#000000"
+
+            [[ui.children]]
+            text = "Shared atlas"
+            color = "#ffffff"
+            font_size = 24
+            "##;
+        let mut first =
+            Ui::from_toml_with_resources(Arc::clone(&resources), source, Size::new(160.0, 80.0));
+        let mut second =
+            Ui::from_toml_with_resources(Arc::clone(&resources), source, Size::new(120.0, 60.0));
+        assert!(Arc::ptr_eq(&first.resources(), &resources));
+        assert!(Arc::ptr_eq(&second.resources(), &resources));
+        assert!(
+            first
+                .scene()
+                .instances()
+                .iter()
+                .any(|instance| instance.kind == spes_paint::KIND_GLYPH)
+        );
+        assert!(
+            second
+                .scene()
+                .instances()
+                .iter()
+                .any(|instance| instance.kind == spes_paint::KIND_GLYPH)
+        );
+        {
+            let shared = resources.lock().unwrap();
+            assert!(shared.atlas().page_pixels(0).iter().any(|byte| *byte != 0));
+        }
+        let generation = second.generation();
+        let image = spes_image::ImageData::new(4, 4, vec![255; 4 * 4 * 4]);
+        first.define_image("swatch", ImageSource::Raster(image));
+        second.update();
+        assert!(second.generation() > generation);
+        let shared = resources.lock().unwrap();
+        assert!(shared.images().contains("swatch"));
+        assert!(shared.image_revision() > 1);
     }
 }
