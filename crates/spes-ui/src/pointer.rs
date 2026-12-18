@@ -350,7 +350,10 @@ impl Ui {
     }
 
     pub(super) fn scrollbar_hit(&self, point: Point) -> Option<ScrollbarHit> {
-        for id in self.document.preorder().into_iter().rev() {
+        for id in spes_document::paint_order(&self.document, &self.resolved)
+            .into_iter()
+            .rev()
+        {
             if self.menu_overlay.is_some() && !self.overlay_contains(id) {
                 continue;
             }

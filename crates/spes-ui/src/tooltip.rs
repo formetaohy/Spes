@@ -138,7 +138,8 @@ impl Ui {
         let max_left = (self.viewport.width - MARGIN - width).max(MARGIN);
         let left = centered.clamp(MARGIN, max_left);
         Some(Style {
-            position: Position::Absolute,
+            position: Position::Fixed,
+            z_index: Some(120_000),
             inset: Insets {
                 top: Dimension::Length(top),
                 left: Dimension::Length(left),

@@ -1,8 +1,8 @@
 use bytemuck::{Pod, Zeroable};
 use spes_color::Color;
 use spes_document::{
-    Background, BlendMode, BoxShadow, Document, FilterMatrix, Gradient, GradientDirection,
-    GradientKind, ImageBackground, ImageFit, NodeId, NodeKind, Overflow, ResolvedNode,
+    Background, BlendMode, BoxShadow, Display, Document, FilterMatrix, Gradient, GradientDirection,
+    GradientKind, ImageBackground, ImageFit, NodeId, NodeKind, Overflow, Position, ResolvedNode,
     ResolvedSpan, Style, TextOverflow,
 };
 use spes_geometry::{Corners, Edges, Point, Rect, Size, Transform};
@@ -367,9 +367,20 @@ struct LayerProps {
     backdrop_filter: FilterMatrix,
 }
 
+#[derive(Clone)]
 struct DrawOp {
     instance: Instance,
     gradient: Option<Gradient>,
+}
+
+struct PreparedNode {
+    fragment: Rc<NodeFragment>,
+    layer: usize,
+    layer_parent: Option<usize>,
+    body_clip: ClipState,
+    content_clip: ClipState,
+    transform: Transform,
+    focus_ring: Option<DrawOp>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -523,6 +534,28 @@ struct Assembler<'a> {
     dirty: &'a mut HashSet<NodeId>,
 }
 
+fn mark_fixed_ancestors(
+    document: &Document,
+    resolved: &HashMap<NodeId, ResolvedNode>,
+    id: NodeId,
+    ancestors: &mut HashSet<NodeId>,
+) -> bool {
+    let Some(node) = resolved.get(&id) else {
+        return false;
+    };
+    if !node.visible || node.style.display == Display::None {
+        return false;
+    }
+    let mut has_fixed_descendant = false;
+    for child in document.node(id).children() {
+        has_fixed_descendant |= mark_fixed_ancestors(document, resolved, *child, ancestors);
+    }
+    if has_fixed_descendant {
+        ancestors.insert(id);
+    }
+    node.style.position == Position::Fixed || has_fixed_descendant
+}
+
 impl Assembler<'_> {
     fn paint(mut self) -> Scene {
         self.atlas.begin_frame();
@@ -549,11 +582,72 @@ impl Assembler<'_> {
             parent: u32::MAX,
             pad: [0; 3],
         });
-        let clip = ClipState {
+        let root_clip = ClipState {
             bounds: viewport,
             index: 0,
         };
-        self.paint_node(self.document.root(), clip, 0);
+        let mut contains_fixed = HashSet::new();
+        mark_fixed_ancestors(
+            self.document,
+            self.resolved,
+            self.document.root(),
+            &mut contains_fixed,
+        );
+        let mut prepared = HashMap::new();
+        self.prepare_node(
+            self.document.root(),
+            root_clip,
+            0,
+            root_clip,
+            &contains_fixed,
+            &mut prepared,
+        );
+        let steps = spes_document::paint_steps(self.document, self.resolved);
+        for step in steps {
+            match step {
+                spes_document::PaintStep::Enter(id) => {
+                    let Some(prepared) = prepared.get(&id) else {
+                        continue;
+                    };
+                    if let Some(parent) = prepared.layer_parent {
+                        self.scene.layers[parent]
+                            .items
+                            .push(LayerItem::Layer(prepared.layer as u32));
+                    }
+                    self.emit_ops(
+                        &prepared.fragment.outer,
+                        prepared.layer,
+                        prepared.body_clip,
+                        prepared.transform,
+                    );
+                    self.emit_ops(
+                        &prepared.fragment.inner,
+                        prepared.layer,
+                        prepared.content_clip,
+                        prepared.transform,
+                    );
+                }
+                spes_document::PaintStep::Exit(id) => {
+                    let Some(prepared) = prepared.get(&id) else {
+                        continue;
+                    };
+                    self.emit_ops(
+                        &prepared.fragment.post,
+                        prepared.layer,
+                        prepared.body_clip,
+                        prepared.transform,
+                    );
+                    if let Some(ring) = &prepared.focus_ring {
+                        self.emit_ops(
+                            std::slice::from_ref(ring),
+                            prepared.layer,
+                            prepared.body_clip,
+                            prepared.transform,
+                        );
+                    }
+                }
+            }
+        }
         self.scene.finalize_bounds(viewport);
         self.scene
     }
@@ -583,15 +677,27 @@ impl Assembler<'_> {
         true
     }
 
-    fn paint_node(&mut self, id: NodeId, clip: ClipState, parent_layer: usize) {
-        let visible = self
+    fn prepare_node(
+        &mut self,
+        id: NodeId,
+        incoming_clip: ClipState,
+        parent_layer: usize,
+        root_clip: ClipState,
+        contains_fixed: &HashSet<NodeId>,
+        prepared: &mut HashMap<NodeId, PreparedNode>,
+    ) {
+        let resolved_node = self
             .resolved
             .get(&id)
-            .unwrap_or_else(|| panic!("node {id:?} is resolved"))
-            .visible;
-        if !visible {
+            .unwrap_or_else(|| panic!("node {id:?} is resolved"));
+        if !resolved_node.visible || resolved_node.style.display == Display::None {
             return;
         }
+        let clip = if resolved_node.style.position == Position::Fixed {
+            root_clip
+        } else {
+            incoming_clip
+        };
         let rect = *self
             .layout
             .rect(id)
@@ -601,14 +707,10 @@ impl Assembler<'_> {
             .layout
             .subtree_bounds(id)
             .expect("every node has subtree bounds");
-        if subtree_bounds.intersection(clip.bounds).is_none() {
+        if subtree_bounds.intersection(clip.bounds).is_none() && !contains_fixed.contains(&id) {
             return;
         }
         let node = self.document.node(id);
-        let resolved_node = self
-            .resolved
-            .get(&id)
-            .unwrap_or_else(|| panic!("node {id:?} is resolved"));
         let is_rich_editor = resolved_node.document.is_some()
             && self.focused == Some(id)
             && self.rich_editors.contains_key(&id);
@@ -687,6 +789,7 @@ impl Assembler<'_> {
             }
         };
         let mut active_layer = parent_layer;
+        let mut layer_parent = None;
         if fragment.layered {
             let layer_index = self.scene.layers.len() as u32;
             let props = fragment.layer;
@@ -711,9 +814,7 @@ impl Assembler<'_> {
                 content_bounds: Rect::ZERO,
                 bounds: Rect::ZERO,
             });
-            self.scene.layers[parent_layer]
-                .items
-                .push(LayerItem::Layer(layer_index));
+            layer_parent = Some(parent_layer);
             active_layer = layer_index as usize;
         }
         let mut local_clips: Vec<(u32, Rect)> = Vec::with_capacity(fragment.clips.len());
@@ -758,13 +859,7 @@ impl Assembler<'_> {
         };
         let body_clip = resolve(fragment.body_clip);
         let content_clip = resolve(fragment.content_clip);
-        self.emit_ops(&fragment.outer, active_layer, body_clip, transform);
-        self.emit_ops(&fragment.inner, active_layer, content_clip, transform);
-        let children = self.document.node(id).children().to_vec();
-        for child in children {
-            self.paint_node(child, content_clip, active_layer);
-        }
-        self.emit_ops(&fragment.post, active_layer, body_clip, transform);
+        let mut focus_ring = None;
         if self.focus_visible && self.focused == Some(id) {
             let style = &self
                 .resolved
@@ -787,7 +882,7 @@ impl Assembler<'_> {
                         bottom_right: (style.radius.bottom_right + offset).max(0.0),
                         bottom_left: (style.radius.bottom_left + offset).max(0.0),
                     };
-                    let op = DrawOp {
+                    focus_ring = Some(DrawOp {
                         instance: Instance {
                             rect: ring.as_array(),
                             shape: ring.as_array(),
@@ -811,10 +906,32 @@ impl Assembler<'_> {
                             inverse_translate: [0.0; 4],
                         },
                         gradient: None,
-                    };
-                    self.emit_ops(&[op], active_layer, body_clip, transform);
+                    });
                 }
             }
+        }
+        prepared.insert(
+            id,
+            PreparedNode {
+                fragment,
+                layer: active_layer,
+                layer_parent,
+                body_clip,
+                content_clip,
+                transform,
+                focus_ring,
+            },
+        );
+        let children = self.document.node(id).children().to_vec();
+        for child in children {
+            self.prepare_node(
+                child,
+                content_clip,
+                active_layer,
+                root_clip,
+                contains_fixed,
+                prepared,
+            );
         }
     }
 
@@ -2520,5 +2637,150 @@ mod tests {
             .map(|instance| instance.page)
             .collect();
         assert!(!pages.is_empty());
+    }
+
+    #[test]
+    fn stacks_z_index_within_contexts_and_hit_order() {
+        let source = r##"
+            [ui]
+            width = 120
+            height = 120
+
+            [[ui.children]]
+            name = "parent"
+            position = "absolute"
+            left = 0
+            top = 0
+            width = 60
+            height = 60
+            opacity = 0.5
+
+            [[ui.children.children]]
+            name = "inside"
+            position = "absolute"
+            left = 0
+            top = 0
+            width = 40
+            height = 40
+            background = "#ff0000"
+            z_index = 100
+
+            [[ui.children]]
+            name = "sibling"
+            position = "absolute"
+            left = 0
+            top = 0
+            width = 40
+            height = 40
+            background = "#00ff00"
+            z_index = 1
+
+            [[ui.children]]
+            name = "behind"
+            position = "absolute"
+            left = 0
+            top = 0
+            width = 30
+            height = 30
+            background = "#0000ff"
+            z_index = -1
+            "##;
+        let (scene, _) = paint_document(source, 120.0, 120.0, |_| {});
+        assert_eq!(scene.instances().len(), 3);
+        assert_eq!(scene.instances()[0].color, [0.0, 0.0, 1.0, 1.0]);
+        assert_eq!(scene.instances()[1].color, [1.0, 0.0, 0.0, 1.0]);
+        assert_eq!(scene.instances()[2].color, [0.0, 1.0, 0.0, 1.0]);
+        assert_eq!(scene.layers().len(), 2);
+        assert_eq!(scene.layers()[1].opacity, 0.5);
+        assert!(matches!(
+            scene.layers()[0].items.as_slice(),
+            [LayerItem::Draw(_), LayerItem::Layer(1), LayerItem::Draw(_)]
+        ));
+        assert!(matches!(
+            scene.layers()[1].items.as_slice(),
+            [LayerItem::Draw(_)]
+        ));
+    }
+
+    #[test]
+    fn fixed_layers_escape_ancestor_scroll_clipping() {
+        let source = r##"
+            [ui]
+            name = "root"
+            width = 100
+            height = 100
+            overflow = "scroll"
+            direction = "column"
+
+            [[ui.children]]
+            name = "content"
+            width = "100%"
+            height = 300
+            direction = "column"
+
+            [[ui.children.children]]
+            name = "marker"
+            width = 20
+            height = 20
+            background = "#ff0000"
+
+            [[ui.children.children]]
+            name = "fixed"
+            position = "fixed"
+            right = 10
+            bottom = 10
+            width = 30
+            height = 20
+            background = "#00ff00"
+            "##;
+        let file = parse_document(source);
+        let store = Store::new(file.data);
+        let resolved = file.document.resolve(&store);
+        let mut text = TextEngine::new();
+        let mut atlas = GlyphAtlas::new(256);
+        let mut images = ImageStore::new();
+        images.begin_frame();
+        let mut image_atlas = ImageAtlas::new(256);
+        let mut layout = LayoutEngine::new();
+        layout.rebuild(
+            &file.document,
+            &resolved,
+            &mut text,
+            Size::new(100.0, 100.0),
+        );
+        layout.set_scroll_offset(file.document.root(), Point::new(0.0, 10.0));
+        layout.refresh_scrolled(&file.document);
+        let mut editors = HashMap::new();
+        let scene = Painter::new(PaintInput {
+            document: &file.document,
+            resolved: &resolved,
+            layout: &layout,
+            editors: &mut editors,
+            rich_editors: &mut HashMap::new(),
+            focused: None,
+            focus_visible: false,
+            text: &mut text,
+            atlas: &mut atlas,
+            images: &mut images,
+            image_atlas: &mut image_atlas,
+            scale: 1.0,
+            viewport: Size::new(100.0, 100.0),
+        })
+        .paint();
+        let fixed = scene
+            .instances()
+            .iter()
+            .find(|instance| instance.color == [0.0, 1.0, 0.0, 1.0])
+            .expect("fixed background is painted");
+        assert_eq!(fixed.bounds, [60.0, 70.0, 30.0, 20.0]);
+        assert_eq!(fixed.clip, [0.0, 0.0, 100.0, 100.0]);
+        assert_eq!(fixed.clip_index, 0);
+        let marker = scene
+            .instances()
+            .iter()
+            .find(|instance| instance.color == [1.0, 0.0, 0.0, 1.0])
+            .expect("marker background is painted");
+        assert_eq!(marker.bounds, [0.0, -10.0, 20.0, 20.0]);
+        assert_ne!(marker.clip_index, 0);
     }
 }

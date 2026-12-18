@@ -114,6 +114,7 @@ pub enum Dimension {
 pub enum Position {
     Relative,
     Absolute,
+    Fixed,
     Sticky,
 }
 
@@ -888,6 +889,7 @@ pub struct Style {
     pub flex_shrink: f32,
     pub position: Position,
     pub inset: Insets,
+    pub z_index: Option<i32>,
     pub translate_x: f32,
     pub translate_y: f32,
     pub rotate: f32,
@@ -966,6 +968,7 @@ impl Default for Style {
             flex_shrink: 1.0,
             position: Position::Relative,
             inset: Insets::default(),
+            z_index: None,
             translate_x: 0.0,
             translate_y: 0.0,
             rotate: 0.0,
@@ -1034,6 +1037,7 @@ pub struct StylePatch {
     pub flex_grow: Option<f32>,
     pub flex_shrink: Option<f32>,
     pub position: Option<Position>,
+    pub z_index: Option<i32>,
     pub inset_top: Option<Dimension>,
     pub inset_right: Option<Dimension>,
     pub inset_bottom: Option<Dimension>,
@@ -1188,6 +1192,9 @@ impl StylePatch {
         }
         if let Some(value) = self.position {
             style.position = value;
+        }
+        if let Some(value) = self.z_index {
+            style.z_index = Some(value);
         }
         if let Some(value) = self.inset_top {
             style.inset.top = value;
@@ -1424,6 +1431,7 @@ pub const STYLE_PROPERTIES: &[&str] = &[
     "flex_grow",
     "flex_shrink",
     "position",
+    "z_index",
     "top",
     "right",
     "bottom",

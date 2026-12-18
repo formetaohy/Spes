@@ -640,6 +640,7 @@ const NODE_KEYS: &[&str] = &[
     "flex_grow",
     "flex_shrink",
     "position",
+    "z_index",
     "top",
     "right",
     "bottom",
@@ -1335,9 +1336,19 @@ pub(crate) fn apply_style_property(patch: &mut StylePatch, key: &str, value: &Va
             patch.position = Some(match parse_name_value(value) {
                 "relative" => Position::Relative,
                 "absolute" => Position::Absolute,
+                "fixed" => Position::Fixed,
                 "sticky" => Position::Sticky,
                 other => panic!("unknown position {other:?}"),
             })
+        }
+        "z_index" => {
+            let Value::Int(number) = value else {
+                panic!("z_index is an integer, found {value:?}");
+            };
+            patch.z_index = Some(
+                i32::try_from(*number)
+                    .unwrap_or_else(|_| panic!("z_index {number} fits in 32 bits")),
+            );
         }
         "top" => patch.inset_top = Some(parse_dimension(value)),
         "right" => patch.inset_right = Some(parse_dimension(value)),

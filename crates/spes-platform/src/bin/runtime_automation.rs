@@ -113,6 +113,17 @@ cursor = "grab"
 width = "100%"
 height = 40
 background = "#304050"
+
+[[ui.children]]
+name = "overlay_badge"
+position = "fixed"
+right = 10
+bottom = 10
+z_index = 50
+width = 24
+height = 24
+pointer = true
+background = "#ff00ff"
 "##;
 
 const UPDATED_MENUS: &str = r##"
@@ -1122,6 +1133,23 @@ impl Application for Automation {
 
 impl Automation {
     fn run_content_checks(&mut self, view: ViewId, context: &mut RuntimeContext) {
+        let (badge_hit, badge) = {
+            let slot = self.views.get_mut(&view).expect("the main view exists");
+            let viewport = slot.ui.viewport();
+            let badge = slot
+                .ui
+                .document()
+                .find("overlay_badge")
+                .expect("the overlay badge exists");
+            let hit = slot
+                .ui
+                .hit_test(Point::new(viewport.width - 12.0, viewport.height - 12.0));
+            (hit, badge)
+        };
+        self.check(
+            badge_hit == Some(badge),
+            "the fixed z-index overlay badge sits above the real window viewport",
+        );
         self.run_accessibility_checks(view);
         self.run_rich_checks(view);
         self.run_drag_checks(view, context);

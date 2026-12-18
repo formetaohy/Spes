@@ -1487,10 +1487,13 @@ impl Ui {
     }
 
     fn modal_scope(&self) -> Option<NodeId> {
-        self.document.preorder().into_iter().rev().find(|id| {
-            self.resolved.get(id).is_some_and(|resolved| resolved.modal)
-                && self.visible_in_tree(*id)
-        })
+        spes_document::paint_order(&self.document, &self.resolved)
+            .into_iter()
+            .rev()
+            .find(|id| {
+                self.resolved.get(id).is_some_and(|resolved| resolved.modal)
+                    && self.visible_in_tree(*id)
+            })
     }
 
     fn is_within(&self, ancestor: NodeId, id: NodeId) -> bool {
@@ -1597,7 +1600,10 @@ impl Ui {
     }
 
     fn hit_test_current(&self, point: Point) -> Option<NodeId> {
-        for id in self.document.preorder().into_iter().rev() {
+        for id in spes_document::paint_order(&self.document, &self.resolved)
+            .into_iter()
+            .rev()
+        {
             if !self.in_pointer_scope(id) {
                 continue;
             }
@@ -1629,6 +1635,13 @@ impl Ui {
     }
 
     fn clipped_by_ancestor(&self, id: NodeId, point: Point) -> bool {
+        if self
+            .resolved
+            .get(&id)
+            .is_some_and(|resolved| resolved.style.position == spes_document::Position::Fixed)
+        {
+            return false;
+        }
         let mut current = self.document.node(id).parent();
         while let Some(ancestor) = current {
             let node = self.document.node(ancestor);
@@ -1651,6 +1664,9 @@ impl Ui {
                 {
                     return true;
                 }
+            }
+            if resolved.style.position == spes_document::Position::Fixed {
+                return false;
             }
             current = node.parent();
         }
@@ -1810,7 +1826,10 @@ impl Ui {
     }
 
     fn hit_node_any(&self, point: Point) -> Option<NodeId> {
-        for id in self.document.preorder().into_iter().rev() {
+        for id in spes_document::paint_order(&self.document, &self.resolved)
+            .into_iter()
+            .rev()
+        {
             if !self.in_pointer_scope(id) {
                 continue;
             }
@@ -2551,7 +2570,10 @@ impl Ui {
     }
 
     fn scroll_target(&self, point: Point) -> Option<NodeId> {
-        for id in self.document.preorder().into_iter().rev() {
+        for id in spes_document::paint_order(&self.document, &self.resolved)
+            .into_iter()
+            .rev()
+        {
             if !self.in_pointer_scope(id) {
                 continue;
             }
@@ -3012,7 +3034,8 @@ impl Ui {
                 }
                 if ui.debug_overlay.is_none() {
                     let style = spes_document::Style {
-                        position: spes_document::Position::Absolute,
+                        position: spes_document::Position::Fixed,
+                        z_index: Some(1_000_000),
                         inset: spes_document::Insets {
                             left: spes_document::Dimension::Length(8.0),
                             top: spes_document::Dimension::Length(8.0),
@@ -8725,5 +8748,210 @@ mod tests {
         assert!(saw_intermediate);
         assert_eq!(ui.rect(node).unwrap().size.width, 100.0);
         assert!(!ui.is_animating());
+    }
+
+    #[test]
+    fn z_index_controls_paint_hit_semantics_and_stacking_contexts() {
+        let mut ui = Ui::from_toml(
+            r##"
+            [ui]
+            width = 200
+            height = 100
+
+            [[ui.children]]
+            name = "low"
+            position = "absolute"
+            left = 10
+            top = 10
+            width = 80
+            height = 40
+            pointer = true
+            background = "#ff0000"
+
+            [[ui.children]]
+            name = "high"
+            position = "absolute"
+            left = 10
+            top = 10
+            width = 80
+            height = 40
+            pointer = true
+            background = "#00ff00"
+            z_index = 5
+
+            [[ui.children]]
+            name = "context"
+            position = "absolute"
+            left = 0
+            top = 0
+            width = 100
+            height = 100
+            opacity = 0.5
+
+            [[ui.children.children]]
+            name = "nested"
+            position = "absolute"
+            left = 10
+            top = 10
+            width = 80
+            height = 40
+            pointer = true
+            background = "#0000ff"
+            z_index = 100
+            "##,
+            Size::new(200.0, 100.0),
+        );
+        let high = ui.document().find("high").unwrap();
+        let context = ui.document().find("context").unwrap();
+        let low = ui.document().find("low").unwrap();
+        assert_eq!(ui.hit_test(Point::new(20.0, 20.0)), Some(high));
+        let semantics = ui.semantics();
+        let root_children = semantics
+            .nodes
+            .iter()
+            .find(|node| node.id == ui.document().root())
+            .unwrap()
+            .children
+            .clone();
+        let order: Vec<NodeId> = root_children
+            .iter()
+            .map(|id| id.node().expect("document node"))
+            .collect();
+        assert_eq!(order, vec![low, context, high]);
+    }
+
+    #[test]
+    fn fixed_nodes_stay_hit_testable_outside_clipped_scrolled_ancestors() {
+        let mut ui = Ui::from_toml(
+            r##"
+            [ui]
+            width = 200
+            height = 100
+
+            [[ui.children]]
+            name = "viewport"
+            width = 200
+            height = 100
+            overflow = "scroll"
+            direction = "column"
+
+            [[ui.children.children]]
+            name = "content"
+            width = "100%"
+            height = 300
+            flex_shrink = 0
+            direction = "column"
+
+            [[ui.children.children.children]]
+            name = "clip"
+            width = 100
+            height = 80
+            overflow = "hidden"
+
+            [[ui.children.children.children.children]]
+            name = "fixed"
+            position = "fixed"
+            left = 150
+            top = 10
+            width = 40
+            height = 20
+            pointer = true
+            "##,
+            Size::new(200.0, 100.0),
+        );
+        let viewport = ui.document().find("viewport").unwrap();
+        let fixed = ui.document().find("fixed").unwrap();
+        assert!(ui.scroll_to(viewport, Point::new(0.0, 40.0)));
+        assert_eq!(ui.hit_test(Point::new(160.0, 15.0)), Some(fixed));
+        let bounds = *ui.bounds(fixed).unwrap();
+        assert_eq!(bounds, Rect::new(150.0, 10.0, 40.0, 20.0));
+        let semantics = ui.semantics();
+        let fixed_semantics = semantics
+            .nodes
+            .iter()
+            .find(|node| node.id == fixed)
+            .unwrap();
+        assert_eq!(fixed_semantics.bounds, bounds);
+    }
+
+    #[test]
+    fn declarative_list_actions_push_insert_remove_and_clear() {
+        let mut ui = Ui::from_toml(
+            r##"
+            [data]
+            items = [
+                { title = "Alpha" },
+                { title = "Beta" },
+            ]
+
+            [data.next]
+            title = "Inserted"
+
+            [actions.append]
+            push = { path = "items", value = { title = "Appended" } }
+
+            [actions.insert]
+            insert = { path = "items", index = 1, value = "{next}" }
+
+            [actions.remove]
+            remove = { path = "items", index = 0 }
+
+            [actions.clear]
+            clear = { path = "items" }
+
+            [ui]
+            width = 200
+            height = 100
+
+            [[ui.children]]
+            name = "list"
+            direction = "column"
+            width = 200
+            height = 100
+            overflow = "scroll"
+            for_each = "items"
+            item_extent = 20
+
+            [[ui.children.children]]
+            height = 20
+            width = "100%"
+
+            [[ui.children.children.children]]
+            text = "{item.title}"
+            "##,
+            Size::new(200.0, 100.0),
+        );
+        let list = ui.document().find("list").unwrap();
+        let titles = |ui: &Ui| -> Vec<String> {
+            let content = ui.document().list_content(list).unwrap();
+            ui.document()
+                .node(content)
+                .children()
+                .iter()
+                .map(|root| {
+                    ui.document()
+                        .subtree(*root)
+                        .into_iter()
+                        .filter_map(|id| ui.resolved(id).and_then(|node| node.text.clone()))
+                        .collect::<Vec<_>>()
+                        .join("|")
+                })
+                .collect()
+        };
+        assert_eq!(titles(&ui), vec!["Alpha", "Beta"]);
+        assert!(ui.invoke_action("append", None));
+        assert_eq!(titles(&ui), vec!["Alpha", "Beta", "Appended"]);
+        assert!(ui.invoke_action("insert", None));
+        assert_eq!(titles(&ui), vec!["Alpha", "Inserted", "Beta", "Appended"]);
+        assert!(ui.invoke_action("remove", None));
+        assert_eq!(titles(&ui), vec!["Inserted", "Beta", "Appended"]);
+        assert!(ui.invoke_action("clear", None));
+        assert!(titles(&ui).is_empty());
+        assert!(
+            ui.store()
+                .expect(&Path::parse("items"))
+                .as_list()
+                .is_empty()
+        );
     }
 }

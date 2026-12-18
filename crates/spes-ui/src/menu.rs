@@ -21,6 +21,8 @@ const MENU_MARGIN: f32 = 4.0;
 const HOVER_OPEN_DELAY: f32 = 0.12;
 const ICON_SIZE: f32 = 16.0;
 const BAR_HEIGHT: f32 = 28.0;
+const OVERLAY_Z_INDEX: i32 = 100_000;
+const MENU_BAR_Z_INDEX: i32 = 90_000;
 
 struct MenuRow {
     node: NodeId,
@@ -567,7 +569,8 @@ fn shortcut_label(shortcut: &KeyChord) -> String {
 fn overlay_root_node() -> Node {
     Node::new_container(None).with_style(Style {
         display: Display::Flex,
-        position: Position::Absolute,
+        position: Position::Fixed,
+        z_index: Some(OVERLAY_Z_INDEX),
         inset: Insets {
             top: Dimension::Length(0.0),
             left: Dimension::Length(0.0),
@@ -1941,7 +1944,8 @@ impl Ui {
             padding: Edges::new(0.0, 4.0, 0.0, 4.0),
             width: Dimension::Percent(100.0),
             height: Dimension::Length(BAR_HEIGHT),
-            position: Position::Absolute,
+            position: Position::Fixed,
+            z_index: Some(MENU_BAR_Z_INDEX),
             inset: Insets {
                 top: Dimension::Length(0.0),
                 left: Dimension::Length(0.0),

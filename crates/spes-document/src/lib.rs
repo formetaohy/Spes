@@ -7,6 +7,7 @@ mod menu;
 mod node;
 mod parse;
 mod range;
+mod stacking;
 mod style;
 mod theme;
 mod validation;
@@ -27,6 +28,7 @@ pub use parse::{
     DocumentFile, parse_document, text_style_patch_from_properties, text_style_patch_to_properties,
 };
 pub use range::NumericValue;
+pub use stacking::{PaintStep, forms_stacking_context, paint_order, paint_steps};
 pub use style::{
     Align, AlignContent, AlignSelf, Background, BlendMode, BoxShadow, CursorStyle, Dimension,
     Direction, Display, Easing, FilterMatrix, FlexWrap, FontFeature, FontStretch, FontStyle,

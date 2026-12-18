@@ -820,7 +820,7 @@ impl LayoutEngine {
         document: &Document,
         resolved: &HashMap<NodeId, ResolvedNode>,
         id: NodeId,
-        parent_transform: Transform,
+        mut parent_transform: Transform,
         covered: &mut HashSet<NodeId>,
     ) -> bool {
         let rect = *self
@@ -831,6 +831,9 @@ impl LayoutEngine {
             .get(&id)
             .unwrap_or_else(|| panic!("node {id:?} is resolved"))
             .style;
+        if style.position == DocumentPosition::Fixed {
+            parent_transform = Transform::IDENTITY;
+        }
         let spec = StyleTransform::of(style);
         self.transform_specs.insert(id, spec);
         let transform = parent_transform * spec.local(rect);
@@ -981,12 +984,21 @@ impl LayoutEngine {
             .get(&id)
             .copied()
             .expect("every document node carries layout metadata");
-        let mut rect = Rect::new(
-            origin.x + local.origin.x,
-            origin.y + local.origin.y,
-            local.size.width,
-            local.size.height,
-        );
+        let mut rect = if meta.position == DocumentPosition::Fixed {
+            Rect::new(
+                local.origin.x,
+                local.origin.y,
+                local.size.width,
+                local.size.height,
+            )
+        } else {
+            Rect::new(
+                origin.x + local.origin.x,
+                origin.y + local.origin.y,
+                local.size.width,
+                local.size.height,
+            )
+        };
         if meta.position == DocumentPosition::Sticky
             && let (Some(block), Some(scope)) = (parent_block, scope)
         {
@@ -1224,12 +1236,21 @@ impl RectWalk<'_> {
             .meta
             .get(&id)
             .expect("every document node carries layout metadata");
-        let mut rect = Rect::new(
-            origin.x + local.origin.x,
-            origin.y + local.origin.y,
-            local.size.width,
-            local.size.height,
-        );
+        let mut rect = if meta.position == DocumentPosition::Fixed {
+            Rect::new(
+                local.origin.x,
+                local.origin.y,
+                local.size.width,
+                local.size.height,
+            )
+        } else {
+            Rect::new(
+                origin.x + local.origin.x,
+                origin.y + local.origin.y,
+                local.size.width,
+                local.size.height,
+            )
+        };
         if meta.position == DocumentPosition::Sticky
             && let (Some(block), Some(scope)) = (parent_block, scope)
         {
@@ -1342,6 +1363,7 @@ fn taffy_style(style: &Style, visible: bool) -> TaffyStyle {
         position: match style.position {
             DocumentPosition::Relative => Position::Relative,
             DocumentPosition::Absolute => Position::Absolute,
+            DocumentPosition::Fixed => Position::Fixed,
             DocumentPosition::Sticky => Position::Relative,
         },
         inset: if style.position == DocumentPosition::Sticky {
@@ -1980,5 +2002,74 @@ mod tests {
         let centered = rects[&file.document.find("centered").unwrap()];
         assert_eq!(centered.origin.x, 80.0);
         assert_eq!(centered.origin.y, 40.0);
+    }
+
+    #[test]
+    fn fixed_nodes_anchor_to_viewport_and_escape_scrolling() {
+        let file = parse_document(
+            r##"
+            [ui]
+            name = "root"
+            width = 200
+            height = 120
+            overflow = "scroll"
+            direction = "column"
+
+            [[ui.children]]
+            name = "content"
+            width = "100%"
+            height = 400
+            flex_shrink = 0
+            direction = "column"
+
+            [[ui.children.children]]
+            name = "marker"
+            width = 20
+            height = 20
+            background = "#ff0000"
+
+            [[ui.children.children]]
+            name = "fixed"
+            position = "fixed"
+            right = 10
+            bottom = 10
+            width = 40
+            height = 20
+            background = "#00ff00"
+            "##,
+        );
+        let store = Store::new(file.data);
+        let resolved = file.document.resolve(&store);
+        let mut text = TextEngine::new();
+        let mut layout = LayoutEngine::new();
+        let viewport = Size::new(200.0, 120.0);
+        layout.rebuild(&file.document, &resolved, &mut text, viewport);
+        let marker = file.document.find("marker").unwrap();
+        let fixed = file.document.find("fixed").unwrap();
+        assert_eq!(layout.rect(marker), Some(&Rect::new(0.0, 0.0, 20.0, 20.0)));
+        assert_eq!(
+            layout.rect(fixed),
+            Some(&Rect::new(150.0, 90.0, 40.0, 20.0))
+        );
+        layout.set_scroll_offset(file.document.root(), Point::new(0.0, 50.0));
+        layout.refresh_scrolled(&file.document);
+        assert_eq!(
+            layout.rect(marker),
+            Some(&Rect::new(0.0, -50.0, 20.0, 20.0))
+        );
+        assert_eq!(
+            layout.rect(fixed),
+            Some(&Rect::new(150.0, 90.0, 40.0, 20.0))
+        );
+        layout.compute(
+            &file.document,
+            &resolved,
+            &mut text,
+            Size::new(300.0, 160.0),
+        );
+        assert_eq!(
+            layout.rect(fixed),
+            Some(&Rect::new(250.0, 130.0, 40.0, 20.0))
+        );
     }
 }

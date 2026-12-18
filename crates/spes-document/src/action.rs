@@ -29,10 +29,37 @@ impl ValueExpr {
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum ActionOp {
-    Set { path: Path, value: ValueExpr },
-    Toggle { path: Path },
-    Add { path: Path, by: Value },
-    Emit { machine: String, event: String },
+    Set {
+        path: Path,
+        value: ValueExpr,
+    },
+    Toggle {
+        path: Path,
+    },
+    Add {
+        path: Path,
+        by: Value,
+    },
+    Push {
+        path: Path,
+        value: ValueExpr,
+    },
+    Insert {
+        path: Path,
+        index: ValueExpr,
+        value: ValueExpr,
+    },
+    Remove {
+        path: Path,
+        index: ValueExpr,
+    },
+    Clear {
+        path: Path,
+    },
+    Emit {
+        machine: String,
+        event: String,
+    },
 }
 
 impl ActionOp {
@@ -60,11 +87,69 @@ impl ActionOp {
                 };
                 store.set(&target, next)
             }
+            Self::Push { path, value } => {
+                let target = resolve_path(path, scope);
+                let item = value.resolve(store, scope);
+                store.modify(&target, |slot| {
+                    let Value::List(items) = slot else {
+                        panic!("push expects a list at {target}, found {slot:?}");
+                    };
+                    items.push(item);
+                })
+            }
+            Self::Insert { path, index, value } => {
+                let target = resolve_path(path, scope);
+                let position = resolve_index(&index.resolve(store, scope), &target);
+                let item = value.resolve(store, scope);
+                store.modify(&target, |slot| {
+                    let Value::List(items) = slot else {
+                        panic!("insert expects a list at {target}, found {slot:?}");
+                    };
+                    assert!(
+                        position <= items.len(),
+                        "insert index {position} exceeds list length {} at {target}",
+                        items.len()
+                    );
+                    items.insert(position, item);
+                })
+            }
+            Self::Remove { path, index } => {
+                let target = resolve_path(path, scope);
+                let position = resolve_index(&index.resolve(store, scope), &target);
+                store.modify(&target, |slot| {
+                    let Value::List(items) = slot else {
+                        panic!("remove expects a list at {target}, found {slot:?}");
+                    };
+                    assert!(
+                        position < items.len(),
+                        "remove index {position} is outside list length {} at {target}",
+                        items.len()
+                    );
+                    items.remove(position);
+                })
+            }
+            Self::Clear { path } => {
+                let target = resolve_path(path, scope);
+                store.modify(&target, |slot| {
+                    let Value::List(items) = slot else {
+                        panic!("clear expects a list at {target}, found {slot:?}");
+                    };
+                    items.clear();
+                })
+            }
             Self::Emit { .. } => {
                 panic!("a machine emission requires the document machine registry")
             }
         }
     }
+}
+
+fn resolve_index(value: &Value, path: &Path) -> usize {
+    let Value::Int(index) = value else {
+        panic!("a list index for {path} is an integer, found {value:?}");
+    };
+    usize::try_from(*index)
+        .unwrap_or_else(|_| panic!("a list index for {path} is non-negative, found {index}"))
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -140,6 +225,82 @@ fn parse_op(name: &str, value: &Toml) -> ActionOp {
                 other => panic!("an add increment is a number, found {other:?}"),
             };
             ActionOp::Add { path, by }
+        }
+        "push" => {
+            let table = value.as_table().expect("a push operation is a table");
+            for key in table.keys() {
+                assert!(
+                    matches!(key.as_str(), "path" | "value"),
+                    "unknown push property {key:?}"
+                );
+            }
+            let path = parse_path(table.get("path").expect("a push operation defines a path"));
+            let item = ValueExpr::parse(
+                table
+                    .get("value")
+                    .expect("a push operation defines a value"),
+            );
+            ActionOp::Push { path, value: item }
+        }
+        "insert" => {
+            let table = value.as_table().expect("an insert operation is a table");
+            for key in table.keys() {
+                assert!(
+                    matches!(key.as_str(), "path" | "index" | "value"),
+                    "unknown insert property {key:?}"
+                );
+            }
+            let path = parse_path(
+                table
+                    .get("path")
+                    .expect("an insert operation defines a path"),
+            );
+            let index = ValueExpr::parse(
+                table
+                    .get("index")
+                    .expect("an insert operation defines an index"),
+            );
+            let item = ValueExpr::parse(
+                table
+                    .get("value")
+                    .expect("an insert operation defines a value"),
+            );
+            ActionOp::Insert {
+                path,
+                index,
+                value: item,
+            }
+        }
+        "remove" => {
+            let table = value.as_table().expect("a remove operation is a table");
+            for key in table.keys() {
+                assert!(
+                    matches!(key.as_str(), "path" | "index"),
+                    "unknown remove property {key:?}"
+                );
+            }
+            let path = parse_path(
+                table
+                    .get("path")
+                    .expect("a remove operation defines a path"),
+            );
+            let index = ValueExpr::parse(
+                table
+                    .get("index")
+                    .expect("a remove operation defines an index"),
+            );
+            ActionOp::Remove { path, index }
+        }
+        "clear" => {
+            let table = value.as_table().expect("a clear operation is a table");
+            for key in table.keys() {
+                assert!(
+                    matches!(key.as_str(), "path"),
+                    "unknown clear property {key:?}"
+                );
+            }
+            let path = parse_path(table.get("path").expect("a clear operation defines a path"));
+            ActionOp::Clear { path }
         }
         "emit" => {
             let table = value.as_table().expect("an emit operation is a table");

@@ -169,6 +169,7 @@ pub struct Semantics {
 struct Builder<'a> {
     document: &'a Document,
     resolved: &'a HashMap<NodeId, ResolvedNode>,
+    rank: HashMap<NodeId, usize>,
     layout: &'a LayoutEngine,
     scrolls: &'a HashMap<NodeId, ScrollState>,
     editors: &'a HashMap<NodeId, TextEditor>,
@@ -210,10 +211,13 @@ fn visible_in_tree(
 }
 
 fn active_modal(document: &Document, resolved: &HashMap<NodeId, ResolvedNode>) -> Option<NodeId> {
-    document.preorder().into_iter().rev().find(|id| {
-        resolved.get(id).is_some_and(|value| value.modal)
-            && visible_in_tree(document, resolved, *id)
-    })
+    spes_document::paint_order(document, resolved)
+        .into_iter()
+        .rev()
+        .find(|id| {
+            resolved.get(id).is_some_and(|value| value.modal)
+                && visible_in_tree(document, resolved, *id)
+        })
 }
 
 fn is_within(document: &Document, ancestor: NodeId, id: NodeId) -> bool {
@@ -239,9 +243,15 @@ pub fn build(input: SemanticsInput<'_>, text: &mut TextEngine) -> Semantics {
         overlay,
     } = input;
     let modal = active_modal(document, resolved);
+    let rank = spes_document::paint_order(document, resolved)
+        .into_iter()
+        .enumerate()
+        .map(|(index, id)| (id, index))
+        .collect();
     let mut builder = Builder {
         document,
         resolved,
+        rank,
         layout,
         scrolls,
         editors,
@@ -603,6 +613,10 @@ impl Builder<'_> {
                     children.push(child_id);
                 }
             }
+            children.sort_by_key(|id| match *id {
+                SemanticId::Node(node) => self.rank.get(&node).copied().unwrap_or(usize::MAX),
+                SemanticId::Rich { .. } => usize::MAX,
+            });
         }
         let editable = role.is_text_input();
         let value_bearing = matches!(
