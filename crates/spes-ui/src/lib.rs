@@ -2,6 +2,7 @@ mod animation;
 mod dependencies;
 mod input;
 mod lists;
+mod menu;
 mod pointer;
 mod resources;
 mod routing;
@@ -85,6 +86,7 @@ pub struct Ui {
     color_scheme: ColorScheme,
     drag_target: Option<NodeId>,
     diagnostic_markers: bool,
+    menu_overlay: Option<menu::MenuOverlay>,
 }
 
 impl Ui {
@@ -155,6 +157,7 @@ impl Ui {
             color_scheme: ColorScheme::Light,
             drag_target: None,
             diagnostic_markers: false,
+            menu_overlay: None,
         };
         ui.initialize_lists();
         let handle = Arc::clone(&ui.resources);
@@ -296,6 +299,7 @@ impl Ui {
         self.lists.clear();
         self.events.clear();
         self.ime_preedit = None;
+        self.menu_overlay = None;
         self.reconcile_layout(resources, false, false);
         self.scene_painter.invalidate_all();
         self.paint_scene(resources);
@@ -5388,5 +5392,133 @@ mod tests {
         assert!(html.contains("font-weight:700"), "{html}");
         let markdown = transfer.markdown().expect("rich transfer has Markdown");
         assert!(markdown.contains("**HelloA"), "{markdown}");
+    }
+
+    #[test]
+    fn declarative_menus_navigate_invoke_shortcuts_and_open_from_nodes() {
+        let source = r##"
+            app_menu = "tools"
+
+            [data]
+            count = 0
+            flag = true
+            can_dec = true
+
+            [actions]
+            increment = { add = { path = "count", by = 1 } }
+            decrement = { add = { path = "count", by = -1 } }
+            toggle_flag = { toggle = "flag" }
+
+            [menus.tools]
+            items = [
+              { label = "Increment", action = "increment", shortcut = "Ctrl+I", enabled = "{can_dec}" },
+              { label = "Disabled", action = "decrement", enabled = false },
+              { separator = true },
+              { label = "More", items = [
+                { label = "Decrement", action = "decrement", enabled = "{can_dec}" },
+                { label = "Toggle", action = "toggle_flag", checked = "{flag}" },
+              ] },
+            ]
+
+            [ui]
+            width = 300
+            height = 200
+
+            [[ui.children]]
+            name = "open"
+            pointer = true
+            focusable = true
+            position = "absolute"
+            left = 10
+            top = 10
+            width = 80
+            height = 30
+            menu = "tools"
+
+            [[ui.children]]
+            name = "area"
+            pointer = true
+            position = "absolute"
+            left = 10
+            top = 60
+            width = 200
+            height = 100
+            context_menu = "tools"
+            "##;
+        let mut ui = Ui::from_toml(source, Size::new(300.0, 200.0));
+        let state = ui.menu_state("tools").expect("the menu resolves");
+        assert_eq!(state.items.len(), 4);
+        assert_eq!(ui.document().app_menu(), Some("tools"));
+        assert_eq!(ui.app_menu_state(), Some(state.clone()));
+        let spes_document::ResolvedMenuEntry::Item(first) = &state.items[0] else {
+            panic!("the first entry is an item");
+        };
+        assert_eq!(first.label, "Increment");
+        assert!(first.enabled);
+        assert_eq!(first.shortcut, Some(KeyChord::parse("Ctrl+I")));
+        let spes_document::ResolvedMenuEntry::Submenu(submenu) = &state.items[3] else {
+            panic!("the last entry is a submenu");
+        };
+        let spes_document::ResolvedMenuEntry::Item(toggle) = &submenu.items[1] else {
+            panic!("the toggle entry is an item");
+        };
+        assert_eq!(toggle.checked, Some(true));
+        let menu_nodes = ui.document().preorder().len();
+        let ctrl_i = KeyInput::new(Key::Character("i".into()), KeyState::Pressed).with_modifiers(
+            Modifiers {
+                control: true,
+                ..Modifiers::default()
+            },
+        );
+        ui.key(ctrl_i);
+        assert_eq!(ui.store().expect(&Path::parse("count")).as_int(), 1);
+        assert!(ui.open_menu("tools", Point::new(20.0, 20.0)));
+        assert!(ui.menu_open());
+        assert!(ui.document().preorder().len() > menu_nodes);
+        ui.key(KeyInput::new(
+            Key::Named(NamedKey::Enter),
+            KeyState::Pressed,
+        ));
+        assert!(!ui.menu_open());
+        assert_eq!(ui.store().expect(&Path::parse("count")).as_int(), 2);
+        assert_eq!(ui.document().preorder().len(), menu_nodes);
+        assert!(ui.open_context_menu(Point::new(50.0, 80.0)));
+        assert!(ui.menu_open());
+        ui.key(KeyInput::new(
+            Key::Named(NamedKey::ArrowDown),
+            KeyState::Pressed,
+        ));
+        ui.key(KeyInput::new(
+            Key::Named(NamedKey::ArrowRight),
+            KeyState::Pressed,
+        ));
+        ui.key(KeyInput::new(
+            Key::Named(NamedKey::Enter),
+            KeyState::Pressed,
+        ));
+        assert!(!ui.menu_open());
+        assert_eq!(ui.store().expect(&Path::parse("count")).as_int(), 1);
+        let open = ui.document().find("open").unwrap();
+        ui.pointer_event(PointerEvent::mouse(
+            PointerPhase::Started,
+            Point::new(20.0, 20.0),
+        ));
+        ui.pointer_event(PointerEvent::mouse(
+            PointerPhase::Ended,
+            Point::new(20.0, 20.0),
+        ));
+        assert!(ui.menu_open());
+        assert!(ui.focused().is_some());
+        assert_ne!(ui.focused(), Some(open));
+        ui.pointer_event(PointerEvent::mouse(
+            PointerPhase::Started,
+            Point::new(280.0, 180.0),
+        ));
+        ui.pointer_event(PointerEvent::mouse(
+            PointerPhase::Ended,
+            Point::new(280.0, 180.0),
+        ));
+        assert!(!ui.menu_open());
+        assert_eq!(ui.document().preorder().len(), menu_nodes);
     }
 }

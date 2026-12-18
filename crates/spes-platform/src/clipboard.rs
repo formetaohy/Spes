@@ -1,6 +1,9 @@
 use crate::{RuntimeEvent, ViewId, WindowOptions};
 use spes_render::RenderDiagnosticsConfig;
-use spes_transfer::{TransferData, TransferError};
+use spes_transfer::{
+    TransferData, TransferError, TransferFormats, TransferImage, html_to_markdown,
+};
+use std::borrow::Cow;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel};
 use std::sync::{Arc, Mutex};
@@ -17,11 +20,19 @@ pub enum ClipboardEvent {
         request: ClipboardRequestId,
         data: Option<TransferData>,
     },
+    Formats {
+        request: ClipboardRequestId,
+        formats: TransferFormats,
+    },
 }
 
 enum ClipboardCommand {
     Write(TransferData),
-    Read(ClipboardRequestId),
+    Read {
+        request: ClipboardRequestId,
+        formats: TransferFormats,
+    },
+    Formats(ClipboardRequestId),
     Watch,
 }
 
@@ -63,22 +74,39 @@ impl Clipboard {
 
     pub fn write(&self, data: TransferData) -> Result<(), TransferError> {
         data.validate()?;
-        if self.sender.send(ClipboardCommand::Write(data)).is_err() {
-            panic!("the clipboard worker is running");
-        }
+        self.send(ClipboardCommand::Write(data));
         Ok(())
     }
 
-    pub fn read(&self) -> ClipboardRequestId {
+    pub fn read(&self, formats: TransferFormats) -> ClipboardRequestId {
+        assert!(
+            !formats.is_empty(),
+            "a clipboard read requests at least one format"
+        );
         let id = ClipboardRequestId(self.next_request.fetch_add(1, Ordering::Relaxed));
-        if self.sender.send(ClipboardCommand::Read(id)).is_err() {
-            panic!("the clipboard worker is running");
-        }
+        self.send(ClipboardCommand::Read {
+            request: id,
+            formats,
+        });
+        id
+    }
+
+    pub fn read_all(&self) -> ClipboardRequestId {
+        self.read(TransferFormats::ALL)
+    }
+
+    pub fn query_formats(&self) -> ClipboardRequestId {
+        let id = ClipboardRequestId(self.next_request.fetch_add(1, Ordering::Relaxed));
+        self.send(ClipboardCommand::Formats(id));
         id
     }
 
     pub fn watch(&self) {
-        if self.sender.send(ClipboardCommand::Watch).is_err() {
+        self.send(ClipboardCommand::Watch);
+    }
+
+    fn send(&self, command: ClipboardCommand) {
+        if self.sender.send(command).is_err() {
             panic!("the clipboard worker is running");
         }
     }
@@ -124,10 +152,15 @@ fn clipboard_worker(
                     last_token = change_token(clipboard);
                 }
             }
-            ClipboardCommand::Read(request) => {
+            ClipboardCommand::Read { request, formats } => {
                 let clipboard = ensure_clipboard(&mut clipboard);
-                let data = read_transfer(clipboard);
+                let data = read_transfer(clipboard, formats);
                 notify(&notifier, ClipboardEvent::Read { request, data });
+            }
+            ClipboardCommand::Formats(request) => {
+                let clipboard = ensure_clipboard(&mut clipboard);
+                let formats = probe_formats(clipboard);
+                notify(&notifier, ClipboardEvent::Formats { request, formats });
             }
             ClipboardCommand::Watch => {
                 monitoring = true;
@@ -154,23 +187,92 @@ fn notify(notifier: &Arc<Mutex<Option<EventLoopProxy<RuntimeEvent>>>>, event: Cl
     }
 }
 
-fn read_transfer(clipboard: &mut arboard::Clipboard) -> Option<TransferData> {
-    let text = match clipboard.get_text() {
-        Ok(text) => Some(text),
-        Err(arboard::Error::ContentNotAvailable) => None,
+fn read_image(clipboard: &mut arboard::Clipboard) -> Option<TransferImage> {
+    match clipboard.get_image() {
+        Ok(image) => {
+            let width = u32::try_from(image.width).expect("the clipboard image width fits in u32");
+            let height =
+                u32::try_from(image.height).expect("the clipboard image height fits in u32");
+            Some(TransferImage::from_rgba(
+                width,
+                height,
+                image.bytes.into_owned(),
+            ))
+        }
+        Err(arboard::Error::ContentNotAvailable | arboard::Error::ConversionFailure) => None,
+        Err(error) => panic!("the system clipboard image is readable: {error}"),
+    }
+}
+
+fn probe_formats(clipboard: &mut arboard::Clipboard) -> TransferFormats {
+    let mut formats = TransferFormats::NONE;
+    match clipboard.get_text() {
+        Ok(_) => formats |= TransferFormats::TEXT,
+        Err(arboard::Error::ContentNotAvailable) => {}
         Err(error) => panic!("the system clipboard text is readable: {error}"),
-    };
-    let html = match clipboard.get().html() {
-        Ok(html) => Some(html),
-        Err(arboard::Error::ContentNotAvailable) => None,
+    }
+    match clipboard.get().html() {
+        Ok(_) => formats |= TransferFormats::HTML,
+        Err(arboard::Error::ContentNotAvailable) => {}
         Err(error) => panic!("the system clipboard HTML is readable: {error}"),
-    };
-    let files = match clipboard.get().file_list() {
-        Ok(files) => files,
-        Err(arboard::Error::ContentNotAvailable) => Vec::new(),
+    }
+    match clipboard.get().file_list() {
+        Ok(files) if !files.is_empty() => formats |= TransferFormats::FILES,
+        Ok(_) | Err(arboard::Error::ContentNotAvailable) => {}
         Err(error) => panic!("the system clipboard file list is readable: {error}"),
+    }
+    if read_image(clipboard).is_some() {
+        formats |= TransferFormats::IMAGE;
+    }
+    formats
+}
+
+fn read_transfer(
+    clipboard: &mut arboard::Clipboard,
+    formats: TransferFormats,
+) -> Option<TransferData> {
+    let text = if formats.intersects(TransferFormats::TEXT | TransferFormats::MARKDOWN) {
+        match clipboard.get_text() {
+            Ok(text) => Some(text),
+            Err(arboard::Error::ContentNotAvailable) => None,
+            Err(error) => panic!("the system clipboard text is readable: {error}"),
+        }
+    } else {
+        None
     };
-    TransferData::from_parts(text, html, None, files)
+    let html = if formats.intersects(TransferFormats::HTML | TransferFormats::MARKDOWN) {
+        match clipboard.get().html() {
+            Ok(html) => Some(html),
+            Err(arboard::Error::ContentNotAvailable) => None,
+            Err(error) => panic!("the system clipboard HTML is readable: {error}"),
+        }
+    } else {
+        None
+    };
+    let markdown = if formats.contains(TransferFormats::MARKDOWN) {
+        match (&html, &text) {
+            (Some(html), _) => Some(html_to_markdown(html)),
+            (None, Some(text)) => TransferData::from_text(text.clone()).markdown(),
+            (None, None) => None,
+        }
+    } else {
+        None
+    };
+    let files = if formats.contains(TransferFormats::FILES) {
+        match clipboard.get().file_list() {
+            Ok(files) => files,
+            Err(arboard::Error::ContentNotAvailable) => Vec::new(),
+            Err(error) => panic!("the system clipboard file list is readable: {error}"),
+        }
+    } else {
+        Vec::new()
+    };
+    let image = if formats.contains(TransferFormats::IMAGE) {
+        read_image(clipboard)
+    } else {
+        None
+    };
+    TransferData::from_parts(text, html, markdown, files, image)
 }
 
 fn write_transfer(clipboard: &mut arboard::Clipboard, data: &TransferData) {
@@ -179,6 +281,18 @@ fn write_transfer(clipboard: &mut arboard::Clipboard, data: &TransferData) {
             .set()
             .file_list(data.files())
             .expect("the system clipboard accepts files");
+        return;
+    }
+    if let Some(image) = data.image() {
+        let image = arboard::ImageData {
+            width: image.width() as usize,
+            height: image.height() as usize,
+            bytes: Cow::Borrowed(image.pixels()),
+        };
+        clipboard
+            .set()
+            .image(image)
+            .expect("the system clipboard accepts images");
         return;
     }
     if let Some(html) = data.html() {
@@ -215,15 +329,39 @@ fn change_token(_clipboard: &mut arboard::Clipboard) -> Option<u64> {
 #[cfg(target_os = "linux")]
 fn change_token(clipboard: &mut arboard::Clipboard) -> Option<u64> {
     use std::hash::{Hash, Hasher};
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    let mut present = false;
     match clipboard.get_text() {
         Ok(text) => {
-            let mut hasher = std::collections::hash_map::DefaultHasher::new();
+            present = true;
             text.hash(&mut hasher);
-            Some(hasher.finish())
         }
-        Err(arboard::Error::ContentNotAvailable) => None,
+        Err(arboard::Error::ContentNotAvailable) => {}
         Err(error) => panic!("the system clipboard text is readable: {error}"),
     }
+    match clipboard.get().html() {
+        Ok(html) => {
+            present = true;
+            html.hash(&mut hasher);
+        }
+        Err(arboard::Error::ContentNotAvailable) => {}
+        Err(error) => panic!("the system clipboard HTML is readable: {error}"),
+    }
+    match clipboard.get().file_list() {
+        Ok(files) if !files.is_empty() => {
+            present = true;
+            files.hash(&mut hasher);
+        }
+        Ok(_) | Err(arboard::Error::ContentNotAvailable) => {}
+        Err(error) => panic!("the system clipboard file list is readable: {error}"),
+    }
+    if let Some(image) = read_image(clipboard) {
+        present = true;
+        image.width().hash(&mut hasher);
+        image.height().hash(&mut hasher);
+        image.pixels().hash(&mut hasher);
+    }
+    present.then(|| hasher.finish())
 }
 
 #[cfg(not(any(target_os = "windows", target_os = "macos", target_os = "linux")))]
@@ -302,6 +440,16 @@ impl RuntimeContext {
             .is_err()
         {
             panic!("the event loop accepts diagnostics switches");
+        }
+    }
+
+    pub fn set_tray(&self, options: crate::TrayOptions) {
+        if self
+            .proxy("tray")
+            .send_event(RuntimeEvent::SetTray(options))
+            .is_err()
+        {
+            panic!("the event loop accepts tray options");
         }
     }
 }

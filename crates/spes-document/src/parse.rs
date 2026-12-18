@@ -2,6 +2,7 @@ use crate::action::{Action, parse_action};
 use crate::animation::{Animation, AnimationGroup, Keyframe, KeyframeTrack};
 use crate::document::Document;
 use crate::machine::Machine;
+use crate::menu::parse_menu;
 use crate::node::{Binding, Node, NodeId, NodeKind, NodeTemplate, TextSpan};
 use crate::style::{
     Align, Background, BlendMode, BoxShadow, Dimension, Direction, Display, Easing, FontFeature,
@@ -46,6 +47,8 @@ pub fn parse_document(text: &str) -> DocumentFile {
                     | "components"
                     | "machines"
                     | "animations"
+                    | "menus"
+                    | "app_menu"
             ),
             "unknown document section {key:?}"
         );
@@ -149,6 +152,22 @@ pub fn parse_document(text: &str) -> DocumentFile {
         Some(other) => panic!("animations must be a table, found {other:?}"),
         None => HashMap::new(),
     };
+    let menus = match root.get("menus") {
+        Some(Toml::Table(table)) => table
+            .iter()
+            .map(|(name, value)| {
+                let definition = value
+                    .as_table()
+                    .unwrap_or_else(|| panic!("menu {name:?} is a table"));
+                (name.clone(), parse_menu(definition))
+            })
+            .collect(),
+        Some(other) => panic!("menus must be a table, found {other:?}"),
+        None => HashMap::new(),
+    };
+    let app_menu = root
+        .get("app_menu")
+        .map(|value| value.as_str().expect("app_menu names a menu").to_string());
     let components = match root.get("components") {
         Some(Toml::Table(table)) => table
             .iter()
@@ -172,12 +191,16 @@ pub fn parse_document(text: &str) -> DocumentFile {
         .expect("the [ui] entry is a table");
     let document = build_document(
         ui,
-        &components,
-        actions,
-        keymap,
-        machines,
-        animations,
-        theme,
+        DocumentSections {
+            components,
+            actions,
+            keymap,
+            machines,
+            animations,
+            theme,
+            menus,
+            app_menu,
+        },
     );
     DocumentFile {
         document,
@@ -192,16 +215,31 @@ fn value_table(table: &Table) -> BTreeMap<String, Value> {
         .collect()
 }
 
-fn build_document(
-    ui: &Table,
-    components: &HashMap<String, Table>,
+struct DocumentSections {
+    components: HashMap<String, Table>,
     actions: HashMap<String, Action>,
     keymap: HashMap<KeyChord, String>,
     machines: HashMap<String, Machine>,
     animations: HashMap<String, Animation>,
     theme: ThemeSet,
-) -> Document {
-    let expander = Expander { components };
+    menus: HashMap<String, crate::menu::Menu>,
+    app_menu: Option<String>,
+}
+
+fn build_document(ui: &Table, sections: DocumentSections) -> Document {
+    let DocumentSections {
+        components,
+        actions,
+        keymap,
+        machines,
+        animations,
+        theme,
+        menus,
+        app_menu,
+    } = sections;
+    let expander = Expander {
+        components: &components,
+    };
     let mut stack = Vec::new();
     let tree = expander.node(ui, None, None, &Naming::Keep, false, &mut stack);
     let mut document = Document::new(tree.node);
@@ -213,6 +251,8 @@ fn build_document(
     document.set_machines(machines);
     document.set_animations(animations);
     document.set_theme(theme);
+    document.set_menus(menus);
+    document.set_app_menu(app_menu);
     document.validate_interactions();
     document
 }
@@ -584,6 +624,8 @@ const NODE_KEYS: &[&str] = &[
     "window_action",
     "drop_target",
     "keys",
+    "menu",
+    "context_menu",
 ];
 
 fn parse_node(table: &Table, scope: Option<&Scope>, name: Option<String>) -> Node {
@@ -705,6 +747,15 @@ fn parse_node(table: &Table, scope: Option<&Scope>, name: Option<String>) -> Nod
         .get("drop_target")
         .map(|value| value.as_bool().expect("drop_target is a bool"))
         .unwrap_or(false);
+    let menu = table
+        .get("menu")
+        .map(|value| value.as_str().expect("menu is a menu name").to_string());
+    let context_menu = table.get("context_menu").map(|value| {
+        value
+            .as_str()
+            .expect("context_menu is a menu name")
+            .to_string()
+    });
     let keymap = match table.get("keys") {
         Some(value) => parse_keymap(value.as_table().expect("keys is a table of chords")),
         None => HashMap::new(),
@@ -736,7 +787,9 @@ fn parse_node(table: &Table, scope: Option<&Scope>, name: Option<String>) -> Nod
         .with_on_drop(on_drop)
         .with_window_action(window_action)
         .with_drop_target(drop_target)
-        .with_keymap(keymap);
+        .with_keymap(keymap)
+        .with_menu(menu)
+        .with_context_menu(context_menu);
     node.set_scope(scope.cloned());
     node
 }
@@ -833,7 +886,8 @@ fn parse_node_style(table: &Table) -> StyleLayer {
             | "focusable" | "role" | "label" | "description" | "placeholder" | "checked"
             | "selected" | "expanded" | "required" | "read_only" | "live" | "animation"
             | "states" | "transition" | "children" | "for_each" | "item_extent" | "item_key"
-            | "on_click" | "on_drop" | "window_action" | "drop_target" | "keys" => {}
+            | "on_click" | "on_drop" | "window_action" | "drop_target" | "keys" | "menu"
+            | "context_menu" => {}
             _ => parse_style_entry(&mut layer, key, value, is_style_property),
         }
     }

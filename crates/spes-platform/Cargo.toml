@@ -13,6 +13,7 @@ workspace = true
 accesskit = { workspace = true }
 accesskit_winit = { workspace = true }
 arboard = { workspace = true }
+muda = { workspace = true }
 spes-color = { workspace = true }
 spes-data = { workspace = true }
 spes-document = { workspace = true }
@@ -26,8 +27,23 @@ unicode-segmentation = { workspace = true }
 wgpu = { workspace = true }
 winit = { workspace = true }
 
+[target.'cfg(not(target_os = "linux"))'.dependencies]
+tray-icon = { workspace = true }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+tray-icon = { workspace = true, features = ["ksni"] }
+
 [target.'cfg(target_os = "windows")'.dependencies]
-windows-sys = { version = "0.59", features = ["Win32_UI_WindowsAndMessaging", "Win32_System_DataExchange"] }
+windows-sys = { version = "0.52", features = [
+    "Win32_Foundation",
+    "Win32_Graphics_Gdi",
+    "Win32_System_Com",
+    "Win32_System_Com_StructuredStorage",
+    "Win32_System_DataExchange",
+    "Win32_System_Ole",
+    "Win32_UI_Shell",
+    "Win32_UI_WindowsAndMessaging",
+] }
 
 [target.'cfg(target_os = "macos")'.dependencies]
 objc2-app-kit = { version = "0.3", default-features = false, features = ["NSAccessibility", "NSPasteboard", "NSWorkspace"] }

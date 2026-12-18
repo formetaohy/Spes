@@ -81,6 +81,7 @@ pub fn configure_attributes(
     {
         use winit::platform::windows::WindowAttributesExtWindows;
         attributes = attributes.with_system_backdrop(backdrop_type(chrome.backdrop));
+        attributes = attributes.with_drag_and_drop(false);
         if let Some(color) = chrome.border_color {
             attributes = attributes.with_border_color(Some(window_color(color)));
         }

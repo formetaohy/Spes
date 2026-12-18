@@ -127,6 +127,9 @@ impl Ui {
 
     fn key_with(&mut self, resources: &mut UiResources, input: KeyInput) -> Option<UiEvent> {
         self.update_with(resources);
+        if self.menu_overlay.is_some() {
+            return self.menu_key_with(resources, input);
+        }
         let editable = self.focused.filter(|id| self.is_editable_enabled(*id));
         if let Some(id) = editable {
             match input.state {
@@ -154,6 +157,12 @@ impl Ui {
             return None;
         }
         if let Some(action) = self.node_binding(&input) {
+            if !input.repeat {
+                self.invoke_action_with(resources, &action, self.focused);
+            }
+            return None;
+        }
+        if let Some(action) = self.menu_shortcut(&input) {
             if !input.repeat {
                 self.invoke_action_with(resources, &action, self.focused);
             }

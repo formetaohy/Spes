@@ -178,11 +178,16 @@ impl Ui {
             "a pointer event kind matches its pointer id"
         );
         self.update_with(resources);
-        match event.phase {
+        let outcome = match event.phase {
             PointerPhase::Started => self.pointer_started(resources, event),
             PointerPhase::Moved => self.pointer_moved(resources, event),
             PointerPhase::Ended => self.pointer_ended(resources, event, false),
             PointerPhase::Cancelled => self.pointer_ended(resources, event, true),
+        };
+        if self.menu_overlay.is_some() {
+            self.handle_menu_pointer(resources, event, outcome)
+        } else {
+            self.handle_menu_trigger(resources, outcome)
         }
     }
 

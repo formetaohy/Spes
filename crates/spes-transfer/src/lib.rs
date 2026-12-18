@@ -10,12 +10,141 @@ use std::fmt::{self, Display, Formatter};
 use std::path::PathBuf;
 
 pub const MAX_TRANSFER_BYTES: usize = 16 * 1024 * 1024;
+pub const MAX_TRANSFER_IMAGE_BYTES: usize = 64 * 1024 * 1024;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum TransferFormat {
+    Text,
+    Html,
+    Markdown,
+    Files,
+    Image,
+}
+
+impl TransferFormat {
+    pub const fn bit(self) -> TransferFormats {
+        match self {
+            Self::Text => TransferFormats::TEXT,
+            Self::Html => TransferFormats::HTML,
+            Self::Markdown => TransferFormats::MARKDOWN,
+            Self::Files => TransferFormats::FILES,
+            Self::Image => TransferFormats::IMAGE,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub struct TransferFormats(u8);
+
+impl TransferFormats {
+    pub const NONE: Self = Self(0);
+    pub const TEXT: Self = Self(1);
+    pub const HTML: Self = Self(2);
+    pub const MARKDOWN: Self = Self(4);
+    pub const FILES: Self = Self(8);
+    pub const IMAGE: Self = Self(16);
+    pub const ALL: Self = Self(31);
+
+    pub const fn contains(self, other: Self) -> bool {
+        self.0 & other.0 == other.0
+    }
+
+    pub const fn intersects(self, other: Self) -> bool {
+        self.0 & other.0 != 0
+    }
+
+    pub const fn intersect(self, other: Self) -> Self {
+        Self(self.0 & other.0)
+    }
+
+    pub const fn union(self, other: Self) -> Self {
+        Self(self.0 | other.0)
+    }
+
+    pub const fn is_empty(self) -> bool {
+        self.0 == 0
+    }
+
+    pub const fn bits(self) -> u8 {
+        self.0
+    }
+}
+
+impl std::ops::BitOr for TransferFormats {
+    type Output = Self;
+
+    fn bitor(self, other: Self) -> Self {
+        Self(self.0 | other.0)
+    }
+}
+
+impl std::ops::BitOrAssign for TransferFormats {
+    fn bitor_assign(&mut self, other: Self) {
+        self.0 |= other.0;
+    }
+}
+
+impl std::ops::BitAnd for TransferFormats {
+    type Output = Self;
+
+    fn bitand(self, other: Self) -> Self {
+        self.intersect(other)
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TransferImage {
+    width: u32,
+    height: u32,
+    pixels: Vec<u8>,
+}
+
+impl TransferImage {
+    pub fn from_rgba(width: u32, height: u32, pixels: Vec<u8>) -> Self {
+        assert!(
+            width > 0 && height > 0,
+            "a transfer image has a non-zero size"
+        );
+        let expected = u64::from(width)
+            .checked_mul(u64::from(height))
+            .and_then(|pixels| pixels.checked_mul(4))
+            .and_then(|bytes| usize::try_from(bytes).ok())
+            .expect("the transfer image byte count fits in memory");
+        assert_eq!(
+            pixels.len(),
+            expected,
+            "a transfer image stores tightly packed RGBA pixels"
+        );
+        Self {
+            width,
+            height,
+            pixels,
+        }
+    }
+
+    pub fn width(&self) -> u32 {
+        self.width
+    }
+
+    pub fn height(&self) -> u32 {
+        self.height
+    }
+
+    pub fn pixels(&self) -> &[u8] {
+        &self.pixels
+    }
+
+    pub fn into_pixels(self) -> Vec<u8> {
+        self.pixels
+    }
+}
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum TransferError {
     Empty,
     NoText,
     TooLarge { bytes: usize, limit: usize },
+    ImageTooLarge { bytes: usize, limit: usize },
     NulByte,
     ControlCharacter(char),
 }
@@ -29,6 +158,12 @@ impl Display for TransferError {
                 write!(
                     out,
                     "the transfer payload holds {bytes} bytes, over the {limit}-byte limit"
+                )
+            }
+            Self::ImageTooLarge { bytes, limit } => {
+                write!(
+                    out,
+                    "the transfer image holds {bytes} bytes, over the {limit}-byte limit"
                 )
             }
             Self::NulByte => write!(out, "the transfer text contains a NUL byte"),
@@ -54,6 +189,10 @@ impl DropEffect {
     pub const MOVE: Self = Self(2);
     pub const LINK: Self = Self(4);
     pub const ALL: Self = Self(7);
+
+    pub const fn from_bits(bits: u8) -> Self {
+        Self(bits & 0x7)
+    }
 
     pub const fn is_none(self) -> bool {
         self.0 == 0
@@ -112,6 +251,7 @@ pub struct TransferData {
     html: Option<String>,
     markdown: Option<String>,
     files: Vec<PathBuf>,
+    image: Option<TransferImage>,
 }
 
 impl TransferData {
@@ -123,6 +263,7 @@ impl TransferData {
             html: None,
             markdown: None,
             files: Vec::new(),
+            image: None,
         }
     }
 
@@ -134,6 +275,7 @@ impl TransferData {
             html: Some(html),
             markdown: None,
             files: Vec::new(),
+            image: None,
         }
     }
 
@@ -145,6 +287,7 @@ impl TransferData {
             html: None,
             markdown: Some(markdown),
             files: Vec::new(),
+            image: None,
         }
     }
 
@@ -158,6 +301,7 @@ impl TransferData {
             html: Some(rich_to_html(rich)),
             markdown: Some(rich_to_markdown(rich)),
             files: Vec::new(),
+            image: None,
         }
     }
 
@@ -175,6 +319,17 @@ impl TransferData {
             html: None,
             markdown: None,
             files,
+            image: None,
+        }
+    }
+
+    pub fn from_image(image: TransferImage) -> Self {
+        Self {
+            text: None,
+            html: None,
+            markdown: None,
+            files: Vec::new(),
+            image: Some(image),
         }
     }
 
@@ -183,6 +338,7 @@ impl TransferData {
         html: Option<String>,
         markdown: Option<String>,
         files: Vec<PathBuf>,
+        image: Option<TransferImage>,
     ) -> Option<Self> {
         let files: Vec<PathBuf> = files
             .into_iter()
@@ -193,6 +349,7 @@ impl TransferData {
             html: html.filter(|value| !value.is_empty()),
             markdown: markdown.filter(|value| !value.is_empty()),
             files,
+            image,
         };
         (!data.is_empty()).then_some(data)
     }
@@ -202,6 +359,58 @@ impl TransferData {
             && self.html.is_none()
             && self.markdown.is_none()
             && self.files.is_empty()
+            && self.image.is_none()
+    }
+
+    pub fn formats(&self) -> TransferFormats {
+        let mut formats = TransferFormats::NONE;
+        if self.text.is_some() {
+            formats |= TransferFormats::TEXT;
+        }
+        if self.html.is_some() {
+            formats |= TransferFormats::HTML;
+        }
+        if self.markdown.is_some() {
+            formats |= TransferFormats::MARKDOWN;
+        }
+        if !self.files.is_empty() {
+            formats |= TransferFormats::FILES;
+        }
+        if self.image.is_some() {
+            formats |= TransferFormats::IMAGE;
+        }
+        formats
+    }
+
+    pub fn supports(&self, format: TransferFormat) -> bool {
+        self.formats().contains(format.bit())
+    }
+
+    pub fn select(
+        &self,
+        preferred: impl IntoIterator<Item = TransferFormat>,
+    ) -> Option<TransferFormat> {
+        let available = self.formats();
+        preferred
+            .into_iter()
+            .find(|format| available.contains(format.bit()))
+    }
+
+    pub fn select_available(&self, requested: TransferFormats) -> Option<TransferFormat> {
+        let available = self.formats().intersect(requested);
+        if available.contains(TransferFormats::TEXT) {
+            Some(TransferFormat::Text)
+        } else if available.contains(TransferFormats::HTML) {
+            Some(TransferFormat::Html)
+        } else if available.contains(TransferFormats::MARKDOWN) {
+            Some(TransferFormat::Markdown)
+        } else if available.contains(TransferFormats::FILES) {
+            Some(TransferFormat::Files)
+        } else if available.contains(TransferFormats::IMAGE) {
+            Some(TransferFormat::Image)
+        } else {
+            None
+        }
     }
 
     pub fn raw_text(&self) -> Option<&str> {
@@ -218,6 +427,10 @@ impl TransferData {
 
     pub fn files(&self) -> &[PathBuf] {
         &self.files
+    }
+
+    pub fn image(&self) -> Option<&TransferImage> {
+        self.image.as_ref()
     }
 
     pub fn with_text(mut self, text: impl Into<String>) -> Self {
@@ -296,6 +509,15 @@ impl TransferData {
                 return Err(TransferError::TooLarge {
                     bytes: total,
                     limit: MAX_TRANSFER_BYTES,
+                });
+            }
+        }
+        if let Some(image) = &self.image {
+            let bytes = image.pixels.len();
+            if bytes > MAX_TRANSFER_IMAGE_BYTES {
+                return Err(TransferError::ImageTooLarge {
+                    bytes,
+                    limit: MAX_TRANSFER_IMAGE_BYTES,
                 });
             }
         }
@@ -403,7 +625,49 @@ mod tests {
         );
         let files = TransferData::from_files([PathBuf::from("report.txt")]);
         assert_eq!(files.paste_text(), Err(TransferError::NoText));
-        assert_eq!(TransferData::from_parts(None, None, None, Vec::new()), None);
+        assert_eq!(
+            TransferData::from_parts(None, None, None, Vec::new(), None),
+            None
+        );
+    }
+
+    #[test]
+    fn image_transfer_validates_and_negotiates_formats() {
+        let image = TransferImage::from_rgba(2, 1, vec![255, 0, 0, 255, 0, 255, 0, 255]);
+        let data = TransferData::from_image(image.clone());
+        assert_eq!(data.formats(), TransferFormats::IMAGE);
+        assert_eq!(
+            data.select([TransferFormat::Text, TransferFormat::Image]),
+            Some(TransferFormat::Image)
+        );
+        assert_eq!(data.select([TransferFormat::Text]), None);
+        assert_eq!(
+            data.select_available(TransferFormats::TEXT | TransferFormats::IMAGE),
+            Some(TransferFormat::Image)
+        );
+        assert_eq!(data.validate(), Ok(()));
+        assert_eq!(data.paste_text(), Err(TransferError::NoText));
+        let rich = TransferData::from_html("<b>hello</b>", Some("hello".to_string()));
+        assert_eq!(
+            rich.select([
+                TransferFormat::Image,
+                TransferFormat::Html,
+                TransferFormat::Text
+            ]),
+            Some(TransferFormat::Html)
+        );
+        let merged = TransferData::from_parts(
+            Some("caption".to_string()),
+            None,
+            None,
+            Vec::new(),
+            Some(image),
+        )
+        .expect("mixed transfer data exists");
+        assert_eq!(
+            merged.formats(),
+            TransferFormats::TEXT | TransferFormats::IMAGE
+        );
     }
 
     #[test]
@@ -417,5 +681,10 @@ mod tests {
             DropEffect::NONE
         );
         assert!(allowed.contains(DropEffect::MOVE));
+        assert_eq!(
+            DropEffect::from_bits(allowed.bits()).preferred(),
+            DropEffect::COPY
+        );
+        assert!(DropEffect::from_bits(0).is_none());
     }
 }

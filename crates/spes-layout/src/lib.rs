@@ -284,7 +284,7 @@ impl LayoutEngine {
             .node(parent)
             .children()
             .iter()
-            .map(|child| self.nodes[child])
+            .filter_map(|child| self.nodes.get(child).copied())
             .collect();
         self.tree
             .set_children(parent_taffy, &children)

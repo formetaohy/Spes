@@ -1,6 +1,7 @@
 use crate::action::{Action, ActionOp};
 use crate::animation::Animation;
 use crate::machine::Machine;
+use crate::menu::{Menu, MenuEntry};
 use crate::node::{Binding, Node, NodeId, NodeKind, NodeTemplate};
 use crate::style::{Align, Dimension, Direction, Insets, Justify, Position, StateStyles, Style};
 use crate::theme::ThemeSet;
@@ -36,6 +37,8 @@ pub struct Document {
     animations: HashMap<String, Animation>,
     list_contents: HashMap<NodeId, NodeId>,
     theme: ThemeSet,
+    menus: HashMap<String, Menu>,
+    app_menu: Option<String>,
 }
 
 impl Document {
@@ -54,6 +57,8 @@ impl Document {
             animations: HashMap::new(),
             list_contents: HashMap::new(),
             theme: ThemeSet::default(),
+            menus: HashMap::new(),
+            app_menu: None,
         };
         document.register_name(root_id);
         document
@@ -171,6 +176,26 @@ impl Document {
         self.animations = animations;
     }
 
+    pub fn set_menus(&mut self, menus: HashMap<String, Menu>) {
+        self.menus = menus;
+    }
+
+    pub fn set_app_menu(&mut self, app_menu: Option<String>) {
+        self.app_menu = app_menu;
+    }
+
+    pub fn menu(&self, name: &str) -> Option<&Menu> {
+        self.menus.get(name)
+    }
+
+    pub fn menus(&self) -> &HashMap<String, Menu> {
+        &self.menus
+    }
+
+    pub fn app_menu(&self) -> Option<&str> {
+        self.app_menu.as_deref()
+    }
+
     pub fn animation(&self, name: &str) -> Option<&Animation> {
         self.animations.get(name)
     }
@@ -207,6 +232,12 @@ impl Document {
                     "the key binding {target:?} refers to an unknown action"
                 );
             }
+            for menu in [node.menu(), node.context_menu()].into_iter().flatten() {
+                assert!(
+                    document.menu(menu).is_some(),
+                    "the node menu {menu:?} is defined"
+                );
+            }
             if let Some((_, _, _, template)) = node.list_spec() {
                 check_template(document, template);
             }
@@ -230,6 +261,15 @@ impl Document {
                     "the key binding {target:?} refers to an unknown action"
                 );
             }
+            for menu in [template.node.menu(), template.node.context_menu()]
+                .into_iter()
+                .flatten()
+            {
+                assert!(
+                    document.menu(menu).is_some(),
+                    "the node menu {menu:?} is defined"
+                );
+            }
             if let Some((_, _, _, nested)) = template.node.list_spec() {
                 check_template(document, nested);
             }
@@ -245,6 +285,31 @@ impl Document {
                 self.has_action(target),
                 "the keymap binding {target:?} refers to an unknown action"
             );
+        }
+        if let Some(name) = &self.app_menu {
+            assert!(
+                self.menus.contains_key(name),
+                "the application menu {name:?} is defined"
+            );
+        }
+        fn check_menu(document: &Document, menu: &Menu) {
+            fn check_entries(document: &Document, entries: &[MenuEntry]) {
+                for entry in entries {
+                    match entry {
+                        MenuEntry::Item(item) => assert!(
+                            document.has_action(item.action()),
+                            "the menu action {:?} is defined",
+                            item.action()
+                        ),
+                        MenuEntry::Separator => {}
+                        MenuEntry::Submenu(submenu) => check_entries(document, submenu.items()),
+                    }
+                }
+            }
+            check_entries(document, menu.items());
+        }
+        for menu in self.menus.values() {
+            check_menu(self, menu);
         }
         for (name, action) in &self.actions {
             for operation in action.operations() {

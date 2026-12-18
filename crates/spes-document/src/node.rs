@@ -160,6 +160,8 @@ pub struct Node {
     keymap: HashMap<KeyChord, String>,
     window_action: WindowAction,
     drop_target: bool,
+    menu: Option<String>,
+    context_menu: Option<String>,
 }
 
 impl Node {
@@ -196,6 +198,8 @@ impl Node {
             keymap: HashMap::new(),
             window_action: WindowAction::None,
             drop_target: false,
+            menu: None,
+            context_menu: None,
         }
     }
 
@@ -384,6 +388,16 @@ impl Node {
         self
     }
 
+    pub(crate) fn with_menu(mut self, menu: Option<String>) -> Self {
+        self.menu = menu;
+        self
+    }
+
+    pub(crate) fn with_context_menu(mut self, menu: Option<String>) -> Self {
+        self.context_menu = menu;
+        self
+    }
+
     pub(crate) fn attach(&mut self, parent: NodeId) {
         assert!(self.parent.is_none(), "a detached node receives a parent");
         self.parent = Some(parent);
@@ -531,6 +545,14 @@ impl Node {
 
     pub fn keymap(&self) -> &HashMap<KeyChord, String> {
         &self.keymap
+    }
+
+    pub fn menu(&self) -> Option<&str> {
+        self.menu.as_deref()
+    }
+
+    pub fn context_menu(&self) -> Option<&str> {
+        self.context_menu.as_deref()
     }
 
     pub fn resolve_style(&self, store: &Store, scope: Option<&Scope>, flags: StateFlags) -> Style {

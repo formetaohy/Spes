@@ -2,6 +2,7 @@ mod action;
 mod animation;
 mod document;
 mod machine;
+mod menu;
 mod node;
 mod parse;
 mod style;
@@ -13,6 +14,10 @@ pub use action::{Action, ActionOp, ValueExpr};
 pub use animation::{Animation, AnimationGroup, Keyframe, KeyframeTrack};
 pub use document::{Document, DocumentChange};
 pub use machine::Machine;
+pub use menu::{
+    Menu, MenuEntry, MenuItemSpec, ResolvedMenu, ResolvedMenuEntry, ResolvedMenuItem,
+    ResolvedSubmenu, SubmenuSpec,
+};
 pub use node::{Binding, Node, NodeId, NodeKind, ResolvedNode, ResolvedSpan, TextSpan};
 pub use parse::{
     DocumentFile, parse_document, text_style_patch_from_properties, text_style_patch_to_properties,

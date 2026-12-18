@@ -1,22 +1,26 @@
 mod accessibility;
 mod chrome;
 mod clipboard;
+mod drag;
 mod input;
 mod motion;
 pub mod schedule;
+mod shell;
 pub mod state;
 
 pub use chrome::{BackdropMaterial, ThemePreference, WindowChrome};
 pub use clipboard::{Clipboard, ClipboardEvent, ClipboardRequestId, RuntimeContext};
 pub use schedule::FramePacer;
 use schedule::earliest_deadline;
+pub use shell::{TrayIconData, TrayOptions};
 pub use state::{MonitorRect, WindowState, clamp_position};
 
+use drag::{DragEvent, Shared as DragShared};
 use spes_document::{NodeId, WindowAction};
 use spes_geometry::{Point, Size};
 use spes_gpu::{AcquiredSurface, ColorSpacePreference, GpuDevice, SurfaceOptions};
 use spes_render::{FrameTiming, RenderDiagnosticsConfig, RenderFrame, RenderTarget, Renderer};
-use spes_transfer::{DropEffect, TransferData};
+use spes_transfer::{DropEffect, TransferData, TransferFormats};
 use spes_ui::{GestureInput, KeyInput, PointerEvent, PointerPhase, Ui, UiEvent};
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -45,6 +49,10 @@ pub enum RuntimeEvent {
     Clipboard(ClipboardEvent),
     RequestCapture(ViewId),
     SetDiagnostics(RenderDiagnosticsConfig),
+    Menu(muda::MenuEvent),
+    Tray(tray_icon::TrayIconEvent),
+    SetTray(TrayOptions),
+    Drag(DragEvent),
     Wake,
 }
 
@@ -114,6 +122,7 @@ enum FrameOutcome {
 }
 
 struct ViewEntry {
+    _drop_target: Option<drag::DropTarget>,
     window: Arc<Window>,
     accessibility: accesskit_winit::Adapter,
     accessibility_key: Option<(u64, Option<NodeId>, u32)>,
@@ -132,6 +141,11 @@ struct ViewEntry {
     occluded: bool,
     chrome: WindowChrome,
     last_title_click: Option<Instant>,
+    alt_armed: bool,
+    alt_used: bool,
+    drag_shared: Arc<DragShared>,
+    drag_files: Vec<PathBuf>,
+    pending_drop: Option<Vec<PathBuf>>,
 }
 
 struct Runtime<A: Application> {
@@ -146,6 +160,8 @@ struct Runtime<A: Application> {
     renderer: Option<Renderer>,
     diagnostics: RenderDiagnosticsConfig,
     pending_paste: Option<(ViewId, ClipboardRequestId)>,
+    shell: shell::Shell,
+    active_view: Option<ViewId>,
 }
 
 pub fn run(application: impl Application, windows: Vec<WindowOptions>) {
@@ -158,6 +174,14 @@ pub fn run(application: impl Application, windows: Vec<WindowOptions>) {
         .expect("the event loop initializes");
     event_loop.set_control_flow(ControlFlow::Wait);
     let proxy = event_loop.create_proxy();
+    let menu_proxy = proxy.clone();
+    muda::MenuEvent::set_event_handler(Some(Arc::new(move |event| {
+        let _ = menu_proxy.send_event(RuntimeEvent::Menu(event));
+    })));
+    let tray_proxy = proxy.clone();
+    tray_icon::TrayIconEvent::set_event_handler(Some(move |event| {
+        let _ = tray_proxy.send_event(RuntimeEvent::Tray(event));
+    }));
     let mut context = RuntimeContext::new();
     context.attach(proxy.clone());
     context.clipboard().watch();
@@ -173,6 +197,8 @@ pub fn run(application: impl Application, windows: Vec<WindowOptions>) {
         renderer: None,
         diagnostics: RenderDiagnosticsConfig::off(),
         pending_paste: None,
+        shell: shell::Shell::new(),
+        active_view: None,
     };
     event_loop
         .run_app(&mut runtime)
@@ -329,7 +355,11 @@ impl<A: Application> Runtime<A> {
         let window_id = window.id();
         let mut pacer = FramePacer::default();
         pacer.refresh(monitor_refresh(&window));
+        let drag_shared = Arc::new(DragShared::new());
+        let drop_target =
+            drag::DropTarget::register(&window, id, self.proxy.clone(), Arc::clone(&drag_shared));
         let entry = ViewEntry {
+            _drop_target: drop_target,
             window: Arc::clone(&window),
             accessibility,
             accessibility_key: None,
@@ -348,9 +378,18 @@ impl<A: Application> Runtime<A> {
             occluded: false,
             chrome: options.chrome.clone(),
             last_title_click: None,
+            alt_armed: false,
+            alt_used: false,
+            drag_shared,
+            drag_files: Vec::new(),
+            pending_drop: None,
         };
         self.windows.insert(window_id, id);
         self.views.insert(id, entry);
+        self.active_view.get_or_insert(id);
+        let ui = self.application.ui(id);
+        self.shell.attach_window(ui, &window);
+        self.sync_shell();
         if options.debug_stats && !self.diagnostics.enabled {
             self.diagnostics = RenderDiagnosticsConfig::enabled();
             self.apply_renderer_diagnostics();
@@ -370,6 +409,7 @@ impl<A: Application> Runtime<A> {
             return;
         };
         persist_state(&entry);
+        self.shell.detach_window(&entry.window);
         self.windows.remove(&entry.window.id());
         drop(entry);
         if self
@@ -379,10 +419,38 @@ impl<A: Application> Runtime<A> {
         {
             self.pending_paste = None;
         }
+        if self.active_view == Some(id) {
+            self.active_view = self.views.keys().next().copied();
+            self.shell.invalidate();
+        }
         self.application.close(id);
         if self.views.is_empty() {
             event_loop.exit();
+        } else {
+            self.sync_shell();
         }
+    }
+
+    fn active_view(&self) -> Option<ViewId> {
+        self.active_view
+            .filter(|id| self.views.contains_key(id))
+            .or_else(|| self.views.keys().next().copied())
+    }
+
+    fn sync_shell(&mut self) {
+        let Some(id) = self.active_view() else {
+            return;
+        };
+        let ui = self.application.ui(id);
+        self.shell.sync(ui);
+    }
+
+    fn invoke_shell_action(&mut self, action: String) {
+        let Some(id) = self.active_view() else {
+            return;
+        };
+        self.application.ui(id).invoke_action(&action, None);
+        self.emit(id, None);
     }
 
     fn apply_renderer_diagnostics(&mut self) {
@@ -570,6 +638,7 @@ impl<A: Application> Runtime<A> {
             self.request_all_redraw();
         }
         self.sync_accessibility(id);
+        self.sync_shell();
     }
 
     fn resource_signature(&mut self, id: ViewId) -> (u64, u64, u64) {
@@ -627,12 +696,45 @@ impl<A: Application> Runtime<A> {
                 }
                 "v" => {
                     if self.application.ui(id).is_editing() {
-                        let request = self.context.clipboard().read();
+                        let request = self
+                            .context
+                            .clipboard()
+                            .read(TransferFormats::TEXT | TransferFormats::HTML);
                         self.pending_paste = Some((id, request));
                     }
                     return;
                 }
                 _ => {}
+            }
+        }
+        if !shell::Shell::native_app_menu_supported() {
+            let is_alt = matches!(
+                &event.logical_key,
+                WinitKey::Named(winit::keyboard::NamedKey::Alt)
+            );
+            if is_alt {
+                if event.state == ElementState::Pressed {
+                    if let Some(entry) = self.views.get_mut(&id) {
+                        entry.alt_armed = true;
+                        entry.alt_used = false;
+                    }
+                } else {
+                    let open = self.views.get_mut(&id).is_some_and(|entry| {
+                        let open = entry.alt_armed && !entry.alt_used;
+                        entry.alt_armed = false;
+                        entry.alt_used = false;
+                        open
+                    });
+                    if open {
+                        self.open_app_menu_popup(id);
+                    }
+                }
+                return;
+            }
+            if let Some(entry) = self.views.get_mut(&id)
+                && entry.alt_armed
+            {
+                entry.alt_used = true;
             }
         }
         let input = KeyInput {
@@ -643,6 +745,25 @@ impl<A: Application> Runtime<A> {
         };
         let produced = self.application.ui(id).key(input);
         self.emit(id, produced);
+    }
+
+    fn open_app_menu_popup(&mut self, id: ViewId) {
+        let Some(name) = self
+            .application
+            .ui(id)
+            .document()
+            .app_menu()
+            .map(str::to_string)
+        else {
+            return;
+        };
+        if self
+            .application
+            .ui(id)
+            .open_menu(&name, Point::new(8.0, 8.0))
+        {
+            self.emit(id, None);
+        }
     }
 
     fn render_frame(&mut self, id: ViewId, frame_nanos: u64) -> FrameOutcome {
@@ -828,6 +949,7 @@ impl<A: Application> Runtime<A> {
         if !animating {
             self.sync_accessibility(id);
         }
+        self.sync_shell();
     }
 
     fn handle_accessibility_event(&mut self, event: accesskit_winit::Event) {
@@ -875,6 +997,94 @@ impl<A: Application> Runtime<A> {
                 }
             }
         }
+    }
+
+    fn handle_drag_event(&mut self, event: DragEvent) {
+        match event {
+            DragEvent::Enter {
+                view,
+                files,
+                x,
+                y,
+                allowed,
+            }
+            | DragEvent::Over {
+                view,
+                files,
+                x,
+                y,
+                allowed,
+            } => {
+                if !self.views.contains_key(&view) {
+                    return;
+                }
+                if let Some(entry) = self.views.get_mut(&view) {
+                    entry.cursor = PhysicalPosition::new(f64::from(x), f64::from(y));
+                }
+                let point = self.cursor_point(view);
+                let data = TransferData::from_files(files);
+                let effect = self.application.ui(view).drag_hover(point, &data, allowed);
+                if let Some(entry) = self.views.get_mut(&view) {
+                    entry.drag_shared.set_effect(effect);
+                }
+                self.emit(view, None);
+            }
+            DragEvent::Leave { view } => {
+                if !self.views.contains_key(&view) {
+                    return;
+                }
+                self.application.ui(view).drag_leave();
+                if let Some(entry) = self.views.get_mut(&view) {
+                    entry.drag_shared.set_effect(DropEffect::NONE);
+                    entry.drag_files.clear();
+                }
+                self.emit(view, None);
+            }
+            DragEvent::Drop {
+                view,
+                files,
+                x,
+                y,
+                allowed,
+                effect,
+            } => {
+                if !self.views.contains_key(&view) {
+                    return;
+                }
+                if let Some(entry) = self.views.get_mut(&view) {
+                    entry.cursor = PhysicalPosition::new(f64::from(x), f64::from(y));
+                }
+                let point = self.cursor_point(view);
+                let actual = self.application.ui(view).drop_data(
+                    point,
+                    TransferData::from_files(files),
+                    allowed,
+                );
+                let _ = effect;
+                if let Some(entry) = self.views.get_mut(&view) {
+                    entry.drag_shared.set_effect(actual);
+                    entry.drag_files.clear();
+                }
+                self.emit(view, None);
+            }
+        }
+    }
+
+    fn flush_pending_drop(&mut self, id: ViewId, files: Vec<PathBuf>) {
+        if !self.views.contains_key(&id) {
+            return;
+        }
+        let point = self.cursor_point(id);
+        let effect = self.application.ui(id).drop_data(
+            point,
+            TransferData::from_files(files),
+            DropEffect::ALL,
+        );
+        if let Some(entry) = self.views.get_mut(&id) {
+            entry.drag_shared.set_effect(effect);
+            entry.drag_files.clear();
+        }
+        self.emit(id, None);
     }
 
     fn handle_clipboard_event(&mut self, event: ClipboardEvent) {
@@ -1023,6 +1233,39 @@ impl<A: Application> ApplicationHandler<RuntimeEvent> for Runtime<A> {
                 self.sync_diagnostic_markers();
                 self.request_all_redraw();
             }
+            RuntimeEvent::Menu(event) => {
+                if let Some(action) = self.shell.action_for(&event.id.0) {
+                    self.invoke_shell_action(action);
+                }
+            }
+            RuntimeEvent::Tray(event) => {
+                if let Some(on_click) = self.shell.tray_click_action(&event) {
+                    match on_click {
+                        Some(action) => self.invoke_shell_action(action),
+                        None => {
+                            if let Some(id) = self.active_view()
+                                && let Some(entry) = self.views.get(&id)
+                            {
+                                entry.window.focus_window();
+                            }
+                        }
+                    }
+                }
+            }
+            RuntimeEvent::SetTray(options) => {
+                let resolved = options.menu.as_ref().map(|name| {
+                    let id = self
+                        .active_view()
+                        .expect("a window exists for the tray menu");
+                    self.application
+                        .ui(id)
+                        .menu_state(name)
+                        .unwrap_or_else(|| panic!("the tray menu {name:?} is defined"))
+                });
+                self.shell.set_tray(options, resolved.as_ref());
+                self.sync_shell();
+            }
+            RuntimeEvent::Drag(event) => self.handle_drag_event(event),
             RuntimeEvent::Wake => {
                 let ids: Vec<ViewId> = self.views.keys().copied().collect();
                 for id in ids {
@@ -1033,6 +1276,7 @@ impl<A: Application> ApplicationHandler<RuntimeEvent> for Runtime<A> {
                         entry.window.request_redraw();
                     }
                 }
+                self.sync_shell();
             }
         }
     }
@@ -1126,13 +1370,20 @@ impl<A: Application> ApplicationHandler<RuntimeEvent> for Runtime<A> {
                 self.application.ui(id).scroll(cursor, input);
                 self.emit(id, None);
             }
-            WindowEvent::MouseInput {
-                state,
-                button: MouseButton::Left,
-                ..
-            } => {
+            WindowEvent::MouseInput { state, button, .. } => {
                 let cursor = self.cursor_point(id);
-                if state == ElementState::Pressed {
+                if button == MouseButton::Right {
+                    if state == ElementState::Pressed
+                        && self.application.ui(id).open_context_menu(cursor)
+                    {
+                        self.emit(id, None);
+                    }
+                    return;
+                }
+                if button != MouseButton::Left {
+                    return;
+                }
+                if state == ElementState::Pressed && !self.application.ui(id).menu_open() {
                     if let Some(direction) = self.resize_direction(id) {
                         window
                             .drag_resize_window(direction)
@@ -1293,23 +1544,35 @@ impl<A: Application> ApplicationHandler<RuntimeEvent> for Runtime<A> {
                 self.emit(id, Some(produced));
             }
             WindowEvent::DroppedFile(path) => {
-                let cursor = self.cursor_point(id);
-                let data = TransferData::from_files([path]);
-                self.application
-                    .ui(id)
-                    .drop_data(cursor, data, DropEffect::ALL);
-                self.emit(id, None);
+                if let Some(entry) = self.views.get_mut(&id) {
+                    entry.pending_drop.get_or_insert_with(Vec::new).push(path);
+                }
             }
             WindowEvent::HoveredFile(path) => {
+                if let Some(entry) = self.views.get_mut(&id) {
+                    entry.drag_files.push(path);
+                }
+                let files = self
+                    .views
+                    .get(&id)
+                    .map_or_else(Vec::new, |entry| entry.drag_files.clone());
                 let cursor = self.cursor_point(id);
-                let data = TransferData::from_files([path]);
-                self.application
+                let data = TransferData::from_files(files);
+                let effect = self
+                    .application
                     .ui(id)
                     .drag_hover(cursor, &data, DropEffect::ALL);
+                if let Some(entry) = self.views.get_mut(&id) {
+                    entry.drag_shared.set_effect(effect);
+                }
                 self.emit(id, None);
             }
             WindowEvent::HoveredFileCancelled => {
                 self.application.ui(id).drag_leave();
+                if let Some(entry) = self.views.get_mut(&id) {
+                    entry.drag_files.clear();
+                    entry.drag_shared.set_effect(DropEffect::NONE);
+                }
                 self.emit(id, None);
             }
             WindowEvent::ThemeChanged(theme) => {
@@ -1327,19 +1590,28 @@ impl<A: Application> ApplicationHandler<RuntimeEvent> for Runtime<A> {
                 if let Some(entry) = self.views.get_mut(&id) {
                     entry.modifiers = ModifiersState::empty();
                     entry.primary_touch = None;
+                    entry.alt_armed = false;
                 }
                 self.application.ui(id).window_blur();
+                if self.application.ui(id).menu_open() {
+                    self.application.ui(id).close_menu();
+                }
                 self.emit(id, None);
             }
             WindowEvent::Focused(true) => {
                 if let Some(entry) = self.views.get_mut(&id) {
                     entry.ime_allowed = false;
                 }
+                if self.active_view != Some(id) {
+                    self.active_view = Some(id);
+                    self.shell.invalidate();
+                }
                 let reduce_motion = motion::system_reduce_motion();
                 self.sync_motion_preference(id, reduce_motion);
                 self.sync_monitor(id);
                 self.sync_surface_display(id);
                 self.sync_ime(id);
+                self.sync_shell();
             }
             _ => {}
         }
@@ -1348,6 +1620,18 @@ impl<A: Application> ApplicationHandler<RuntimeEvent> for Runtime<A> {
     fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
         let now = Instant::now();
         let ids: Vec<ViewId> = self.views.keys().copied().collect();
+        let drops: Vec<(ViewId, Vec<PathBuf>)> = ids
+            .iter()
+            .filter_map(|id| {
+                self.views
+                    .get_mut(id)
+                    .and_then(|entry| entry.pending_drop.take())
+                    .map(|files| (*id, files))
+            })
+            .collect();
+        for (id, files) in drops {
+            self.flush_pending_drop(id, files);
+        }
         let mut deadlines = Vec::new();
         for id in ids {
             let animating = self.application.ui(id).is_animating();
