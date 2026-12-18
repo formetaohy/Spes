@@ -1,6 +1,7 @@
 use super::{Ui, UiEvent};
 use crate::input::{Key, KeyInput, KeyState, NamedKey};
-use spes_document::NodeId;
+use spes_data::{Path, Value};
+use spes_document::{ActionOp, NodeId};
 use spes_text::EditorMotion;
 
 enum EditableOutcome {
@@ -25,13 +26,43 @@ impl Ui {
         });
         let mut changed = false;
         for operation in &operations {
-            changed |= operation.apply(&mut self.store, scope.as_ref());
+            if let ActionOp::Emit { machine, event } = operation {
+                changed |= self.emit_machine(machine, event);
+            } else {
+                changed |= operation.apply(&mut self.store, scope.as_ref());
+            }
         }
         self.events.push(UiEvent::Action {
             name: name.to_string(),
             target,
         });
         self.update();
+        changed
+    }
+
+    fn emit_machine(&mut self, machine: &str, event: &str) -> bool {
+        let current = self.machine_state(machine).to_string();
+        let target = self
+            .document
+            .machine(machine)
+            .unwrap_or_else(|| panic!("the machine {machine:?} is defined"))
+            .transition(&current, event)
+            .to_string();
+        let base = format!("machines.{machine}");
+        if current == target {
+            return false;
+        }
+        let mut changed = self.store.set(
+            &Path::parse(&format!("{base}.state")),
+            Value::Text(target.clone()),
+        );
+        changed |= self.store.set(
+            &Path::parse(&format!("{base}.{current}")),
+            Value::Bool(false),
+        );
+        changed |= self
+            .store
+            .set(&Path::parse(&format!("{base}.{target}")), Value::Bool(true));
         changed
     }
 

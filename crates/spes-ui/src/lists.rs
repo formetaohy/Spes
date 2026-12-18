@@ -1,4 +1,5 @@
 use super::{ChangeOutcome, Ui};
+use spes_data::resolve_path;
 use spes_document::{Direction, NodeId};
 use spes_geometry::{Edges, Point, Rect};
 use std::collections::BTreeMap;
@@ -32,6 +33,8 @@ impl Ui {
                 .list_source()
                 .expect("the node is a list")
                 .clone();
+            let scope = self.document.node(list_id).scope().cloned();
+            let source = resolve_path(&source, scope.as_ref());
             let extent = self
                 .document
                 .node(list_id)
@@ -61,6 +64,8 @@ impl Ui {
             let Some(source) = self.document.node(list_id).list_source().cloned() else {
                 continue;
             };
+            let scope = self.document.node(list_id).scope().cloned();
+            let source = resolve_path(&source, scope.as_ref());
             let extent = self
                 .document
                 .node(list_id)

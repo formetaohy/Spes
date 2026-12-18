@@ -347,16 +347,12 @@ impl GlyphAtlas {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::engine::{TextAlign, TextEngine, TextFormat, TextWrap};
+    use crate::{TextEngine, TextFormat};
 
     fn format(size: f32) -> TextFormat {
         TextFormat {
-            family: None,
             size,
-            line_height: None,
-            weight: 400,
-            wrap: TextWrap::WordOrGlyph,
-            align: TextAlign::Left,
+            ..TextFormat::default()
         }
     }
 

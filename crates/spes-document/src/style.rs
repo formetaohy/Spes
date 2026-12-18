@@ -1,5 +1,7 @@
 use spes_color::Color;
+use spes_data::{Path, Scope, Store, Value, path_dependencies, resolve_value};
 use spes_geometry::{Corners, Edges};
+use std::borrow::Cow;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Display {
@@ -202,6 +204,67 @@ pub enum Transition {
     Spring(Spring),
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FontStyle {
+    Normal,
+    Italic,
+    Oblique,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FontStretch {
+    UltraCondensed,
+    ExtraCondensed,
+    Condensed,
+    SemiCondensed,
+    Normal,
+    SemiExpanded,
+    Expanded,
+    ExtraExpanded,
+    UltraExpanded,
+}
+
+impl FontStretch {
+    pub fn from_percent(percent: f32) -> Self {
+        assert!(
+            percent.is_finite() && (50.0..=200.0).contains(&percent),
+            "font stretch lies between 50 and 200 percent"
+        );
+        let candidates = [
+            (50.0, Self::UltraCondensed),
+            (62.5, Self::ExtraCondensed),
+            (75.0, Self::Condensed),
+            (87.5, Self::SemiCondensed),
+            (100.0, Self::Normal),
+            (112.5, Self::SemiExpanded),
+            (125.0, Self::Expanded),
+            (150.0, Self::ExtraExpanded),
+            (200.0, Self::UltraExpanded),
+        ];
+        candidates
+            .into_iter()
+            .min_by(|left, right| {
+                (left.0 - percent)
+                    .abs()
+                    .total_cmp(&(right.0 - percent).abs())
+            })
+            .expect("font stretch candidates exist")
+            .1
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct FontFeature {
+    pub tag: [u8; 4],
+    pub value: u32,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct FontVariation {
+    pub tag: [u8; 4],
+    pub value: f32,
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct TextStyle {
     pub color: Color,
@@ -209,6 +272,10 @@ pub struct TextStyle {
     pub line_height: Option<f32>,
     pub family: Option<String>,
     pub weight: u16,
+    pub style: FontStyle,
+    pub stretch: FontStretch,
+    pub features: Vec<FontFeature>,
+    pub variations: Vec<FontVariation>,
     pub align: TextAlign,
     pub wrap: TextWrap,
 }
@@ -221,8 +288,103 @@ impl Default for TextStyle {
             line_height: None,
             family: None,
             weight: 400,
+            style: FontStyle::Normal,
+            stretch: FontStretch::Normal,
+            features: Vec::new(),
+            variations: Vec::new(),
             align: TextAlign::Left,
             wrap: TextWrap::WordOrGlyph,
+        }
+    }
+}
+
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct TextStylePatch {
+    pub color: Option<Color>,
+    pub size: Option<f32>,
+    pub line_height: Option<f32>,
+    pub family: Option<String>,
+    pub weight: Option<u16>,
+    pub style: Option<FontStyle>,
+    pub stretch: Option<FontStretch>,
+    pub features: Option<Vec<FontFeature>>,
+    pub variations: Option<Vec<FontVariation>>,
+}
+
+impl TextStylePatch {
+    pub fn apply(&self, text: &mut TextStyle) {
+        if let Some(value) = self.color {
+            text.color = value;
+        }
+        if let Some(value) = self.size {
+            text.size = value;
+        }
+        if let Some(value) = self.line_height {
+            text.line_height = Some(value);
+        }
+        if let Some(value) = &self.family {
+            text.family = Some(value.clone());
+        }
+        if let Some(value) = self.weight {
+            text.weight = value;
+        }
+        if let Some(value) = self.style {
+            text.style = value;
+        }
+        if let Some(value) = self.stretch {
+            text.stretch = value;
+        }
+        if let Some(value) = &self.features {
+            text.features = value.clone();
+        }
+        if let Some(value) = &self.variations {
+            text.variations = value.clone();
+        }
+    }
+
+    pub fn apply_to_style(&self, style: &mut Style) {
+        self.apply(&mut style.text);
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.color.is_none()
+            && self.size.is_none()
+            && self.line_height.is_none()
+            && self.family.is_none()
+            && self.weight.is_none()
+            && self.style.is_none()
+            && self.stretch.is_none()
+            && self.features.is_none()
+            && self.variations.is_none()
+    }
+
+    pub fn merge(&mut self, other: Self) {
+        if let Some(value) = other.color {
+            self.color = Some(value);
+        }
+        if let Some(value) = other.size {
+            self.size = Some(value);
+        }
+        if let Some(value) = other.line_height {
+            self.line_height = Some(value);
+        }
+        if let Some(value) = other.family {
+            self.family = Some(value);
+        }
+        if let Some(value) = other.weight {
+            self.weight = Some(value);
+        }
+        if let Some(value) = other.style {
+            self.style = Some(value);
+        }
+        if let Some(value) = other.stretch {
+            self.stretch = Some(value);
+        }
+        if let Some(value) = other.features {
+            self.features = Some(value);
+        }
+        if let Some(value) = other.variations {
+            self.variations = Some(value);
         }
     }
 }
@@ -370,6 +532,10 @@ pub struct StylePatch {
     pub font_weight: Option<u16>,
     pub text_align: Option<TextAlign>,
     pub wrap: Option<TextWrap>,
+    pub font_style: Option<FontStyle>,
+    pub font_stretch: Option<FontStretch>,
+    pub font_features: Option<Vec<FontFeature>>,
+    pub font_variations: Option<Vec<FontVariation>>,
 }
 
 impl StylePatch {
@@ -491,7 +657,139 @@ impl StylePatch {
         if let Some(value) = self.wrap {
             style.text.wrap = value;
         }
+        if let Some(value) = self.font_style {
+            style.text.style = value;
+        }
+        if let Some(value) = self.font_stretch {
+            style.text.stretch = value;
+        }
+        if let Some(value) = &self.font_features {
+            style.text.features = value.clone();
+        }
+        if let Some(value) = &self.font_variations {
+            style.text.variations = value.clone();
+        }
     }
+
+    pub fn text_patch(&self) -> TextStylePatch {
+        TextStylePatch {
+            color: self.text_color,
+            size: self.font_size,
+            line_height: self.line_height,
+            family: self.font_family.clone(),
+            weight: self.font_weight,
+            style: self.font_style,
+            stretch: self.font_stretch,
+            features: self.font_features.clone(),
+            variations: self.font_variations.clone(),
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct StyleBinding {
+    pub property: &'static str,
+    pub path: Path,
+    pub scoped: bool,
+}
+
+impl StyleBinding {
+    pub fn resolve<'a>(&self, store: &'a Store, scope: Option<&Scope>) -> Cow<'a, Value> {
+        if self.scoped {
+            resolve_value(store, &self.path, scope)
+        } else {
+            Cow::Borrowed(store.expect(&self.path))
+        }
+    }
+
+    pub fn dependencies(&self, scope: Option<&Scope>) -> Vec<Path> {
+        if self.scoped {
+            path_dependencies(&self.path, scope)
+        } else {
+            vec![self.path.clone()]
+        }
+    }
+}
+
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct StyleLayer {
+    pub patch: StylePatch,
+    pub bindings: Vec<StyleBinding>,
+}
+
+impl StyleLayer {
+    pub fn dependencies(&self, scope: Option<&Scope>) -> Vec<Path> {
+        self.bindings
+            .iter()
+            .flat_map(|binding| binding.dependencies(scope))
+            .collect()
+    }
+}
+
+pub const STYLE_PROPERTIES: &[&str] = &[
+    "display",
+    "direction",
+    "justify",
+    "align",
+    "gap",
+    "width",
+    "height",
+    "min_width",
+    "max_width",
+    "min_height",
+    "max_height",
+    "padding",
+    "margin",
+    "border_width",
+    "border_color",
+    "scrollbar_color",
+    "flex_grow",
+    "flex_shrink",
+    "position",
+    "top",
+    "right",
+    "bottom",
+    "left",
+    "overflow",
+    "background",
+    "box_shadow",
+    "radius",
+    "opacity",
+    "blur",
+    "backdrop_blur",
+    "blend_mode",
+    "pointer",
+    "color",
+    "font_size",
+    "line_height",
+    "font_family",
+    "font_weight",
+    "font_style",
+    "font_stretch",
+    "font_features",
+    "font_variations",
+    "text_align",
+    "wrap",
+];
+
+pub const TEXT_STYLE_PROPERTIES: &[&str] = &[
+    "color",
+    "font_size",
+    "line_height",
+    "font_family",
+    "font_weight",
+    "font_style",
+    "font_stretch",
+    "font_features",
+    "font_variations",
+];
+
+pub fn is_style_property(key: &str) -> bool {
+    STYLE_PROPERTIES.contains(&key)
+}
+
+pub fn is_text_style_property(key: &str) -> bool {
+    TEXT_STYLE_PROPERTIES.contains(&key)
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -500,42 +798,16 @@ pub struct StateFlags {
     pub active: bool,
     pub focused: bool,
     pub disabled: bool,
+    pub invalid: bool,
 }
 
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct StateStyles {
-    pub hover: Option<StylePatch>,
-    pub active: Option<StylePatch>,
-    pub focus: Option<StylePatch>,
-    pub disabled: Option<StylePatch>,
-}
-
-impl StateStyles {
-    pub fn apply(&self, base: &Style, flags: StateFlags) -> Style {
-        let mut style = base.clone();
-        if flags.disabled {
-            if let Some(patch) = &self.disabled {
-                patch.apply(&mut style);
-            }
-            return style;
-        }
-        if flags.hovered
-            && let Some(patch) = &self.hover
-        {
-            patch.apply(&mut style);
-        }
-        if flags.active
-            && let Some(patch) = &self.active
-        {
-            patch.apply(&mut style);
-        }
-        if flags.focused
-            && let Some(patch) = &self.focus
-        {
-            patch.apply(&mut style);
-        }
-        style
-    }
+    pub hover: Option<StyleLayer>,
+    pub active: Option<StyleLayer>,
+    pub focus: Option<StyleLayer>,
+    pub disabled: Option<StyleLayer>,
+    pub invalid: Option<StyleLayer>,
 }
 
 #[derive(Clone, Debug, PartialEq)]

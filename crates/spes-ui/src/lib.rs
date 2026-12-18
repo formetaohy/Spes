@@ -237,10 +237,10 @@ impl Ui {
         }
         if !dirty_paths.is_empty() {
             let list_source_changed = self.document.preorder().into_iter().any(|id| {
-                self.document
-                    .node(id)
-                    .list_source()
-                    .is_some_and(|source| dirty_paths.iter().any(|dirty| source.overlaps(dirty)))
+                self.document.node(id).list_source().is_some_and(|source| {
+                    let source = resolve_path(source, self.document.node(id).scope());
+                    dirty_paths.iter().any(|dirty| source.overlaps(dirty))
+                })
             });
             if list_source_changed {
                 scene_changed |= self.reconcile_layout(false, false);
@@ -411,64 +411,41 @@ impl Ui {
         !self.animations.is_empty() || self.scrolls.values().any(ScrollState::is_active)
     }
 
-    fn state_flags(&self, id: NodeId, disabled: bool) -> StateFlags {
+    fn state_flags(&self, id: NodeId) -> StateFlags {
         StateFlags {
             hovered: self.hovered == Some(id),
             active: self.pressed == Some(id) || self.key_pressed == Some(id),
             focused: self.focused == Some(id),
-            disabled,
+            disabled: false,
+            invalid: false,
         }
     }
 
     fn resolve_fresh(&mut self, id: NodeId) {
-        let node = self.document.node(id);
-        let scope = node.scope();
-        let visible = node.visible().resolve_scoped(&self.store, scope).as_bool();
-        let disabled = node.disabled().resolve_scoped(&self.store, scope).as_bool();
-        let text = node
-            .text()
-            .map(|template| template.resolve_scoped(&self.store, scope));
-        let label = node
-            .label()
-            .map(|template| template.resolve_scoped(&self.store, scope));
-        let dependencies = node.dependencies();
-        let style = node.resolve_style(self.state_flags(id, disabled));
+        let flags = self.state_flags(id);
+        let resolved = self
+            .document
+            .node(id)
+            .resolve_with_flags(&self.store, flags);
+        let dependencies = self.document.node(id).dependencies();
         self.dependencies.insert(id, dependencies);
-        self.resolved.insert(
-            id,
-            ResolvedNode {
-                text,
-                label,
-                visible,
-                disabled,
-                style,
-            },
-        );
+        self.resolved.insert(id, resolved);
         self.animations.remove(&id);
     }
 
     fn recompute_node(&mut self, id: NodeId) -> ChangeOutcome {
-        let node = self.document.node(id);
         let old = self
             .resolved
             .get(&id)
             .unwrap_or_else(|| panic!("node {id:?} is resolved"))
             .clone();
-        let scope = node.scope();
-        let visible = node.visible().resolve_scoped(&self.store, scope).as_bool();
-        let disabled = node.disabled().resolve_scoped(&self.store, scope).as_bool();
-        let text = node
-            .text()
-            .map(|template| template.resolve_scoped(&self.store, scope));
-        let label = node
-            .label()
-            .map(|template| template.resolve_scoped(&self.store, scope));
+        let flags = self.state_flags(id);
+        let node = self.document.node(id);
+        let mut resolved = node.resolve_with_flags(&self.store, flags);
         let dependencies = node.dependencies();
         let transition = node.transition();
         let is_text_input = node.role() == Role::TextInput;
-        let flags = self.state_flags(id, disabled);
-        let target_style = node.resolve_style(flags);
-        let target_visual = VisualStyle::of(&target_style);
+        let target_visual = VisualStyle::of(&resolved.style);
         let current_visual = VisualStyle::of(&old.style);
         let animatable = match transition {
             Transition::Instant => false,
@@ -490,37 +467,40 @@ impl Ui {
                 transition,
             }))
         };
-        let mut style = target_style;
         match decision {
             AnimationDecision::Snap => {
                 self.animations.remove(&id);
             }
             AnimationDecision::Keep => {
-                current_visual.apply(&mut style);
+                current_visual.apply(&mut resolved.style);
             }
             AnimationDecision::Start(start) => {
-                current_visual.apply(&mut style);
+                current_visual.apply(&mut resolved.style);
                 self.animations.insert(
                     id,
                     VisualAnimation::new(start.from, start.to, start.transition),
                 );
             }
         }
-        let resolved = ResolvedNode {
-            text,
-            label,
-            visible,
-            disabled,
-            style,
-        };
-        let text_changed = old.text != resolved.text;
+        let text_changed = old.text != resolved.text
+            || old.spans != resolved.spans
+            || old.style.text != resolved.style.text;
+        let validation_changed = old.validation_error != resolved.validation_error;
         let scene_changed = old != resolved;
         let text_value = resolved.text.clone().unwrap_or_default();
         let format = text_format(&resolved.style.text);
+        let validation_event = validation_changed.then(|| UiEvent::ValidationChanged {
+            node: id,
+            valid: resolved.validation_error.is_none(),
+            message: resolved.validation_error.clone(),
+        });
         self.resolved.insert(id, resolved);
         self.dependencies.insert(id, dependencies);
         if is_text_input {
             self.sync_editor(id, &text_value, &format, text_changed);
+        }
+        if let Some(event) = validation_event {
+            self.events.push(event);
         }
         let layout_changed = self.layout.update_node(&self.resolved, id, text_changed);
         ChangeOutcome {
@@ -656,6 +636,35 @@ impl Ui {
 
     pub fn resolved(&self, id: NodeId) -> Option<&ResolvedNode> {
         self.resolved.get(&id)
+    }
+
+    pub fn valid(&self, id: NodeId) -> Option<bool> {
+        self.resolved
+            .get(&id)
+            .map(|resolved| resolved.validation_error.is_none())
+    }
+
+    pub fn validation_error(&self, id: NodeId) -> Option<&str> {
+        self.resolved
+            .get(&id)
+            .and_then(|resolved| resolved.validation_error.as_deref())
+    }
+
+    pub fn form_valid(&self, id: NodeId) -> bool {
+        assert!(
+            self.document.contains(id),
+            "the form root {id:?} belongs to the document"
+        );
+        self.document.subtree(id).into_iter().all(|node| {
+            self.resolved
+                .get(&node)
+                .is_none_or(|resolved| resolved.validation_error.is_none())
+        })
+    }
+
+    pub fn machine_state(&self, name: &str) -> &str {
+        let path = Path::parse(&format!("machines.{name}.state"));
+        self.store.expect(&path).as_text()
     }
 
     pub fn rect(&self, id: NodeId) -> Option<&Rect> {
@@ -2345,6 +2354,449 @@ mod tests {
         assert_eq!(text_of(&ui, slots[0]), "Seven #0");
         assert_eq!(text_of(&ui, slots[1]), "Eight #1");
         assert!(ui.document().preorder().len() < 10);
+        assert!(!ui.scene().is_empty());
+    }
+
+    #[test]
+    fn rich_text_spans_resolve_style_and_reflow_on_updates() {
+        let source = r##"
+            [data]
+            name = "Ada"
+
+            [ui]
+            width = 160
+            height = 80
+
+            [[ui.children]]
+            name = "rich"
+            spans = [
+                { text = "Hello ", color = "#ff0000", font_size = 18 },
+                { text = "{name}", color = "#00ff00", font_style = "italic", font_weight = 700, font_stretch = "condensed", font_features = { liga = false }, font_variations = { wght = 650 }, font_size = 22 },
+            ]
+            "##;
+        let mut ui = Ui::from_toml(source, Size::new(160.0, 80.0));
+        let rich = ui.document().find("rich").unwrap();
+        let resolved = ui.resolved(rich).unwrap();
+        assert_eq!(resolved.text.as_deref(), Some("Hello Ada"));
+        assert_eq!(resolved.spans.len(), 2);
+        assert_eq!(resolved.spans[1].text, "Ada");
+        assert_eq!(resolved.spans[1].style.weight, Some(700));
+        assert_eq!(
+            resolved.spans[1].style.style,
+            Some(spes_document::FontStyle::Italic)
+        );
+        assert_eq!(
+            resolved.spans[1].style.stretch,
+            Some(spes_document::FontStretch::Condensed)
+        );
+        assert_eq!(
+            resolved.spans[1].style.features.as_deref(),
+            Some(
+                [spes_document::FontFeature {
+                    tag: *b"liga",
+                    value: 0
+                }]
+                .as_slice()
+            )
+        );
+        assert_eq!(
+            resolved.spans[1].style.variations.as_deref(),
+            Some(
+                [spes_document::FontVariation {
+                    tag: *b"wght",
+                    value: 650.0
+                }]
+                .as_slice()
+            )
+        );
+        let rect = *ui.rect(rich).unwrap();
+        assert!(rect.size.width > 0.0 && rect.size.height > 0.0);
+        ui.store_mut()
+            .set(&Path::parse("name"), Value::Text("Grace".into()));
+        ui.update();
+        let updated = ui.resolved(rich).unwrap();
+        assert_eq!(updated.text.as_deref(), Some("Hello Grace"));
+        assert_eq!(updated.spans[1].text, "Grace");
+        assert_ne!(ui.rect(rich).unwrap().size.width, rect.size.width);
+        assert!(!ui.scene().is_empty());
+    }
+
+    #[test]
+    fn components_expand_with_scoped_props_slots_and_theme_tokens() {
+        let source = r##"
+            [theme]
+            surface = "#112233"
+            accent = "#ff0000"
+
+            [data]
+            user = { name = "Ada", role = "Admin" }
+            count = 2
+
+            [components.card]
+            direction = "column"
+            padding = 4
+            background = "$surface"
+
+            [[components.card.children]]
+            text = "{title}"
+            color = "$accent"
+
+            [[components.card.children]]
+            slot = "header"
+
+            [[components.card.children]]
+            slot = "default"
+
+            [ui]
+            width = 200
+            height = 120
+
+            [[ui.children]]
+            component = "card"
+            name = "card1"
+
+            [ui.children.props]
+            title = "{user.name}"
+
+            [[ui.children.children]]
+            slot = "header"
+            name = "heading"
+            text = "{user.role}"
+
+            [[ui.children.children]]
+            name = "body"
+            text = "Count {count}"
+            "##;
+        let mut ui = Ui::from_toml(source, Size::new(200.0, 120.0));
+        let card = ui.document().find("card1").unwrap();
+        let heading = ui.document().find("card1.heading").unwrap();
+        let body = ui.document().find("card1.body").unwrap();
+        assert_eq!(ui.resolved(heading).unwrap().text.as_deref(), Some("Admin"));
+        assert_eq!(ui.resolved(body).unwrap().text.as_deref(), Some("Count 2"));
+        let subtree = ui.document().subtree(card);
+        let title = subtree
+            .iter()
+            .copied()
+            .find(|id| {
+                ui.resolved(*id)
+                    .is_some_and(|node| node.text.as_deref() == Some("Ada"))
+            })
+            .expect("the component prop renders the bound user name");
+        let background = |ui: &Ui, id| match ui.resolved(id).unwrap().style.background {
+            spes_document::Background::Solid(color) => color.to_rgba8(),
+            _ => panic!("expected a solid background"),
+        };
+        assert_eq!(background(&ui, card), [0x11, 0x22, 0x33, 0xff]);
+        assert_eq!(
+            ui.resolved(title).unwrap().style.text.color.to_rgba8(),
+            [0xff, 0, 0, 0xff]
+        );
+        let generation = ui.generation();
+        ui.store_mut()
+            .set(&Path::parse("theme.surface"), Value::Text("#445566".into()));
+        ui.update();
+        assert!(ui.generation() > generation);
+        assert_eq!(background(&ui, card), [0x44, 0x55, 0x66, 0xff]);
+        let generation = ui.generation();
+        ui.store_mut()
+            .set(&Path::parse("user.name"), Value::Text("Grace".into()));
+        ui.update();
+        assert!(ui.generation() > generation);
+        assert!(ui.document().subtree(card).iter().any(|id| {
+            ui.resolved(*id)
+                .is_some_and(|node| node.text.as_deref() == Some("Grace"))
+        }));
+    }
+
+    #[test]
+    fn components_inside_virtualized_lists_rebind_through_props() {
+        let mut source = String::from(
+            r##"
+            [components.row]
+            direction = "row"
+            width = "100%"
+            height = 40
+            pointer = true
+
+            [[components.row.children]]
+            width = 100
+            height = 40
+            text = "{label}"
+
+            [ui]
+            width = 200
+            height = 80
+
+            [[ui.children]]
+            name = "list"
+            direction = "column"
+            width = 200
+            height = 80
+            overflow = "scroll"
+            for_each = "items"
+            item_extent = 40
+
+            [[ui.children.children]]
+            component = "row"
+            props = { label = "Item {index}" }
+            "##,
+        );
+        for index in 0..12 {
+            source.push_str(&format!("\n[[data.items]]\nvalue = {index}\n"));
+        }
+        let mut ui = Ui::from_toml(&source, Size::new(200.0, 80.0));
+        let list = ui.document().find("list").unwrap();
+        let content = ui.document().list_content(list).unwrap();
+        let texts = |ui: &Ui| -> Vec<String> {
+            ui.document()
+                .node(content)
+                .children()
+                .iter()
+                .map(|root| {
+                    ui.document()
+                        .subtree(*root)
+                        .into_iter()
+                        .filter_map(|id| ui.resolved(id).and_then(|node| node.text.clone()))
+                        .collect::<Vec<_>>()
+                        .join("|")
+                })
+                .collect()
+        };
+        assert_eq!(texts(&ui), vec!["Item 0", "Item 1"]);
+        assert!(ui.scroll_to(list, Point::new(0.0, 200.0)));
+        let slots = ui.document().node(content).children().to_vec();
+        assert_eq!(slots.len(), 2);
+        assert_eq!(texts(&ui), vec!["Item 5", "Item 6"]);
+        assert!(!ui.scene().is_empty());
+    }
+
+    #[test]
+    fn components_with_lists_resolve_prop_sources_and_item_scopes() {
+        let source = r##"
+            [data]
+            rows = [{ value = "Alpha" }, { value = "Beta" }, { value = "Gamma" }]
+
+            [components.listbox]
+            direction = "column"
+            width = 120
+            height = 40
+            overflow = "scroll"
+            for_each = "source_items"
+            item_extent = 20
+
+            [[components.listbox.children]]
+            width = 120
+            height = 20
+            text = "{item.value}"
+
+            [ui]
+            width = 140
+            height = 80
+
+            [[ui.children]]
+            component = "listbox"
+            name = "box"
+            props = { source_items = "{rows}" }
+            "##;
+        let mut ui = Ui::from_toml(source, Size::new(140.0, 80.0));
+        let list = ui.document().find("box").unwrap();
+        let content = ui.document().list_content(list).unwrap();
+        let texts = |ui: &Ui| -> Vec<String> {
+            ui.document()
+                .node(content)
+                .children()
+                .iter()
+                .map(|root| {
+                    ui.document()
+                        .subtree(*root)
+                        .into_iter()
+                        .filter_map(|id| ui.resolved(id).and_then(|node| node.text.clone()))
+                        .collect::<Vec<_>>()
+                        .join("|")
+                })
+                .collect()
+        };
+        assert_eq!(texts(&ui), vec!["Alpha", "Beta"]);
+        assert!(ui.scroll_to(list, Point::new(0.0, 20.0)));
+        assert_eq!(texts(&ui), vec!["Beta", "Gamma"]);
+        ui.store_mut()
+            .set(&Path::parse("rows.0.value"), Value::Text("Changed".into()));
+        ui.update();
+        assert!(ui.scroll_to(list, Point::new(0.0, 0.0)));
+        assert_eq!(texts(&ui), vec!["Changed", "Beta"]);
+    }
+
+    #[test]
+    fn dynamic_style_bindings_update_layout_and_theme() {
+        let source = r##"
+            [data]
+            panel_width = 40
+
+            [theme]
+            surface = "#102030"
+
+            [ui]
+            width = 120
+            height = 80
+            background = "$surface"
+
+            [[ui.children]]
+            name = "panel"
+            width = "{panel_width}"
+            height = 20
+            "##;
+        let mut ui = Ui::from_toml(source, Size::new(120.0, 80.0));
+        let root = ui.document().root();
+        let panel = ui.document().find("panel").unwrap();
+        assert_eq!(ui.rect(panel).unwrap().size.width, 40.0);
+        let background = |ui: &Ui| match ui.resolved(root).unwrap().style.background {
+            spes_document::Background::Solid(color) => color.to_rgba8(),
+            _ => panic!("expected a solid background"),
+        };
+        assert_eq!(background(&ui), [0x10, 0x20, 0x30, 0xff]);
+        ui.store_mut()
+            .set(&Path::parse("panel_width"), Value::Int(70));
+        ui.update();
+        assert_eq!(ui.rect(panel).unwrap().size.width, 70.0);
+        ui.store_mut()
+            .set(&Path::parse("theme.surface"), Value::Text("#abcdef".into()));
+        ui.update();
+        assert_eq!(background(&ui), [0xab, 0xcd, 0xef, 0xff]);
+    }
+
+    #[test]
+    fn state_machine_emissions_drive_visibility_bindings() {
+        let source = r##"
+            [machines.checkout]
+            initial = "idle"
+
+            [machines.checkout.transitions]
+            idle = { submit = "loading" }
+            loading = { resolve = "done", reject = "error" }
+            done = { reset = "idle" }
+            error = { reset = "idle" }
+
+            [actions.submit]
+            emit = { machine = "checkout", event = "submit" }
+
+            [actions.resolve]
+            emit = { machine = "checkout", event = "resolve" }
+
+            [actions.reset]
+            emit = { machine = "checkout", event = "reset" }
+
+            [ui]
+            width = 100
+            height = 100
+
+            [[ui.children]]
+            name = "idle_view"
+            visible = "{machines.checkout.idle}"
+            width = 40
+            height = 20
+            background = "#00ff00"
+
+            [[ui.children]]
+            name = "loading_view"
+            visible = "{machines.checkout.loading}"
+            width = 40
+            height = 20
+            background = "#ff0000"
+
+            [[ui.children]]
+            name = "done_view"
+            visible = "{machines.checkout.done}"
+            width = 40
+            height = 20
+            background = "#0000ff"
+            "##;
+        let mut ui = Ui::from_toml(source, Size::new(100.0, 100.0));
+        let idle = ui.document().find("idle_view").unwrap();
+        let loading = ui.document().find("loading_view").unwrap();
+        let done = ui.document().find("done_view").unwrap();
+        assert_eq!(ui.machine_state("checkout"), "idle");
+        assert!(ui.resolved(idle).unwrap().visible);
+        assert!(!ui.resolved(loading).unwrap().visible);
+        assert!(ui.invoke_action("submit", None));
+        assert_eq!(ui.machine_state("checkout"), "loading");
+        assert!(!ui.resolved(idle).unwrap().visible);
+        assert!(ui.resolved(loading).unwrap().visible);
+        assert_eq!(ui.rect(loading).unwrap().size.width, 40.0);
+        assert!(ui.invoke_action("resolve", None));
+        assert_eq!(ui.machine_state("checkout"), "done");
+        assert!(!ui.resolved(loading).unwrap().visible);
+        assert!(ui.resolved(done).unwrap().visible);
+        assert!(ui.invoke_action("reset", None));
+        assert_eq!(ui.machine_state("checkout"), "idle");
+    }
+
+    #[test]
+    fn validation_states_events_and_component_two_way_binding() {
+        let source = r##"
+            [data]
+            name = "ab"
+
+            [components.field]
+            role = "text_input"
+            text = "{value}"
+            width = 120
+            height = 24
+            pointer = true
+            focusable = true
+            validate = { required = true, min_length = 3, max_length = 8, pattern = "^[a-z]+$", message = "invalid name" }
+
+            [components.field.states.invalid]
+            border_width = 2
+            border_color = "#ff0000"
+
+            [ui]
+            width = 200
+            height = 100
+
+            [[ui.children]]
+            component = "field"
+            name = "field"
+            props = { value = "{name}" }
+            "##;
+        let mut ui = Ui::from_toml(source, Size::new(200.0, 100.0));
+        let field = ui.document().find("field").unwrap();
+        let root = ui.document().root();
+        assert_eq!(ui.resolved(field).unwrap().text.as_deref(), Some("ab"));
+        assert_eq!(ui.valid(field), Some(false));
+        assert_eq!(ui.validation_error(field), Some("invalid name"));
+        assert_eq!(ui.resolved(field).unwrap().style.border_width.top, 2.0);
+        assert!(!ui.form_valid(root));
+        let semantic = ui
+            .semantics()
+            .nodes
+            .into_iter()
+            .find(|node| node.id == field)
+            .unwrap();
+        assert!(semantic.invalid);
+        assert_eq!(semantic.validation_error.as_deref(), Some("invalid name"));
+        ui.set_focus(Some(field));
+        let typed = KeyInput::new(Key::Character("c".into()), KeyState::Pressed);
+        assert_eq!(ui.key(typed), None);
+        assert_eq!(ui.store().expect(&Path::parse("name")).as_text(), "abc");
+        assert_eq!(ui.valid(field), Some(true));
+        assert!(ui.form_valid(root));
+        assert_eq!(ui.resolved(field).unwrap().style.border_width.top, 0.0);
+        let events = ui.take_events();
+        assert!(events.iter().any(|event| matches!(
+            event,
+            UiEvent::ValidationChanged {
+                node,
+                valid: true,
+                message: None,
+            } if *node == field
+        )));
+        assert!(events.iter().any(|event| matches!(
+            event,
+            UiEvent::TextChanged { node, text } if *node == field && text == "abc"
+        )));
+        assert!(ui.paste_text("Bad!"));
+        assert_eq!(ui.valid(field), Some(false));
+        assert!(!ui.form_valid(root));
         assert!(!ui.scene().is_empty());
     }
 }

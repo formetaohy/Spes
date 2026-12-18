@@ -1,5 +1,5 @@
 use crate::path::Path;
-use crate::scope::{Scope, concrete_path, resolve_value};
+use crate::scope::{Scope, path_dependencies, resolve_value};
 use crate::store::Store;
 
 #[derive(Clone, Debug, PartialEq)]
@@ -88,9 +88,9 @@ impl Template {
     pub fn dependencies_scoped(&self, scope: Option<&Scope>) -> Vec<Path> {
         self.parts
             .iter()
-            .filter_map(|part| match part {
-                Part::Literal(_) => None,
-                Part::Binding(path) => concrete_path(path, scope),
+            .flat_map(|part| match part {
+                Part::Literal(_) => Vec::new(),
+                Part::Binding(path) => path_dependencies(path, scope),
             })
             .collect()
     }

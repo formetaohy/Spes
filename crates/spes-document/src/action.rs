@@ -32,6 +32,7 @@ pub enum ActionOp {
     Set { path: Path, value: ValueExpr },
     Toggle { path: Path },
     Add { path: Path, by: Value },
+    Emit { machine: String, event: String },
 }
 
 impl ActionOp {
@@ -58,6 +59,9 @@ impl ActionOp {
                     _ => panic!("add expects numeric data at {target}"),
                 };
                 store.set(&target, next)
+            }
+            Self::Emit { .. } => {
+                panic!("a machine emission requires the document machine registry")
             }
         }
     }
@@ -136,6 +140,28 @@ fn parse_op(name: &str, value: &Toml) -> ActionOp {
                 other => panic!("an add increment is a number, found {other:?}"),
             };
             ActionOp::Add { path, by }
+        }
+        "emit" => {
+            let table = value.as_table().expect("an emit operation is a table");
+            for key in table.keys() {
+                assert!(
+                    matches!(key.as_str(), "machine" | "event"),
+                    "unknown emit property {key:?}"
+                );
+            }
+            let machine = table
+                .get("machine")
+                .expect("an emit operation defines a machine")
+                .as_str()
+                .expect("an emit machine is a string")
+                .to_string();
+            let event = table
+                .get("event")
+                .expect("an emit operation defines an event")
+                .as_str()
+                .expect("an emit event is a string")
+                .to_string();
+            ActionOp::Emit { machine, event }
         }
         other => panic!("unknown action operation {other:?}"),
     }

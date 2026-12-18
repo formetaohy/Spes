@@ -1,16 +1,21 @@
 mod action;
 mod document;
+mod machine;
 mod node;
 mod parse;
 mod style;
+mod validation;
 
 pub use action::{Action, ActionOp, ValueExpr};
 pub use document::{Document, DocumentChange};
-pub use node::{Binding, Node, NodeId, NodeKind, ResolvedNode};
+pub use machine::Machine;
+pub use node::{Binding, Node, NodeId, NodeKind, ResolvedNode, ResolvedSpan, TextSpan};
 pub use parse::{DocumentFile, parse_document};
 pub use style::{
-    Align, Background, BlendMode, BoxShadow, Dimension, Direction, Display, Easing, Gradient,
-    GradientDirection, GradientStop, ImageBackground, ImageFit, Insets, Justify, Overflow,
-    Position, Role, Spring, StateFlags, StateStyles, Style, StylePatch, TextAlign, TextStyle,
+    Align, Background, BlendMode, BoxShadow, Dimension, Direction, Display, Easing, FontFeature,
+    FontStretch, FontStyle, FontVariation, Gradient, GradientDirection, GradientStop,
+    ImageBackground, ImageFit, Insets, Justify, Overflow, Position, Role, Spring, StateFlags,
+    StateStyles, Style, StyleBinding, StyleLayer, StylePatch, TextAlign, TextStyle, TextStylePatch,
     TextWrap, Transition, VisualStyle,
 };
+pub use validation::Validation;

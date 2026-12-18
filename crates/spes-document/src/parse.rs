@@ -1,17 +1,23 @@
 use crate::action::{Action, parse_action};
 use crate::document::Document;
-use crate::node::{Binding, Node, NodeId, NodeKind, NodeTemplate};
+use crate::machine::Machine;
+use crate::node::{Binding, Node, NodeId, NodeKind, NodeTemplate, TextSpan};
 use crate::style::{
-    Align, Background, BlendMode, BoxShadow, Dimension, Direction, Display, Easing, Gradient,
-    GradientDirection, GradientStop, ImageBackground, ImageFit, Justify, Overflow, Position, Role,
-    Spring, StateStyles, Style, StylePatch, TextAlign, TextWrap, Transition,
+    Align, Background, BlendMode, BoxShadow, Dimension, Direction, Display, Easing, FontFeature,
+    FontStretch, FontStyle, FontVariation, Gradient, GradientDirection, GradientStop,
+    ImageBackground, ImageFit, Justify, Overflow, Position, Role, STYLE_PROPERTIES, Spring,
+    StateStyles, Style, StyleBinding, StyleLayer, StylePatch, TextAlign, TextWrap, Transition,
+    is_style_property, is_text_style_property,
 };
+use crate::validation::Validation;
 use spes_color::Color;
-use spes_data::{Path, Template, Value};
+use spes_data::{Path, Scope, ScopeBinding, Store, Template, Value};
 use spes_geometry::{Corners, Edges};
 use spes_input::KeyChord;
 use std::collections::{BTreeMap, HashMap};
 use toml::Value as Toml;
+
+type Table = toml::map::Map<String, Toml>;
 
 pub struct DocumentFile {
     pub document: Document,
@@ -25,19 +31,31 @@ pub fn parse_document(text: &str) -> DocumentFile {
         .expect("the document root is a TOML table");
     for key in root.keys() {
         assert!(
-            matches!(key.as_str(), "data" | "ui" | "actions" | "keymap"),
+            matches!(
+                key.as_str(),
+                "data" | "theme" | "ui" | "actions" | "keymap" | "components" | "machines"
+            ),
             "unknown document section {key:?}"
         );
     }
-    let data = match root.get("data") {
+    let mut data_value = match root.get("data") {
         Some(value) => Value::from_toml(value.clone()),
         None => Value::Table(BTreeMap::new()),
     };
-    let ui = root
-        .get("ui")
-        .expect("the document defines a [ui] table")
-        .as_table()
-        .expect("the [ui] entry is a table");
+    let Value::Table(data_table) = &mut data_value else {
+        panic!("the document data is a table");
+    };
+    if let Some(theme) = root.get("theme") {
+        assert!(
+            theme.is_table(),
+            "the document theme is a table, found {theme:?}"
+        );
+        assert!(
+            !data_table.contains_key("theme"),
+            "the document data does not also define the theme section"
+        );
+        data_table.insert("theme".to_string(), Value::from_toml(theme.clone()));
+    }
     let actions = match root.get("actions") {
         Some(Toml::Table(table)) => table
             .iter()
@@ -67,87 +85,334 @@ pub fn parse_document(text: &str) -> DocumentFile {
         Some(other) => panic!("keymap must be a table, found {other:?}"),
         None => HashMap::new(),
     };
-    let document = build_document(ui, actions, keymap);
-    DocumentFile { document, data }
+    let mut machines = HashMap::new();
+    if let Some(machines_value) = root.get("machines") {
+        let machine_table = machines_value
+            .as_table()
+            .expect("the machines section is a table");
+        assert!(
+            !data_table.contains_key("machines"),
+            "the document data does not also define the machines section"
+        );
+        let mut state_root = BTreeMap::new();
+        for (name, definition) in machine_table {
+            let parsed = Value::from_toml(definition.clone());
+            let machine = Machine::parse(name, &parsed);
+            let mut state = BTreeMap::new();
+            state.insert(
+                "state".to_string(),
+                Value::Text(machine.initial().to_string()),
+            );
+            for candidate in machine.states() {
+                state.insert(
+                    candidate.to_string(),
+                    Value::Bool(candidate == machine.initial()),
+                );
+            }
+            state_root.insert(name.clone(), Value::Table(state));
+            machines.insert(name.clone(), machine);
+        }
+        data_table.insert("machines".to_string(), Value::Table(state_root));
+    }
+    let components = match root.get("components") {
+        Some(Toml::Table(table)) => table
+            .iter()
+            .map(|(name, value)| {
+                (
+                    name.clone(),
+                    value
+                        .as_table()
+                        .unwrap_or_else(|| panic!("component {name:?} is a table"))
+                        .clone(),
+                )
+            })
+            .collect(),
+        Some(other) => panic!("components must be a table, found {other:?}"),
+        None => HashMap::new(),
+    };
+    let ui = root
+        .get("ui")
+        .expect("the document defines a [ui] table")
+        .as_table()
+        .expect("the [ui] entry is a table");
+    let document = build_document(ui, &components, actions, keymap, machines);
+    DocumentFile {
+        document,
+        data: data_value,
+    }
 }
 
 fn build_document(
-    ui: &toml::map::Map<String, Toml>,
+    ui: &Table,
+    components: &HashMap<String, Table>,
     actions: HashMap<String, Action>,
     keymap: HashMap<KeyChord, String>,
+    machines: HashMap<String, Machine>,
 ) -> Document {
-    let tree = parse_tree(ui);
+    let expander = Expander { components };
+    let mut stack = Vec::new();
+    let tree = expander.node(ui, None, None, &Naming::Keep, false, &mut stack);
     let mut document = Document::new(tree.node);
     let root = document.root();
     for child in tree.children {
         insert_child(&mut document, root, child);
     }
     document.set_interactions(actions, keymap);
+    document.set_machines(machines);
     document.validate_interactions();
     document
 }
 
+#[derive(Clone)]
 struct ParsedNode {
     node: Node,
     children: Vec<ParsedNode>,
 }
 
-fn parse_tree(table: &toml::map::Map<String, Toml>) -> ParsedNode {
-    let node = parse_node(table);
-    let mut children = parse_children(table);
-    let node = if let Some(value) = table.get("for_each") {
-        let source = Path::parse(value.as_str().expect("for_each is a data path"));
-        let extent = parse_number(
-            table
-                .get("item_extent")
-                .expect("a for_each list defines item_extent"),
-        );
-        assert_eq!(
-            children.len(),
-            1,
-            "a for_each node declares exactly one item template child"
-        );
-        let child = children.pop().expect("the list template child exists");
-        let template = into_template(child);
+#[derive(Clone)]
+enum Naming {
+    Keep,
+    Rename { prefix: Option<String> },
+}
+
+struct Expander<'a> {
+    components: &'a HashMap<String, Table>,
+}
+
+impl Expander<'_> {
+    fn node(
+        &self,
+        table: &Table,
+        scope: Option<&Scope>,
+        slots: Option<&HashMap<String, Vec<ParsedNode>>>,
+        naming: &Naming,
+        root: bool,
+        stack: &mut Vec<String>,
+    ) -> ParsedNode {
+        if table.contains_key("component") {
+            return self.component_usage(table, scope, slots, naming, stack);
+        }
         assert!(
-            !template_contains_list(&template),
-            "a list template cannot nest another list"
+            !table.contains_key("slot"),
+            "a slot placeholder appears only among component children"
         );
-        let node = node.with_list(source, extent, template);
-        let style = node.style();
-        assert_eq!(
-            style.overflow,
-            Overflow::Scroll,
-            "a for_each list is a scroll container"
-        );
-        assert_eq!(
-            style.display,
-            Display::Flex,
-            "a for_each list uses flex layout"
-        );
-        assert_eq!(
-            style.justify,
-            Justify::Start,
-            "a for_each list starts its content at the origin"
-        );
-        assert_eq!(
-            style.align,
-            Align::Stretch,
-            "a for_each list stretches items across its cross axis"
-        );
-        assert_eq!(
-            style.gap, 0.0,
-            "a for_each list has no gap between children"
-        );
-        node
-    } else {
+        let name = node_name(table, naming, root);
+        let node = parse_node(table, scope, name);
+        let children = self.children(table, scope, slots, naming, stack);
+        if let Some(value) = table.get("for_each") {
+            let source = Path::parse(value.as_str().expect("for_each is a data path"));
+            let extent = parse_number(&Value::from_toml(
+                table
+                    .get("item_extent")
+                    .expect("a for_each list defines item_extent")
+                    .clone(),
+            ));
+            assert_eq!(
+                children.len(),
+                1,
+                "a for_each node declares exactly one item template child"
+            );
+            let child = children
+                .into_iter()
+                .next()
+                .expect("the list template child exists");
+            let template = into_template(child);
+            assert!(
+                !template_contains_list(&template),
+                "a list template cannot nest another list"
+            );
+            let node = node.with_list(source, extent, template);
+            let style = node.style();
+            assert_eq!(
+                style.overflow,
+                Overflow::Scroll,
+                "a for_each list is a scroll container"
+            );
+            assert_eq!(
+                style.display,
+                Display::Flex,
+                "a for_each list uses flex layout"
+            );
+            assert_eq!(
+                style.justify,
+                Justify::Start,
+                "a for_each list starts its content at the origin"
+            );
+            assert_eq!(
+                style.align,
+                Align::Stretch,
+                "a for_each list stretches items across its cross axis"
+            );
+            assert_eq!(
+                style.gap, 0.0,
+                "a for_each list has no gap between children"
+            );
+            ParsedNode {
+                node,
+                children: vec![],
+            }
+        } else {
+            assert!(
+                !table.contains_key("item_extent"),
+                "item_extent requires for_each"
+            );
+            ParsedNode { node, children }
+        }
+    }
+
+    fn children(
+        &self,
+        table: &Table,
+        scope: Option<&Scope>,
+        slots: Option<&HashMap<String, Vec<ParsedNode>>>,
+        naming: &Naming,
+        stack: &mut Vec<String>,
+    ) -> Vec<ParsedNode> {
+        let mut result = Vec::new();
+        let Some(value) = table.get("children") else {
+            return result;
+        };
+        let Toml::Array(items) = value else {
+            panic!("children must be an array of tables, found {value:?}");
+        };
+        for item in items {
+            let child = item
+                .as_table()
+                .expect("every entry of children is a node table");
+            if let Some(slot) = child.get("slot") {
+                assert_eq!(
+                    child.len(),
+                    1,
+                    "a slot placeholder declares only its slot name"
+                );
+                let name = slot.as_str().expect("a slot name is a string");
+                let provided = slots.unwrap_or_else(|| {
+                    panic!("the slot placeholder {name:?} appears inside a component definition")
+                });
+                if let Some(nodes) = provided.get(name) {
+                    result.extend(nodes.iter().cloned());
+                }
+                continue;
+            }
+            result.push(self.node(child, scope, slots, naming, false, stack));
+        }
+        result
+    }
+
+    fn component_usage(
+        &self,
+        table: &Table,
+        scope: Option<&Scope>,
+        slots: Option<&HashMap<String, Vec<ParsedNode>>>,
+        naming: &Naming,
+        stack: &mut Vec<String>,
+    ) -> ParsedNode {
+        for key in table.keys() {
+            assert!(
+                matches!(key.as_str(), "component" | "props" | "children" | "name"),
+                "unknown component usage property {key:?}"
+            );
+        }
+        let component = table
+            .get("component")
+            .expect("a component usage names its component")
+            .as_str()
+            .expect("component is a string")
+            .to_string();
         assert!(
-            !table.contains_key("item_extent"),
-            "item_extent requires for_each"
+            !stack.contains(&component),
+            "the component {component:?} recursively references itself"
         );
-        node
-    };
-    ParsedNode { node, children }
+        let usage_name = table
+            .get("name")
+            .map(|value| value.as_str().expect("name is a string").to_string());
+        let effective_name = match naming {
+            Naming::Keep => usage_name,
+            Naming::Rename { prefix } => match (prefix, usage_name) {
+                (Some(prefix), Some(name)) => Some(format!("{prefix}.{name}")),
+                _ => None,
+            },
+        };
+        let mut bindings = BTreeMap::new();
+        if let Some(props) = table.get("props") {
+            let props = props.as_table().expect("component props are a table");
+            for (name, value) in props {
+                assert!(!name.is_empty(), "component prop names are not empty");
+                bindings.insert(name.clone(), parse_scope_binding(value));
+            }
+        }
+        let mut slot_groups: HashMap<String, Vec<ParsedNode>> = HashMap::new();
+        let slot_naming = Naming::Rename {
+            prefix: effective_name.clone(),
+        };
+        if let Some(children) = table.get("children") {
+            let Toml::Array(items) = children else {
+                panic!("component usage children must be an array of tables");
+            };
+            for item in items {
+                let mut child = item
+                    .as_table()
+                    .expect("every component usage child is a table")
+                    .clone();
+                let slot_name = match child.remove("slot") {
+                    Some(value) => value
+                        .as_str()
+                        .expect("a slot assignment is a string")
+                        .to_string(),
+                    None => "default".to_string(),
+                };
+                let parsed = self.node(&child, scope, slots, &slot_naming, false, stack);
+                slot_groups.entry(slot_name).or_default().push(parsed);
+            }
+        }
+        let definition = self
+            .components
+            .get(&component)
+            .unwrap_or_else(|| panic!("the component {component:?} is defined"));
+        let props_scope = Scope::props(scope.cloned(), bindings);
+        stack.push(component.clone());
+        let expanded = self.node(
+            definition,
+            Some(&props_scope),
+            Some(&slot_groups),
+            &Naming::Rename {
+                prefix: effective_name,
+            },
+            true,
+            stack,
+        );
+        stack.pop();
+        expanded
+    }
+}
+
+fn node_name(table: &Table, naming: &Naming, root: bool) -> Option<String> {
+    let declared = table
+        .get("name")
+        .map(|value| value.as_str().expect("name is a string").to_string());
+    match naming {
+        Naming::Keep => declared,
+        Naming::Rename { prefix } => {
+            if root {
+                prefix.clone()
+            } else {
+                match (prefix, declared) {
+                    (Some(prefix), Some(local)) => Some(format!("{prefix}.{local}")),
+                    _ => None,
+                }
+            }
+        }
+    }
+}
+
+fn parse_scope_binding(value: &Toml) -> ScopeBinding {
+    match value {
+        Toml::String(text) if text.starts_with('{') && text.ends_with('}') && text.len() >= 2 => {
+            ScopeBinding::Path(Path::parse(&text[1..text.len() - 1]))
+        }
+        Toml::String(text) => ScopeBinding::Template(Template::parse(text)),
+        other => ScopeBinding::Literal(Value::from_toml(other.clone())),
+    }
 }
 
 fn into_template(parsed: ParsedNode) -> NodeTemplate {
@@ -168,28 +433,14 @@ fn insert_child(document: &mut Document, parent: NodeId, parsed: ParsedNode) {
     }
 }
 
-fn parse_children(table: &toml::map::Map<String, Toml>) -> Vec<ParsedNode> {
-    match table.get("children") {
-        None => Vec::new(),
-        Some(Toml::Array(items)) => items
-            .iter()
-            .map(|item| {
-                let child = item
-                    .as_table()
-                    .expect("every entry of children is a node table");
-                parse_tree(child)
-            })
-            .collect(),
-        Some(other) => panic!("children must be an array of tables, found {other:?}"),
-    }
-}
-
 const NODE_KEYS: &[&str] = &[
     "name",
     "kind",
     "text",
+    "spans",
     "visible",
     "disabled",
+    "validate",
     "focusable",
     "role",
     "label",
@@ -232,6 +483,10 @@ const NODE_KEYS: &[&str] = &[
     "line_height",
     "font_family",
     "font_weight",
+    "font_style",
+    "font_stretch",
+    "font_features",
+    "font_variations",
     "text_align",
     "wrap",
     "pointer",
@@ -241,40 +496,47 @@ const NODE_KEYS: &[&str] = &[
     "keys",
 ];
 
-fn parse_node(table: &toml::map::Map<String, Toml>) -> Node {
+fn parse_node(table: &Table, scope: Option<&Scope>, name: Option<String>) -> Node {
     for key in table.keys() {
         assert!(
             NODE_KEYS.contains(&key.as_str()),
             "unknown node property {key:?}"
         );
     }
-    let name = table
-        .get("name")
-        .map(|value| value.as_str().expect("name is a string").to_string());
     let kind = match table.get("kind") {
         Some(value) => match value.as_str().expect("kind is a string") {
             "container" | "box" => NodeKind::Container,
             "text" => NodeKind::Text,
             other => panic!("unknown node kind {other:?}"),
         },
-        None if table.contains_key("text") => NodeKind::Text,
+        None if table.contains_key("text") || table.contains_key("spans") => NodeKind::Text,
         None => NodeKind::Container,
     };
     let node = match kind {
         NodeKind::Container => {
             assert!(
-                !table.contains_key("text"),
+                !table.contains_key("text") && !table.contains_key("spans"),
                 "a container node cannot carry text"
             );
             Node::new_container(name)
         }
         NodeKind::Text => {
-            let text = table
-                .get("text")
-                .expect("a text node carries a text template")
-                .as_str()
-                .expect("text is a string");
-            Node::new_text(name, Template::parse(text))
+            assert!(
+                !(table.contains_key("text") && table.contains_key("spans")),
+                "a text node declares text or spans, not both"
+            );
+            if let Some(value) = table.get("spans") {
+                let spans = parse_spans(value);
+                let first = spans[0].text.clone();
+                Node::new_text(name, first).with_spans(spans)
+            } else {
+                let text = table
+                    .get("text")
+                    .expect("a text node carries text or spans")
+                    .as_str()
+                    .expect("text is a string");
+                Node::new_text(name, Template::parse(text))
+            }
         }
     };
     let visible = match table.get("visible") {
@@ -285,6 +547,9 @@ fn parse_node(table: &toml::map::Map<String, Toml>) -> Node {
         Some(value) => Binding::parse_toml(value),
         None => Binding::Literal(Value::Bool(false)),
     };
+    let validation = table
+        .get("validate")
+        .map(|value| Validation::parse(&Value::from_toml(value.clone())));
     let focusable = table
         .get("focusable")
         .map(|value| value.as_bool().expect("focusable is a bool"))
@@ -311,21 +576,70 @@ fn parse_node(table: &toml::map::Map<String, Toml>) -> Node {
         Some(value) => parse_keymap(value.as_table().expect("keys is a table of chords")),
         None => HashMap::new(),
     };
+    let layer = parse_node_style(table);
     let mut style = Style::default();
-    parse_node_style(table).apply(&mut style);
-    node.with_style(style)
+    layer.patch.apply(&mut style);
+    let mut node = node
+        .with_style(style)
+        .with_style_bindings(layer.bindings)
         .with_states(states)
         .with_transition(transition)
         .with_visible(visible)
         .with_disabled(disabled)
+        .with_validation(validation)
         .with_focusable(focusable)
         .with_role(role)
         .with_label(label)
         .with_on_click(on_click)
-        .with_keymap(keymap)
+        .with_keymap(keymap);
+    node.set_scope(scope.cloned());
+    node
 }
 
-fn parse_keymap(table: &toml::map::Map<String, Toml>) -> HashMap<KeyChord, String> {
+fn parse_spans(value: &Toml) -> Vec<TextSpan> {
+    let Toml::Array(items) = value else {
+        panic!("spans must be an array of tables, found {value:?}");
+    };
+    assert!(!items.is_empty(), "spans declares at least one span");
+    items
+        .iter()
+        .map(|item| {
+            let table = item.as_table().expect("a text span is a table");
+            let mut text = None;
+            let mut style = StylePatch::default();
+            let mut bindings = Vec::new();
+            for (key, value) in table {
+                if key == "text" {
+                    text = Some(Template::parse(
+                        value.as_str().expect("span text is a string template"),
+                    ));
+                    continue;
+                }
+                assert!(
+                    is_text_style_property(key),
+                    "unknown text span property {key:?}"
+                );
+                if let Some((path, scoped)) = dynamic_binding(value) {
+                    bindings.push(StyleBinding {
+                        property: canonical_property(key),
+                        path,
+                        scoped,
+                    });
+                } else {
+                    let parsed = Value::from_toml(value.clone());
+                    apply_text_style_property(&mut style, key, &parsed);
+                }
+            }
+            TextSpan {
+                text: text.expect("a text span defines text"),
+                style: style.text_patch(),
+                bindings,
+            }
+        })
+        .collect()
+}
+
+fn parse_keymap(table: &Table) -> HashMap<KeyChord, String> {
     table
         .iter()
         .map(|(chord, value)| {
@@ -338,50 +652,121 @@ fn parse_keymap(table: &toml::map::Map<String, Toml>) -> HashMap<KeyChord, Strin
         .collect()
 }
 
-fn parse_states(table: &toml::map::Map<String, Toml>) -> StateStyles {
+fn parse_states(table: &Table) -> StateStyles {
     let mut states = StateStyles::default();
     for (key, value) in table {
-        let patch = parse_state_patch(
+        let layer = parse_style_layer(
             value
                 .as_table()
                 .unwrap_or_else(|| panic!("state {key:?} must be a table")),
         );
         match key.as_str() {
-            "hover" => states.hover = Some(patch),
-            "active" => states.active = Some(patch),
-            "focus" => states.focus = Some(patch),
-            "disabled" => states.disabled = Some(patch),
+            "hover" => states.hover = Some(layer),
+            "active" => states.active = Some(layer),
+            "focus" => states.focus = Some(layer),
+            "disabled" => states.disabled = Some(layer),
+            "invalid" => states.invalid = Some(layer),
             other => panic!("unknown interaction state {other:?}"),
         }
     }
     states
 }
 
-fn parse_state_patch(table: &toml::map::Map<String, Toml>) -> StylePatch {
-    let mut patch = StylePatch::default();
+fn parse_style_layer(table: &Table) -> StyleLayer {
+    let mut layer = StyleLayer::default();
     for (key, value) in table {
-        parse_style_property(&mut patch, key, value);
+        parse_style_entry(&mut layer, key, value, is_style_property);
     }
-    patch
+    layer
 }
 
-fn parse_node_style(table: &toml::map::Map<String, Toml>) -> StylePatch {
-    let mut patch = StylePatch::default();
+fn parse_node_style(table: &Table) -> StyleLayer {
+    let mut layer = StyleLayer::default();
     for (key, value) in table {
         match key.as_str() {
-            "name" | "kind" | "text" | "visible" | "disabled" | "focusable" | "role" | "label"
-            | "states" | "transition" | "children" | "for_each" | "item_extent" | "on_click"
-            | "keys" => {}
-            _ => parse_style_property(&mut patch, key, value),
+            "name" | "kind" | "text" | "spans" | "visible" | "disabled" | "validate"
+            | "focusable" | "role" | "label" | "states" | "transition" | "children"
+            | "for_each" | "item_extent" | "on_click" | "keys" => {}
+            _ => parse_style_entry(&mut layer, key, value, is_style_property),
         }
     }
-    patch
+    layer
 }
 
-fn parse_style_property(patch: &mut StylePatch, key: &str, value: &Toml) {
+fn parse_style_entry(layer: &mut StyleLayer, key: &str, value: &Toml, allowed: fn(&str) -> bool) {
+    assert!(allowed(key), "unknown style property {key:?}");
+    if let Some((path, scoped)) = dynamic_binding(value) {
+        layer.bindings.push(StyleBinding {
+            property: canonical_property(key),
+            path,
+            scoped,
+        });
+        return;
+    }
+    let parsed = Value::from_toml(value.clone());
+    apply_style_property(&mut layer.patch, key, &parsed);
+}
+
+fn dynamic_binding(value: &Toml) -> Option<(Path, bool)> {
+    let Toml::String(text) = value else {
+        return None;
+    };
+    if text.starts_with('{') && text.ends_with('}') && text.len() >= 2 {
+        let inner = &text[1..text.len() - 1];
+        assert!(!inner.is_empty(), "a style binding names a data path");
+        return Some((Path::parse(inner), true));
+    }
+    if let Some(token) = text.strip_prefix('$') {
+        assert!(!token.is_empty(), "a theme token reference names a token");
+        let path = Path::parse(&format!("theme.{token}"));
+        return Some((path, false));
+    }
+    None
+}
+
+fn canonical_property(key: &str) -> &'static str {
+    STYLE_PROPERTIES
+        .iter()
+        .find(|property| **property == key)
+        .unwrap_or_else(|| panic!("unknown style property {key:?}"))
+}
+
+pub(crate) fn apply_style_bindings(
+    style: &mut Style,
+    bindings: &[StyleBinding],
+    store: &Store,
+    scope: Option<&Scope>,
+) {
+    for binding in bindings {
+        let value = binding.resolve(store, scope);
+        let mut patch = StylePatch::default();
+        apply_style_property(&mut patch, binding.property, &value);
+        patch.apply(style);
+    }
+}
+
+pub(crate) fn apply_style_layer(
+    style: &mut Style,
+    layer: &StyleLayer,
+    store: &Store,
+    scope: Option<&Scope>,
+) {
+    layer.patch.apply(style);
+    apply_style_bindings(style, &layer.bindings, store, scope);
+}
+
+pub(crate) fn apply_text_style_property(patch: &mut StylePatch, key: &str, value: &Value) {
+    assert!(
+        is_text_style_property(key),
+        "the style property {key:?} is not a text style property"
+    );
+    apply_style_property(patch, key, value);
+}
+
+pub(crate) fn apply_style_property(patch: &mut StylePatch, key: &str, value: &Value) {
     match key {
         "display" => {
-            patch.display = Some(match parse_name(value) {
+            patch.display = Some(match parse_name_value(value) {
                 "flex" => Display::Flex,
                 "grid" => Display::Grid,
                 "block" => Display::Block,
@@ -390,14 +775,14 @@ fn parse_style_property(patch: &mut StylePatch, key: &str, value: &Toml) {
             })
         }
         "direction" => {
-            patch.direction = Some(match parse_name(value) {
+            patch.direction = Some(match parse_name_value(value) {
                 "row" => Direction::Row,
                 "column" => Direction::Column,
                 other => panic!("unknown direction {other:?}"),
             })
         }
         "justify" => {
-            patch.justify = Some(match parse_name(value) {
+            patch.justify = Some(match parse_name_value(value) {
                 "start" => Justify::Start,
                 "center" => Justify::Center,
                 "end" => Justify::End,
@@ -408,7 +793,7 @@ fn parse_style_property(patch: &mut StylePatch, key: &str, value: &Toml) {
             })
         }
         "align" => {
-            patch.align = Some(match parse_name(value) {
+            patch.align = Some(match parse_name_value(value) {
                 "start" => Align::Start,
                 "center" => Align::Center,
                 "end" => Align::End,
@@ -431,7 +816,7 @@ fn parse_style_property(patch: &mut StylePatch, key: &str, value: &Toml) {
         "flex_grow" => patch.flex_grow = Some(parse_number(value)),
         "flex_shrink" => patch.flex_shrink = Some(parse_number(value)),
         "position" => {
-            patch.position = Some(match parse_name(value) {
+            patch.position = Some(match parse_name_value(value) {
                 "relative" => Position::Relative,
                 "absolute" => Position::Absolute,
                 other => panic!("unknown position {other:?}"),
@@ -442,7 +827,7 @@ fn parse_style_property(patch: &mut StylePatch, key: &str, value: &Toml) {
         "bottom" => patch.inset_bottom = Some(parse_dimension(value)),
         "left" => patch.inset_left = Some(parse_dimension(value)),
         "overflow" => {
-            patch.overflow = Some(match parse_name(value) {
+            patch.overflow = Some(match parse_name_value(value) {
                 "visible" => Overflow::Visible,
                 "hidden" => Overflow::Hidden,
                 "scroll" => Overflow::Scroll,
@@ -477,7 +862,7 @@ fn parse_style_property(patch: &mut StylePatch, key: &str, value: &Toml) {
             patch.backdrop_blur = Some(blur);
         }
         "blend_mode" => {
-            patch.blend_mode = Some(match parse_name(value) {
+            patch.blend_mode = Some(match parse_name_value(value) {
                 "normal" => BlendMode::Normal,
                 "multiply" => BlendMode::Multiply,
                 "screen" => BlendMode::Screen,
@@ -500,20 +885,23 @@ fn parse_style_property(patch: &mut StylePatch, key: &str, value: &Toml) {
         "color" => patch.text_color = Some(parse_color(value)),
         "font_size" => patch.font_size = Some(parse_number(value)),
         "line_height" => patch.line_height = Some(parse_number(value)),
-        "font_family" => {
-            patch.font_family = Some(value.as_str().expect("font_family is a string").to_string())
-        }
+        "font_family" => patch.font_family = Some(value.as_text().to_string()),
         "font_weight" => {
-            patch.font_weight = Some(
-                value
-                    .as_integer()
-                    .expect("font_weight is an integer")
-                    .try_into()
-                    .expect("font_weight fits in u16"),
-            )
+            patch.font_weight = Some(value.as_int().try_into().expect("font_weight fits in u16"))
         }
+        "font_style" => {
+            patch.font_style = Some(match parse_name_value(value) {
+                "normal" => FontStyle::Normal,
+                "italic" => FontStyle::Italic,
+                "oblique" => FontStyle::Oblique,
+                other => panic!("unknown font style {other:?}"),
+            })
+        }
+        "font_stretch" => patch.font_stretch = Some(parse_font_stretch(value)),
+        "font_features" => patch.font_features = Some(parse_font_features(value)),
+        "font_variations" => patch.font_variations = Some(parse_font_variations(value)),
         "text_align" => {
-            patch.text_align = Some(match parse_name(value) {
+            patch.text_align = Some(match parse_name_value(value) {
                 "left" => TextAlign::Left,
                 "center" => TextAlign::Center,
                 "right" => TextAlign::Right,
@@ -521,7 +909,7 @@ fn parse_style_property(patch: &mut StylePatch, key: &str, value: &Toml) {
             })
         }
         "wrap" => {
-            patch.wrap = Some(match parse_name(value) {
+            patch.wrap = Some(match parse_name_value(value) {
                 "none" => TextWrap::None,
                 "word" => TextWrap::Word,
                 "glyph" => TextWrap::Glyph,
@@ -529,11 +917,89 @@ fn parse_style_property(patch: &mut StylePatch, key: &str, value: &Toml) {
                 other => panic!("unknown wrap {other:?}"),
             })
         }
-        "pointer" => {
-            patch.pointer = Some(value.as_bool().expect("pointer is a bool"));
-        }
+        "pointer" => patch.pointer = Some(value.as_bool()),
         other => panic!("unknown style property {other:?}"),
     }
+}
+
+fn parse_font_stretch(value: &Value) -> FontStretch {
+    match value {
+        Value::Int(_) | Value::Float(_) => FontStretch::from_percent(parse_number(value)),
+        Value::Text(text) => match text.as_str() {
+            "ultra_condensed" => FontStretch::UltraCondensed,
+            "extra_condensed" => FontStretch::ExtraCondensed,
+            "condensed" => FontStretch::Condensed,
+            "semi_condensed" => FontStretch::SemiCondensed,
+            "normal" => FontStretch::Normal,
+            "semi_expanded" => FontStretch::SemiExpanded,
+            "expanded" => FontStretch::Expanded,
+            "extra_expanded" => FontStretch::ExtraExpanded,
+            "ultra_expanded" => FontStretch::UltraExpanded,
+            other => {
+                if let Some(number) = other.strip_suffix('%') {
+                    FontStretch::from_percent(
+                        number
+                            .parse()
+                            .expect("a font stretch percentage is a number"),
+                    )
+                } else {
+                    panic!("unknown font stretch {other:?}");
+                }
+            }
+        },
+        other => panic!("expected a font stretch, found {other:?}"),
+    }
+}
+
+fn parse_tag(tag: &str) -> [u8; 4] {
+    let bytes = tag.as_bytes();
+    assert!(
+        bytes.len() == 4 && bytes.iter().all(u8::is_ascii_graphic),
+        "an OpenType tag has four printable ASCII characters: {tag:?}"
+    );
+    [bytes[0], bytes[1], bytes[2], bytes[3]]
+}
+
+fn parse_font_features(value: &Value) -> Vec<FontFeature> {
+    let mut features: Vec<FontFeature> = value
+        .as_table()
+        .iter()
+        .map(|(tag, value)| {
+            let tag = parse_tag(tag);
+            let value = match value {
+                Value::Bool(flag) => u32::from(*flag),
+                Value::Int(number) => {
+                    u32::try_from(*number).expect("a font feature value fits in u32")
+                }
+                other => {
+                    panic!("a font feature value is a bool or unsigned integer, found {other:?}")
+                }
+            };
+            FontFeature { tag, value }
+        })
+        .collect();
+    features.sort_by_key(|feature| feature.tag);
+    features
+}
+
+fn parse_font_variations(value: &Value) -> Vec<FontVariation> {
+    let mut variations: Vec<FontVariation> = value
+        .as_table()
+        .iter()
+        .map(|(tag, value)| {
+            let tag = parse_tag(tag);
+            assert!(
+                matches!(&tag, b"wght" | b"wdth" | b"ital" | b"slnt"),
+                "the variable font axis {tag:?} is not supported"
+            );
+            FontVariation {
+                tag,
+                value: parse_number(value),
+            }
+        })
+        .collect();
+    variations.sort_by_key(|variation| variation.tag);
+    variations
 }
 
 fn parse_role(name: &str) -> Role {
@@ -552,7 +1018,7 @@ fn parse_role(name: &str) -> Role {
     }
 }
 
-fn parse_transition(table: &toml::map::Map<String, Toml>) -> Transition {
+fn parse_transition(table: &Table) -> Transition {
     for key in table.keys() {
         assert!(
             matches!(
@@ -562,19 +1028,18 @@ fn parse_transition(table: &toml::map::Map<String, Toml>) -> Transition {
             "unknown transition property {key:?}"
         );
     }
+    let parse = |key: &str| {
+        parse_number(&Value::from_toml(
+            table.get(key).expect("transition property exists").clone(),
+        ))
+    };
     let is_spring = table.contains_key("stiffness") || table.contains_key("damping");
     if is_spring {
-        let stiffness = parse_number(
-            table
-                .get("stiffness")
-                .expect("a spring transition defines stiffness"),
-        );
-        let damping = parse_number(
-            table
-                .get("damping")
-                .expect("a spring transition defines damping"),
-        );
-        let mass = table.get("mass").map_or(1.0, parse_number);
+        let stiffness = parse("stiffness");
+        let damping = parse("damping");
+        let mass = table
+            .get("mass")
+            .map_or(1.0, |value| parse_number(&Value::from_toml(value.clone())));
         assert!(
             stiffness > 0.0 && damping >= 0.0 && mass > 0.0,
             "spring parameters are positive"
@@ -585,14 +1050,10 @@ fn parse_transition(table: &toml::map::Map<String, Toml>) -> Transition {
             mass,
         })
     } else {
-        let duration_ms = parse_number(
-            table
-                .get("duration_ms")
-                .expect("a tween transition defines duration_ms"),
-        );
+        let duration_ms = parse("duration_ms");
         assert!(duration_ms >= 0.0, "transition duration is non-negative");
         let easing = match table.get("easing") {
-            Some(value) => match parse_name(value) {
+            Some(value) => match value.as_str().expect("easing is a string") {
                 "linear" => Easing::Linear,
                 "ease_in" => Easing::EaseIn,
                 "ease_out" => Easing::EaseOut,
@@ -612,18 +1073,22 @@ fn parse_name(value: &Toml) -> &str {
     value.as_str().expect("an enum value is a string")
 }
 
-fn parse_number(value: &Toml) -> f32 {
+fn parse_name_value(value: &Value) -> &str {
+    value.as_text()
+}
+
+fn parse_number(value: &Value) -> f32 {
     match value {
-        Toml::Integer(number) => *number as f32,
-        Toml::Float(number) => *number as f32,
+        Value::Int(number) => *number as f32,
+        Value::Float(number) => *number as f32,
         other => panic!("expected a number, found {other:?}"),
     }
 }
 
-fn parse_dimension(value: &Toml) -> Dimension {
+fn parse_dimension(value: &Value) -> Dimension {
     match value {
-        Toml::Integer(_) | Toml::Float(_) => Dimension::Length(parse_number(value)),
-        Toml::String(text) => {
+        Value::Int(_) | Value::Float(_) => Dimension::Length(parse_number(value)),
+        Value::Text(text) => {
             if text == "auto" {
                 Dimension::Auto
             } else if let Some(number) = text.strip_suffix('%') {
@@ -638,21 +1103,21 @@ fn parse_dimension(value: &Toml) -> Dimension {
     }
 }
 
-fn parse_edges(value: &Toml) -> Edges {
+fn parse_edges(value: &Value) -> Edges {
     match value {
-        Toml::Integer(_) | Toml::Float(_) => Edges::all(parse_number(value)),
-        Toml::Array(items) if items.len() == 2 => {
+        Value::Int(_) | Value::Float(_) => Edges::all(parse_number(value)),
+        Value::List(items) if items.len() == 2 => {
             let vertical = parse_number(&items[0]);
             let horizontal = parse_number(&items[1]);
             Edges::new(vertical, horizontal, vertical, horizontal)
         }
-        Toml::Array(items) if items.len() == 4 => Edges::new(
+        Value::List(items) if items.len() == 4 => Edges::new(
             parse_number(&items[0]),
             parse_number(&items[1]),
             parse_number(&items[2]),
             parse_number(&items[3]),
         ),
-        Toml::Table(table) => Edges::new(
+        Value::Table(table) => Edges::new(
             table.get("top").map_or(0.0, parse_number),
             table.get("right").map_or(0.0, parse_number),
             table.get("bottom").map_or(0.0, parse_number),
@@ -662,16 +1127,16 @@ fn parse_edges(value: &Toml) -> Edges {
     }
 }
 
-fn parse_corners(value: &Toml) -> Corners {
+fn parse_corners(value: &Value) -> Corners {
     match value {
-        Toml::Integer(_) | Toml::Float(_) => Corners::all(parse_number(value)),
-        Toml::Array(items) if items.len() == 4 => Corners {
+        Value::Int(_) | Value::Float(_) => Corners::all(parse_number(value)),
+        Value::List(items) if items.len() == 4 => Corners {
             top_left: parse_number(&items[0]),
             top_right: parse_number(&items[1]),
             bottom_right: parse_number(&items[2]),
             bottom_left: parse_number(&items[3]),
         },
-        Toml::Table(table) => Corners {
+        Value::Table(table) => Corners {
             top_left: table.get("top_left").map_or(0.0, parse_number),
             top_right: table.get("top_right").map_or(0.0, parse_number),
             bottom_right: table.get("bottom_right").map_or(0.0, parse_number),
@@ -681,16 +1146,15 @@ fn parse_corners(value: &Toml) -> Corners {
     }
 }
 
-fn parse_color(value: &Toml) -> Color {
-    let text = value.as_str().expect("a color is a hex string");
-    Color::from_hex(text)
+fn parse_color(value: &Value) -> Color {
+    Color::from_hex(value.as_text())
 }
 
-fn parse_background(value: &Toml) -> Background {
+fn parse_background(value: &Value) -> Background {
     match value {
-        Toml::String(text) if text == "none" => Background::None,
-        Toml::String(_) => Background::Solid(parse_color(value)),
-        Toml::Table(table) => {
+        Value::Text(text) if text == "none" => Background::None,
+        Value::Text(_) => Background::Solid(parse_color(value)),
+        Value::Table(table) => {
             if table.contains_key("image") || table.contains_key("source") {
                 parse_image_background(table)
             } else {
@@ -701,7 +1165,7 @@ fn parse_background(value: &Toml) -> Background {
     }
 }
 
-fn parse_image_background(table: &toml::map::Map<String, Toml>) -> Background {
+fn parse_image_background(table: &BTreeMap<String, Value>) -> Background {
     for key in table.keys() {
         assert!(
             matches!(key.as_str(), "image" | "source" | "fit" | "slice"),
@@ -709,10 +1173,7 @@ fn parse_image_background(table: &toml::map::Map<String, Toml>) -> Background {
         );
     }
     let source = match (table.get("image"), table.get("source")) {
-        (Some(value), None) | (None, Some(value)) => value
-            .as_str()
-            .expect("an image background names a registered image")
-            .to_string(),
+        (Some(value), None) | (None, Some(value)) => value.as_text().to_string(),
         _ => panic!("an image background declares exactly one image source"),
     };
     assert!(
@@ -721,7 +1182,7 @@ fn parse_image_background(table: &toml::map::Map<String, Toml>) -> Background {
     );
     let fit = match table.get("fit") {
         None => ImageFit::Fill,
-        Some(value) => match parse_name(value) {
+        Some(value) => match parse_name_value(value) {
             "fill" => ImageFit::Fill,
             "contain" => ImageFit::Contain,
             "cover" => ImageFit::Cover,
@@ -739,7 +1200,7 @@ fn parse_image_background(table: &toml::map::Map<String, Toml>) -> Background {
     Background::Image(ImageBackground { source, fit, slice })
 }
 
-fn parse_gradient_background(table: &toml::map::Map<String, Toml>) -> Background {
+fn parse_gradient_background(table: &BTreeMap<String, Value>) -> Background {
     for key in table.keys() {
         assert!(
             matches!(
@@ -755,14 +1216,15 @@ fn parse_gradient_background(table: &toml::map::Map<String, Toml>) -> Background
                 !table.contains_key("from") && !table.contains_key("to"),
                 "a gradient declares stops or from/to colors, not both"
             );
-            let items = value
-                .as_array()
-                .expect("gradient stops are an array of tables");
+            let items = match value {
+                Value::List(items) => items,
+                other => panic!("gradient stops are an array of tables, found {other:?}"),
+            };
             assert!(!items.is_empty(), "a gradient declares at least one stop");
             let stops: Vec<GradientStop> = items
                 .iter()
                 .map(|item| {
-                    let stop = item.as_table().expect("a gradient stop is a table");
+                    let stop = item.as_table();
                     for key in stop.keys() {
                         assert!(
                             matches!(key.as_str(), "position" | "color"),
@@ -811,7 +1273,7 @@ fn parse_gradient_background(table: &toml::map::Map<String, Toml>) -> Background
     };
     let direction = match (table.get("direction"), table.get("angle")) {
         (Some(_), Some(_)) => panic!("a gradient declares direction or angle, not both"),
-        (Some(direction), None) => match parse_name(direction) {
+        (Some(direction), None) => match parse_name_value(direction) {
             "horizontal" => GradientDirection::Horizontal,
             "vertical" => GradientDirection::Vertical,
             other => panic!("unknown gradient direction {other:?}"),
@@ -826,8 +1288,8 @@ fn parse_gradient_background(table: &toml::map::Map<String, Toml>) -> Background
     Background::Gradient(Gradient { stops, direction })
 }
 
-fn parse_box_shadows(value: &Toml) -> Vec<BoxShadow> {
-    let parse_one = |table: &toml::map::Map<String, Toml>| {
+fn parse_box_shadows(value: &Value) -> Vec<BoxShadow> {
+    let parse_one = |table: &BTreeMap<String, Value>| {
         for key in table.keys() {
             assert!(
                 matches!(
@@ -870,10 +1332,10 @@ fn parse_box_shadows(value: &Toml) -> Vec<BoxShadow> {
         }
     };
     match value {
-        Toml::Table(table) => vec![parse_one(table)],
-        Toml::Array(items) => items
+        Value::Table(table) => vec![parse_one(table)],
+        Value::List(items) => items
             .iter()
-            .map(|item| parse_one(item.as_table().expect("a box shadow entry is a table")))
+            .map(|item| parse_one(item.as_table()))
             .collect(),
         other => panic!("expected a box shadow table or array, found {other:?}"),
     }

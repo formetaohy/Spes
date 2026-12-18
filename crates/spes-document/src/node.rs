@@ -1,5 +1,8 @@
-use crate::style::{Role, StateFlags, StateStyles, Style, Transition};
-use spes_data::{Path, Scope, Store, Template, Value, concrete_path, resolve_value};
+use crate::style::{
+    Role, StateFlags, StateStyles, Style, StyleBinding, TextStylePatch, Transition,
+};
+use crate::validation::Validation;
+use spes_data::{Path, Scope, Store, Template, Value, path_dependencies, resolve_value};
 use spes_input::KeyChord;
 use std::borrow::Cow;
 use std::collections::HashMap;
@@ -25,11 +28,36 @@ pub enum NodeKind {
 }
 
 #[derive(Clone, Debug, PartialEq)]
+pub struct TextSpan {
+    pub text: Template,
+    pub style: TextStylePatch,
+    pub bindings: Vec<StyleBinding>,
+}
+
+impl TextSpan {
+    pub fn new(text: Template) -> Self {
+        Self {
+            text,
+            style: TextStylePatch::default(),
+            bindings: Vec::new(),
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct ResolvedSpan {
+    pub text: String,
+    pub style: TextStylePatch,
+}
+
+#[derive(Clone, Debug, PartialEq)]
 pub struct ResolvedNode {
     pub text: Option<String>,
+    pub spans: Vec<ResolvedSpan>,
     pub label: Option<String>,
     pub visible: bool,
     pub disabled: bool,
+    pub validation_error: Option<String>,
     pub style: Style,
 }
 
@@ -71,7 +99,7 @@ impl Binding {
     pub fn dependencies_scoped(&self, scope: Option<&Scope>) -> Vec<Path> {
         match self {
             Self::Literal(_) => Vec::new(),
-            Self::Path(path) => concrete_path(path, scope).into_iter().collect(),
+            Self::Path(path) => path_dependencies(path, scope),
         }
     }
 }
@@ -95,13 +123,15 @@ pub struct Node {
     parent: Option<NodeId>,
     children: Vec<NodeId>,
     kind: NodeKind,
-    text: Option<Template>,
+    text: Vec<TextSpan>,
     label: Option<Template>,
     visible: Binding,
     disabled: Binding,
+    validation: Option<Validation>,
     focusable: bool,
     role: Option<Role>,
     style: Style,
+    style_bindings: Vec<StyleBinding>,
     states: StateStyles,
     transition: Transition,
     scope: Option<Scope>,
@@ -117,13 +147,15 @@ impl Node {
             parent: None,
             children: Vec::new(),
             kind: NodeKind::Container,
-            text: None,
+            text: Vec::new(),
             label: None,
             visible: Binding::Literal(Value::Bool(true)),
             disabled: Binding::Literal(Value::Bool(false)),
+            validation: None,
             focusable: false,
             role: None,
             style: Style::default(),
+            style_bindings: Vec::new(),
             states: StateStyles::default(),
             transition: Transition::Instant,
             scope: None,
@@ -134,29 +166,20 @@ impl Node {
     }
 
     pub fn new_text(name: Option<String>, text: Template) -> Self {
-        Self {
-            name,
-            parent: None,
-            children: Vec::new(),
-            kind: NodeKind::Text,
-            text: Some(text),
-            label: None,
-            visible: Binding::Literal(Value::Bool(true)),
-            disabled: Binding::Literal(Value::Bool(false)),
-            focusable: false,
-            role: None,
-            style: Style::default(),
-            states: StateStyles::default(),
-            transition: Transition::Instant,
-            scope: None,
-            list: None,
-            on_click: None,
-            keymap: HashMap::new(),
-        }
+        let mut node = Self::new_container(name);
+        node.kind = NodeKind::Text;
+        node.text = vec![TextSpan::new(text)];
+        node
     }
 
     pub fn with_style(mut self, style: Style) -> Self {
         self.style = style;
+        self.style_bindings.clear();
+        self
+    }
+
+    pub fn with_style_bindings(mut self, bindings: Vec<StyleBinding>) -> Self {
+        self.style_bindings = bindings;
         self
     }
 
@@ -180,6 +203,17 @@ impl Node {
         self
     }
 
+    pub fn with_validation(mut self, validation: Option<Validation>) -> Self {
+        if validation.is_some() {
+            assert!(
+                self.kind == NodeKind::Text,
+                "only a text node carries a validation rule"
+            );
+        }
+        self.validation = validation;
+        self
+    }
+
     pub fn with_focusable(mut self, focusable: bool) -> Self {
         self.focusable = focusable;
         self
@@ -192,10 +226,11 @@ impl Node {
                 "a text_input role requires a text node"
             );
             assert!(
-                self.text
-                    .as_ref()
-                    .is_some_and(|template| template.single_binding().is_some()),
-                "a text_input text must bind a single data path"
+                self.text.len() == 1
+                    && self.text[0].text.single_binding().is_some()
+                    && self.text[0].style.is_empty()
+                    && self.text[0].bindings.is_empty(),
+                "a text_input text must bind a single data path without span styling"
             );
         }
         self.role = role;
@@ -204,6 +239,15 @@ impl Node {
 
     pub fn with_label(mut self, label: Option<Template>) -> Self {
         self.label = label;
+        self
+    }
+
+    pub fn with_spans(mut self, spans: Vec<TextSpan>) -> Self {
+        assert!(
+            self.kind == NodeKind::Text && !spans.is_empty(),
+            "a text node carries at least one text span"
+        );
+        self.text = spans;
         self
     }
 
@@ -272,7 +316,11 @@ impl Node {
     }
 
     pub fn text(&self) -> Option<&Template> {
-        self.text.as_ref()
+        (self.text.len() == 1).then(|| &self.text[0].text)
+    }
+
+    pub fn spans(&self) -> &[TextSpan] {
+        &self.text
     }
 
     pub fn label(&self) -> Option<&Template> {
@@ -285,6 +333,10 @@ impl Node {
 
     pub fn disabled(&self) -> &Binding {
         &self.disabled
+    }
+
+    pub fn validation(&self) -> Option<&Validation> {
+        self.validation.as_ref()
     }
 
     pub fn focusable(&self) -> bool {
@@ -300,6 +352,10 @@ impl Node {
 
     pub fn style(&self) -> &Style {
         &self.style
+    }
+
+    pub fn style_bindings(&self) -> &[StyleBinding] {
+        &self.style_bindings
     }
 
     pub fn states(&self) -> &StateStyles {
@@ -336,50 +392,126 @@ impl Node {
         &self.keymap
     }
 
-    pub fn resolve_style(&self, flags: StateFlags) -> Style {
-        self.states.apply(&self.style, flags)
+    pub fn resolve_style(&self, store: &Store, scope: Option<&Scope>, flags: StateFlags) -> Style {
+        let mut style = self.style.clone();
+        crate::parse::apply_style_bindings(&mut style, &self.style_bindings, store, scope);
+        let apply = |style: &mut Style, layer: &crate::style::StyleLayer| {
+            crate::parse::apply_style_layer(style, layer, store, scope);
+        };
+        if flags.disabled {
+            if let Some(layer) = &self.states.disabled {
+                apply(&mut style, layer);
+            }
+            return style;
+        }
+        if flags.invalid
+            && let Some(layer) = &self.states.invalid
+        {
+            apply(&mut style, layer);
+        }
+        if flags.hovered
+            && let Some(layer) = &self.states.hover
+        {
+            apply(&mut style, layer);
+        }
+        if flags.active
+            && let Some(layer) = &self.states.active
+        {
+            apply(&mut style, layer);
+        }
+        if flags.focused
+            && let Some(layer) = &self.states.focus
+        {
+            apply(&mut style, layer);
+        }
+        style
     }
 
     pub fn resolve(&self, store: &Store) -> ResolvedNode {
+        self.resolve_with_flags(store, StateFlags::default())
+    }
+
+    pub fn resolve_with_flags(&self, store: &Store, mut flags: StateFlags) -> ResolvedNode {
         let scope = self.scope.as_ref();
         let visible = self.visible.resolve_scoped(store, scope).as_bool();
         let disabled = self.disabled.resolve_scoped(store, scope).as_bool();
-        let text = self
-            .text
-            .as_ref()
-            .map(|template| template.resolve_scoped(store, scope));
+        let mut text = String::new();
+        let mut spans = Vec::new();
+        for span in &self.text {
+            let content = span.text.resolve_scoped(store, scope);
+            let mut style = span.style.clone();
+            for binding in &span.bindings {
+                let value = binding.resolve(store, scope);
+                let mut patch = crate::style::StylePatch::default();
+                crate::parse::apply_text_style_property(&mut patch, binding.property, &value);
+                style.merge(patch.text_patch());
+            }
+            text.push_str(&content);
+            spans.push(ResolvedSpan {
+                text: content,
+                style,
+            });
+        }
+        let text = (!self.text.is_empty()).then_some(text);
         let label = self
             .label
             .as_ref()
             .map(|template| template.resolve_scoped(store, scope));
-        let style = self.resolve_style(StateFlags {
-            disabled,
-            ..StateFlags::default()
-        });
+        let validation_error = self.validate(text.as_deref().unwrap_or(""));
+        flags.disabled = disabled;
+        flags.invalid = validation_error.is_some();
+        let style = self.resolve_style(store, scope, flags);
         ResolvedNode {
             text,
+            spans,
             label,
             visible,
             disabled,
+            validation_error,
             style,
         }
+    }
+
+    fn validate(&self, text: &str) -> Option<String> {
+        self.validation
+            .as_ref()
+            .and_then(|validation| validation.validate(text))
     }
 
     pub fn dependencies(&self) -> Vec<Path> {
         let scope = self.scope.as_ref();
         let mut paths = self.visible.dependencies_scoped(scope);
         paths.extend(self.disabled.dependencies_scoped(scope));
-        if let Some(template) = &self.text {
-            paths.extend(template.dependencies_scoped(scope));
+        for span in &self.text {
+            paths.extend(span.text.dependencies_scoped(scope));
+            for binding in &span.bindings {
+                paths.extend(binding.dependencies(scope));
+            }
         }
         if let Some(template) = &self.label {
             paths.extend(template.dependencies_scoped(scope));
+        }
+        for binding in &self.style_bindings {
+            paths.extend(binding.dependencies(scope));
+        }
+        for layer in [
+            &self.states.hover,
+            &self.states.active,
+            &self.states.focus,
+            &self.states.disabled,
+            &self.states.invalid,
+        ]
+        .into_iter()
+        .flatten()
+        {
+            paths.extend(layer.dependencies(scope));
         }
         paths
     }
 
     pub(crate) fn set_style(&mut self, style: Style) {
         self.style = style;
+        self.style_bindings.clear();
     }
 
     pub(crate) fn style_mut(&mut self) -> &mut Style {
@@ -393,9 +525,9 @@ impl Node {
     pub(crate) fn set_text(&mut self, text: Template) {
         assert!(
             self.kind == NodeKind::Text,
-            "only text nodes carry a text template"
+            "only text nodes carry text spans"
         );
-        self.text = Some(text);
+        self.text = vec![TextSpan::new(text)];
     }
 
     pub(crate) fn set_label(&mut self, label: Option<Template>) {
@@ -410,15 +542,20 @@ impl Node {
         self.disabled = disabled;
     }
 
-    pub(crate) fn set_scope(&mut self, scope: Scope) {
-        self.scope = Some(scope);
+    pub(crate) fn set_scope(&mut self, scope: Option<Scope>) {
+        self.scope = scope;
     }
 
-    pub(crate) fn anonymous(mut self, scope: Scope) -> Self {
+    pub(crate) fn anonymous(mut self, base: Option<&Scope>) -> Self {
         self.name = None;
         self.parent = None;
         self.children.clear();
-        self.scope = Some(scope);
+        self.scope = match (self.scope.take(), base) {
+            (Some(scope), Some(base)) => Some(scope.with_base(base)),
+            (Some(scope), None) => Some(scope),
+            (None, Some(base)) => Some(base.clone()),
+            (None, None) => None,
+        };
         self
     }
 }

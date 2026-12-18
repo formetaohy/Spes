@@ -2149,6 +2149,43 @@ mod tests {
     }
 
     #[test]
+    fn renders_colored_rich_text_spans() {
+        let source = r##"
+            [ui]
+            width = 220
+            height = 64
+            background = "#000000"
+
+            [[ui.children]]
+            width = 220
+            height = 64
+            spans = [
+                { text = "RED", color = "#ff0000", font_size = 30 },
+                { text = "GREEN", color = "#00ff00", font_size = 30 },
+            ]
+            "##;
+        for backend in Backend::ALL {
+            let Some(gpu) = open_backend(backend) else {
+                continue;
+            };
+            let mut ui = Ui::from_toml(source, Size::new(220.0, 64.0));
+            let pixels = render_ui(&mut ui, &gpu, 220, 64);
+            let mut red = 0;
+            let mut green = 0;
+            for pixel in pixels.as_chunks::<4>().0 {
+                if pixel[0] > 150 && pixel[1] < 80 && pixel[2] < 80 {
+                    red += 1;
+                }
+                if pixel[1] > 150 && pixel[0] < 80 && pixel[2] < 80 {
+                    green += 1;
+                }
+            }
+            assert!(red > 20, "red span coverage on {backend:?}: {red}");
+            assert!(green > 20, "green span coverage on {backend:?}: {green}");
+        }
+    }
+
+    #[test]
     fn compacts_instances_across_workgroups_in_order() {
         let mut document = String::from(
             r##"

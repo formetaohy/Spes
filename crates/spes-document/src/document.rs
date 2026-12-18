@@ -1,8 +1,9 @@
-use crate::action::Action;
+use crate::action::{Action, ActionOp};
+use crate::machine::Machine;
 use crate::node::{Binding, Node, NodeId, NodeKind, NodeTemplate};
 use crate::style::{Align, Dimension, Direction, Insets, Justify, Position, StateStyles, Style};
 use slotmap::SlotMap;
-use spes_data::{Scope, Template};
+use spes_data::{Scope, Template, resolve_path};
 use spes_geometry::Edges;
 use spes_input::KeyChord;
 use std::collections::HashMap;
@@ -29,6 +30,7 @@ pub struct Document {
     changes: Vec<DocumentChange>,
     actions: HashMap<String, Action>,
     keymap: HashMap<KeyChord, String>,
+    machines: HashMap<String, Machine>,
     list_contents: HashMap<NodeId, NodeId>,
 }
 
@@ -44,6 +46,7 @@ impl Document {
             changes: Vec::new(),
             actions: HashMap::new(),
             keymap: HashMap::new(),
+            machines: HashMap::new(),
             list_contents: HashMap::new(),
         };
         document.register_name(root_id);
@@ -146,6 +149,14 @@ impl Document {
         self.keymap = keymap;
     }
 
+    pub fn set_machines(&mut self, machines: HashMap<String, Machine>) {
+        self.machines = machines;
+    }
+
+    pub fn machine(&self, name: &str) -> Option<&Machine> {
+        self.machines.get(name)
+    }
+
     pub fn action(&self, name: &str) -> Option<&Action> {
         self.actions.get(name)
     }
@@ -200,6 +211,19 @@ impl Document {
                 self.has_action(target),
                 "the keymap binding {target:?} refers to an unknown action"
             );
+        }
+        for (name, action) in &self.actions {
+            for operation in action.operations() {
+                if let ActionOp::Emit { machine, event } = operation {
+                    let definition = self.machines.get(machine).unwrap_or_else(|| {
+                        panic!("action {name:?} emits to the unknown machine {machine:?}")
+                    });
+                    assert!(
+                        definition.has_event(event),
+                        "action {name:?} emits the unknown event {event:?} on machine {machine:?}"
+                    );
+                }
+            }
         }
     }
 
@@ -322,8 +346,9 @@ impl Document {
             .map(|(source, extent, template)| (source.clone(), extent, template.clone()))
             .unwrap_or_else(|| panic!("node {list_id:?} is a list container"));
         let direction = self.node(list_id).style().direction;
-        let scope = Scope::new(source, index);
-        let mut node = template.node.clone().anonymous(scope.clone());
+        let concrete = resolve_path(&source, self.node(list_id).scope());
+        let scope = Scope::list(concrete, index);
+        let mut node = template.node.clone().anonymous(Some(&scope));
         place_list_item(&mut node, direction, extent);
         let root = self.insert_silent(content, node);
         for child in &template.children {
@@ -343,20 +368,26 @@ impl Document {
             Some(content),
             "the list item root is attached to the list content"
         );
-        let source = self
-            .node(list_id)
-            .list_source()
-            .cloned()
-            .unwrap_or_else(|| panic!("node {list_id:?} is a list container"));
+        assert!(
+            self.node(list_id).list_source().is_some(),
+            "node {list_id:?} is a list container"
+        );
         let extent = self
             .node(list_id)
             .list_extent()
             .expect("the list has an extent");
         let direction = self.node(list_id).style().direction;
-        let scope = Scope::new(source, index);
         let ids = self.subtree(root);
+        let old_index = self.nodes[root]
+            .scope()
+            .expect("a list item carries a list scope")
+            .index();
         for id in &ids {
-            self.nodes[*id].set_scope(scope.clone());
+            let scope = self.nodes[*id]
+                .scope()
+                .expect("a list item node carries a list scope")
+                .rebind_index(old_index, index);
+            self.nodes[*id].set_scope(Some(scope));
         }
         place_list_item(&mut self.nodes[root], direction, extent);
         ids
@@ -411,7 +442,7 @@ impl Document {
         template: &NodeTemplate,
         scope: &Scope,
     ) -> NodeId {
-        let node = template.node.clone().anonymous(scope.clone());
+        let node = template.node.clone().anonymous(Some(scope));
         let id = self.insert_silent(parent, node);
         for child in &template.children {
             self.instantiate_template(id, child, scope);

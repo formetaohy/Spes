@@ -44,6 +44,9 @@ fn node(node: &spes_ui::SemanticsNode) -> Node {
     if node.disabled {
         accessibility.set_disabled();
     }
+    if node.invalid {
+        accessibility.set_invalid(accesskit::Invalid::True);
+    }
     let children: Vec<AccessNodeId> = node.children.iter().copied().map(node_id).collect();
     accessibility.set_children(children);
     if node.clickable {

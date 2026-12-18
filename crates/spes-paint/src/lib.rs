@@ -2,12 +2,12 @@ use bytemuck::{Pod, Zeroable};
 use spes_color::Color;
 use spes_document::{
     Background, BlendMode, BoxShadow, Document, Gradient, GradientDirection, ImageBackground,
-    ImageFit, NodeId, NodeKind, Overflow, ResolvedNode, Role, Style,
+    ImageFit, NodeId, NodeKind, Overflow, ResolvedNode, ResolvedSpan, Role, Style,
 };
 use spes_geometry::{Corners, Edges, Point, Rect, Size};
 use spes_image::{AtlasImage, ImageAtlas, ImageIntrinsic, ImageStore};
-use spes_layout::{LayoutEngine, text_format};
-use spes_text::{GlyphAtlas, ShapedGlyph, TextEditor, TextEngine};
+use spes_layout::{LayoutEngine, text_format, text_format_with_patch};
+use spes_text::{GlyphAtlas, ShapedGlyph, TextEditor, TextEngine, TextFormat};
 use std::collections::HashMap;
 
 pub const KIND_RECT: u32 = 0;
@@ -381,10 +381,11 @@ impl<'a> Painter<'a> {
                     style,
                     clip: content_clip,
                 });
-            } else if let Some(content) = resolved.text.as_deref() {
+            } else if resolved.text.is_some() {
                 brush.text(TextDraw {
                     color: resolved.style.text.color,
-                    content,
+                    content: resolved.text.as_deref().unwrap_or(""),
+                    spans: &resolved.spans,
                     rect,
                     style,
                     clip: content_clip,
@@ -737,6 +738,7 @@ struct Brush<'a> {
 struct TextDraw<'a> {
     color: Color,
     content: &'a str,
+    spans: &'a [ResolvedSpan],
     rect: Rect,
     style: &'a Style,
     clip: ClipState,
@@ -760,12 +762,39 @@ impl Brush<'_> {
         if content_rect.is_empty() {
             return;
         }
-        let format = text_format(&draw.style.text);
-        let shaped = self
-            .text
-            .shape(draw.content, &format, Some(content_rect.size.width));
+        if draw.spans.is_empty() {
+            let format = text_format(&draw.style.text);
+            let shaped = self
+                .text
+                .shape(draw.content, &format, Some(content_rect.size.width));
+            for glyph in &shaped.glyphs {
+                self.glyph(glyph, draw.color, content_rect.origin, draw.clip);
+            }
+            return;
+        }
+        let formats: Vec<TextFormat> = draw
+            .spans
+            .iter()
+            .map(|span| text_format_with_patch(&draw.style.text, &span.style))
+            .collect();
+        let runs: Vec<(&str, &TextFormat)> = draw
+            .spans
+            .iter()
+            .zip(formats.iter())
+            .map(|(span, format)| (span.text.as_str(), format))
+            .collect();
+        let shaped = self.text.shape_spans(&runs, Some(content_rect.size.width));
+        let colors: Vec<Color> = draw
+            .spans
+            .iter()
+            .map(|span| span.style.color.unwrap_or(draw.color))
+            .collect();
         for glyph in &shaped.glyphs {
-            self.glyph(glyph, draw.color, content_rect.origin, draw.clip);
+            let color = colors
+                .get(glyph.glyph.metadata)
+                .copied()
+                .unwrap_or(draw.color);
+            self.glyph(glyph, color, content_rect.origin, draw.clip);
         }
     }
 
@@ -1206,5 +1235,47 @@ mod tests {
                 .any(|instance| instance.kind == KIND_GLYPH)
         );
         assert!(atlas.revision() > 1);
+    }
+
+    #[test]
+    fn paints_rich_text_spans_with_span_colors() {
+        let source = r##"
+            [ui]
+            width = 160
+            height = 60
+            background = "#000000"
+
+            [[ui.children]]
+            width = 160
+            height = 60
+            spans = [
+                { text = "RED", color = "#ff0000", font_size = 28 },
+                { text = "GREEN", color = "#00ff00", font_size = 28 },
+            ]
+            "##;
+        let (scene, _) = paint_document(source, 160.0, 60.0, |_| {});
+        let glyphs: Vec<&Instance> = scene
+            .instances()
+            .iter()
+            .filter(|instance| instance.kind == KIND_GLYPH)
+            .collect();
+        assert!(glyphs.len() > 4);
+        assert!(
+            glyphs
+                .iter()
+                .any(|glyph| glyph.color == [1.0, 0.0, 0.0, 1.0])
+        );
+        assert!(
+            glyphs
+                .iter()
+                .any(|glyph| glyph.color == [0.0, 1.0, 0.0, 1.0])
+        );
+        let pages: Vec<u32> = scene
+            .instances()
+            .iter()
+            .filter(|instance| instance.kind == KIND_GLYPH)
+            .map(|instance| instance.page)
+            .collect();
+        assert!(!pages.is_empty());
     }
 }

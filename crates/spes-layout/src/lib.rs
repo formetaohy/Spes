@@ -1,8 +1,8 @@
 use spes_document::{
     Align as DocumentAlign, Dimension as DocumentDimension, Direction as DocumentDirection,
-    Display as DocumentDisplay, Document, Justify as DocumentJustify, NodeId, NodeKind,
-    Overflow as DocumentOverflow, Position as DocumentPosition, ResolvedNode, Style, TextAlign,
-    TextStyle, TextWrap,
+    Display as DocumentDisplay, Document, FontStretch, FontStyle, Justify as DocumentJustify,
+    NodeId, NodeKind, Overflow as DocumentOverflow, Position as DocumentPosition, ResolvedNode,
+    Style, TextAlign, TextStyle, TextStylePatch, TextWrap,
 };
 use spes_geometry::{Point, Rect, Size};
 use spes_text::{TextEngine, TextFormat};
@@ -185,8 +185,6 @@ impl LayoutEngine {
                     let resolved_node = resolved
                         .get(&document_id)
                         .expect("every measured node is resolved");
-                    let format = text_format(&resolved_node.style.text);
-                    let content = resolved_node.text.as_deref().unwrap_or("");
                     taffy::compute_leaf_layout(
                         inputs,
                         style,
@@ -200,7 +198,29 @@ impl LayoutEngine {
                                 AvailableSpace::MinContent => Some(0.0),
                                 AvailableSpace::MaxContent => None,
                             };
-                            let shaped = text.shape(content, &format, max_width);
+                            let shaped = if resolved_node.spans.is_empty() {
+                                let format = text_format(&resolved_node.style.text);
+                                let content = resolved_node.text.as_deref().unwrap_or("");
+                                text.shape(content, &format, max_width)
+                            } else {
+                                let formats: Vec<TextFormat> = resolved_node
+                                    .spans
+                                    .iter()
+                                    .map(|span| {
+                                        text_format_with_patch(
+                                            &resolved_node.style.text,
+                                            &span.style,
+                                        )
+                                    })
+                                    .collect();
+                                let runs: Vec<(&str, &TextFormat)> = resolved_node
+                                    .spans
+                                    .iter()
+                                    .zip(formats.iter())
+                                    .map(|(span, format)| (span.text.as_str(), format))
+                                    .collect();
+                                text.shape_spans(&runs, max_width)
+                            };
                             TaffySize {
                                 width: shaped.size.width,
                                 height: shaped.size.height,
@@ -452,12 +472,47 @@ fn dimension_auto(value: DocumentDimension) -> LengthPercentageAuto {
     }
 }
 
+pub fn text_format_with_patch(style: &TextStyle, patch: &TextStylePatch) -> TextFormat {
+    let mut patched = style.clone();
+    patch.apply(&mut patched);
+    text_format(&patched)
+}
+
 pub fn text_format(style: &TextStyle) -> TextFormat {
     TextFormat {
         family: style.family.clone(),
         size: style.size,
         line_height: style.line_height,
         weight: style.weight,
+        style: match style.style {
+            FontStyle::Normal => spes_text::FontStyle::Normal,
+            FontStyle::Italic => spes_text::FontStyle::Italic,
+            FontStyle::Oblique => spes_text::FontStyle::Oblique,
+        },
+        stretch: match style.stretch {
+            FontStretch::UltraCondensed => spes_text::FontStretch::UltraCondensed,
+            FontStretch::ExtraCondensed => spes_text::FontStretch::ExtraCondensed,
+            FontStretch::Condensed => spes_text::FontStretch::Condensed,
+            FontStretch::SemiCondensed => spes_text::FontStretch::SemiCondensed,
+            FontStretch::Normal => spes_text::FontStretch::Normal,
+            FontStretch::SemiExpanded => spes_text::FontStretch::SemiExpanded,
+            FontStretch::Expanded => spes_text::FontStretch::Expanded,
+            FontStretch::ExtraExpanded => spes_text::FontStretch::ExtraExpanded,
+            FontStretch::UltraExpanded => spes_text::FontStretch::UltraExpanded,
+        },
+        features: style
+            .features
+            .iter()
+            .map(|feature| spes_text::FontFeature {
+                tag: feature.tag,
+                value: feature.value,
+            })
+            .collect(),
+        variations: style
+            .variations
+            .iter()
+            .map(|variation| spes_text::FontVariation::new(variation.tag, variation.value))
+            .collect(),
         wrap: match style.wrap {
             TextWrap::None => spes_text::TextWrap::None,
             TextWrap::Word => spes_text::TextWrap::Word,

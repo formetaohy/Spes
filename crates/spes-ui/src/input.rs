@@ -22,6 +22,11 @@ pub enum UiEvent {
         node: NodeId,
         text: String,
     },
+    ValidationChanged {
+        node: NodeId,
+        valid: bool,
+        message: Option<String>,
+    },
     Action {
         name: String,
         target: Option<NodeId>,
