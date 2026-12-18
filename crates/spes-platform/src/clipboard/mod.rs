@@ -1,4 +1,4 @@
-use crate::{RuntimeEvent, ViewId, WindowOptions};
+use crate::{RuntimeEvent, ViewId, WindowChrome, WindowOptions};
 use spes_render::RenderDiagnosticsConfig;
 use spes_transfer::{
     TransferData, TransferError, TransferFormats, TransferImage, html_to_markdown,
@@ -216,6 +216,23 @@ fn ensure_clipboard(clipboard: &mut Option<arboard::Clipboard>) -> &mut arboard:
     })
 }
 
+pub(crate) fn available() -> bool {
+    #[cfg(target_os = "windows")]
+    {
+        let opened = unsafe { windows_sys::Win32::System::DataExchange::OpenClipboard(0) } != 0;
+        if opened {
+            unsafe {
+                let _ = windows_sys::Win32::System::DataExchange::CloseClipboard();
+            }
+        }
+        opened
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        true
+    }
+}
+
 fn notify(notifier: &Arc<Mutex<Option<EventLoopProxy<RuntimeEvent>>>>, event: ClipboardEvent) {
     if let Some(proxy) = notifier
         .lock()
@@ -227,6 +244,12 @@ fn notify(notifier: &Arc<Mutex<Option<EventLoopProxy<RuntimeEvent>>>>, event: Cl
     }
 }
 
+#[cfg(target_os = "macos")]
+fn read_image(_clipboard: &mut arboard::Clipboard) -> Option<TransferImage> {
+    macos::read_image()
+}
+
+#[cfg(not(target_os = "macos"))]
 fn read_image(clipboard: &mut arboard::Clipboard) -> Option<TransferImage> {
     match clipboard.get_image() {
         Ok(image) => {
@@ -471,6 +494,7 @@ fn change_token(_clipboard: &mut arboard::Clipboard) -> Option<u64> {
     None
 }
 
+#[derive(Clone)]
 pub struct RuntimeContext {
     clipboard: Clipboard,
     proxy: Option<EventLoopProxy<RuntimeEvent>>,
@@ -505,53 +529,53 @@ impl RuntimeContext {
             .unwrap_or_else(|| panic!("the runtime context belongs to an event loop: {message}"))
     }
 
-    pub fn open_window(&self, options: WindowOptions) {
-        if self
-            .proxy("window creation")
-            .send_event(RuntimeEvent::OpenWindow(options))
-            .is_err()
-        {
-            panic!("the event loop accepts window creation");
+    pub fn send(&self, event: RuntimeEvent) {
+        if self.proxy("runtime events").send_event(event).is_err() {
+            panic!("the event loop accepts runtime events");
         }
+    }
+
+    pub fn open_window(&self, options: WindowOptions) {
+        self.send(RuntimeEvent::OpenWindow(options));
     }
 
     pub fn close_window(&self, view: ViewId) {
-        if self
-            .proxy("window closure")
-            .send_event(RuntimeEvent::CloseWindow(view))
-            .is_err()
-        {
-            panic!("the event loop accepts window closure");
-        }
+        self.send(RuntimeEvent::CloseWindow(view));
+    }
+
+    pub fn resize_window(&self, view: ViewId, width: u32, height: u32) {
+        assert!(
+            width > 0 && height > 0,
+            "a window resize has a non-zero logical size"
+        );
+        self.send(RuntimeEvent::ResizeWindow {
+            view,
+            width,
+            height,
+        });
+    }
+
+    pub fn set_chrome(&self, view: ViewId, chrome: WindowChrome) {
+        self.send(RuntimeEvent::SetWindowChrome { view, chrome });
+    }
+
+    pub fn request_redraw(&self, view: ViewId) {
+        self.send(RuntimeEvent::RequestRedraw(view));
     }
 
     pub fn request_capture(&self, view: ViewId) {
-        if self
-            .proxy("frame capture")
-            .send_event(RuntimeEvent::RequestCapture(view))
-            .is_err()
-        {
-            panic!("the event loop accepts frame capture requests");
-        }
+        self.send(RuntimeEvent::RequestCapture(view));
     }
 
     pub fn set_diagnostics(&self, config: RenderDiagnosticsConfig) {
-        if self
-            .proxy("diagnostics")
-            .send_event(RuntimeEvent::SetDiagnostics(config))
-            .is_err()
-        {
-            panic!("the event loop accepts diagnostics switches");
-        }
+        self.send(RuntimeEvent::SetDiagnostics(config));
     }
 
     pub fn set_tray(&self, options: crate::TrayOptions) {
-        if self
-            .proxy("tray")
-            .send_event(RuntimeEvent::SetTray(options))
-            .is_err()
-        {
-            panic!("the event loop accepts tray options");
-        }
+        self.send(RuntimeEvent::SetTray(options));
+    }
+
+    pub fn exit(&self) {
+        self.send(RuntimeEvent::Exit);
     }
 }

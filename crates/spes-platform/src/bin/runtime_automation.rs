@@ -1,0 +1,1242 @@
+use spes_color::Color;
+use spes_data::Path;
+use spes_document::{ColorScheme, ResolvedMenuEntry, parse_document};
+use spes_geometry::{Point, Size};
+use spes_platform::automation::{SurfaceFault, os_clipboard_available};
+use spes_platform::{
+    Application, BackdropMaterial, ClipboardEvent, ClipboardRequestId, DragEvent, FrameOutcome,
+    RuntimeContext, RuntimeEvent, ThemePreference, TrayIconData, TrayOptions, ViewId, WindowChrome,
+    WindowOptions, native_app_menu_supported, run,
+};
+use spes_render::{CapturedFrame, FrameStats};
+use spes_transfer::{DropEffect, TransferData, TransferFormats, TransferImage};
+use spes_ui::{ImeEvent, RichCommand, SemanticAction, SemanticId, Ui, UiEvent};
+use std::collections::HashMap;
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+const MAIN_TITLE: &str = "Spes Automation Main";
+const SECONDARY_TITLE: &str = "Spes Automation Secondary";
+const WAIT_LIMIT: u32 = 300;
+
+const MAIN_DOCUMENT: &str = r##"
+app_menu = "main"
+
+[data]
+count = 0
+dropped = false
+
+[data.note]
+blocks = [
+    { kind = "heading", level = 1, runs = [{ text = "Title" }] },
+    { kind = "paragraph", runs = [
+        { text = "See " },
+        { text = "site", link = "https://spes.dev" },
+    ] },
+    { kind = "table", alignments = ["left", "right"], rows = [
+        { cells = [
+            { header = true, blocks = [{ kind = "paragraph", runs = [{ text = "A" }] }] },
+            { header = true, blocks = [{ kind = "paragraph", runs = [{ text = "B" }] }] },
+        ] },
+        { cells = [
+            { blocks = [{ kind = "paragraph", runs = [{ text = "C" }] }] },
+            { blocks = [{ kind = "paragraph", runs = [{ text = "D" }] }] },
+        ] },
+    ] },
+]
+
+[actions]
+increment = { add = { path = "count", by = 1 } }
+add_five = { add = { path = "count", by = 5 } }
+drop_mark = { set = { path = "dropped", value = true } }
+
+[menus.main]
+items = [
+    { label = "Increment", action = "increment", shortcut = "Ctrl+I", enabled = true },
+    { separator = true },
+    { label = "More", items = [
+        { label = "Add Five", action = "add_five", enabled = true },
+    ] },
+]
+
+[menus.tray]
+items = [
+    { label = "Increment", action = "increment", enabled = true },
+    { label = "Drop", action = "drop_mark", checked = "{dropped}" },
+]
+
+[ui]
+width = "100%"
+height = "100%"
+direction = "column"
+background = "#18202c"
+
+[[ui.children]]
+name = "titlebar"
+window_action = "drag"
+width = "100%"
+height = 32
+background = "#243040"
+
+[[ui.children]]
+name = "editor"
+role = "multiline_text_input"
+text = "{note}"
+width = "100%"
+height = 220
+color = "#ffffff"
+font_size = 16
+background = "#101820"
+
+[[ui.children]]
+name = "drop"
+drop_target = true
+on_drop = "drop_mark"
+width = "100%"
+height = 80
+background = "#203040"
+
+[[ui.children]]
+name = "source"
+drag_source = { text = "source text", html = "<b>source text</b>" }
+width = "100%"
+height = 40
+background = "#304050"
+"##;
+
+const UPDATED_MENUS: &str = r##"
+[actions]
+increment = { add = { path = "count", by = 1 } }
+add_five = { add = { path = "count", by = 5 } }
+drop_mark = { set = { path = "dropped", value = true } }
+
+[menus.main]
+items = [
+    { label = "Add Five", action = "add_five", enabled = true },
+    { label = "Increment", action = "increment", shortcut = "Ctrl+I", enabled = true },
+    { label = "More", items = [
+        { label = "Mark", action = "drop_mark", checked = "{dropped}" },
+    ] },
+]
+
+[menus.tray]
+items = [
+    { label = "Add Five", action = "add_five", enabled = true },
+    { label = "Increment", action = "increment", enabled = true },
+]
+
+[ui]
+width = 100
+height = 100
+"##;
+
+const TRAY_UPDATED_MENUS: &str = r##"
+[actions]
+increment = { add = { path = "count", by = 1 } }
+add_five = { add = { path = "count", by = 5 } }
+drop_mark = { set = { path = "dropped", value = true } }
+
+[menus.main]
+items = [
+    { label = "Add Five", action = "add_five", enabled = true },
+    { label = "Increment", action = "increment", shortcut = "Ctrl+I", enabled = true },
+]
+
+[menus.tray]
+items = [
+    { label = "Increment", action = "increment", enabled = true },
+    { label = "Drop", action = "drop_mark", checked = "{dropped}" },
+]
+
+[ui]
+width = 100
+height = 100
+"##;
+
+const SECONDARY_DOCUMENT: &str = r##"[ui]
+width = "100%"
+height = "100%"
+background = "#f2f2f2"
+
+[[ui.children]]
+name = "label"
+width = "100%"
+height = 80
+text = "Secondary window"
+color = "#101010"
+font_size = 20
+"##;
+
+const RESIZE_SEQUENCE: [(u32, u32); 4] = [(700, 500), (760, 540), (640, 420), (720, 560)];
+
+#[derive(Debug, Default)]
+struct Report {
+    failures: Vec<String>,
+    outcomes: Vec<FrameOutcome>,
+    captures: Vec<(u32, u32)>,
+    closed: Vec<u32>,
+    clipboard_skipped: bool,
+    completed: bool,
+}
+
+impl Report {
+    fn check(&mut self, condition: bool, message: impl Into<String>) {
+        if !condition {
+            self.failures.push(message.into());
+        }
+    }
+}
+
+struct ViewSlot {
+    ui: Ui,
+    frames: u32,
+}
+
+struct Automation {
+    report: Arc<Mutex<Report>>,
+    context_slot: Arc<Mutex<Option<RuntimeContext>>>,
+    views: HashMap<ViewId, ViewSlot>,
+    main: Option<ViewId>,
+    secondary: Option<ViewId>,
+    phase: u32,
+    attempts: u32,
+    resize_index: usize,
+    requested_resize: Option<(u32, u32)>,
+    resize_offset: Option<f32>,
+    stability_frames: u32,
+    tray_stage: u8,
+    capture_phase: u32,
+    reference_capture: Option<(u32, u32, Vec<u8>)>,
+    clipboard_read: Option<ClipboardRequestId>,
+    clipboard_formats: Option<ClipboardRequestId>,
+    clipboard_ok: bool,
+    formats_ok: bool,
+    expected_clipboard: Option<TransferData>,
+    drag_over_seen: bool,
+    drop_seen: bool,
+    actions_seen: Vec<String>,
+    file_path: PathBuf,
+    tray_supported: bool,
+    clipboard_available: bool,
+}
+
+impl Automation {
+    fn new(
+        report: Arc<Mutex<Report>>,
+        context_slot: Arc<Mutex<Option<RuntimeContext>>>,
+        file_path: PathBuf,
+    ) -> Self {
+        Self {
+            report,
+            context_slot,
+            views: HashMap::new(),
+            main: None,
+            secondary: None,
+            phase: 0,
+            attempts: 0,
+            resize_index: 0,
+            requested_resize: None,
+            resize_offset: None,
+            stability_frames: 0,
+            tray_stage: 0,
+            capture_phase: 0,
+            reference_capture: None,
+            clipboard_read: None,
+            clipboard_formats: None,
+            clipboard_ok: true,
+            formats_ok: true,
+            expected_clipboard: None,
+            drag_over_seen: false,
+            drop_seen: false,
+            actions_seen: Vec::new(),
+            file_path,
+            tray_supported: native_app_menu_supported(),
+            clipboard_available: os_clipboard_available(),
+        }
+    }
+
+    fn check(&mut self, condition: bool, message: impl Into<String>) {
+        let mut report = self.report.lock().expect("report lock");
+        report.check(condition, message);
+    }
+
+    fn advance(&mut self, phase: u32) {
+        self.phase = phase;
+        self.attempts = 0;
+    }
+
+    fn wait_redraw(&mut self, context: &RuntimeContext, view: ViewId, label: &str) {
+        self.attempts += 1;
+        if self.attempts > WAIT_LIMIT {
+            self.check(false, format!("timed out waiting for {label}"));
+            for id in self.views.keys().copied().collect::<Vec<_>>() {
+                context.close_window(id);
+            }
+            return;
+        }
+        context.request_redraw(view);
+    }
+
+    fn count(&self, view: ViewId) -> i64 {
+        self.views
+            .get(&view)
+            .expect("the view exists")
+            .ui
+            .store()
+            .expect(&Path::parse("count"))
+            .as_int()
+    }
+
+    fn dropped(&self, view: ViewId) -> bool {
+        self.views
+            .get(&view)
+            .expect("the view exists")
+            .ui
+            .store()
+            .expect(&Path::parse("dropped"))
+            .as_bool()
+    }
+
+    fn drive_main(&mut self, view: ViewId, stats: &FrameStats, context: &mut RuntimeContext) {
+        self.check(
+            stats.instances > 0,
+            "the real window frame renders scene instances",
+        );
+        match self.phase {
+            0 => {
+                let (scheme, viewport, instances) = {
+                    let ui = &self.views.get(&view).expect("the main view exists").ui;
+                    (
+                        ui.color_scheme(),
+                        ui.viewport(),
+                        ui.scene().instances().len(),
+                    )
+                };
+                self.check(
+                    scheme == ColorScheme::Dark,
+                    "the dark chrome preference applies to the main view",
+                );
+                self.check(
+                    instances > 0 && viewport.width > 0.0 && viewport.height > 0.0,
+                    "the main view renders its document",
+                );
+                context.request_capture(view);
+                self.capture_phase = 1;
+                self.advance(1);
+            }
+            1 | 2 => {}
+            3 => {
+                let count_target = if native_app_menu_supported() { 1 } else { 0 };
+                if !(self.count(view) == count_target
+                    && self.dropped(view)
+                    && self.clipboard_ok
+                    && self.formats_ok
+                    && self.drag_over_seen
+                    && self.drop_seen)
+                {
+                    self.wait_redraw(context, view, "menu, drop and clipboard events");
+                    return;
+                }
+                let menus = parse_document(UPDATED_MENUS).document.menus().clone();
+                let mut client_checks = Vec::new();
+                {
+                    let slot = self.views.get_mut(&view).expect("the main view exists");
+                    slot.ui.document_mut().set_menus(menus);
+                    slot.ui.update();
+                    if !native_app_menu_supported() {
+                        let state = slot.ui.app_menu_state().expect("the client menu resolves");
+                        let ResolvedMenuEntry::Item(first) = &state.items[0] else {
+                            panic!("the updated menu starts with an item");
+                        };
+                        client_checks.push((
+                            first.action == "add_five",
+                            "the client menu bar picks up replaced document menus",
+                        ));
+                        client_checks.push((
+                            slot.ui.client_menu_bar_visible(),
+                            "the client menu bar remains visible after the rebuild",
+                        ));
+                        client_checks
+                            .push((slot.ui.open_menu_bar(), "the rebuilt client menu bar opens"));
+                        client_checks
+                            .push((slot.ui.menu_open(), "the client menu overlay is active"));
+                        slot.ui.close_menu();
+                    }
+                }
+                for (condition, message) in client_checks {
+                    self.check(condition, message);
+                }
+                self.advance(4);
+                context.request_redraw(view);
+            }
+            4 => {
+                if native_app_menu_supported() {
+                    context.trigger_menu("app:main/0");
+                }
+                self.advance(5);
+                context.request_redraw(view);
+            }
+            5 => {
+                let target = if native_app_menu_supported() { 6 } else { 0 };
+                if self.count(view) != target {
+                    self.wait_redraw(context, view, "rebuilt native menu action");
+                    return;
+                }
+                if native_app_menu_supported() {
+                    self.check(
+                        self.actions_seen.iter().any(|name| name == "add_five"),
+                        "the rebuilt menu dispatches its new action",
+                    );
+                }
+                if self.tray_supported {
+                    let icon = tray_icon();
+                    context.set_tray(TrayOptions::new("Spes automation", icon).with_menu("tray"));
+                    context.send(RuntimeEvent::Wake);
+                    self.advance(6);
+                } else {
+                    self.advance(8);
+                    context.request_redraw(view);
+                }
+            }
+            6 => {
+                context.trigger_menu("tray:tray/0");
+                self.advance(7);
+                context.request_redraw(view);
+            }
+            7 => {
+                if self.tray_stage == 0 {
+                    if self.count(view) != 11 {
+                        self.wait_redraw(context, view, "tray menu action");
+                        return;
+                    }
+                    let menus = parse_document(TRAY_UPDATED_MENUS).document.menus().clone();
+                    let slot = self.views.get_mut(&view).expect("the main view exists");
+                    slot.ui.document_mut().set_menus(menus);
+                    slot.ui.update();
+                    self.tray_stage = 1;
+                    context.request_redraw(view);
+                    return;
+                }
+                if self.tray_stage == 1 {
+                    context.trigger_menu("tray:tray/0");
+                    self.tray_stage = 2;
+                    context.request_redraw(view);
+                    return;
+                }
+                if self.count(view) != 12 {
+                    self.wait_redraw(context, view, "rebuilt tray menu action");
+                    return;
+                }
+                self.advance(8);
+                context.request_redraw(view);
+            }
+            8 => {
+                let target = RESIZE_SEQUENCE[self.resize_index];
+                let viewport = self.views.get(&view).expect("main exists").ui.viewport();
+                let width_matches = (viewport.width - target.0 as f32).abs() <= 2.0;
+                let height_matches = match self.resize_offset {
+                    Some(offset) => (viewport.height - (target.1 as f32 + offset)).abs() <= 2.0,
+                    None => {
+                        viewport.height >= target.1 as f32 - 2.0
+                            && viewport.height <= target.1 as f32 + 64.0
+                    }
+                };
+                if width_matches && height_matches {
+                    if self.resize_offset.is_none() {
+                        self.resize_offset = Some(viewport.height - target.1 as f32);
+                    }
+                    self.resize_index += 1;
+                    self.requested_resize = None;
+                    if self.resize_index == RESIZE_SEQUENCE.len() {
+                        context.inject_surface_fault(view, Some(SurfaceFault::Outdated));
+                        self.advance(9);
+                        return;
+                    }
+                }
+                let next = RESIZE_SEQUENCE[self.resize_index];
+                if self.requested_resize != Some(next) {
+                    context.resize_window(view, next.0, next.1);
+                    self.requested_resize = Some(next);
+                }
+                self.wait_redraw(context, view, "continuous window resize");
+            }
+            9 => {
+                let outcomes = self.report.lock().expect("report lock").outcomes.clone();
+                self.check(
+                    outcomes.contains(&FrameOutcome::Outdated),
+                    "an outdated surface reconfigures and continues rendering",
+                );
+                self.check(
+                    outcomes.contains(&FrameOutcome::Rendered),
+                    "the outdated surface renders after recovery",
+                );
+                context.inject_surface_fault(view, Some(SurfaceFault::Lost));
+                self.advance(10);
+            }
+            10 => {
+                let outcomes = self.report.lock().expect("report lock").outcomes.clone();
+                self.check(
+                    outcomes.contains(&FrameOutcome::Lost),
+                    "a lost surface recreates and continues rendering",
+                );
+                context.inject_surface_fault(view, Some(SurfaceFault::Skipped));
+                self.advance(11);
+            }
+            11 => {
+                let outcomes = self.report.lock().expect("report lock").outcomes.clone();
+                self.check(
+                    outcomes.contains(&FrameOutcome::Skipped),
+                    "a skipped frame recovers on the next redraw",
+                );
+                context.open_window(secondary_options());
+                self.advance(12);
+                context.request_redraw(view);
+            }
+            12 => {
+                let ready = self.secondary.is_some_and(|secondary| {
+                    self.views
+                        .get(&secondary)
+                        .is_some_and(|slot| slot.frames > 0)
+                });
+                if !ready {
+                    self.wait_redraw(context, view, "secondary window first frame");
+                    return;
+                }
+                let secondary = self.secondary.expect("the secondary view exists");
+                let scheme = self
+                    .views
+                    .get(&secondary)
+                    .expect("secondary exists")
+                    .ui
+                    .color_scheme();
+                self.check(
+                    scheme == ColorScheme::Light,
+                    "the secondary window uses its light chrome preference",
+                );
+                let chrome = WindowChrome {
+                    decorations: false,
+                    backdrop: BackdropMaterial::Acrylic,
+                    theme: ThemePreference::Light,
+                    border_color: Some(Color::from_rgba8(42, 111, 151, 255)),
+                    titlebar_color: Some(Color::from_rgba8(24, 32, 44, 255)),
+                    titlebar_text_color: Some(Color::from_rgba8(240, 244, 248, 255)),
+                };
+                context.set_chrome(view, chrome);
+                context.send(RuntimeEvent::Wake);
+                self.advance(13);
+            }
+            13 => {
+                let scheme = self
+                    .views
+                    .get(&view)
+                    .expect("main exists")
+                    .ui
+                    .color_scheme();
+                if scheme != ColorScheme::Light {
+                    self.wait_redraw(context, view, "runtime chrome scheme update");
+                    return;
+                }
+                if self.stability_frames < 20 {
+                    self.stability_frames += 1;
+                    context.request_redraw(view);
+                    if let Some(secondary) = self.secondary {
+                        context.request_redraw(secondary);
+                    }
+                    return;
+                }
+                let secondary = self.secondary.expect("the secondary view exists");
+                let secondary_frames = self.views.get(&secondary).expect("secondary exists").frames;
+                self.check(
+                    secondary_frames >= 15,
+                    "both windows keep rendering across multiple frames",
+                );
+                context.close_window(secondary);
+                self.advance(14);
+                context.request_redraw(view);
+            }
+            14 => {
+                let secondary = self.secondary.expect("the secondary view exists");
+                let closed = self
+                    .report
+                    .lock()
+                    .expect("report lock")
+                    .closed
+                    .contains(&secondary.raw());
+                if !closed {
+                    self.wait_redraw(context, view, "secondary window closure");
+                    return;
+                }
+                self.check(
+                    self.views.contains_key(&view),
+                    "the main window remains alive after the secondary closes",
+                );
+                self.advance(15);
+                context.close_window(view);
+            }
+            _ => {}
+        }
+    }
+}
+
+fn tray_icon() -> TrayIconData {
+    let mut rgba = vec![0u8; 16 * 16 * 4];
+    for pixel in rgba.as_chunks_mut::<4>().0 {
+        *pixel = [64, 148, 196, 255];
+    }
+    TrayIconData::from_rgba(16, 16, rgba)
+}
+
+fn secondary_options() -> WindowOptions {
+    #[cfg(target_os = "windows")]
+    let backdrop = BackdropMaterial::Mica;
+    #[cfg(target_os = "macos")]
+    let backdrop = BackdropMaterial::Vibrancy;
+    #[cfg(not(any(target_os = "windows", target_os = "macos")))]
+    let backdrop = BackdropMaterial::None;
+    WindowOptions {
+        title: SECONDARY_TITLE.to_string(),
+        width: 420,
+        height: 300,
+        chrome: WindowChrome {
+            decorations: false,
+            backdrop,
+            theme: ThemePreference::Light,
+            ..WindowChrome::default()
+        },
+        ..WindowOptions::default()
+    }
+}
+
+fn main_options() -> WindowOptions {
+    WindowOptions {
+        title: MAIN_TITLE.to_string(),
+        width: 720,
+        height: 560,
+        chrome: WindowChrome {
+            decorations: false,
+            backdrop: BackdropMaterial::None,
+            theme: ThemePreference::Dark,
+            ..WindowChrome::default()
+        },
+        ..WindowOptions::default()
+    }
+}
+
+impl Application for Automation {
+    fn open(&mut self, view: ViewId, options: &WindowOptions, context: &mut RuntimeContext) {
+        *self.context_slot.lock().expect("context slot lock") = Some(context.clone());
+        let viewport = Size::new(options.width as f32, options.height as f32);
+        if options.title == SECONDARY_TITLE {
+            let ui = Ui::from_toml(SECONDARY_DOCUMENT, viewport);
+            self.views.insert(view, ViewSlot { ui, frames: 0 });
+            self.secondary = Some(view);
+            return;
+        }
+        let mut ui = Ui::from_toml(MAIN_DOCUMENT, viewport);
+        let editor = ui.document().find("editor");
+        if let Some(editor) = editor {
+            ui.set_focus(Some(editor));
+        } else {
+            self.check(false, "the main document defines the editor node");
+        }
+        self.views.insert(view, ViewSlot { ui, frames: 0 });
+        self.main = Some(view);
+        self.advance(0);
+    }
+
+    fn ui(&mut self, view: ViewId) -> &mut Ui {
+        &mut self.views.get_mut(&view).expect("the view exists").ui
+    }
+
+    fn event(&mut self, view: ViewId, event: UiEvent, _context: &mut RuntimeContext) {
+        if self.main != Some(view) {
+            return;
+        }
+        match event {
+            UiEvent::DragOver {
+                target: Some(_),
+                effect,
+            } if !effect.is_none() => self.drag_over_seen = true,
+            UiEvent::Drop {
+                target: Some(_),
+                effect,
+                ..
+            } if !effect.is_none() => self.drop_seen = true,
+            UiEvent::Action { name, .. } => self.actions_seen.push(name),
+            _ => {}
+        }
+    }
+
+    fn frame(&mut self, view: ViewId, stats: &FrameStats, context: &mut RuntimeContext) {
+        if let Some(slot) = self.views.get_mut(&view) {
+            slot.frames += 1;
+        }
+        if self.main == Some(view) {
+            self.drive_main(view, stats, context);
+        }
+    }
+
+    fn frame_outcome(
+        &mut self,
+        _view: ViewId,
+        outcome: FrameOutcome,
+        context: &mut RuntimeContext,
+    ) {
+        self.report
+            .lock()
+            .expect("report lock")
+            .outcomes
+            .push(outcome);
+        if outcome == FrameOutcome::Skipped
+            && let Some(main) = self.main
+        {
+            context.request_redraw(main);
+        }
+    }
+
+    fn clipboard(&mut self, event: ClipboardEvent, context: &mut RuntimeContext) {
+        match event {
+            ClipboardEvent::Formats { request, formats } => {
+                if self.clipboard_formats == Some(request) {
+                    for format in [
+                        TransferFormats::TEXT,
+                        TransferFormats::HTML,
+                        TransferFormats::RTF,
+                        TransferFormats::IMAGE,
+                        TransferFormats::FILES,
+                    ] {
+                        self.check(
+                            formats.contains(format),
+                            format!("the clipboard advertises format {format:?}"),
+                        );
+                    }
+                    self.formats_ok = true;
+                    if let Some(main) = self.main {
+                        context.request_redraw(main);
+                    }
+                }
+            }
+            ClipboardEvent::Read { request, data } => {
+                if self.clipboard_read != Some(request) {
+                    return;
+                }
+                let mut checks = Vec::new();
+                match (self.expected_clipboard.as_ref(), data.as_ref()) {
+                    (Some(expected), Some(data)) => {
+                        checks.push((
+                            data.plain_text() == expected.plain_text(),
+                            "the clipboard round-trips plain text",
+                        ));
+                        checks.push((
+                            data.html().is_some_and(|html| html.contains("clip")),
+                            "the clipboard round-trips HTML",
+                        ));
+                        checks.push((data.raw_rtf().is_some(), "the clipboard round-trips RTF"));
+                        let image_ok = match (expected.image(), data.image()) {
+                            (Some(expected), Some(actual)) => {
+                                expected.width() == actual.width()
+                                    && expected.height() == actual.height()
+                                    && expected.pixels() == actual.pixels()
+                            }
+                            _ => false,
+                        };
+                        checks.push((image_ok, "the clipboard round-trips image pixels"));
+                        checks.push((
+                            data.files() == expected.files(),
+                            "the clipboard round-trips file lists",
+                        ));
+                    }
+                    _ => checks.push((false, "the clipboard read returns the written payload")),
+                }
+                for (condition, message) in checks {
+                    self.check(condition, message);
+                }
+                self.clipboard_ok = true;
+                if let Some(main) = self.main {
+                    context.request_redraw(main);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn capture(&mut self, view: ViewId, capture: &CapturedFrame, context: &mut RuntimeContext) {
+        if self.main != Some(view) {
+            return;
+        }
+        self.report
+            .lock()
+            .expect("report lock")
+            .captures
+            .push((capture.width(), capture.height()));
+        match self.capture_phase {
+            1 => {
+                let (preedit, has_editor, scheme) = {
+                    let slot = self.views.get(&view).expect("the main view exists");
+                    (
+                        slot.ui.ime_preedit().map(|(text, _)| text.to_string()),
+                        slot.ui.document().find("editor").is_some(),
+                        slot.ui.color_scheme(),
+                    )
+                };
+                self.check(has_editor, "the main document defines the editor node");
+                self.check(preedit.is_none(), "the baseline frame has no IME preedit");
+                self.check(
+                    capture.width() > 0 && capture.height() > 0,
+                    "the real swapchain frame is captured",
+                );
+                self.check(
+                    scheme == ColorScheme::Dark,
+                    "the captured main frame uses the dark scheme",
+                );
+                self.reference_capture =
+                    Some((capture.width(), capture.height(), capture.pixels().to_vec()));
+                let event = self
+                    .views
+                    .get_mut(&view)
+                    .expect("the main view exists")
+                    .ui
+                    .ime(ImeEvent::Preedit {
+                        text: "ni".to_string(),
+                        cursor: Some((2, 2)),
+                    });
+                self.check(
+                    matches!(event, UiEvent::Ime(ImeEvent::Preedit { .. })),
+                    "the editor accepts IME preedit",
+                );
+                self.check(
+                    self.views
+                        .get(&view)
+                        .expect("the main view exists")
+                        .ui
+                        .ime_preedit()
+                        .is_some_and(|(text, _)| text == "ni"),
+                    "the IME preedit becomes active before rendering",
+                );
+                context.request_capture(view);
+                self.capture_phase = 2;
+            }
+            2 => {
+                let previous = self
+                    .reference_capture
+                    .take()
+                    .expect("the baseline frame was captured");
+                self.check(
+                    previous.0 == capture.width()
+                        && previous.1 == capture.height()
+                        && previous.2 != capture.pixels(),
+                    "IME preedit renders into the presented frame",
+                );
+                self.reference_capture =
+                    Some((capture.width(), capture.height(), capture.pixels().to_vec()));
+                let event = self
+                    .views
+                    .get_mut(&view)
+                    .expect("the main view exists")
+                    .ui
+                    .ime(ImeEvent::Commit("你好".to_string()));
+                self.check(
+                    matches!(event, UiEvent::Ime(ImeEvent::Commit(_))),
+                    "the IME commit reaches the editor",
+                );
+                let text = self
+                    .views
+                    .get(&view)
+                    .expect("the main view exists")
+                    .ui
+                    .store()
+                    .expect(&Path::parse("note"))
+                    .as_document()
+                    .plain_text();
+                self.check(
+                    text.contains("你好"),
+                    "the IME commit updates the bound rich document",
+                );
+                context.request_capture(view);
+                self.capture_phase = 3;
+            }
+            3 => {
+                let previous = self
+                    .reference_capture
+                    .take()
+                    .expect("the preedit frame was captured");
+                self.check(
+                    previous.0 == capture.width()
+                        && previous.1 == capture.height()
+                        && previous.2 != capture.pixels(),
+                    "the committed IME text renders into the presented frame",
+                );
+                self.capture_phase = 0;
+                self.run_content_checks(view, context);
+                self.advance(3);
+                context.request_redraw(view);
+            }
+            _ => {}
+        }
+    }
+
+    fn close(&mut self, view: ViewId, _context: &mut RuntimeContext) {
+        self.report
+            .lock()
+            .expect("report lock")
+            .closed
+            .push(view.raw());
+        if self.main == Some(view) {
+            self.report.lock().expect("report lock").completed = true;
+        }
+        self.views.remove(&view);
+    }
+}
+
+impl Automation {
+    fn run_content_checks(&mut self, view: ViewId, context: &mut RuntimeContext) {
+        self.run_accessibility_checks(view);
+        self.run_rich_checks(view);
+        self.run_drag_checks(view, context);
+        if self.clipboard_available {
+            self.start_clipboard_round_trip(view, context);
+        }
+        if native_app_menu_supported() {
+            context.trigger_menu("app:main/0");
+        }
+    }
+
+    fn run_accessibility_checks(&mut self, view: ViewId) {
+        let (heading_ok, link_ok, table_ok) = {
+            let slot = self.views.get_mut(&view).expect("the main view exists");
+            let semantics = slot.ui.semantics();
+            let heading_ok = semantics
+                .nodes
+                .iter()
+                .find(|node| node.role == spes_document::Role::Heading)
+                .and_then(|node| node.level)
+                == Some(1);
+            let link_ok = semantics
+                .nodes
+                .iter()
+                .find(|node| node.role == spes_document::Role::Link)
+                .and_then(|node| node.description.as_deref())
+                == Some("https://spes.dev");
+            let table_ok = semantics
+                .nodes
+                .iter()
+                .find(|node| node.role == spes_document::Role::Table)
+                .is_some_and(|node| node.row_count == Some(2) && node.column_count == Some(2));
+            (heading_ok, link_ok, table_ok)
+        };
+        self.check(
+            heading_ok,
+            "the accessibility semantics expose the rich heading level",
+        );
+        self.check(
+            link_ok,
+            "the accessibility semantics expose the rich link target",
+        );
+        self.check(
+            table_ok,
+            "the accessibility semantics expose the rich table dimensions",
+        );
+    }
+
+    fn run_rich_checks(&mut self, view: ViewId) {
+        let (
+            action_ok,
+            inserted,
+            columns_after_insert,
+            undone,
+            columns_after_undo,
+            toggled,
+            headers_after_toggle,
+            toggle_undone,
+            headers_after_undo,
+        ) = {
+            let slot = self.views.get_mut(&view).expect("the main view exists");
+            let editor = slot
+                .ui
+                .document()
+                .find("editor")
+                .expect("the main document defines the editor node");
+            let action_ok = slot.ui.window_action_at(Point::new(10.0, 10.0))
+                == spes_document::WindowAction::Drag;
+            let semantics = slot.ui.semantics();
+            let editor_id = SemanticId::Node(editor);
+            let value = semantics
+                .nodes
+                .iter()
+                .find(|node| node.id == editor_id)
+                .and_then(|node| node.value.clone())
+                .expect("the rich editor exposes its canonical text");
+            let offset = value
+                .chars()
+                .position(|character| character == 'C')
+                .expect("the table cell C is in the text");
+            slot.ui.semantic_action(
+                editor,
+                SemanticAction::SetTextSelection {
+                    anchor: offset,
+                    focus: offset,
+                },
+            );
+            let inserted = slot
+                .ui
+                .rich_command(editor, RichCommand::InsertTableColumnAfter);
+            let columns_after_insert =
+                table_columns(slot.ui.store().expect(&Path::parse("note")).as_document());
+            let undone = slot.ui.rich_command(editor, RichCommand::Undo);
+            let columns_after_undo =
+                table_columns(slot.ui.store().expect(&Path::parse("note")).as_document());
+            let toggled = slot
+                .ui
+                .rich_command(editor, RichCommand::ToggleTableHeaderRow);
+            let headers_after_toggle =
+                table_headers(slot.ui.store().expect(&Path::parse("note")).as_document());
+            let toggle_undone = slot.ui.rich_command(editor, RichCommand::Undo);
+            let headers_after_undo =
+                table_headers(slot.ui.store().expect(&Path::parse("note")).as_document());
+            (
+                action_ok,
+                inserted,
+                columns_after_insert,
+                undone,
+                columns_after_undo,
+                toggled,
+                headers_after_toggle,
+                toggle_undone,
+                headers_after_undo,
+            )
+        };
+        self.check(
+            action_ok,
+            "the custom title bar routes its drag window action",
+        );
+        self.check(
+            inserted,
+            "the rich table inserts a column after the focused cell",
+        );
+        self.check(
+            columns_after_insert == 3,
+            "the table column insertion updates the bound document",
+        );
+        self.check(undone, "the rich table undoes the column insertion");
+        self.check(
+            columns_after_undo == 2,
+            "the undo restores the table columns",
+        );
+        self.check(toggled, "the rich table toggles the header row");
+        self.check(
+            headers_after_toggle.iter().all(|header| !header),
+            "the table header toggle updates the bound document",
+        );
+        self.check(toggle_undone, "the rich table undoes the header toggle");
+        self.check(
+            headers_after_undo.iter().all(|header| *header),
+            "the undo restores the header row",
+        );
+    }
+
+    fn run_drag_checks(&mut self, view: ViewId, context: &mut RuntimeContext) {
+        let (drop_center, scale, drag_source) = {
+            let slot = self.views.get_mut(&view).expect("the main view exists");
+            let drop = slot
+                .ui
+                .document()
+                .find("drop")
+                .expect("the drop target node exists");
+            let rect = *slot.ui.bounds(drop).expect("the drop target has bounds");
+            let center = Point::new(
+                rect.origin.x + rect.size.width * 0.5,
+                rect.origin.y + rect.size.height * 0.5,
+            );
+            let source_rect = slot
+                .ui
+                .bounds(
+                    slot.ui
+                        .document()
+                        .find("source")
+                        .expect("the drag source node exists"),
+                )
+                .copied()
+                .expect("the drag source has bounds");
+            let source_point = Point::new(
+                source_rect.origin.x + source_rect.size.width * 0.5,
+                source_rect.origin.y + source_rect.size.height * 0.5,
+            );
+            let source = slot.ui.drag_source_at(source_point);
+            (center, slot.ui.scale(), source)
+        };
+        self.check(
+            drag_source.is_some_and(|(_, data)| {
+                data.raw_text() == Some("source text") && data.raw_html().is_some()
+            }),
+            "the drag source resolves its declared transfer payload",
+        );
+        let x = (drop_center.x * scale).round() as i32;
+        let y = (drop_center.y * scale).round() as i32;
+        let payload = TransferData::from_parts(
+            Some("drop text".to_string()),
+            Some("<b>drop</b>".to_string()),
+            None,
+            None,
+            Vec::new(),
+            None,
+        )
+        .expect("the drop payload is non-empty");
+        context.send(RuntimeEvent::Drag(DragEvent::Enter {
+            view,
+            data: payload.clone(),
+            x,
+            y,
+            allowed: DropEffect::COPY,
+        }));
+        context.send(RuntimeEvent::Drag(DragEvent::Drop {
+            view,
+            data: payload,
+            x,
+            y,
+            allowed: DropEffect::COPY,
+            effect: DropEffect::COPY,
+        }));
+    }
+
+    fn start_clipboard_round_trip(&mut self, _view: ViewId, context: &mut RuntimeContext) {
+        let image = TransferImage::from_rgba(
+            2,
+            2,
+            vec![
+                255, 0, 0, 255, 0, 255, 0, 255, 0, 0, 255, 255, 255, 255, 0, 255,
+            ],
+        );
+        let data = TransferData::from_parts(
+            Some("clipboard text".to_string()),
+            Some("<b>clipboard</b>".to_string()),
+            Some("**clipboard**".to_string()),
+            None,
+            vec![self.file_path.clone()],
+            Some(image),
+        )
+        .expect("the clipboard payload is non-empty");
+        self.expected_clipboard = Some(data.clone());
+        context
+            .clipboard()
+            .write(data)
+            .expect("the clipboard accepts the payload");
+        self.clipboard_formats = Some(context.clipboard().query_formats());
+        self.clipboard_read = Some(context.clipboard().read_all());
+    }
+}
+
+fn table_columns(document: &spes_data::RichDocument) -> usize {
+    let spes_data::RichBlock::Table(table) = &document
+        .blocks
+        .iter()
+        .find(|block| matches!(block, spes_data::RichBlock::Table(_)))
+        .expect("the rich document contains a table")
+    else {
+        panic!("the table block exists");
+    };
+    table.rows.first().map_or(0, |row| row.cells.len())
+}
+
+fn table_headers(document: &spes_data::RichDocument) -> Vec<bool> {
+    let spes_data::RichBlock::Table(table) = &document
+        .blocks
+        .iter()
+        .find(|block| matches!(block, spes_data::RichBlock::Table(_)))
+        .expect("the rich document contains a table")
+    else {
+        panic!("the table block exists");
+    };
+    table
+        .rows
+        .first()
+        .map(|row| row.cells.iter().map(|cell| cell.header).collect())
+        .unwrap_or_default()
+}
+
+fn run_automation() -> Report {
+    let report = Arc::new(Mutex::new(Report::default()));
+    let context_slot = Arc::new(Mutex::new(None));
+    let file_path = std::env::temp_dir().join(format!(
+        "spes-runtime-automation-{}.txt",
+        std::process::id()
+    ));
+    std::fs::write(&file_path, b"spes clipboard file").expect("the clipboard fixture is written");
+    let automation = Automation::new(
+        Arc::clone(&report),
+        Arc::clone(&context_slot),
+        file_path.clone(),
+    );
+    let clipboard_available = automation.clipboard_available;
+    let (done_sender, done_receiver) = mpsc::channel::<()>();
+    let timeout_slot = Arc::clone(&context_slot);
+    let timed_out = Arc::new(AtomicBool::new(false));
+    let timeout_flag = Arc::clone(&timed_out);
+    let watchdog = std::thread::spawn(move || {
+        if done_receiver.recv_timeout(Duration::from_secs(90)).is_err() {
+            timeout_flag.store(true, Ordering::Relaxed);
+            if let Some(context) = timeout_slot.lock().expect("context slot lock").as_ref() {
+                context.exit();
+            }
+        }
+    });
+    run(automation, vec![main_options()]);
+    let _ = done_sender.send(());
+    watchdog.join().expect("the watchdog joins");
+    let _ = std::fs::remove_file(&file_path);
+    let mut report = Arc::try_unwrap(report)
+        .expect("the automation released its report")
+        .into_inner()
+        .expect("the report lock is healthy");
+    report.clipboard_skipped = !clipboard_available;
+    if !clipboard_available {
+        eprintln!(
+            "system clipboard access is unavailable in this session; skipping clipboard round trip"
+        );
+    }
+    assert!(
+        !timed_out.load(Ordering::Relaxed),
+        "the real window automation completes before the watchdog timeout"
+    );
+    report
+}
+
+fn main() {
+    let report = run_automation();
+    assert!(
+        report.failures.is_empty(),
+        "real window automation failures:\n{}",
+        report.failures.join("\n")
+    );
+    assert!(
+        report.completed,
+        "the real window automation closes its main window"
+    );
+    assert!(
+        report.outcomes.contains(&FrameOutcome::Rendered),
+        "the real window automation renders at least one frame"
+    );
+    assert!(
+        report.outcomes.contains(&FrameOutcome::Outdated)
+            && report.outcomes.contains(&FrameOutcome::Lost)
+            && report.outcomes.contains(&FrameOutcome::Skipped),
+        "the injected surface outcomes were observed"
+    );
+    assert!(
+        report.captures.len() >= 2,
+        "the real window automation captures frames"
+    );
+    println!(
+        "real window automation passed: {} frames, {} captures, {} closed views{}",
+        report.outcomes.len(),
+        report.captures.len(),
+        report.closed.len(),
+        if report.clipboard_skipped {
+            " (clipboard unavailable in session)"
+        } else {
+            ""
+        }
+    );
+}

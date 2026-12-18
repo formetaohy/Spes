@@ -39,6 +39,7 @@ pub struct Document {
     theme: ThemeSet,
     menus: HashMap<String, Menu>,
     app_menu: Option<String>,
+    menu_revision: u64,
 }
 
 impl Document {
@@ -59,6 +60,7 @@ impl Document {
             theme: ThemeSet::default(),
             menus: HashMap::new(),
             app_menu: None,
+            menu_revision: 0,
         };
         document.register_name(root_id);
         document
@@ -184,10 +186,16 @@ impl Document {
 
     pub fn set_menus(&mut self, menus: HashMap<String, Menu>) {
         self.menus = menus;
+        self.menu_revision += 1;
     }
 
     pub fn set_app_menu(&mut self, app_menu: Option<String>) {
         self.app_menu = app_menu;
+        self.menu_revision += 1;
+    }
+
+    pub fn menu_revision(&self) -> u64 {
+        self.menu_revision
     }
 
     pub fn menu(&self, name: &str) -> Option<&Menu> {

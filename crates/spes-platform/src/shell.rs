@@ -499,12 +499,14 @@ pub(crate) struct Shell {
     app_state: Option<ResolvedMenu>,
     app_revision: Option<u64>,
     app_icon_revision: Option<u64>,
+    app_menu_revision: Option<u64>,
     #[cfg(target_os = "windows")]
     attached_windows: Vec<isize>,
     tray: Option<Tray>,
     tray_state: Option<ResolvedMenu>,
     tray_revision: Option<u64>,
     tray_icon_revision: Option<u64>,
+    tray_menu_revision: Option<u64>,
 }
 
 impl Shell {
@@ -514,20 +516,24 @@ impl Shell {
             app_state: None,
             app_revision: None,
             app_icon_revision: None,
+            app_menu_revision: None,
             #[cfg(target_os = "windows")]
             attached_windows: Vec::new(),
             tray: None,
             tray_state: None,
             tray_revision: None,
             tray_icon_revision: None,
+            tray_menu_revision: None,
         }
     }
 
     pub fn invalidate(&mut self) {
         self.app_revision = None;
         self.app_icon_revision = None;
+        self.app_menu_revision = None;
         self.tray_revision = None;
         self.tray_icon_revision = None;
+        self.tray_menu_revision = None;
     }
 
     pub fn native_app_menu_supported() -> bool {
@@ -538,41 +544,26 @@ impl Shell {
         if !Self::native_app_menu_supported() {
             return;
         }
-        let Some(name) = ui.document().app_menu() else {
-            return;
-        };
-        if self.app_menu.as_ref().is_none_or(|menu| menu.name != name) {
-            let resolved = ui
-                .menu_state(name)
-                .unwrap_or_else(|| panic!("the application menu {name:?} resolves"));
-            let prefix = format!("app:{name}");
-            let icons = |name: &str| ui.menu_icon(name).and_then(icon_from_data);
-            let menu = NativeMenu::build(&prefix, &resolved, &icons);
-            #[cfg(target_os = "macos")]
-            menu.menu.init_for_nsapp();
-            self.app_menu = Some(AppMenu {
-                name: name.to_string(),
-                menu,
-            });
-            self.app_state = Some(resolved);
-            self.app_revision = Some(ui.store().revision());
-            self.app_icon_revision = Some(ui.image_revision());
-        }
         #[cfg(target_os = "windows")]
-        {
-            let menu = &self
-                .app_menu
-                .as_ref()
-                .expect("the application menu exists")
-                .menu;
-            attach_window_menu(&menu.menu, window);
+        let hwnd = {
             let hwnd = window_hwnd(window);
             if !self.attached_windows.contains(&hwnd) {
                 self.attached_windows.push(hwnd);
             }
+            hwnd
+        };
+        let rebuilt = self.sync_app_menu(ui);
+        #[cfg(target_os = "windows")]
+        if !rebuilt {
+            let _ = hwnd;
+            if let Some(menu) = &self.app_menu {
+                attach_window_menu(&menu.menu.menu, window);
+            }
         }
         #[cfg(not(target_os = "windows"))]
-        let _ = window;
+        {
+            let _ = (rebuilt, window);
+        }
     }
 
     pub fn detach_window(&mut self, window: &Window) {
@@ -586,11 +577,129 @@ impl Shell {
         let _ = window;
     }
 
+    fn clear_app_menu(&mut self) {
+        #[cfg(target_os = "windows")]
+        if let Some(menu) = &self.app_menu {
+            for hwnd in &self.attached_windows {
+                let _ = unsafe { menu.menu.menu.remove_for_hwnd(*hwnd) };
+            }
+        }
+        #[cfg(target_os = "macos")]
+        if let Some(menu) = &self.app_menu {
+            menu.menu.menu.remove_for_nsapp();
+        }
+        self.app_menu = None;
+        self.app_state = None;
+    }
+
+    fn sync_app_menu(&mut self, ui: &Ui) -> bool {
+        if !Self::native_app_menu_supported() {
+            return false;
+        }
+        let revision = ui.store().revision();
+        let menu_revision = ui.document().menu_revision();
+        let icon_revision = ui.image_revision();
+        if self.app_revision == Some(revision)
+            && self.app_menu_revision == Some(menu_revision)
+            && self.app_icon_revision == Some(icon_revision)
+        {
+            return false;
+        }
+        let Some(name) = ui.document().app_menu().map(str::to_string) else {
+            self.clear_app_menu();
+            self.app_revision = Some(revision);
+            self.app_menu_revision = Some(menu_revision);
+            self.app_icon_revision = Some(icon_revision);
+            return false;
+        };
+        let resolved = ui
+            .menu_state(&name)
+            .unwrap_or_else(|| panic!("the application menu {name:?} resolves"));
+        let icons_dirty = self.app_icon_revision != Some(icon_revision);
+        let prefix = format!("app:{name}");
+        let icons = |icon: &str| ui.menu_icon(icon).and_then(icon_from_data);
+        let same_name = self.app_menu.as_ref().is_some_and(|menu| menu.name == name);
+        let rebuild = !same_name
+            || self
+                .app_menu
+                .as_ref()
+                .is_none_or(|menu| !menu.menu.structure_matches(&resolved));
+        if rebuild {
+            self.clear_app_menu();
+            let next = NativeMenu::build(&prefix, &resolved, &icons);
+            #[cfg(target_os = "windows")]
+            for hwnd in &self.attached_windows {
+                unsafe { next.menu.init_for_hwnd(*hwnd) }
+                    .expect("the native menu attaches to its window");
+            }
+            #[cfg(target_os = "macos")]
+            next.menu.init_for_nsapp();
+            self.app_menu = Some(AppMenu { name, menu: next });
+        } else if self.app_state.as_ref() != Some(&resolved) || icons_dirty {
+            self.app_menu
+                .as_mut()
+                .expect("the application menu exists")
+                .menu
+                .sync(&prefix, &resolved, &icons, icons_dirty);
+        }
+        self.app_state = Some(resolved);
+        self.app_revision = Some(revision);
+        self.app_menu_revision = Some(menu_revision);
+        self.app_icon_revision = Some(icon_revision);
+        rebuild
+    }
+
+    fn sync_tray(&mut self, ui: &Ui) {
+        if self.tray.is_none() {
+            return;
+        }
+        let revision = ui.store().revision();
+        let menu_revision = ui.document().menu_revision();
+        let icon_revision = ui.image_revision();
+        if self.tray_revision == Some(revision)
+            && self.tray_menu_revision == Some(menu_revision)
+            && self.tray_icon_revision == Some(icon_revision)
+        {
+            return;
+        }
+        let name = self
+            .tray
+            .as_ref()
+            .and_then(|tray| tray.options.menu.clone());
+        if let Some(name) = name
+            && let Some(resolved) = ui.menu_state(&name)
+        {
+            let icons_dirty = self.tray_icon_revision != Some(icon_revision);
+            if self.tray_state.as_ref() != Some(&resolved) || icons_dirty {
+                let prefix = format!("tray:{name}");
+                let icons = |icon: &str| ui.menu_icon(icon).and_then(icon_from_data);
+                if let Some(tray) = self.tray.as_mut()
+                    && let Some(menu) = tray.menu.as_mut()
+                {
+                    if menu.structure_matches(&resolved) {
+                        menu.sync(&prefix, &resolved, &icons, icons_dirty);
+                    } else {
+                        let next = NativeMenu::build(&prefix, &resolved, &icons);
+                        tray.icon.set_menu(Some(
+                            Box::new(next.menu.clone()) as Box<dyn muda::ContextMenu>
+                        ));
+                        tray.menu = Some(next);
+                    }
+                }
+                self.tray_state = Some(resolved);
+            }
+        }
+        self.tray_revision = Some(revision);
+        self.tray_menu_revision = Some(menu_revision);
+        self.tray_icon_revision = Some(icon_revision);
+    }
+
     pub fn set_tray(&mut self, ui: &Ui, options: TrayOptions, resolved: Option<&ResolvedMenu>) {
         self.tray = None;
         self.tray_state = None;
-        self.tray_revision = None;
+        self.tray_revision = Some(ui.store().revision());
         self.tray_icon_revision = Some(ui.image_revision());
+        self.tray_menu_revision = Some(ui.document().menu_revision());
         let icons = |name: &str| ui.menu_icon(name).and_then(icon_from_data);
         let menu = options.menu.as_ref().map(|name| {
             let resolved = resolved.unwrap_or_else(|| {
@@ -625,93 +734,8 @@ impl Shell {
     }
 
     pub fn sync(&mut self, ui: &Ui) {
-        let revision = ui.store().revision();
-        let icon_revision = ui.image_revision();
-        let app_name = self.app_menu.as_ref().map(|app| app.name.clone());
-        if let Some(name) = app_name
-            && (self.app_revision != Some(revision)
-                || self.app_icon_revision != Some(icon_revision))
-            && let Some(resolved) = ui.menu_state(&name)
-        {
-            let icons_dirty = self.app_icon_revision != Some(icon_revision);
-            if self.app_state.as_ref() != Some(&resolved) || icons_dirty {
-                let prefix = format!("app:{name}");
-                let icons = |name: &str| ui.menu_icon(name).and_then(icon_from_data);
-                let rebuild = !self
-                    .app_menu
-                    .as_ref()
-                    .expect("the application menu exists")
-                    .menu
-                    .structure_matches(&resolved);
-                if rebuild {
-                    #[cfg(target_os = "windows")]
-                    if let Some(menu) = &self.app_menu {
-                        for hwnd in &self.attached_windows {
-                            let _ = unsafe { menu.menu.menu.remove_for_hwnd(*hwnd) };
-                        }
-                    }
-                    #[cfg(target_os = "macos")]
-                    if let Some(menu) = &self.app_menu {
-                        menu.menu.menu.remove_for_nsapp();
-                    }
-                    let next = NativeMenu::build(&prefix, &resolved, &icons);
-                    #[cfg(target_os = "windows")]
-                    for hwnd in &self.attached_windows {
-                        unsafe { next.menu.init_for_hwnd(*hwnd) }
-                            .expect("the rebuilt native menu attaches to its window");
-                    }
-                    #[cfg(target_os = "macos")]
-                    next.menu.init_for_nsapp();
-                    self.app_menu
-                        .as_mut()
-                        .expect("the application menu exists")
-                        .menu = next;
-                } else {
-                    self.app_menu
-                        .as_mut()
-                        .expect("the application menu exists")
-                        .menu
-                        .sync(&prefix, &resolved, &icons, icons_dirty);
-                }
-                self.app_state = Some(resolved);
-            }
-            self.app_revision = Some(revision);
-            self.app_icon_revision = Some(icon_revision);
-        }
-        if self.tray.is_some()
-            && (self.tray_revision != Some(revision)
-                || self.tray_icon_revision != Some(icon_revision))
-        {
-            let name = self
-                .tray
-                .as_ref()
-                .and_then(|tray| tray.options.menu.clone());
-            if let Some(name) = name
-                && let Some(resolved) = ui.menu_state(&name)
-            {
-                let icons_dirty = self.tray_icon_revision != Some(icon_revision);
-                if self.tray_state.as_ref() != Some(&resolved) || icons_dirty {
-                    let prefix = format!("tray:{name}");
-                    let icons = |name: &str| ui.menu_icon(name).and_then(icon_from_data);
-                    if let Some(tray) = self.tray.as_mut()
-                        && let Some(menu) = tray.menu.as_mut()
-                    {
-                        if menu.structure_matches(&resolved) {
-                            menu.sync(&prefix, &resolved, &icons, icons_dirty);
-                        } else {
-                            let next = NativeMenu::build(&prefix, &resolved, &icons);
-                            tray.icon.set_menu(Some(
-                                Box::new(next.menu.clone()) as Box<dyn muda::ContextMenu>
-                            ));
-                            tray.menu = Some(next);
-                        }
-                    }
-                    self.tray_state = Some(resolved);
-                }
-            }
-            self.tray_revision = Some(revision);
-            self.tray_icon_revision = Some(icon_revision);
-        }
+        self.sync_app_menu(ui);
+        self.sync_tray(ui);
     }
 
     pub fn action_for(&self, id: &str) -> Option<String> {

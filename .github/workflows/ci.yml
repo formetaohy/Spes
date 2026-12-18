@@ -87,11 +87,11 @@ jobs:
         with:
           tool: cargo-nextest
 
-      - name: Install Vulkan software renderer
+      - name: Install display and Vulkan software renderer
         if: runner.os == 'Linux'
         run: |
           sudo apt-get update
-          sudo apt-get install -y mesa-vulkan-drivers
+          sudo apt-get install -y mesa-vulkan-drivers xvfb libxkbcommon-x11-0 libx11-xcb1
 
       - name: Cache
         uses: Swatinem/rust-cache@v2
@@ -102,6 +102,15 @@ jobs:
 
       - name: Run tests and backend validation
         run: cargo nextest run --workspace --all-features --locked --status-level fail
+
+      - name: Run real window automation
+        shell: bash
+        run: |
+          if [ "$RUNNER_OS" = "Linux" ]; then
+            xvfb-run -a -s "-screen 0 1280x1024x24" cargo run --locked -p spes-platform --features automation --bin spes-runtime-automation
+          else
+            cargo run --locked -p spes-platform --features automation --bin spes-runtime-automation
+          fi
 
   package:
     name: Package

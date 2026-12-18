@@ -27,7 +27,7 @@ Spes is a pure Rust workspace. Applications depend on the facade crate `spes`, w
 | Graphics backend | DX12 (Vulkan fallback) | Metal | Vulkan |
 | Application menu | Native menu bar (muda) | Native application menu (muda) | Client menu bar inside the window |
 | Tray icon | Supported | Supported | Supported through StatusNotifierItem where available |
-| Clipboard content | Text, HTML, Markdown, RTF, PNG/DIBV5, file list | Text, HTML, RTF, PNG, file URL list | Text, HTML, RTF, PNG, file URI list (X11 and Wayland data-control) |
+| Clipboard content | Text, HTML, Markdown, RTF, PNG/DIBV5, file list | Text, HTML, RTF, PNG/TIFF, file URL list | Text, HTML, RTF, PNG, file URI list (X11 and Wayland data-control) |
 | Clipboard change notification | Native clipboard sequence number | Native pasteboard change count | Native XFixes / Wayland data-control selection events |
 | Incoming drag and drop | Native OLE target with text, HTML, PNG/DIBV5, file list | Files through the window backend | Files through the window backend |
 | Outgoing drag and drop | Native OLE source with text, HTML, Markdown, PNG/DIBV5, file list | In-app drag events only | In-app drag events only |
@@ -60,6 +60,14 @@ cargo check --workspace --all-features --target x86_64-unknown-linux-gnu
 cargo check --workspace --all-features --target x86_64-apple-darwin
 ```
 
+The real-window regression runs the runtime in its real event loop on the local desktop and verifies swapchain recovery, frame capture, continuous resizing, multi-window rendering, chrome updates, menus, tray, drag events, clipboard negotiation, rich text editing, IME preedit rendering and semantic updates:
+
+```text
+cargo run --locked -p spes-platform --features automation --bin spes-runtime-automation
+```
+
+On a headless Linux machine run it under a virtual X server such as `xvfb-run`. Clipboard round-trip checks run when the session grants clipboard access and are reported as skipped otherwise.
+
 ## Embedding
 
 Implement `spes::platform::Application` and start the runtime with `spes::platform::run`. The runtime owns the event loop, GPU device, shared renderer, per-view composition and native shell integration. The application supplies one `Ui` per `ViewId`; documents are parsed with `spes::document::parse_document` or created through `Ui::from_toml`.
@@ -67,10 +75,10 @@ Implement `spes::platform::Application` and start the runtime with `spes::platfo
 The runtime provides:
 
 - multiple views with shared glyph, image and renderer resources;
-- device and swapchain recovery on loss, outdated or skipped frames;
+- frame outcomes and asynchronous frame capture, with device and swapchain recovery on loss, outdated or skipped frames;
 - DPI migration, monitor-based frame pacing and window state persistence;
-- system theme, backdrop materials, custom titlebar controls and window actions;
-- native or client menus, tray icons, shortcuts and declarative action dispatch, including native menu rebuilds on structural menu changes;
+- system theme, backdrop materials, custom titlebar controls and window actions, with runtime window resizing and chrome updates through `RuntimeContext`;
+- native or client menus, tray icons, shortcuts and declarative action dispatch, including native menu rebuilds on structural menu changes and active-view switches;
 - structured rich text documents bound through the data store (`Value::RichDocument` or TOML `blocks`), rendered and edited with headings, lists, tables, links, paragraph alignment, inline styles, multi-block block conversion, nested list indentation, container-preserving deletion and merging, contextual table row/column commands, cell Tab navigation, header-row toggling, column alignment, table operation undo, rich clipboard round trips and IME preedit composition with caret placement through `RichCommand`; rich documents also expose their heading levels, paragraphs, lists, table rows/cells, links and canonical text selection to the accessibility tree, with focus and next/previous structure navigation actions;
 - accessibility text runs for plain text and rich editors with visual-line bounds, character positions and advance widths, word starts, line links, 255-cluster segmentation, inline typography/color/decoration attributes, canonical selection mapping across runs and document blocks, and equivalent AccessKit text ranges;
 - asynchronous clipboard and drag payloads with format negotiation;

@@ -2,16 +2,58 @@ use super::{TransferData, encode_png};
 use objc2::rc::{Retained, autoreleasepool};
 use objc2::runtime::ProtocolObject;
 use objc2_app_kit::{
-    NSPasteboard, NSPasteboardItem, NSPasteboardTypeFileURL, NSPasteboardTypeHTML,
-    NSPasteboardTypePNG, NSPasteboardTypeRTF, NSPasteboardTypeString, NSPasteboardWriting,
+    NSPasteboard, NSPasteboardItem, NSPasteboardTypeHTML, NSPasteboardTypePNG, NSPasteboardTypeRTF,
+    NSPasteboardTypeString, NSPasteboardTypeTIFF, NSPasteboardWriting,
 };
 use objc2_foundation::{NSArray, NSData, NSString, NSURL};
-use spes_transfer::rtf_from_bytes;
+use spes_transfer::{TransferImage, rtf_from_bytes};
 use std::ffi::c_void;
+use std::io::Cursor;
 use std::ptr::NonNull;
 
 fn data_from_bytes(bytes: &[u8]) -> objc2::rc::Retained<NSData> {
     unsafe { NSData::dataWithBytes_length(bytes.as_ptr() as *const c_void, bytes.len()) }
+}
+
+fn encode_tiff(image: &TransferImage) -> Vec<u8> {
+    let pixels = image::RgbaImage::from_raw(image.width(), image.height(), image.pixels().to_vec())
+        .expect("the transfer image pixels match its dimensions");
+    let mut bytes = Cursor::new(Vec::new());
+    image::DynamicImage::ImageRgba8(pixels)
+        .write_to(&mut bytes, image::ImageFormat::Tiff)
+        .expect("the transfer image encodes as TIFF");
+    bytes.into_inner()
+}
+
+pub(super) fn read_image() -> Option<TransferImage> {
+    let pasteboard = NSPasteboard::generalPasteboard();
+    for (kind, format) in [
+        (unsafe { NSPasteboardTypePNG }, image::ImageFormat::Png),
+        (unsafe { NSPasteboardTypeTIFF }, image::ImageFormat::Tiff),
+    ] {
+        let Some(data) = pasteboard.dataForType(kind) else {
+            continue;
+        };
+        let length = data.length();
+        if length == 0 {
+            continue;
+        }
+        let mut bytes = vec![0u8; length];
+        let pointer = NonNull::new(bytes.as_mut_ptr().cast::<c_void>())
+            .expect("a non-empty buffer has a pointer");
+        unsafe {
+            data.getBytes_length(pointer, length);
+        }
+        if let Ok(decoded) = image::load_from_memory_with_format(&bytes, format) {
+            let rgba = decoded.to_rgba8();
+            return Some(TransferImage::from_rgba(
+                rgba.width(),
+                rgba.height(),
+                rgba.into_raw(),
+            ));
+        }
+    }
+    None
 }
 
 pub(super) fn read_rtf() -> Option<String> {
@@ -76,21 +118,19 @@ pub(super) fn write_transfer(data: &TransferData) {
                     item.setData_forType(&data, unsafe { NSPasteboardTypePNG }),
                     "the pasteboard item accepts PNG image data"
                 );
+                let tiff = encode_tiff(image);
+                let data = data_from_bytes(&tiff);
+                assert!(
+                    item.setData_forType(&data, unsafe { NSPasteboardTypeTIFF }),
+                    "the pasteboard item accepts TIFF image data"
+                );
             }
             objects.push(ProtocolObject::from_retained(item));
         }
         for file in files {
-            let item = NSPasteboardItem::new();
             let path = NSString::from_str(&file.to_string_lossy());
             let url = NSURL::fileURLWithPath(&path);
-            let absolute = url
-                .absoluteString()
-                .expect("a file URL has an absolute string");
-            assert!(
-                item.setString_forType(&absolute, unsafe { NSPasteboardTypeFileURL }),
-                "the pasteboard item accepts a file URL"
-            );
-            objects.push(ProtocolObject::from_retained(item));
+            objects.push(ProtocolObject::from_retained(url));
         }
         let array = NSArray::from_retained_slice(&objects);
         assert!(

@@ -11,12 +11,54 @@ pub mod state;
 
 pub use chrome::{BackdropMaterial, ThemePreference, WindowChrome};
 pub use clipboard::{Clipboard, ClipboardEvent, ClipboardRequestId, RuntimeContext};
+pub use drag::DragEvent;
+use drag::Shared as DragShared;
 pub use schedule::FramePacer;
 use schedule::earliest_deadline;
 pub use shell::{TrayIconData, TrayOptions};
 pub use state::{MonitorRect, WindowState, clamp_position};
 
-use drag::{DragEvent, Shared as DragShared};
+pub fn native_app_menu_supported() -> bool {
+    shell::Shell::native_app_menu_supported()
+}
+
+#[cfg(feature = "automation")]
+pub mod automation {
+    use crate::{FrameOutcome, RuntimeContext, RuntimeEvent, ViewId};
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub enum SurfaceFault {
+        Outdated,
+        Lost,
+        Skipped,
+    }
+
+    impl SurfaceFault {
+        pub(crate) fn outcome(self) -> FrameOutcome {
+            match self {
+                Self::Outdated => FrameOutcome::Outdated,
+                Self::Lost => FrameOutcome::Lost,
+                Self::Skipped => FrameOutcome::Skipped,
+            }
+        }
+    }
+
+    pub fn os_clipboard_available() -> bool {
+        crate::clipboard::available()
+    }
+
+    impl RuntimeContext {
+        pub fn inject_surface_fault(&self, view: ViewId, fault: Option<SurfaceFault>) {
+            self.send(RuntimeEvent::InjectSurfaceFault { view, fault });
+        }
+
+        pub fn trigger_menu(&self, id: &str) {
+            self.send(RuntimeEvent::Menu(muda::MenuEvent {
+                id: muda::MenuId::new(id),
+            }));
+        }
+    }
+}
 use spes_document::{NodeId, WindowAction};
 use spes_geometry::{Point, Size};
 use spes_gpu::{AcquiredSurface, ColorSpacePreference, GpuDevice, SurfaceOptions};
@@ -47,6 +89,16 @@ pub enum RuntimeEvent {
     AccessKit(accesskit_winit::Event),
     OpenWindow(WindowOptions),
     CloseWindow(ViewId),
+    ResizeWindow {
+        view: ViewId,
+        width: u32,
+        height: u32,
+    },
+    SetWindowChrome {
+        view: ViewId,
+        chrome: WindowChrome,
+    },
+    RequestRedraw(ViewId),
     Clipboard(ClipboardEvent),
     RequestCapture(ViewId),
     SetDiagnostics(RenderDiagnosticsConfig),
@@ -55,6 +107,12 @@ pub enum RuntimeEvent {
     SetTray(TrayOptions),
     Drag(DragEvent),
     Wake,
+    #[cfg(feature = "automation")]
+    InjectSurfaceFault {
+        view: ViewId,
+        fault: Option<automation::SurfaceFault>,
+    },
+    Exit,
 }
 
 impl From<accesskit_winit::Event> for RuntimeEvent {
@@ -90,7 +148,7 @@ impl Default for WindowOptions {
 }
 
 pub trait Application: 'static {
-    fn open(&mut self, view: ViewId, options: &WindowOptions);
+    fn open(&mut self, view: ViewId, options: &WindowOptions, context: &mut RuntimeContext);
 
     fn ui(&mut self, view: ViewId) -> &mut Ui;
 
@@ -98,24 +156,39 @@ pub trait Application: 'static {
         let _ = (view, event, context);
     }
 
-    fn frame(&mut self, view: ViewId, stats: &spes_render::FrameStats) {
-        let _ = (view, stats);
+    fn frame(
+        &mut self,
+        view: ViewId,
+        stats: &spes_render::FrameStats,
+        context: &mut RuntimeContext,
+    ) {
+        let _ = (view, stats, context);
     }
 
-    fn clipboard(&mut self, event: ClipboardEvent) {
-        let _ = event;
+    fn frame_outcome(&mut self, view: ViewId, outcome: FrameOutcome, context: &mut RuntimeContext) {
+        let _ = (view, outcome, context);
     }
 
-    fn capture(&mut self, view: ViewId, capture: &spes_render::CapturedFrame) {
-        let _ = (view, capture);
+    fn clipboard(&mut self, event: ClipboardEvent, context: &mut RuntimeContext) {
+        let _ = (event, context);
     }
 
-    fn close(&mut self, view: ViewId) {
-        let _ = view;
+    fn capture(
+        &mut self,
+        view: ViewId,
+        capture: &spes_render::CapturedFrame,
+        context: &mut RuntimeContext,
+    ) {
+        let _ = (view, capture, context);
+    }
+
+    fn close(&mut self, view: ViewId, context: &mut RuntimeContext) {
+        let _ = (view, context);
     }
 }
 
-enum FrameOutcome {
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FrameOutcome {
     Rendered,
     Outdated,
     Lost,
@@ -154,6 +227,8 @@ struct ViewEntry {
     drag_files: Vec<PathBuf>,
     pending_drag: Option<PendingDrag>,
     pending_drop: Option<Vec<PathBuf>>,
+    #[cfg(feature = "automation")]
+    injected_surface: Option<automation::SurfaceFault>,
 }
 
 struct Runtime<A: Application> {
@@ -327,7 +402,7 @@ impl<A: Application> Runtime<A> {
         let id = ViewId(self.next_view);
         self.next_view += 1;
         let color_scheme = chrome::effective_scheme(options.chrome.theme, &window);
-        self.application.open(id, &options);
+        self.application.open(id, &options, &mut self.context);
         self.application.ui(id).set_color_scheme(color_scheme);
         if !shell::Shell::native_app_menu_supported() {
             self.application.ui(id).set_client_menu_bar(true);
@@ -395,6 +470,8 @@ impl<A: Application> Runtime<A> {
             drag_files: Vec::new(),
             pending_drag: None,
             pending_drop: None,
+            #[cfg(feature = "automation")]
+            injected_surface: None,
         };
         self.windows.insert(window_id, id);
         self.views.insert(id, entry);
@@ -435,7 +512,7 @@ impl<A: Application> Runtime<A> {
             self.active_view = self.views.keys().next().copied();
             self.shell.invalidate();
         }
-        self.application.close(id);
+        self.application.close(id, &mut self.context);
         if self.views.is_empty() {
             event_loop.exit();
         } else {
@@ -494,6 +571,7 @@ impl<A: Application> Runtime<A> {
         let physical = entry.window.inner_size();
         let width = physical.width.max(1);
         let height = physical.height.max(1);
+        entry.surface = None;
         entry.surface = Some(gpu.create_surface(
             Arc::clone(&entry.window),
             width,
@@ -789,13 +867,21 @@ impl<A: Application> Runtime<A> {
     }
 
     fn render_frame(&mut self, id: ViewId, frame_nanos: u64) -> FrameOutcome {
-        let Some(entry) = self.views.get(&id) else {
+        let Some(physical) = self.views.get(&id).map(|entry| entry.window.inner_size()) else {
             return FrameOutcome::Skipped;
         };
-        let physical = entry.window.inner_size();
         if physical.width == 0 || physical.height == 0 {
             return FrameOutcome::Skipped;
         }
+        #[cfg(feature = "automation")]
+        if let Some(entry) = self.views.get_mut(&id)
+            && let Some(fault) = entry.injected_surface.take()
+        {
+            return fault.outcome();
+        }
+        let Some(entry) = self.views.get(&id) else {
+            return FrameOutcome::Skipped;
+        };
         let Some(surface) = entry.surface.as_ref() else {
             return FrameOutcome::Skipped;
         };
@@ -815,6 +901,7 @@ impl<A: Application> Runtime<A> {
                     .create_view(&wgpu::TextureViewDescriptor::default());
                 let Runtime {
                     application,
+                    context,
                     views,
                     gpu,
                     renderer,
@@ -889,10 +976,14 @@ impl<A: Application> Runtime<A> {
                 stats.frame_nanos = frame_nanos;
                 stats.smoothed_frame_nanos = entry.smoothed_frame_nanos;
                 drop(resources);
-                application.frame(id, &stats);
+                application.frame(id, &stats, context);
                 gpu.queue().present(frame);
                 if let Some(capture) = renderer.take_capture(gpu) {
-                    application.capture(id, &capture);
+                    application.capture(id, &capture, context);
+                } else if renderer.capture_pending()
+                    && let Some(entry) = views.get(&id)
+                {
+                    entry.window.request_redraw();
                 }
                 FrameOutcome::Rendered
             }
@@ -945,8 +1036,9 @@ impl<A: Application> Runtime<A> {
         }
         let render_signature = self.resource_signature(id);
         let shared_changed = render_signature != signature;
-        match self.render_frame(id, frame_nanos) {
-            FrameOutcome::Rendered => {}
+        let outcome = self.render_frame(id, frame_nanos);
+        match outcome {
+            FrameOutcome::Rendered | FrameOutcome::Skipped => {}
             FrameOutcome::Outdated => {
                 if let (Some(entry), Some(gpu)) = (self.views.get_mut(&id), self.gpu.as_ref())
                     && let Some(surface) = entry.surface.as_mut()
@@ -963,7 +1055,10 @@ impl<A: Application> Runtime<A> {
                     entry.window.request_redraw();
                 }
             }
-            FrameOutcome::Skipped => {}
+        }
+        if self.views.contains_key(&id) {
+            self.application
+                .frame_outcome(id, outcome, &mut self.context);
         }
         if shared_changed || self.resource_signature(id) != render_signature {
             self.request_all_redraw();
@@ -1141,7 +1236,7 @@ impl<A: Application> Runtime<A> {
                 }
             }
         }
-        self.application.clipboard(event);
+        self.application.clipboard(event, &mut self.context);
     }
 
     fn resize_direction(&self, id: ViewId) -> Option<ResizeDirection> {
@@ -1235,6 +1330,32 @@ impl<A: Application> ApplicationHandler<RuntimeEvent> for Runtime<A> {
             RuntimeEvent::AccessKit(event) => self.handle_accessibility_event(event),
             RuntimeEvent::OpenWindow(options) => self.spawn_window(event_loop, options),
             RuntimeEvent::CloseWindow(id) => self.close_view(event_loop, id),
+            RuntimeEvent::ResizeWindow {
+                view,
+                width,
+                height,
+            } => {
+                if let Some(entry) = self.views.get(&view) {
+                    let _ = entry
+                        .window
+                        .request_inner_size(LogicalSize::new(f64::from(width), f64::from(height)));
+                }
+            }
+            RuntimeEvent::SetWindowChrome { view, chrome } => {
+                let Some(entry) = self.views.get_mut(&view) else {
+                    return;
+                };
+                entry.chrome = chrome.clone();
+                chrome::apply_chrome(&entry.window, &chrome);
+                let scheme = chrome::effective_scheme(chrome.theme, &entry.window);
+                self.application.ui(view).set_color_scheme(scheme);
+                self.emit(view, None);
+            }
+            RuntimeEvent::RequestRedraw(view) => {
+                if let Some(entry) = self.views.get(&view) {
+                    entry.window.request_redraw();
+                }
+            }
             RuntimeEvent::Clipboard(event) => self.handle_clipboard_event(event),
             RuntimeEvent::RequestCapture(view) => {
                 if self.views.contains_key(&view) {
@@ -1293,6 +1414,14 @@ impl<A: Application> ApplicationHandler<RuntimeEvent> for Runtime<A> {
                 self.sync_shell();
             }
             RuntimeEvent::Drag(event) => self.handle_drag_event(event),
+            #[cfg(feature = "automation")]
+            RuntimeEvent::InjectSurfaceFault { view, fault } => {
+                if let Some(entry) = self.views.get_mut(&view) {
+                    entry.injected_surface = fault;
+                    entry.window.request_redraw();
+                }
+            }
+            RuntimeEvent::Exit => event_loop.exit(),
             RuntimeEvent::Wake => {
                 let ids: Vec<ViewId> = self.views.keys().copied().collect();
                 for id in ids {

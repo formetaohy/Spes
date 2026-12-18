@@ -145,7 +145,7 @@ pub(crate) fn dibv5(image: &spes_transfer::TransferImage) -> Vec<u8> {
     header.bV5GreenMask = 0x0000_ff00;
     header.bV5BlueMask = 0x0000_00ff;
     header.bV5AlphaMask = 0xff00_0000;
-    header.bV5CSType = u32::from_le_bytes(*b"sRGB");
+    header.bV5CSType = 0x7352_4742;
     header.bV5Intent = LCS_GM_IMAGES as u32;
     let header_bytes = unsafe {
         std::slice::from_raw_parts(&header as *const BITMAPV5HEADER as *const u8, header_size)

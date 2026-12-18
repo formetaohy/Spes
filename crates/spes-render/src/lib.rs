@@ -1020,6 +1020,12 @@ impl Renderer {
             .and_then(|state| state.capture_done.take())
     }
 
+    pub fn capture_pending(&self) -> bool {
+        self.diagnostics
+            .as_ref()
+            .is_some_and(|state| state.capture_requested || state.capture_pending.is_some())
+    }
+
     pub fn poll_gpu_stats(&mut self, gpu: &GpuDevice) -> GpuStats {
         self.poll_stats(gpu);
         self.gpu_stats

@@ -103,6 +103,7 @@ pub fn configure_attributes(
 }
 
 pub fn apply_chrome(window: &Window, chrome: &WindowChrome) {
+    window.set_decorations(chrome.decorations);
     #[cfg(target_os = "windows")]
     {
         use winit::platform::windows::{Color as WindowColor, WindowExtWindows};

@@ -9,6 +9,14 @@ repository.workspace = true
 [lints]
 workspace = true
 
+[features]
+automation = []
+
+[[bin]]
+name = "spes-runtime-automation"
+path = "src/bin/runtime_automation.rs"
+required-features = ["automation"]
+
 [dependencies]
 accesskit = { workspace = true }
 accesskit_winit = { workspace = true }
