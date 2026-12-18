@@ -13,6 +13,8 @@ pub enum RichCommand {
     SetBlock(RichBlockKind),
     SetAlignment(Option<TextAlign>),
     SetLink(Option<String>),
+    IndentList,
+    OutdentList,
     InsertTable { rows: usize, columns: usize },
     InsertTableRow,
     InsertTableColumn,
@@ -42,6 +44,12 @@ impl Ui {
 
     pub(crate) fn sync_rich_editor(&mut self, id: NodeId, document: &RichDocument, external: bool) {
         if let Some(editor) = self.rich_editors.get_mut(&id) {
+            if editor.has_preedit() {
+                if !external {
+                    return;
+                }
+                editor.cancel_preedit();
+            }
             if external || editor.document() != document {
                 editor.set_document(document.clone());
             }
@@ -78,7 +86,7 @@ impl Ui {
         self.refresh_editor_scene(resources);
     }
 
-    fn rich_editor_layout(
+    pub(crate) fn rich_editor_layout(
         &self,
         resources: &mut UiResources,
         id: NodeId,
@@ -100,6 +108,9 @@ impl Ui {
         id: NodeId,
         point: Point,
     ) {
+        if self.cancel_preedit_for(Some(id)) {
+            self.refresh_editor_scene(resources);
+        }
         let Some((origin, _)) = self.text_input_geometry(id) else {
             return;
         };
@@ -154,6 +165,9 @@ impl Ui {
         id: NodeId,
         point: Point,
     ) {
+        if self.cancel_preedit_for(Some(id)) {
+            self.refresh_editor_scene(resources);
+        }
         let Some((origin, _)) = self.text_input_geometry(id) else {
             return;
         };
@@ -204,6 +218,9 @@ impl Ui {
     where
         F: FnOnce(&mut RichTextEditor) -> bool,
     {
+        if self.cancel_preedit_for(Some(id)) {
+            self.refresh_editor_scene(resources);
+        }
         let Some(editor) = self.rich_editors.get_mut(&id) else {
             return false;
         };
@@ -293,6 +310,8 @@ impl Ui {
                 RichCommand::SetBlock(kind) => editor.set_block_kind(kind),
                 RichCommand::SetAlignment(align) => editor.set_alignment(align),
                 RichCommand::SetLink(link) => editor.set_link(link.as_deref()),
+                RichCommand::IndentList => editor.indent_list_item(),
+                RichCommand::OutdentList => editor.outdent_list_item(),
                 RichCommand::InsertTable { rows, columns } => editor.insert_table(rows, columns),
                 RichCommand::InsertTableRow => editor.insert_table_row(),
                 RichCommand::InsertTableColumn => editor.insert_table_column(),
@@ -307,7 +326,11 @@ impl Ui {
 
     pub(crate) fn rich_copy_selection(&self) -> Option<String> {
         let id = self.focused?;
-        self.rich_editors.get(&id)?.selected_text()
+        let editor = self.rich_editors.get(&id)?;
+        if editor.has_preedit() {
+            return None;
+        }
+        editor.selected_text()
     }
 
     pub(crate) fn rich_cut_selection_with(
@@ -318,9 +341,20 @@ impl Ui {
         if !self.is_editable_enabled(id) || !self.rich_editors.contains_key(&id) {
             return None;
         }
-        let text = self.rich_editors.get_mut(&id)?.cut_selection()?;
-        self.commit_rich_editor(resources, id);
-        Some(text)
+        let cancelled = self.cancel_preedit_for(Some(id));
+        let text = self.rich_editors.get_mut(&id)?.cut_selection();
+        match text {
+            Some(text) => {
+                self.commit_rich_editor(resources, id);
+                Some(text)
+            }
+            None => {
+                if cancelled {
+                    self.refresh_editor_scene(resources);
+                }
+                None
+            }
+        }
     }
 
     pub(crate) fn rich_selection_transfer(&self) -> Option<TransferData> {
@@ -336,7 +370,9 @@ impl Ui {
         plain: &str,
         data: &TransferData,
     ) -> bool {
+        self.cancel_preedit_for(Some(id));
         let Some(source) = data.document() else {
+            self.refresh_editor_scene(resources);
             return false;
         };
         let changed = self.rich_editors.get_mut(&id).is_some_and(|editor| {
@@ -356,17 +392,17 @@ impl Ui {
         id: NodeId,
         text: &str,
     ) -> bool {
+        self.cancel_preedit_for(Some(id));
         let changed = self
             .rich_editors
             .get_mut(&id)
             .is_some_and(|editor| editor.paste_text(text));
-        if changed {
-            self.commit_rich_editor(resources, id);
-        }
+        self.rich_edit_finished(resources, id, changed);
         changed
     }
 
     pub(crate) fn rich_select_all(&mut self, resources: &mut UiResources, id: NodeId) -> bool {
+        self.cancel_preedit_for(Some(id));
         let Some(editor) = self.rich_editors.get_mut(&id) else {
             return false;
         };
@@ -376,23 +412,29 @@ impl Ui {
     }
 
     pub(crate) fn rich_undo_with(&mut self, resources: &mut UiResources, id: NodeId) -> bool {
+        let cancelled = self.cancel_preedit_for(Some(id));
         let changed = self
             .rich_editors
             .get_mut(&id)
             .is_some_and(|editor| editor.undo());
         if changed {
             self.commit_rich_editor(resources, id);
+        } else if cancelled {
+            self.refresh_editor_scene(resources);
         }
         changed
     }
 
     pub(crate) fn rich_redo_with(&mut self, resources: &mut UiResources, id: NodeId) -> bool {
+        let cancelled = self.cancel_preedit_for(Some(id));
         let changed = self
             .rich_editors
             .get_mut(&id)
             .is_some_and(|editor| editor.redo());
         if changed {
             self.commit_rich_editor(resources, id);
+        } else if cancelled {
+            self.refresh_editor_scene(resources);
         }
         changed
     }
@@ -404,20 +446,24 @@ impl Ui {
         motion: EditorMotion,
         extend: bool,
     ) -> bool {
+        let cancelled = self.cancel_preedit_for(Some(id));
         let Some(layout) = (|| {
             let editor = self.rich_editors.get(&id)?;
             self.rich_editor_layout(resources, id, editor)
         })() else {
-            return false;
+            if cancelled {
+                self.refresh_editor_scene(resources);
+            }
+            return cancelled;
         };
         let Some(editor) = self.rich_editors.get_mut(&id) else {
-            return false;
+            return cancelled;
         };
         let changed = editor.move_cursor(&mut resources.text, &layout, motion, extend);
-        if changed {
+        if changed || cancelled {
             self.refresh_editor_scene(resources);
         }
-        changed
+        changed || cancelled
     }
 
     pub(crate) fn rich_insert_ime(&mut self, resources: &mut UiResources, id: NodeId, text: &str) {
@@ -434,6 +480,7 @@ impl Ui {
         id: NodeId,
         text: &str,
     ) -> bool {
+        self.cancel_preedit_for(Some(id));
         let document = document_from_plain(text);
         let Some(editor) = self.rich_editors.get_mut(&id) else {
             return false;
@@ -455,6 +502,7 @@ impl Ui {
         id: NodeId,
         text: &str,
     ) -> Option<String> {
+        self.cancel_preedit_for(Some(id));
         let changed = self
             .rich_editors
             .get_mut(&id)
@@ -472,6 +520,7 @@ impl Ui {
         anchor: usize,
         focus: usize,
     ) {
+        self.cancel_preedit_for(Some(id));
         let Some(editor) = self.rich_editors.get_mut(&id) else {
             return;
         };
@@ -907,6 +956,19 @@ mod tests {
         };
         assert_eq!(table.rows.len(), 2);
         assert_eq!(table.rows[0].cells.len(), 2);
+        assert!(ui.rich_command(editor, RichCommand::Undo));
+        let document = rich_data(&ui);
+        let RichBlock::Table(table) = &document.blocks[0] else {
+            panic!("table exists");
+        };
+        assert_eq!(table.rows.len(), 2);
+        assert_eq!(table.rows[0].cells.len(), 3);
+        assert!(ui.rich_command(editor, RichCommand::Redo));
+        let document = rich_data(&ui);
+        let RichBlock::Table(table) = &document.blocks[0] else {
+            panic!("table exists");
+        };
+        assert_eq!(table.rows[0].cells.len(), 2);
         assert!(
             ui.scene()
                 .instances()
@@ -943,6 +1005,8 @@ mod tests {
         );
         let editor = ui.document().find("editor").unwrap();
         ui.set_focus(Some(editor));
+        let area = ui.ime_cursor_area().expect("caret area exists");
+        assert!(area.size.width > 0.0 && area.size.height > 0.0);
         assert!(ui.select_all());
         assert_eq!(ui.copy_selection().as_deref(), Some("Hello"));
         assert_eq!(ui.selection_transfer().unwrap().raw_text(), Some("Hello"));
@@ -960,5 +1024,122 @@ mod tests {
         assert_eq!(rich_data(&ui).plain_text(), "a\nb");
         assert!(matches!(rich_data(&ui).blocks[0], RichBlock::Paragraph(_)));
         assert!(matches!(rich_data(&ui).blocks[1], RichBlock::Paragraph(_)));
+        let generation = ui.generation();
+        let preedit = crate::ImeEvent::Preedit {
+            text: "ni".into(),
+            cursor: Some((2, 2)),
+        };
+        assert_eq!(ui.ime(preedit.clone()), UiEvent::Ime(preedit));
+        assert_eq!(ui.ime_preedit().map(|(text, _)| text), Some("ni"));
+        assert!(ui.generation() > generation);
+        assert_eq!(rich_data(&ui).plain_text(), "a\nb");
+        assert_eq!(ui.rich_editor_value(editor).as_deref(), Some("a\nbni"));
+        let escape = KeyInput::new(Key::Named(NamedKey::Escape), KeyState::Pressed);
+        assert_eq!(ui.key(escape), None);
+        assert_eq!(ui.ime_preedit(), None);
+        assert_eq!(rich_data(&ui).plain_text(), "a\nb");
+        assert_eq!(ui.rich_editor_value(editor).as_deref(), Some("a\nb"));
+        let preedit = crate::ImeEvent::Preedit {
+            text: "ni".into(),
+            cursor: Some((2, 2)),
+        };
+        ui.ime(preedit);
+        let commit = crate::ImeEvent::Commit("你".into());
+        assert_eq!(ui.ime(commit.clone()), UiEvent::Ime(commit));
+        assert_eq!(ui.ime_preedit(), None);
+        assert_eq!(rich_data(&ui).plain_text(), "a\nb你");
+        assert!(ui.undo());
+        assert_eq!(rich_data(&ui).plain_text(), "a\nb");
+    }
+
+    #[test]
+    fn rich_multi_block_commands_and_list_tab_keys_route_through_ui() {
+        let mut ui = Ui::from_toml(
+            r##"
+            [data.note]
+            blocks = [
+                { kind = "paragraph", runs = [{ text = "One" }] },
+                { kind = "paragraph", runs = [{ text = "Two" }] },
+            ]
+
+            [ui]
+            width = 240
+            height = 140
+
+            [[ui.children]]
+            name = "editor"
+            role = "multiline_text_input"
+            text = "{note}"
+            width = 220
+            height = 120
+        "##,
+            Size::new(240.0, 140.0),
+        );
+        let editor = ui.document().find("editor").unwrap();
+        ui.set_focus(Some(editor));
+        assert!(ui.rich_command(editor, RichCommand::SelectAll));
+        assert!(ui.rich_command(
+            editor,
+            RichCommand::SetBlock(spes_text::RichBlockKind::Heading(2))
+        ));
+        let document = rich_data(&ui);
+        assert!(
+            document
+                .blocks
+                .iter()
+                .all(|block| matches!(block, RichBlock::Heading { level: 2, .. }))
+        );
+        assert!(ui.rich_command(
+            editor,
+            RichCommand::SetBlock(spes_text::RichBlockKind::Paragraph)
+        ));
+        assert!(ui.rich_command(
+            editor,
+            RichCommand::SetBlock(spes_text::RichBlockKind::List { ordered: false })
+        ));
+        assert!(matches!(
+            &rich_data(&ui).blocks[0],
+            RichBlock::List(list) if list.items.len() == 2
+        ));
+        assert_eq!(
+            ui.semantic_action(
+                editor,
+                SemanticAction::SetTextSelection {
+                    anchor: 4,
+                    focus: 4
+                }
+            ),
+            None
+        );
+        let tab = KeyInput::new(Key::Named(NamedKey::Tab), KeyState::Pressed);
+        assert_eq!(ui.key(tab), None);
+        let document = rich_data(&ui);
+        let RichBlock::List(outer) = &document.blocks[0] else {
+            panic!("list exists");
+        };
+        assert_eq!(outer.items.len(), 1);
+        assert!(matches!(outer.items[0].last(), Some(RichBlock::List(_))));
+        let back =
+            KeyInput::new(Key::Named(NamedKey::Tab), KeyState::Pressed).with_modifiers(Modifiers {
+                shift: true,
+                ..Modifiers::default()
+            });
+        assert_eq!(ui.key(back), None);
+        let document = rich_data(&ui);
+        let RichBlock::List(outer) = &document.blocks[0] else {
+            panic!("list exists");
+        };
+        assert_eq!(outer.items.len(), 2);
+        assert!(ui.rich_command(editor, RichCommand::OutdentList));
+        let document = rich_data(&ui);
+        assert!(matches!(&document.blocks[0], RichBlock::List(list) if list.items.len() == 1));
+        assert!(matches!(document.blocks[1], RichBlock::Paragraph(_)));
+        assert!(ui.rich_command(editor, RichCommand::Undo));
+        assert!(matches!(
+            &rich_data(&ui).blocks[0],
+            RichBlock::List(list) if list.items.len() == 2
+        ));
+        assert!(ui.rich_command(editor, RichCommand::Redo));
+        assert_eq!(rich_data(&ui).blocks.len(), 2);
     }
 }

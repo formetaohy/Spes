@@ -965,15 +965,20 @@ fn build_fragment(input: FragmentBuildInput<'_>) -> NodeFragment {
                 .max(rich_editor.as_deref().map_or(0, RichTextEditor::revision));
         } else if let Some(document) = &resolved.document {
             let base = text_format(&style.text);
+            let display = rich_editor
+                .as_deref()
+                .map_or(document, RichTextEditor::document);
             let layout =
-                layout_rich_document(builder.text, document, &base, content_rect.size.width);
-            let (selection_rects, caret, revision) = if let Some(editor) = rich_editor {
-                let selection = editor.selection_rects(builder.text, &layout);
-                let caret = editor.caret_rect(builder.text, &layout);
-                (selection, caret, editor.revision())
-            } else {
-                (Vec::new(), None, 0)
-            };
+                layout_rich_document(builder.text, display, &base, content_rect.size.width);
+            let (selection_rects, preedit_rects, caret, revision) =
+                if let Some(editor) = rich_editor {
+                    let selection = editor.selection_rects(builder.text, &layout);
+                    let preedit = editor.preedit_rects(builder.text, &layout);
+                    let caret = editor.caret_rect(builder.text, &layout);
+                    (selection, preedit, caret, editor.revision())
+                } else {
+                    (Vec::new(), Vec::new(), None, 0)
+                };
             editor_revision = revision;
             let mut brush = Brush {
                 ops: &mut builder.inner,
@@ -1025,6 +1030,18 @@ fn build_fragment(input: FragmentBuildInput<'_>) -> NodeFragment {
                         content_rect.origin.x + text.origin.x,
                         content_rect.origin.y + text.origin.y,
                     ),
+                );
+            }
+            for underline in preedit_rects {
+                brush.solid_rect(
+                    Rect::new(
+                        content_rect.origin.x + underline.origin.x,
+                        content_rect.origin.y + underline.bottom() - 1.0,
+                        underline.size.width,
+                        1.5,
+                    ),
+                    color,
+                    Corners::ZERO,
                 );
             }
             if let Some(caret) = caret {

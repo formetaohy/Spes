@@ -1455,10 +1455,13 @@ impl Ui {
         let Some(id) = id else {
             return false;
         };
-        let cancelled = self
-            .editors
-            .get_mut(&id)
-            .is_some_and(|editor| editor.cancel_preedit());
+        let cancelled = if let Some(editor) = self.rich_editors.get_mut(&id) {
+            editor.cancel_preedit()
+        } else {
+            self.editors
+                .get_mut(&id)
+                .is_some_and(|editor| editor.cancel_preedit())
+        };
         if cancelled {
             self.ime_preedit = None;
         }
@@ -2408,13 +2411,24 @@ impl Ui {
                         } else {
                             ui.ime_preedit = Some((text.clone(), *cursor));
                         }
+                        let changed = ui
+                            .rich_editors
+                            .get_mut(&id)
+                            .is_some_and(|editor| editor.set_preedit(text));
+                        if changed || text.is_empty() {
+                            ui.refresh_editor_scene(resources);
+                        }
                     }
                     ImeEvent::Commit(text) => {
                         ui.ime_preedit = None;
+                        ui.cancel_preedit_for(Some(id));
                         ui.rich_insert_ime(resources, id, text);
                     }
                     ImeEvent::Disabled => {
                         ui.ime_preedit = None;
+                        if ui.cancel_preedit_for(Some(id)) {
+                            ui.refresh_editor_scene(resources);
+                        }
                     }
                     ImeEvent::Enabled => {}
                 }
@@ -2463,6 +2477,42 @@ impl Ui {
         self.ime_preedit
             .as_ref()
             .map(|(text, cursor)| (text.as_str(), *cursor))
+    }
+
+    pub fn ime_cursor_area(&mut self) -> Option<Rect> {
+        self.with_resources(|ui, resources| {
+            ui.update_with(resources);
+            let id = ui.focused.filter(|id| ui.is_editable_enabled(*id))?;
+            let (origin, width) = ui.text_input_geometry(id)?;
+            let caret = if ui.is_rich_node(id) {
+                let layout = {
+                    let editor = ui.rich_editors.get(&id)?;
+                    ui.rich_editor_layout(resources, id, editor)?
+                };
+                ui.rich_editors
+                    .get_mut(&id)?
+                    .caret_rect(&mut resources.text, &layout)?
+            } else {
+                let (expected, format) = {
+                    let resolved = ui.resolved.get(&id)?;
+                    (
+                        resolved.text.clone().unwrap_or_default(),
+                        text_format(&resolved.style.text),
+                    )
+                };
+                ui.editors
+                    .get_mut(&id)?
+                    .layout(&mut resources.text, &expected, &format, Some(width))
+                    .caret?
+            };
+            let local = Rect::new(
+                origin.x + caret.origin.x,
+                origin.y + caret.origin.y,
+                caret.size.width.max(1.0),
+                caret.size.height,
+            );
+            Some(ui.layout.transform(id).bounds(local))
+        })
     }
 
     pub fn semantics(&self) -> Semantics {
@@ -3751,6 +3801,8 @@ mod tests {
         assert_eq!(ui.pointer_down(Point::new(20.0, 20.0)), Some(field));
         assert_eq!(ui.focused(), Some(field));
         assert!(ui.wants_ime());
+        let area = ui.ime_cursor_area().expect("caret area exists");
+        assert!(area.size.width > 0.0 && area.size.height > 0.0);
         ui.pointer_up(Point::new(20.0, 20.0));
         let end = KeyInput::new(Key::Named(NamedKey::End), KeyState::Pressed);
         assert_eq!(ui.key(end), None);

@@ -2,7 +2,7 @@ use super::{Ui, UiEvent, UiResources};
 use crate::input::{Key, KeyInput, KeyState, Modifiers, NamedKey};
 use spes_data::{Path, Value};
 use spes_document::{ActionOp, NodeId};
-use spes_text::EditorMotion;
+use spes_text::{EditorMotion, RichTextEditor};
 
 enum EditableOutcome {
     Consumed(Option<UiEvent>),
@@ -443,8 +443,42 @@ impl Ui {
         input: &KeyInput,
     ) -> EditableOutcome {
         match &input.key {
-            Key::Named(NamedKey::Tab) => EditableOutcome::Unhandled,
+            Key::Named(NamedKey::Tab) => {
+                if input.modifiers.alt || input.modifiers.super_key || input.modifiers.control {
+                    return EditableOutcome::Unhandled;
+                }
+                let cancelled = self.cancel_preedit_for(Some(id));
+                let in_list = self
+                    .rich_editors
+                    .get(&id)
+                    .is_some_and(RichTextEditor::in_list);
+                if !in_list {
+                    if cancelled {
+                        self.refresh_editor_scene(resources);
+                    }
+                    return EditableOutcome::Unhandled;
+                }
+                let changed = if input.modifiers.shift {
+                    self.rich_editors
+                        .get_mut(&id)
+                        .is_some_and(|editor| editor.outdent_list_item())
+                } else {
+                    self.rich_editors
+                        .get_mut(&id)
+                        .is_some_and(|editor| editor.indent_list_item())
+                };
+                if changed {
+                    self.rich_edit_finished(resources, id, true);
+                } else if cancelled {
+                    self.refresh_editor_scene(resources);
+                }
+                EditableOutcome::Consumed(None)
+            }
             Key::Named(NamedKey::Escape) => {
+                if self.cancel_preedit_for(Some(id)) {
+                    self.refresh_editor_scene(resources);
+                    return EditableOutcome::Consumed(None);
+                }
                 let cleared = self
                     .rich_editors
                     .get_mut(&id)
@@ -456,29 +490,28 @@ impl Ui {
                 EditableOutcome::Unhandled
             }
             Key::Named(NamedKey::Enter) => {
-                if self
+                self.cancel_preedit_for(Some(id));
+                let changed = self
                     .rich_editors
                     .get_mut(&id)
-                    .is_some_and(|editor| editor.enter())
-                {
-                    self.rich_edit_finished(resources, id, true);
-                }
+                    .is_some_and(|editor| editor.enter());
+                self.rich_edit_finished(resources, id, changed);
                 EditableOutcome::Consumed(None)
             }
             Key::Named(NamedKey::Space) => {
-                if self
+                self.cancel_preedit_for(Some(id));
+                let changed = self
                     .rich_editors
                     .get_mut(&id)
-                    .is_some_and(|editor| editor.insert_text(" "))
-                {
-                    self.rich_edit_finished(resources, id, true);
-                }
+                    .is_some_and(|editor| editor.insert_text(" "));
+                self.rich_edit_finished(resources, id, changed);
                 EditableOutcome::Consumed(None)
             }
             Key::Named(NamedKey::Backspace) => {
                 if input.modifiers.alt || input.modifiers.super_key {
                     return EditableOutcome::Unhandled;
                 }
+                self.cancel_preedit_for(Some(id));
                 let changed = self
                     .rich_editors
                     .get_mut(&id)
@@ -490,6 +523,7 @@ impl Ui {
                 if input.modifiers.alt || input.modifiers.super_key {
                     return EditableOutcome::Unhandled;
                 }
+                self.cancel_preedit_for(Some(id));
                 let changed = self
                     .rich_editors
                     .get_mut(&id)
@@ -568,6 +602,7 @@ impl Ui {
                     }
                     return EditableOutcome::Unhandled;
                 }
+                self.cancel_preedit_for(Some(id));
                 let changed = self
                     .rich_editors
                     .get_mut(&id)

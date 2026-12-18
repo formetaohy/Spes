@@ -594,8 +594,12 @@ impl<A: Application> Runtime<A> {
             let ui = self.application.ui(id);
             let wants = ui.wants_ime();
             let area = if wants {
-                ui.focused()
-                    .and_then(|node| ui.bounds(node).map(|rect| (*rect, ui.scale())))
+                ui.ime_cursor_area()
+                    .map(|rect| (rect, ui.scale()))
+                    .or_else(|| {
+                        ui.focused()
+                            .and_then(|node| ui.bounds(node).map(|rect| (*rect, ui.scale())))
+                    })
             } else {
                 None
             };

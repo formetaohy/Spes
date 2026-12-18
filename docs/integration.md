@@ -71,7 +71,7 @@ The runtime provides:
 - DPI migration, monitor-based frame pacing and window state persistence;
 - system theme, backdrop materials, custom titlebar controls and window actions;
 - native or client menus, tray icons, shortcuts and declarative action dispatch, including native menu rebuilds on structural menu changes;
-- structured rich text documents bound through the data store (`Value::RichDocument` or TOML `blocks`), rendered and edited with headings, lists, tables, links, paragraph alignment, inline styles and rich clipboard round trips through `RichCommand`;
+- structured rich text documents bound through the data store (`Value::RichDocument` or TOML `blocks`), rendered and edited with headings, lists, tables, links, paragraph alignment, inline styles, multi-block block conversion, nested list indentation, container-preserving deletion and merging, table operation undo, rich clipboard round trips and IME preedit composition with caret placement through `RichCommand`;
 - asynchronous clipboard and drag payloads with format negotiation;
 - AccessKit semantic tree updates on demand.
 

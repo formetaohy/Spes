@@ -1042,30 +1042,6 @@ fn find_root_block(address: &LeafAddress) -> BlockPath {
     }
 }
 
-fn find_list_ancestor(address: &LeafAddress) -> Option<BlockPath> {
-    let mut block = address.block.clone();
-    loop {
-        match block.container.clone() {
-            ContainerPath::Root => return None,
-            ContainerPath::ListItem { list, .. } => return Some(*list),
-            ContainerPath::Quote { quote } => block = *quote,
-            ContainerPath::Cell { table, .. } => block = *table,
-        }
-    }
-}
-
-fn find_quote_ancestor(address: &LeafAddress) -> Option<BlockPath> {
-    let mut block = address.block.clone();
-    loop {
-        match block.container.clone() {
-            ContainerPath::Root => return None,
-            ContainerPath::Quote { quote } => return Some(*quote),
-            ContainerPath::ListItem { list, .. } => block = *list,
-            ContainerPath::Cell { table, .. } => block = *table,
-        }
-    }
-}
-
 fn find_table_ancestor(address: &LeafAddress) -> Option<(BlockPath, usize, usize)> {
     let mut block = address.block.clone();
     loop {
@@ -1191,13 +1167,230 @@ fn merge_start_block(block: &mut RichBlock, start_byte: usize, suffix: &SuffixCo
     }
 }
 
-fn delete_blocks_range(
-    blocks: &mut Vec<RichBlock>,
+fn delete_merge_blocks(
+    blocks: Vec<RichBlock>,
     counter: &mut usize,
     start: RichDocumentPos,
     end: RichDocumentPos,
     suffix: &SuffixContent,
-) {
+) -> Vec<RichBlock> {
+    let mut out = Vec::new();
+    for block in blocks {
+        let count = block_leaf_count(&block);
+        if count == 0 {
+            out.push(block);
+            continue;
+        }
+        let first = *counter;
+        let last = first + count;
+        if last <= start.leaf || first > end.leaf {
+            *counter = last;
+            out.push(block);
+            continue;
+        }
+        if first > start.leaf && last - 1 <= end.leaf {
+            *counter = last;
+            continue;
+        }
+        match block {
+            RichBlock::Paragraph(_) | RichBlock::Heading { .. } | RichBlock::CodeBlock { .. } => {
+                if first == start.leaf {
+                    let mut leaf = block;
+                    merge_start_block(&mut leaf, start.byte, suffix);
+                    out.push(leaf);
+                }
+                *counter = last;
+            }
+            RichBlock::List(mut list) => {
+                let mut items = Vec::new();
+                for item in std::mem::take(&mut list.items) {
+                    let transformed = delete_merge_blocks(item, counter, start, end, suffix);
+                    if !transformed.is_empty() {
+                        items.push(transformed);
+                    }
+                }
+                if !items.is_empty() {
+                    list.items = items;
+                    out.push(RichBlock::List(list));
+                }
+            }
+            RichBlock::BlockQuote(inner) => {
+                let transformed = delete_merge_blocks(inner, counter, start, end, suffix);
+                if !transformed.is_empty() {
+                    out.push(RichBlock::BlockQuote(transformed));
+                }
+            }
+            RichBlock::Table(table) => {
+                out.extend(delete_without_merge_blocks(
+                    vec![RichBlock::Table(table)],
+                    counter,
+                    start,
+                    end,
+                    suffix,
+                ));
+            }
+        }
+    }
+    out
+}
+
+fn truncate_leaf_after(block: &mut RichBlock, byte: usize) {
+    match block {
+        RichBlock::Paragraph(paragraph) | RichBlock::Heading { paragraph, .. } => {
+            let (left, _) = paragraph.split_at(byte);
+            *paragraph = left;
+        }
+        RichBlock::CodeBlock { text, .. } => {
+            text.truncate(byte);
+        }
+        _ => panic!("a leaf position names a text block"),
+    }
+}
+
+fn truncate_leaf_before(block: &mut RichBlock, byte: usize) {
+    match block {
+        RichBlock::Paragraph(paragraph) | RichBlock::Heading { paragraph, .. } => {
+            let (_, right) = paragraph.split_at(byte);
+            *paragraph = right;
+        }
+        RichBlock::CodeBlock { text, .. } => {
+            *text = text[byte..].to_string();
+        }
+        _ => panic!("a leaf position names a text block"),
+    }
+}
+
+fn delete_without_merge_blocks(
+    blocks: Vec<RichBlock>,
+    counter: &mut usize,
+    start: RichDocumentPos,
+    end: RichDocumentPos,
+    suffix: &SuffixContent,
+) -> Vec<RichBlock> {
+    let mut out = Vec::new();
+    for block in blocks {
+        let count = block_leaf_count(&block);
+        if count == 0 {
+            out.push(block);
+            continue;
+        }
+        let first = *counter;
+        let last = first + count;
+        if last <= start.leaf || first > end.leaf {
+            *counter = last;
+            out.push(block);
+            continue;
+        }
+        match block {
+            RichBlock::Paragraph(_) | RichBlock::Heading { .. } | RichBlock::CodeBlock { .. } => {
+                let index = *counter;
+                *counter += 1;
+                let mut leaf = block;
+                if index == start.leaf {
+                    truncate_leaf_after(&mut leaf, start.byte);
+                    out.push(leaf);
+                } else if index == end.leaf {
+                    truncate_leaf_before(&mut leaf, end.byte);
+                    out.push(leaf);
+                }
+            }
+            RichBlock::List(mut list) => {
+                let mut items = Vec::new();
+                for item in std::mem::take(&mut list.items) {
+                    let transformed =
+                        delete_without_merge_blocks(item, counter, start, end, suffix);
+                    if !transformed.is_empty() {
+                        items.push(transformed);
+                    }
+                }
+                if !items.is_empty() {
+                    list.items = items;
+                    out.push(RichBlock::List(list));
+                }
+            }
+            RichBlock::BlockQuote(inner) => {
+                let transformed = delete_without_merge_blocks(inner, counter, start, end, suffix);
+                if !transformed.is_empty() {
+                    out.push(RichBlock::BlockQuote(transformed));
+                }
+            }
+            RichBlock::Table(mut table) => {
+                let contains_start = start.leaf >= first && start.leaf < last;
+                let contains_end = end.leaf >= first && end.leaf < last;
+                if !contains_start && !contains_end {
+                    *counter = last;
+                    if !(first >= start.leaf && last - 1 <= end.leaf) {
+                        out.push(RichBlock::Table(table));
+                    }
+                    continue;
+                }
+                for row in &mut table.rows {
+                    for cell in &mut row.cells {
+                        let cell_count = blocks_leaf_count(&cell.blocks);
+                        if cell_count == 0 {
+                            continue;
+                        }
+                        let cell_first = *counter;
+                        let cell_last = cell_first + cell_count;
+                        if cell_last <= start.leaf || cell_first > end.leaf {
+                            *counter = cell_last;
+                            continue;
+                        }
+                        let cell_has_start = start.leaf >= cell_first && start.leaf < cell_last;
+                        let cell_has_end = end.leaf >= cell_first && end.leaf < cell_last;
+                        if cell_has_start && cell_has_end {
+                            let blocks = std::mem::take(&mut cell.blocks);
+                            cell.blocks = delete_merge_blocks(blocks, counter, start, end, suffix);
+                        } else {
+                            let blocks = std::mem::take(&mut cell.blocks);
+                            cell.blocks =
+                                delete_without_merge_blocks(blocks, counter, start, end, suffix);
+                        }
+                        assert_eq!(
+                            *counter, cell_last,
+                            "table cell deletion advances the leaf counter"
+                        );
+                        if cell.blocks.is_empty() {
+                            cell.blocks.push(default_empty_paragraph());
+                        }
+                    }
+                }
+                out.push(RichBlock::Table(table));
+            }
+        }
+    }
+    out
+}
+
+fn cell_of_address(address: &LeafAddress) -> Option<(BlockPath, usize, usize)> {
+    let mut block = address.block.clone();
+    loop {
+        match block.container.clone() {
+            ContainerPath::Cell { table, row, col } => return Some((*table, row, col)),
+            ContainerPath::ListItem { list, .. } => block = *list,
+            ContainerPath::Quote { quote } => block = *quote,
+            ContainerPath::Root => return None,
+        }
+    }
+}
+
+fn append_paragraph_block(destination: &mut RichBlock, incoming: &RichParagraph) {
+    match destination {
+        RichBlock::Paragraph(paragraph) | RichBlock::Heading { paragraph, .. } => {
+            paragraph.append(incoming);
+        }
+        _ => panic!("a paragraph-like merge target"),
+    }
+}
+
+fn paragraph_of(block: &RichBlock) -> &RichParagraph {
+    match block {
+        RichBlock::Paragraph(paragraph) | RichBlock::Heading { paragraph, .. } => paragraph,
+        _ => panic!("a paragraph-like merge source"),
+    }
+}
+
+fn remove_leaf_at(blocks: &mut Vec<RichBlock>, target: usize, counter: &mut usize) -> bool {
     let mut index = 0usize;
     while index < blocks.len() {
         let count = block_leaf_count(&blocks[index]);
@@ -1207,118 +1400,80 @@ fn delete_blocks_range(
         }
         let first = *counter;
         let last = first + count;
-        if last <= start.leaf || first > end.leaf {
+        if target < first || target >= last {
             *counter = last;
             index += 1;
             continue;
         }
-        if first > start.leaf && last - 1 <= end.leaf {
+        if matches!(
+            blocks[index],
+            RichBlock::Paragraph(_) | RichBlock::Heading { .. } | RichBlock::CodeBlock { .. }
+        ) {
             blocks.remove(index);
             *counter = last;
-            continue;
+            return true;
         }
         match &mut blocks[index] {
-            RichBlock::Paragraph(_) | RichBlock::Heading { .. } | RichBlock::CodeBlock { .. } => {
-                if first == start.leaf {
-                    merge_start_block(&mut blocks[index], start.byte, suffix);
-                    *counter = last;
-                    index += 1;
-                } else {
-                    blocks.remove(index);
-                    *counter = last;
-                }
-            }
             RichBlock::List(list) => {
                 let mut item_index = 0usize;
+                let mut removed = false;
                 while item_index < list.items.len() {
                     let item_count = blocks_leaf_count(&list.items[item_index]);
                     if item_count == 0 {
                         item_index += 1;
                         continue;
                     }
-                    let item_start = *counter;
-                    let item_end = item_start + item_count;
-                    if item_end <= start.leaf || item_start > end.leaf {
-                        *counter = item_end;
+                    let item_first = *counter;
+                    let item_last = item_first + item_count;
+                    if target < item_first || target >= item_last {
+                        *counter = item_last;
                         item_index += 1;
                         continue;
                     }
-                    if item_start > start.leaf && item_end - 1 <= end.leaf {
-                        *counter = item_end;
-                        list.items.remove(item_index);
-                        continue;
-                    }
-                    delete_blocks_range(&mut list.items[item_index], counter, start, end, suffix);
+                    removed = remove_leaf_at(&mut list.items[item_index], target, counter);
                     if list.items[item_index].is_empty() {
                         list.items.remove(item_index);
-                    } else {
-                        item_index += 1;
                     }
+                    break;
                 }
                 if list.items.is_empty() {
                     blocks.remove(index);
-                } else {
-                    index += 1;
                 }
-            }
-            RichBlock::Table(table) => {
-                let mut row_index = 0usize;
-                while row_index < table.rows.len() {
-                    let mut cell_index = 0usize;
-                    while cell_index < table.rows[row_index].cells.len() {
-                        let cell_count =
-                            blocks_leaf_count(&table.rows[row_index].cells[cell_index].blocks);
-                        if cell_count == 0 {
-                            cell_index += 1;
-                            continue;
-                        }
-                        let cell_start = *counter;
-                        let cell_end = cell_start + cell_count;
-                        if cell_end <= start.leaf || cell_start > end.leaf {
-                            *counter = cell_end;
-                            cell_index += 1;
-                            continue;
-                        }
-                        if cell_start > start.leaf && cell_end - 1 <= end.leaf {
-                            *counter = cell_end;
-                            table.rows[row_index].cells.remove(cell_index);
-                            continue;
-                        }
-                        delete_blocks_range(
-                            &mut table.rows[row_index].cells[cell_index].blocks,
-                            counter,
-                            start,
-                            end,
-                            suffix,
-                        );
-                        if table.rows[row_index].cells[cell_index].blocks.is_empty() {
-                            table.rows[row_index].cells.remove(cell_index);
-                        } else {
-                            cell_index += 1;
-                        }
-                    }
-                    if table.rows[row_index].cells.is_empty() {
-                        table.rows.remove(row_index);
-                    } else {
-                        row_index += 1;
-                    }
-                }
-                if table.rows.is_empty() {
-                    blocks.remove(index);
-                } else {
-                    index += 1;
-                }
+                return removed;
             }
             RichBlock::BlockQuote(inner) => {
-                delete_blocks_range(inner, counter, start, end, suffix);
+                let removed = remove_leaf_at(inner, target, counter);
                 if inner.is_empty() {
                     blocks.remove(index);
-                } else {
-                    index += 1;
                 }
+                return removed;
             }
+            RichBlock::Table(table) => {
+                for row in &mut table.rows {
+                    for cell in &mut row.cells {
+                        let cell_count = blocks_leaf_count(&cell.blocks);
+                        if cell_count == 0 {
+                            continue;
+                        }
+                        let cell_first = *counter;
+                        let cell_last = cell_first + cell_count;
+                        if target < cell_first || target >= cell_last {
+                            *counter = cell_last;
+                            continue;
+                        }
+                        let removed = remove_leaf_at(&mut cell.blocks, target, counter);
+                        if cell.blocks.is_empty() {
+                            cell.blocks.push(default_empty_paragraph());
+                        }
+                        return removed;
+                    }
+                }
+                return false;
+            }
+            _ => unreachable!(),
         }
     }
+    false
 }
 
 fn clip_blocks(
@@ -1476,19 +1631,6 @@ fn split_paragraph_at(paragraph: &RichParagraph, byte: usize) -> (RichParagraph,
     (left, right)
 }
 
-fn unwrap_list(list: RichList) -> Vec<RichBlock> {
-    let mut out = Vec::new();
-    for item in list.items {
-        for block in item {
-            match block {
-                RichBlock::List(nested) => out.extend(unwrap_list(nested)),
-                other => out.push(other),
-            }
-        }
-    }
-    out
-}
-
 fn table_with_cells(rows: usize, columns: usize) -> RichTable {
     let mut table = RichTable::default();
     for row_index in 0..rows {
@@ -1510,6 +1652,387 @@ fn default_empty_paragraph() -> RichBlock {
     RichBlock::Paragraph(RichParagraph::default())
 }
 
+fn convert_leaf_kind(block: &mut RichBlock, kind: RichBlockKind) -> bool {
+    match kind {
+        RichBlockKind::Paragraph => match block {
+            RichBlock::Paragraph(_) => false,
+            RichBlock::Heading { paragraph, .. } => {
+                *block = RichBlock::Paragraph(paragraph.clone());
+                true
+            }
+            RichBlock::CodeBlock { text, .. } => {
+                *block =
+                    RichBlock::Paragraph(RichParagraph::new(vec![RichRun::plain(text.clone())]));
+                true
+            }
+            _ => false,
+        },
+        RichBlockKind::Heading(level) => {
+            assert!(
+                (1..=6).contains(&level),
+                "a heading level lies between 1 and 6"
+            );
+            if matches!(block, RichBlock::Heading { level: current, .. } if *current == level) {
+                return false;
+            }
+            let paragraph = match block {
+                RichBlock::Paragraph(paragraph) | RichBlock::Heading { paragraph, .. } => {
+                    paragraph.clone()
+                }
+                RichBlock::CodeBlock { text, .. } => {
+                    RichParagraph::new(vec![RichRun::plain(text.clone())])
+                }
+                _ => return false,
+            };
+            *block = RichBlock::Heading { level, paragraph };
+            true
+        }
+        RichBlockKind::Code => match block {
+            RichBlock::CodeBlock { .. } => false,
+            RichBlock::Paragraph(paragraph) | RichBlock::Heading { paragraph, .. } => {
+                let text = paragraph.text();
+                *block = RichBlock::CodeBlock {
+                    language: None,
+                    text,
+                };
+                true
+            }
+            _ => false,
+        },
+        RichBlockKind::List { .. } | RichBlockKind::Quote => {
+            unreachable!("block conversion handles containers separately")
+        }
+    }
+}
+
+fn convert_leaf_kinds(
+    blocks: &mut [RichBlock],
+    counter: &mut usize,
+    start: usize,
+    end: usize,
+    kind: RichBlockKind,
+    changed: &mut bool,
+) {
+    for block in blocks {
+        match block {
+            RichBlock::Paragraph(_) | RichBlock::Heading { .. } | RichBlock::CodeBlock { .. } => {
+                let index = *counter;
+                *counter += 1;
+                if index >= start && index <= end && convert_leaf_kind(block, kind) {
+                    *changed = true;
+                }
+            }
+            RichBlock::List(list) => {
+                for item in &mut list.items {
+                    convert_leaf_kinds(item, counter, start, end, kind, changed);
+                }
+            }
+            RichBlock::Table(table) => {
+                for row in &mut table.rows {
+                    for cell in &mut row.cells {
+                        convert_leaf_kinds(&mut cell.blocks, counter, start, end, kind, changed);
+                    }
+                }
+            }
+            RichBlock::BlockQuote(inner) => {
+                convert_leaf_kinds(inner, counter, start, end, kind, changed);
+            }
+        }
+    }
+}
+
+fn apply_list_kind_to_item(
+    blocks: Vec<RichBlock>,
+    counter: &mut usize,
+    start: usize,
+    end: usize,
+    ordered: bool,
+    changed: &mut bool,
+) -> (Vec<RichBlock>, bool) {
+    let mut direct = false;
+    let mut out = Vec::new();
+    for block in blocks {
+        match block {
+            leaf @ (RichBlock::Paragraph(_)
+            | RichBlock::Heading { .. }
+            | RichBlock::CodeBlock { .. }) => {
+                let index = *counter;
+                *counter += 1;
+                if index >= start && index <= end {
+                    direct = true;
+                }
+                out.push(leaf);
+            }
+            RichBlock::List(list) => {
+                out.extend(apply_list_kind_to_list(
+                    list, counter, start, end, ordered, changed,
+                ));
+            }
+            RichBlock::BlockQuote(inner) => {
+                let inner = apply_list_kind_to_blocks(inner, counter, start, end, ordered, changed);
+                out.push(RichBlock::BlockQuote(inner));
+            }
+            RichBlock::Table(mut table) => {
+                for row in &mut table.rows {
+                    for cell in &mut row.cells {
+                        let blocks = std::mem::take(&mut cell.blocks);
+                        cell.blocks = apply_list_kind_to_blocks(
+                            blocks, counter, start, end, ordered, changed,
+                        );
+                    }
+                }
+                out.push(RichBlock::Table(table));
+            }
+        }
+    }
+    (out, direct)
+}
+
+fn apply_list_kind_to_list(
+    list: RichList,
+    counter: &mut usize,
+    start: usize,
+    end: usize,
+    ordered: bool,
+    changed: &mut bool,
+) -> Vec<RichBlock> {
+    let original_ordered = list.ordered;
+    let original_start = list.start;
+    let mut results = Vec::with_capacity(list.items.len());
+    for item in list.items {
+        results.push(apply_list_kind_to_item(
+            item, counter, start, end, ordered, changed,
+        ));
+    }
+    let direct = results.iter().any(|(_, selected)| *selected);
+    if direct && original_ordered == ordered {
+        *changed = true;
+        let mut out = Vec::new();
+        let mut pending = Vec::new();
+        let mut pending_start = original_start;
+        for (index, (blocks, selected)) in results.into_iter().enumerate() {
+            if selected {
+                if !pending.is_empty() {
+                    out.push(RichBlock::List(RichList {
+                        ordered: original_ordered,
+                        start: pending_start,
+                        items: std::mem::take(&mut pending),
+                    }));
+                }
+                out.extend(blocks);
+            } else {
+                if pending.is_empty() {
+                    pending_start = original_start + index as u64;
+                }
+                pending.push(blocks);
+            }
+        }
+        if !pending.is_empty() {
+            out.push(RichBlock::List(RichList {
+                ordered: original_ordered,
+                start: pending_start,
+                items: pending,
+            }));
+        }
+        out
+    } else {
+        let new_ordered = if direct {
+            *changed = true;
+            ordered
+        } else {
+            original_ordered
+        };
+        vec![RichBlock::List(RichList {
+            ordered: new_ordered,
+            start: original_start,
+            items: results.into_iter().map(|(blocks, _)| blocks).collect(),
+        })]
+    }
+}
+
+fn apply_list_kind_to_blocks(
+    blocks: Vec<RichBlock>,
+    counter: &mut usize,
+    start: usize,
+    end: usize,
+    ordered: bool,
+    changed: &mut bool,
+) -> Vec<RichBlock> {
+    let mut out = Vec::new();
+    let mut open_list = false;
+    for block in blocks {
+        match block {
+            leaf @ (RichBlock::Paragraph(_)
+            | RichBlock::Heading { .. }
+            | RichBlock::CodeBlock { .. }) => {
+                let index = *counter;
+                *counter += 1;
+                if index >= start && index <= end {
+                    if open_list {
+                        let Some(RichBlock::List(list)) = out.last_mut() else {
+                            panic!("an open converted list block");
+                        };
+                        list.items.push(vec![leaf]);
+                    } else {
+                        out.push(RichBlock::List(RichList {
+                            ordered,
+                            start: 1,
+                            items: vec![vec![leaf]],
+                        }));
+                        open_list = true;
+                    }
+                    *changed = true;
+                } else {
+                    out.push(leaf);
+                    open_list = false;
+                }
+            }
+            RichBlock::List(list) => {
+                open_list = false;
+                out.extend(apply_list_kind_to_list(
+                    list, counter, start, end, ordered, changed,
+                ));
+            }
+            RichBlock::BlockQuote(inner) => {
+                open_list = false;
+                let inner = apply_list_kind_to_blocks(inner, counter, start, end, ordered, changed);
+                out.push(RichBlock::BlockQuote(inner));
+            }
+            RichBlock::Table(mut table) => {
+                open_list = false;
+                for row in &mut table.rows {
+                    for cell in &mut row.cells {
+                        let blocks = std::mem::take(&mut cell.blocks);
+                        cell.blocks = apply_list_kind_to_blocks(
+                            blocks, counter, start, end, ordered, changed,
+                        );
+                    }
+                }
+                out.push(RichBlock::Table(table));
+            }
+        }
+    }
+    out
+}
+
+fn apply_quote_kind_to_blocks(
+    blocks: Vec<RichBlock>,
+    counter: &mut usize,
+    start: usize,
+    end: usize,
+    changed: &mut bool,
+) -> Vec<RichBlock> {
+    let mut out = Vec::new();
+    let mut open_quote = false;
+    for block in blocks {
+        match block {
+            leaf @ (RichBlock::Paragraph(_)
+            | RichBlock::Heading { .. }
+            | RichBlock::CodeBlock { .. }) => {
+                let index = *counter;
+                *counter += 1;
+                if index >= start && index <= end {
+                    if open_quote {
+                        let Some(RichBlock::BlockQuote(inner)) = out.last_mut() else {
+                            panic!("an open converted quote block");
+                        };
+                        inner.push(leaf);
+                    } else {
+                        out.push(RichBlock::BlockQuote(vec![leaf]));
+                        open_quote = true;
+                    }
+                    *changed = true;
+                } else {
+                    out.push(leaf);
+                    open_quote = false;
+                }
+            }
+            RichBlock::List(mut list) => {
+                open_quote = false;
+                for item in &mut list.items {
+                    let blocks = std::mem::take(item);
+                    *item = apply_quote_kind_to_blocks(blocks, counter, start, end, changed);
+                }
+                out.push(RichBlock::List(list));
+            }
+            RichBlock::Table(mut table) => {
+                open_quote = false;
+                for row in &mut table.rows {
+                    for cell in &mut row.cells {
+                        let blocks = std::mem::take(&mut cell.blocks);
+                        cell.blocks =
+                            apply_quote_kind_to_blocks(blocks, counter, start, end, changed);
+                    }
+                }
+                out.push(RichBlock::Table(table));
+            }
+            RichBlock::BlockQuote(inner) => {
+                open_quote = false;
+                let count = blocks_leaf_count(&inner);
+                let first = *counter;
+                *counter += count;
+                if count > 0 && first <= end && first + count > start {
+                    out.extend(inner);
+                    *changed = true;
+                } else {
+                    out.push(RichBlock::BlockQuote(inner));
+                }
+            }
+        }
+    }
+    out
+}
+
+fn find_list_item(address: &LeafAddress) -> Option<(BlockPath, usize)> {
+    let mut block = address.block.clone();
+    loop {
+        match block.container.clone() {
+            ContainerPath::ListItem { list, item } => return Some((*list, item)),
+            ContainerPath::Root => return None,
+            ContainerPath::Quote { quote } => block = *quote,
+            ContainerPath::Cell { table, .. } => block = *table,
+        }
+    }
+}
+
+fn address_in_list_item(address: &LeafAddress, list_path: &BlockPath, item: usize) -> bool {
+    let mut block = address.block.clone();
+    loop {
+        match block.container.clone() {
+            ContainerPath::ListItem {
+                list,
+                item: container_item,
+            } => {
+                if *list == *list_path && container_item == item {
+                    return true;
+                }
+                block = *list;
+            }
+            ContainerPath::Root => return false,
+            ContainerPath::Quote { quote } => block = *quote,
+            ContainerPath::Cell { table, .. } => block = *table,
+        }
+    }
+}
+
+fn list_item_leaf_range(
+    leaves: &[LeafAddress],
+    list_path: &BlockPath,
+    item: usize,
+) -> Range<usize> {
+    let first = leaves
+        .iter()
+        .position(|address| address_in_list_item(address, list_path, item));
+    let Some(first) = first else {
+        return 0..0;
+    };
+    let last = leaves
+        .iter()
+        .rposition(|address| address_in_list_item(address, list_path, item))
+        .expect("the list item has leaves");
+    first..last + 1
+}
+
 fn snapshot_document(document: &mut RichDocument) -> Vec<LeafAddress> {
     if document.blocks.is_empty() {
         document.blocks.push(default_empty_paragraph());
@@ -1526,6 +2049,13 @@ struct RichSnapshot {
     focus: RichDocumentPos,
 }
 
+#[derive(Clone, Debug)]
+struct RichPreedit {
+    base: RichSnapshot,
+    start: RichDocumentPos,
+    text: String,
+}
+
 pub struct RichTextEditor {
     document: RichDocument,
     anchor: RichDocumentPos,
@@ -1533,6 +2063,7 @@ pub struct RichTextEditor {
     revision: u64,
     undo: Vec<RichSnapshot>,
     redo: Vec<RichSnapshot>,
+    preedit: Option<RichPreedit>,
 }
 
 impl RichTextEditor {
@@ -1544,6 +2075,7 @@ impl RichTextEditor {
             revision: 1,
             undo: Vec::new(),
             redo: Vec::new(),
+            preedit: None,
         }
     }
 
@@ -1565,6 +2097,68 @@ impl RichTextEditor {
 
     pub fn has_selection(&self) -> bool {
         self.anchor != self.focus
+    }
+
+    pub fn has_preedit(&self) -> bool {
+        self.preedit.is_some()
+    }
+
+    pub fn set_preedit(&mut self, text: &str) -> bool {
+        if let Some(active) = &self.preedit
+            && active.text == text
+        {
+            return false;
+        }
+        if text.is_empty() {
+            return self.cancel_preedit();
+        }
+        let base = match self.preedit.take() {
+            Some(active) => active.base,
+            None => self.snapshot(),
+        };
+        self.document = base.document.clone();
+        self.anchor = base.anchor;
+        self.focus = base.focus;
+        let start = self
+            .selection_range()
+            .map_or(self.focus, |(start, _)| start);
+        self.insert_text_internal(text);
+        self.preedit = Some(RichPreedit {
+            base,
+            start,
+            text: text.to_string(),
+        });
+        self.revision += 1;
+        true
+    }
+
+    pub fn cancel_preedit(&mut self) -> bool {
+        let Some(active) = self.preedit.take() else {
+            return false;
+        };
+        self.document = active.base.document;
+        self.anchor = active.base.anchor;
+        self.focus = active.base.focus;
+        self.revision += 1;
+        true
+    }
+
+    fn leave_preedit(&mut self) {
+        if self.preedit.is_some() {
+            self.cancel_preedit();
+        }
+    }
+
+    fn preedit_range(&self) -> Option<(RichDocumentPos, RichDocumentPos)> {
+        let active = self.preedit.as_ref()?;
+        Some((
+            active.start,
+            if position_order(active.start, self.focus) == Ordering::Less {
+                self.focus
+            } else {
+                active.start
+            },
+        ))
     }
 
     pub fn selection_plain_offsets(&self) -> (usize, usize) {
@@ -1599,6 +2193,7 @@ impl RichTextEditor {
     }
 
     pub fn set_document(&mut self, document: RichDocument) -> bool {
+        self.leave_preedit();
         if self.document == document {
             return false;
         }
@@ -1655,6 +2250,7 @@ impl RichTextEditor {
     }
 
     pub fn undo(&mut self) -> bool {
+        self.leave_preedit();
         let Some(snapshot) = self.undo.pop() else {
             return false;
         };
@@ -1664,6 +2260,7 @@ impl RichTextEditor {
     }
 
     pub fn redo(&mut self) -> bool {
+        self.leave_preedit();
         let Some(snapshot) = self.redo.pop() else {
             return false;
         };
@@ -1713,6 +2310,8 @@ impl RichTextEditor {
             self.collapse(RichDocumentPos { leaf: 0, byte: 0 });
             return;
         }
+        let start = clamp_position(&self.document, &leaves, start);
+        let end = clamp_position(&self.document, &leaves, end);
         if start.leaf == end.leaf {
             let address = leaves[start.leaf].clone();
             self.delete_leaf_range(&address, start.byte..end.byte);
@@ -1720,8 +2319,18 @@ impl RichTextEditor {
             return;
         }
         let suffix = suffix_content(&self.document, &leaves, end);
+        let start_in_table = cell_of_address(&leaves[start.leaf]).is_some();
+        let end_in_table = cell_of_address(&leaves[end.leaf]).is_some();
         let mut counter = 0usize;
-        delete_blocks_range(&mut self.document.blocks, &mut counter, start, end, &suffix);
+        let blocks = std::mem::take(&mut self.document.blocks);
+        self.document.blocks = if start_in_table || end_in_table {
+            delete_without_merge_blocks(blocks, &mut counter, start, end, &suffix)
+        } else {
+            delete_merge_blocks(blocks, &mut counter, start, end, &suffix)
+        };
+        if self.document.blocks.is_empty() {
+            self.document.blocks.push(default_empty_paragraph());
+        }
         let leaves = self.leaves();
         let position = clamp_position(&self.document, &leaves, start);
         self.collapse(position);
@@ -1814,7 +2423,13 @@ impl RichTextEditor {
         if text.is_empty() {
             return false;
         }
+        self.leave_preedit();
         let snapshot = self.snapshot();
+        self.insert_text_internal(text);
+        self.commit_change(snapshot)
+    }
+
+    fn insert_text_internal(&mut self, text: &str) {
         snapshot_document(&mut self.document);
         if self.has_selection() {
             self.delete_selection_internal();
@@ -1856,10 +2471,10 @@ impl RichTextEditor {
         let leaves = self.leaves();
         self.anchor = clamp_position(&self.document, &leaves, self.anchor);
         self.focus = clamp_position(&self.document, &leaves, self.focus);
-        self.commit_change(snapshot)
     }
 
     pub fn enter(&mut self) -> bool {
+        self.leave_preedit();
         let snapshot = self.snapshot();
         snapshot_document(&mut self.document);
         if self.has_selection() {
@@ -1870,6 +2485,7 @@ impl RichTextEditor {
     }
 
     pub fn backspace(&mut self) -> bool {
+        self.leave_preedit();
         let snapshot = self.snapshot();
         let leaves = self.leaves();
         if leaves.is_empty() {
@@ -1899,69 +2515,29 @@ impl RichTextEditor {
         if !paragraph_like(&previous_address) {
             return false;
         }
-        let previous_len;
-        let same_container = previous_address.block.container == address.block.container;
-        let direct_blocks =
-            same_container && previous_address.block.index + 1 == address.block.index;
-        let current_list_item = match &address.block.container {
-            ContainerPath::ListItem { list, item } if address.block.index == 0 && *item > 0 => {
-                Some((list.clone(), *item))
-            }
-            _ => None,
-        };
-        let list_merge = match (&current_list_item, &previous_address.block.container) {
-            (
-                Some((current_list, current_item)),
-                ContainerPath::ListItem {
-                    list: previous_list,
-                    item: previous_item,
-                },
-            ) => current_list == previous_list && *current_item == previous_item + 1,
-            _ => false,
-        };
-        if direct_blocks || list_merge {
-            let incoming = match block_mut(&mut self.document, &address.block) {
-                RichBlock::Paragraph(paragraph) | RichBlock::Heading { paragraph, .. } => {
-                    paragraph.clone()
-                }
-                _ => unreachable!(),
-            };
-            let previous = match block_mut(&mut self.document, &previous_address.block) {
-                RichBlock::Paragraph(paragraph) | RichBlock::Heading { paragraph, .. } => paragraph,
-                _ => unreachable!(),
-            };
-            previous_len = previous.text_len();
-            previous.append(&incoming);
-            if direct_blocks {
-                let blocks = container_blocks_mut(&mut self.document, &address.block.container);
-                blocks.remove(address.block.index);
-            } else {
-                let (list_path, item) = current_list_item.expect("a list merge has a list item");
-                let item_empty = {
-                    let item_blocks =
-                        container_blocks_mut(&mut self.document, &address.block.container);
-                    item_blocks.remove(address.block.index);
-                    item_blocks.is_empty()
-                };
-                if item_empty {
-                    match block_mut(&mut self.document, &list_path) {
-                        RichBlock::List(list) => {
-                            list.items.remove(item);
-                        }
-                        _ => panic!("a list item belongs to a list"),
-                    }
-                }
-            }
-            self.collapse(RichDocumentPos {
-                leaf: focus.leaf - 1,
-                byte: previous_len,
-            });
-            return self.commit_change(snapshot);
+        let current_cell = cell_of_address(&address);
+        let previous_cell = cell_of_address(&previous_address);
+        if current_cell != previous_cell && (current_cell.is_some() || previous_cell.is_some()) {
+            return false;
         }
-        false
+        let incoming = paragraph_of(block_ref(&self.document, &address.block)).clone();
+        let previous_len = leaf_text_len(&self.document, &previous_address);
+        append_paragraph_block(
+            block_mut(&mut self.document, &previous_address.block),
+            &incoming,
+        );
+        let mut counter = 0usize;
+        let removed = remove_leaf_at(&mut self.document.blocks, focus.leaf, &mut counter);
+        assert!(removed, "the current leaf exists during backspace");
+        self.collapse(RichDocumentPos {
+            leaf: focus.leaf - 1,
+            byte: previous_len,
+        });
+        self.commit_change(snapshot)
     }
 
     pub fn delete(&mut self) -> bool {
+        self.leave_preedit();
         let snapshot = self.snapshot();
         let leaves = self.leaves();
         if leaves.is_empty() {
@@ -1987,24 +2563,21 @@ impl RichTextEditor {
             return false;
         }
         let next_address = leaves[focus.leaf + 1].clone();
-        if next_address.block.container != address.block.container
-            || next_address.block.index != address.block.index + 1
-        {
+        let current_cell = cell_of_address(&address);
+        let next_cell = cell_of_address(&next_address);
+        if current_cell != next_cell && (current_cell.is_some() || next_cell.is_some()) {
             return false;
         }
-        let incoming = match block_mut(&mut self.document, &next_address.block) {
-            RichBlock::Paragraph(paragraph) | RichBlock::Heading { paragraph, .. } => {
-                paragraph.clone()
-            }
-            _ => unreachable!(),
-        };
-        if let RichBlock::Paragraph(paragraph) | RichBlock::Heading { paragraph, .. } =
-            block_mut(&mut self.document, &address.block)
-        {
-            paragraph.append(&incoming);
-        }
-        let blocks = container_blocks_mut(&mut self.document, &address.block.container);
-        blocks.remove(next_address.block.index);
+        let incoming = paragraph_of(block_ref(&self.document, &next_address.block)).clone();
+        let current_len = text.len();
+        append_paragraph_block(block_mut(&mut self.document, &address.block), &incoming);
+        let mut counter = 0usize;
+        let removed = remove_leaf_at(&mut self.document.blocks, focus.leaf + 1, &mut counter);
+        assert!(removed, "the next leaf exists during delete");
+        self.collapse(RichDocumentPos {
+            leaf: focus.leaf,
+            byte: current_len,
+        });
         self.commit_change(snapshot)
     }
 
@@ -2016,6 +2589,7 @@ impl RichTextEditor {
         if source.blocks.is_empty() {
             return false;
         }
+        self.leave_preedit();
         let mut source_leaves = Vec::new();
         collect_leaves(&source.blocks, &ContainerPath::Root, &mut source_leaves);
         if source_leaves.is_empty() {
@@ -2162,6 +2736,7 @@ impl RichTextEditor {
 
     pub fn cut_selection(&mut self) -> Option<String> {
         let selected = self.selected_text()?;
+        self.leave_preedit();
         let snapshot = self.snapshot();
         self.delete_selection_internal();
         self.commit_change(snapshot);
@@ -2193,6 +2768,7 @@ impl RichTextEditor {
     }
 
     pub fn select_all(&mut self) -> bool {
+        self.leave_preedit();
         let leaves = self.leaves();
         let (anchor, focus) = if leaves.is_empty() {
             (
@@ -2220,6 +2796,7 @@ impl RichTextEditor {
     }
 
     pub fn clear_selection(&mut self) -> bool {
+        self.leave_preedit();
         if self.anchor == self.focus {
             return false;
         }
@@ -2229,6 +2806,7 @@ impl RichTextEditor {
     }
 
     pub fn set_selection(&mut self, anchor: RichDocumentPos, focus: RichDocumentPos) -> bool {
+        self.leave_preedit();
         let leaves = self.leaves();
         let anchor = clamp_position(&self.document, &leaves, anchor);
         let focus = clamp_position(&self.document, &leaves, focus);
@@ -2248,6 +2826,7 @@ impl RichTextEditor {
         x: f32,
         y: f32,
     ) -> bool {
+        self.leave_preedit();
         if layout.leaves.is_empty() || self.leaves().is_empty() {
             self.ensure_paragraph();
             self.collapse(RichDocumentPos { leaf: 0, byte: 0 });
@@ -2321,6 +2900,7 @@ impl RichTextEditor {
         x: f32,
         y: f32,
     ) -> bool {
+        self.leave_preedit();
         let leaves = self.leaves();
         if leaves.is_empty() || layout.leaves.is_empty() {
             return false;
@@ -2372,6 +2952,7 @@ impl RichTextEditor {
         motion: EditorMotion,
         extend: bool,
     ) -> bool {
+        self.leave_preedit();
         let leaves = self.leaves();
         if leaves.is_empty() || layout.leaves.len() != leaves.len() {
             let target = match motion {
@@ -2511,6 +3092,27 @@ impl RichTextEditor {
         let Some((start, end)) = self.selection_range() else {
             return Vec::new();
         };
+        self.range_rects(engine, layout, start, end)
+    }
+
+    pub fn preedit_rects(
+        &mut self,
+        engine: &mut TextEngine,
+        layout: &RichDocumentLayout,
+    ) -> Vec<Rect> {
+        let Some((start, end)) = self.preedit_range() else {
+            return Vec::new();
+        };
+        self.range_rects(engine, layout, start, end)
+    }
+
+    fn range_rects(
+        &mut self,
+        engine: &mut TextEngine,
+        layout: &RichDocumentLayout,
+        start: RichDocumentPos,
+        end: RichDocumentPos,
+    ) -> Vec<Rect> {
         let mut rects = Vec::new();
         for leaf_index in start.leaf..=end.leaf {
             let Some(leaf) = layout.leaves.get(leaf_index) else {
@@ -2552,6 +3154,7 @@ impl RichTextEditor {
         if !self.has_selection() || properties.is_empty() {
             return false;
         }
+        self.leave_preedit();
         let snapshot = self.snapshot();
         let leaves = self.leaves();
         let Some((start, end)) = self.selection_range() else {
@@ -2589,6 +3192,7 @@ impl RichTextEditor {
         if !self.has_selection() {
             return false;
         }
+        self.leave_preedit();
         let snapshot = self.snapshot();
         let leaves = self.leaves();
         let Some((start, end)) = self.selection_range() else {
@@ -2652,6 +3256,7 @@ impl RichTextEditor {
     }
 
     pub fn set_alignment(&mut self, align: Option<RichAlign>) -> bool {
+        self.leave_preedit();
         let snapshot = self.snapshot();
         let leaves = self.leaves();
         if leaves.is_empty() {
@@ -2675,116 +3280,211 @@ impl RichTextEditor {
     }
 
     pub fn set_block_kind(&mut self, kind: RichBlockKind) -> bool {
+        self.leave_preedit();
         let snapshot = self.snapshot();
         let leaves = snapshot_document(&mut self.document);
-        let focus = clamp_position(&self.document, &leaves, self.focus);
-        self.collapse(focus);
-        let address = leaves[focus.leaf].clone();
+        let (start, end) = self.selection_range().unwrap_or((self.focus, self.focus));
+        let start = clamp_position(&self.document, &leaves, start);
+        let end = clamp_position(&self.document, &leaves, end);
+        let mut changed = false;
+        let mut counter = 0usize;
         match kind {
-            RichBlockKind::Paragraph => {
-                if matches!(address.kind, LeafKind::Paragraph) {
-                    return self.commit_change(snapshot);
-                }
-                let paragraph = match block_mut(&mut self.document, &address.block) {
-                    RichBlock::Heading { paragraph, .. } => paragraph.clone(),
-                    RichBlock::CodeBlock { text, .. } => {
-                        RichParagraph::new(vec![RichRun::plain(text.clone())])
-                    }
-                    _ => return self.commit_change(snapshot),
-                };
-                *block_mut(&mut self.document, &address.block) = RichBlock::Paragraph(paragraph);
-            }
-            RichBlockKind::Heading(level) => {
-                assert!(
-                    (1..=6).contains(&level),
-                    "a heading level lies between 1 and 6"
+            RichBlockKind::Paragraph | RichBlockKind::Heading(_) | RichBlockKind::Code => {
+                convert_leaf_kinds(
+                    &mut self.document.blocks,
+                    &mut counter,
+                    start.leaf,
+                    end.leaf,
+                    kind,
+                    &mut changed,
                 );
-                if matches!(address.kind, LeafKind::Heading(current) if current == level) {
-                    return self.commit_change(snapshot);
-                }
-                let paragraph = match block_mut(&mut self.document, &address.block) {
-                    RichBlock::Paragraph(paragraph) | RichBlock::Heading { paragraph, .. } => {
-                        paragraph.clone()
-                    }
-                    RichBlock::CodeBlock { text, .. } => {
-                        RichParagraph::new(vec![RichRun::plain(text.clone())])
-                    }
-                    _ => return self.commit_change(snapshot),
-                };
-                *block_mut(&mut self.document, &address.block) =
-                    RichBlock::Heading { level, paragraph };
-            }
-            RichBlockKind::Code => {
-                if matches!(address.kind, LeafKind::CodeBlock) {
-                    return self.commit_change(snapshot);
-                }
-                let text = match block_mut(&mut self.document, &address.block) {
-                    RichBlock::Paragraph(paragraph) | RichBlock::Heading { paragraph, .. } => {
-                        paragraph.text()
-                    }
-                    _ => return self.commit_change(snapshot),
-                };
-                *block_mut(&mut self.document, &address.block) = RichBlock::CodeBlock {
-                    language: None,
-                    text,
-                };
             }
             RichBlockKind::List { ordered } => {
-                if let Some(list_path) = find_list_ancestor(&address) {
-                    let current_ordered = match block_ref(&self.document, &list_path) {
-                        RichBlock::List(list) => list.ordered,
-                        _ => panic!("a list ancestor is a list"),
-                    };
-                    if current_ordered == ordered {
-                        let list_block = block_ref(&self.document, &list_path).clone();
-                        let RichBlock::List(list) = list_block else {
-                            panic!("a list ancestor is a list");
-                        };
-                        let replacement = unwrap_list(list);
-                        let blocks = container_blocks_mut(&mut self.document, &list_path.container);
-                        blocks.remove(list_path.index);
-                        for (offset, block) in replacement.into_iter().enumerate() {
-                            blocks.insert(list_path.index + offset, block);
-                        }
-                    } else if let RichBlock::List(list) = block_mut(&mut self.document, &list_path)
-                    {
-                        list.ordered = ordered;
-                    }
-                } else {
-                    let block = block_ref(&self.document, &address.block).clone();
-                    let wrapped = RichBlock::List(RichList {
-                        ordered,
-                        start: 1,
-                        items: vec![vec![block]],
-                    });
-                    *block_mut(&mut self.document, &address.block) = wrapped;
-                }
+                let blocks = std::mem::take(&mut self.document.blocks);
+                self.document.blocks = apply_list_kind_to_blocks(
+                    blocks,
+                    &mut counter,
+                    start.leaf,
+                    end.leaf,
+                    ordered,
+                    &mut changed,
+                );
             }
             RichBlockKind::Quote => {
-                if let Some(quote_path) = find_quote_ancestor(&address) {
-                    let quote_block = block_ref(&self.document, &quote_path).clone();
-                    let RichBlock::BlockQuote(inner) = quote_block else {
-                        panic!("a quote ancestor is a quote");
-                    };
-                    let blocks = container_blocks_mut(&mut self.document, &quote_path.container);
-                    blocks.remove(quote_path.index);
-                    for (offset, block) in inner.into_iter().enumerate() {
-                        blocks.insert(quote_path.index + offset, block);
-                    }
-                } else {
-                    let block = block_ref(&self.document, &address.block).clone();
-                    *block_mut(&mut self.document, &address.block) =
-                        RichBlock::BlockQuote(vec![block]);
-                }
+                let blocks = std::mem::take(&mut self.document.blocks);
+                self.document.blocks = apply_quote_kind_to_blocks(
+                    blocks,
+                    &mut counter,
+                    start.leaf,
+                    end.leaf,
+                    &mut changed,
+                );
             }
         }
-        let leaves = self.leaves();
-        self.anchor = clamp_position(&self.document, &leaves, self.anchor);
-        self.focus = clamp_position(&self.document, &leaves, self.focus);
+        if !changed {
+            return self.commit_change(snapshot);
+        }
+        let after = self.leaves();
+        assert_eq!(
+            after.len(),
+            leaves.len(),
+            "block kind conversion preserves leaf count"
+        );
         self.commit_change(snapshot)
     }
 
+    pub fn indent_list_item(&mut self) -> bool {
+        self.leave_preedit();
+        let snapshot = self.snapshot();
+        let leaves = snapshot_document(&mut self.document);
+        if leaves.is_empty() {
+            return false;
+        }
+        let focus = clamp_position(&self.document, &leaves, self.focus);
+        let Some((list_path, item)) = find_list_item(&leaves[focus.leaf]) else {
+            return false;
+        };
+        if item == 0 {
+            return false;
+        }
+        let ordered = match block_ref(&self.document, &list_path) {
+            RichBlock::List(list) => list.ordered,
+            _ => panic!("a list item ancestor is a list"),
+        };
+        match block_mut(&mut self.document, &list_path) {
+            RichBlock::List(list) => {
+                let moved = list.items.remove(item);
+                let previous = &mut list.items[item - 1];
+                let extend = matches!(
+                    previous.last(),
+                    Some(RichBlock::List(nested)) if nested.ordered == ordered
+                );
+                if extend {
+                    let Some(RichBlock::List(nested)) = previous.last_mut() else {
+                        panic!("the previous item ends with a nested list");
+                    };
+                    nested.items.push(moved);
+                } else {
+                    previous.push(RichBlock::List(RichList {
+                        ordered,
+                        start: 1,
+                        items: vec![moved],
+                    }));
+                }
+            }
+            _ => panic!("a list item ancestor is a list"),
+        }
+        self.commit_change(snapshot)
+    }
+
+    pub fn outdent_list_item(&mut self) -> bool {
+        self.leave_preedit();
+        let snapshot = self.snapshot();
+        let leaves = snapshot_document(&mut self.document);
+        if leaves.is_empty() {
+            return false;
+        }
+        let focus = clamp_position(&self.document, &leaves, self.focus);
+        let address = leaves[focus.leaf].clone();
+        let Some((list_path, item)) = find_list_item(&address) else {
+            return false;
+        };
+        let item_range = list_item_leaf_range(&leaves, &list_path, item);
+        let focus_local = focus
+            .leaf
+            .checked_sub(item_range.start)
+            .filter(|offset| *offset < item_range.len())
+            .expect("the focused leaf belongs to its list item");
+        let focus_byte = self.focus.byte;
+        let anchor = self.anchor;
+        let anchor_local = anchor
+            .leaf
+            .checked_sub(item_range.start)
+            .filter(|offset| *offset < item_range.len())
+            .map(|offset| (offset, anchor.byte));
+        let nested_parent = match &list_path.container {
+            ContainerPath::ListItem {
+                list: parent_list_path,
+                item,
+            } => Some((parent_list_path.clone(), *item)),
+            _ => None,
+        };
+        if let Some((parent_list_path, parent_item)) = nested_parent {
+            let (moved, inner_empty) = match block_mut(&mut self.document, &list_path) {
+                RichBlock::List(list) => {
+                    let moved = list.items.remove(item);
+                    (moved, list.items.is_empty())
+                }
+                _ => panic!("a list item ancestor is a list"),
+            };
+            match block_mut(&mut self.document, &parent_list_path) {
+                RichBlock::List(parent) => {
+                    if inner_empty {
+                        parent.items[parent_item].remove(list_path.index);
+                    }
+                    parent.items.insert(parent_item + 1, moved);
+                }
+                _ => panic!("the parent list item belongs to a list"),
+            }
+            let updated = self.leaves();
+            let updated_range = list_item_leaf_range(&updated, &parent_list_path, parent_item + 1);
+            let new_focus_leaf = updated_range.start + focus_local;
+            let (anchor_leaf, anchor_byte) = anchor_local
+                .map_or((new_focus_leaf, focus_byte), |(offset, byte)| {
+                    (updated_range.start + offset, byte)
+                });
+            self.anchor = RichDocumentPos {
+                leaf: anchor_leaf,
+                byte: anchor_byte,
+            };
+            self.focus = RichDocumentPos {
+                leaf: new_focus_leaf,
+                byte: focus_byte,
+            };
+        } else {
+            let container = list_path.container.clone();
+            let blocks = container_blocks_mut(&mut self.document, &container);
+            let block = blocks.remove(list_path.index);
+            let RichBlock::List(mut list) = block else {
+                panic!("a list item ancestor is a list");
+            };
+            let ordered = list.ordered;
+            let start = list.start;
+            let moved = list.items.remove(item);
+            let mut remaining = std::mem::take(&mut list.items);
+            let after = remaining.split_off(item);
+            let mut replacement = Vec::new();
+            if !remaining.is_empty() {
+                replacement.push(RichBlock::List(RichList {
+                    ordered,
+                    start,
+                    items: remaining,
+                }));
+            }
+            replacement.extend(moved);
+            if !after.is_empty() {
+                replacement.push(RichBlock::List(RichList {
+                    ordered,
+                    start: start + item as u64 + 1,
+                    items: after,
+                }));
+            }
+            blocks.splice(list_path.index..list_path.index, replacement);
+        }
+        self.commit_change(snapshot)
+    }
+
+    pub fn in_list(&self) -> bool {
+        let leaves = self.leaves();
+        if leaves.is_empty() {
+            return false;
+        }
+        let focus = clamp_position(&self.document, &leaves, self.focus);
+        find_list_item(&leaves[focus.leaf]).is_some()
+    }
+
     pub fn insert_table(&mut self, rows: usize, columns: usize) -> bool {
+        self.leave_preedit();
         assert!(
             rows > 0 && columns > 0,
             "a table has at least one row and column"
@@ -2823,6 +3523,7 @@ impl RichTextEditor {
     }
 
     pub fn insert_table_row(&mut self) -> bool {
+        self.leave_preedit();
         let snapshot = self.snapshot();
         let leaves = self.leaves();
         if leaves.is_empty() {
@@ -2881,6 +3582,7 @@ impl RichTextEditor {
     }
 
     pub fn remove_table_row(&mut self) -> bool {
+        self.leave_preedit();
         let snapshot = self.snapshot();
         let leaves = self.leaves();
         if leaves.is_empty() {
@@ -2922,6 +3624,7 @@ impl RichTextEditor {
     }
 
     pub fn insert_table_column(&mut self) -> bool {
+        self.leave_preedit();
         let snapshot = self.snapshot();
         let leaves = self.leaves();
         if leaves.is_empty() {
@@ -2943,16 +3646,21 @@ impl RichTextEditor {
                 );
                 let insert_col = (col + 1).min(columns);
                 for row in &mut table.rows {
-                    let cell = spes_data::RichCell {
-                        blocks: vec![default_empty_paragraph()],
-                        align: None,
-                        header: false,
-                    };
-                    if insert_col <= row.cells.len() {
-                        row.cells.insert(insert_col, cell);
-                    } else {
-                        row.cells.push(cell);
+                    while row.cells.len() < insert_col {
+                        row.cells.push(spes_data::RichCell {
+                            blocks: vec![default_empty_paragraph()],
+                            align: None,
+                            header: false,
+                        });
                     }
+                    row.cells.insert(
+                        insert_col,
+                        spes_data::RichCell {
+                            blocks: vec![default_empty_paragraph()],
+                            align: None,
+                            header: false,
+                        },
+                    );
                 }
                 if insert_col <= table.alignments.len() {
                     table.alignments.insert(insert_col, None);
@@ -2983,6 +3691,7 @@ impl RichTextEditor {
     }
 
     pub fn remove_table_column(&mut self) -> bool {
+        self.leave_preedit();
         let snapshot = self.snapshot();
         let leaves = self.leaves();
         if leaves.is_empty() {
@@ -3465,5 +4174,368 @@ mod tests {
         assert_eq!(editor.focus().leaf, 1);
         assert!(editor.move_cursor(&mut engine, &layout, EditorMotion::BufferEnd, false));
         assert_eq!(editor.focus(), RichDocumentPos { leaf: 1, byte: 9 });
+    }
+
+    #[test]
+    fn editor_formats_multi_block_selection_and_indents_lists() {
+        let document = RichDocument::new(vec![
+            RichBlock::paragraph("One"),
+            RichBlock::paragraph("Two"),
+            RichBlock::paragraph("Three"),
+        ]);
+        let mut editor = editor(document);
+        editor.set_selection(
+            RichDocumentPos { leaf: 0, byte: 0 },
+            RichDocumentPos { leaf: 2, byte: 5 },
+        );
+        assert!(editor.set_block_kind(RichBlockKind::Heading(2)));
+        assert!(
+            editor
+                .document()
+                .blocks
+                .iter()
+                .all(|block| matches!(block, RichBlock::Heading { level: 2, .. }))
+        );
+        assert_eq!(
+            editor.selection_range(),
+            Some((
+                RichDocumentPos { leaf: 0, byte: 0 },
+                RichDocumentPos { leaf: 2, byte: 5 }
+            ))
+        );
+        assert!(editor.set_block_kind(RichBlockKind::Paragraph));
+        assert!(editor.set_block_kind(RichBlockKind::List { ordered: false }));
+        let RichBlock::List(list) = &editor.document().blocks[0] else {
+            panic!("selected paragraphs become a list");
+        };
+        assert_eq!(list.items.len(), 3);
+        assert!(!list.ordered);
+        assert_eq!(editor.document().plain_text(), "- One\n- Two\n- Three");
+        editor.set_selection(
+            RichDocumentPos { leaf: 1, byte: 0 },
+            RichDocumentPos { leaf: 1, byte: 0 },
+        );
+        assert!(editor.indent_list_item());
+        let RichBlock::List(outer) = &editor.document().blocks[0] else {
+            panic!("outer list exists");
+        };
+        assert_eq!(outer.items.len(), 2);
+        assert!(matches!(outer.items[0].last(), Some(RichBlock::List(_))));
+        assert_eq!(editor.document().plain_text(), "- One\n- Two\n- Three");
+        assert!(editor.outdent_list_item());
+        let RichBlock::List(restored) = &editor.document().blocks[0] else {
+            panic!("outer list exists");
+        };
+        assert_eq!(restored.items.len(), 3);
+        assert_eq!(editor.document().plain_text(), "- One\n- Two\n- Three");
+        assert_eq!(editor.focus().leaf, 1);
+        editor.set_selection(
+            RichDocumentPos { leaf: 1, byte: 0 },
+            RichDocumentPos { leaf: 2, byte: 3 },
+        );
+        assert!(editor.set_block_kind(RichBlockKind::List { ordered: true }));
+        let RichBlock::List(ordered) = &editor.document().blocks[0] else {
+            panic!("list still exists");
+        };
+        assert!(ordered.ordered);
+        assert_eq!(ordered.items.len(), 3);
+        assert!(editor.set_block_kind(RichBlockKind::List { ordered: true }));
+        assert!(matches!(
+            &editor.document().blocks[0],
+            RichBlock::List(list) if list.items.len() == 1
+        ));
+        assert!(matches!(
+            editor.document().blocks[1],
+            RichBlock::Paragraph(_)
+        ));
+        assert!(matches!(
+            editor.document().blocks[2],
+            RichBlock::Paragraph(_)
+        ));
+        assert!(editor.select_all());
+        assert!(editor.set_block_kind(RichBlockKind::Quote));
+        assert!(matches!(
+            editor.document().blocks[1],
+            RichBlock::BlockQuote(_)
+        ));
+        assert!(editor.set_block_kind(RichBlockKind::Quote));
+        assert_eq!(editor.document().blocks.len(), 3);
+        assert_eq!(editor.document().plain_text(), "1. One\nTwo\nThree");
+    }
+
+    #[test]
+    fn editor_preserves_container_boundaries_on_delete_and_merge() {
+        let document = RichDocument::new(vec![
+            RichBlock::paragraph("head"),
+            RichBlock::List(RichList {
+                ordered: false,
+                start: 1,
+                items: vec![
+                    vec![RichBlock::paragraph("one")],
+                    vec![RichBlock::paragraph("two")],
+                ],
+            }),
+            RichBlock::paragraph("tail"),
+            RichBlock::BlockQuote(vec![RichBlock::paragraph("quoted")]),
+            RichBlock::Table(RichTable {
+                alignments: vec![None],
+                rows: vec![RichRow {
+                    cells: vec![RichCell {
+                        blocks: vec![RichBlock::paragraph("cell")],
+                        align: None,
+                        header: false,
+                    }],
+                }],
+            }),
+        ]);
+        let mut editor = editor(document);
+        editor.set_selection(
+            RichDocumentPos { leaf: 3, byte: 0 },
+            RichDocumentPos { leaf: 3, byte: 0 },
+        );
+        assert!(editor.backspace());
+        assert_eq!(
+            editor.document().plain_text(),
+            "head\n- one\n- twotail\nquoted\ncell"
+        );
+        assert!(matches!(editor.document().blocks[1], RichBlock::List(_)));
+        editor.set_selection(
+            RichDocumentPos { leaf: 0, byte: 4 },
+            RichDocumentPos { leaf: 0, byte: 4 },
+        );
+        assert!(editor.delete());
+        assert_eq!(
+            editor.document().plain_text(),
+            "headone\n- twotail\nquoted\ncell"
+        );
+        editor.set_selection(
+            RichDocumentPos { leaf: 2, byte: 0 },
+            RichDocumentPos { leaf: 2, byte: 0 },
+        );
+        assert!(editor.backspace());
+        assert_eq!(
+            editor.document().plain_text(),
+            "headone\n- twotailquoted\ncell"
+        );
+        assert!(
+            !editor
+                .document()
+                .blocks
+                .iter()
+                .any(|block| matches!(block, RichBlock::BlockQuote(_)))
+        );
+        let before = editor.document().clone();
+        let leaves = editor.leaves();
+        editor.set_selection(
+            RichDocumentPos {
+                leaf: leaves.len() - 1,
+                byte: 0,
+            },
+            RichDocumentPos {
+                leaf: leaves.len() - 1,
+                byte: 0,
+            },
+        );
+        assert!(!editor.backspace());
+        assert_eq!(editor.document(), &before);
+        editor.set_selection(
+            RichDocumentPos {
+                leaf: leaves.len() - 2,
+                byte: 14,
+            },
+            RichDocumentPos {
+                leaf: leaves.len() - 2,
+                byte: 14,
+            },
+        );
+        assert!(!editor.delete());
+        assert_eq!(editor.document(), &before);
+    }
+
+    #[test]
+    fn editor_keeps_table_shape_and_records_table_undo() {
+        let document = RichDocument::new(vec![
+            RichBlock::paragraph("before"),
+            RichBlock::Table(RichTable {
+                alignments: vec![None, None],
+                rows: vec![
+                    RichRow {
+                        cells: vec![
+                            RichCell {
+                                blocks: vec![RichBlock::paragraph("Alpha")],
+                                align: None,
+                                header: false,
+                            },
+                            RichCell {
+                                blocks: vec![RichBlock::paragraph("Beta")],
+                                align: None,
+                                header: false,
+                            },
+                        ],
+                    },
+                    RichRow {
+                        cells: vec![
+                            RichCell {
+                                blocks: vec![RichBlock::paragraph("Gamma")],
+                                align: None,
+                                header: false,
+                            },
+                            RichCell {
+                                blocks: vec![RichBlock::paragraph("Delta")],
+                                align: None,
+                                header: false,
+                            },
+                        ],
+                    },
+                ],
+            }),
+            RichBlock::paragraph("after"),
+        ]);
+        let table_texts = |editor: &RichTextEditor| -> Vec<Vec<String>> {
+            let Some(RichBlock::Table(table)) = editor
+                .document()
+                .blocks
+                .iter()
+                .find(|block| matches!(block, RichBlock::Table(_)))
+            else {
+                panic!("table exists");
+            };
+            table
+                .rows
+                .iter()
+                .map(|row| {
+                    row.cells
+                        .iter()
+                        .map(|cell| {
+                            assert!(!cell.blocks.is_empty(), "cells stay non-empty");
+                            cell.blocks[0].paragraph_text().unwrap_or_default()
+                        })
+                        .collect()
+                })
+                .collect()
+        };
+        let mut editor = editor(document);
+        editor.set_selection(
+            RichDocumentPos { leaf: 1, byte: 2 },
+            RichDocumentPos { leaf: 2, byte: 2 },
+        );
+        assert!(editor.backspace());
+        assert_eq!(
+            table_texts(&editor),
+            vec![
+                vec!["Al".to_string(), "ta".to_string()],
+                vec!["Gamma".to_string(), "Delta".to_string()]
+            ]
+        );
+        editor.set_selection(
+            RichDocumentPos { leaf: 1, byte: 0 },
+            RichDocumentPos { leaf: 3, byte: 2 },
+        );
+        assert!(editor.backspace());
+        assert_eq!(
+            table_texts(&editor),
+            vec![
+                vec!["".to_string(), "".to_string()],
+                vec!["mma".to_string(), "Delta".to_string()]
+            ]
+        );
+        editor.set_selection(
+            RichDocumentPos { leaf: 0, byte: 0 },
+            RichDocumentPos { leaf: 5, byte: 5 },
+        );
+        assert!(editor.backspace());
+        assert!(
+            !editor
+                .document()
+                .blocks
+                .iter()
+                .any(|block| matches!(block, RichBlock::Table(_)))
+        );
+
+        let mut table_editor =
+            RichTextEditor::new(RichDocument::new(vec![RichBlock::paragraph("x")]));
+        table_editor.set_selection(
+            RichDocumentPos { leaf: 0, byte: 1 },
+            RichDocumentPos { leaf: 0, byte: 1 },
+        );
+        assert!(table_editor.insert_table(2, 2));
+        let table = |editor: &RichTextEditor| -> (usize, usize) {
+            let Some(RichBlock::Table(table)) = editor
+                .document()
+                .blocks
+                .iter()
+                .find(|block| matches!(block, RichBlock::Table(_)))
+            else {
+                panic!("table exists");
+            };
+            (table.rows.len(), table.rows[0].cells.len())
+        };
+        assert_eq!(table(&table_editor), (2, 2));
+        assert!(table_editor.insert_table_row());
+        assert_eq!(table(&table_editor), (3, 2));
+        assert!(table_editor.undo());
+        assert_eq!(table(&table_editor), (2, 2));
+        assert!(table_editor.redo());
+        assert_eq!(table(&table_editor), (3, 2));
+        assert!(table_editor.remove_table_row());
+        assert_eq!(table(&table_editor), (2, 2));
+        assert!(table_editor.undo());
+        assert_eq!(table(&table_editor), (3, 2));
+        assert!(table_editor.insert_table_column());
+        assert_eq!(table(&table_editor), (3, 3));
+        assert!(table_editor.undo());
+        assert_eq!(table(&table_editor), (3, 2));
+        assert!(table_editor.redo());
+        assert_eq!(table(&table_editor), (3, 3));
+        assert!(table_editor.remove_table_column());
+        assert_eq!(table(&table_editor), (3, 2));
+        assert!(table_editor.undo());
+        assert_eq!(table(&table_editor), (3, 3));
+    }
+
+    #[test]
+    fn editor_preedit_previews_cancels_and_commits() {
+        let document = RichDocument::new(vec![RichBlock::paragraph("abcd")]);
+        let mut engine = TextEngine::new();
+        let base = base_format();
+        let mut editor = editor(document);
+        editor.set_selection(
+            RichDocumentPos { leaf: 0, byte: 1 },
+            RichDocumentPos { leaf: 0, byte: 3 },
+        );
+        assert!(editor.set_preedit("ni"));
+        assert!(editor.has_preedit());
+        assert_eq!(editor.document().plain_text(), "anid");
+        let layout = layout_rich_document(&mut engine, editor.document(), &base, 200.0);
+        assert!(!editor.preedit_rects(&mut engine, &layout).is_empty());
+        assert!(editor.caret_rect(&mut engine, &layout).is_some());
+        assert!(!editor.set_preedit("ni"));
+        assert!(editor.set_preedit("你好"));
+        assert_eq!(editor.document().plain_text(), "a你好d");
+        let layout = layout_rich_document(&mut engine, editor.document(), &base, 200.0);
+        assert!(!editor.preedit_rects(&mut engine, &layout).is_empty());
+        assert!(editor.cancel_preedit());
+        assert!(!editor.has_preedit());
+        assert_eq!(editor.document().plain_text(), "abcd");
+        assert_eq!(
+            editor.selection_range(),
+            Some((
+                RichDocumentPos { leaf: 0, byte: 1 },
+                RichDocumentPos { leaf: 0, byte: 3 }
+            ))
+        );
+        assert!(!editor.undo());
+        assert!(editor.set_preedit("ni"));
+        assert!(editor.cancel_preedit());
+        assert!(editor.insert_text("你"));
+        assert_eq!(editor.document().plain_text(), "a你d");
+        assert!(editor.undo());
+        assert_eq!(editor.document().plain_text(), "abcd");
+        assert!(editor.redo());
+        assert_eq!(editor.document().plain_text(), "a你d");
+        assert!(editor.set_preedit("ni"));
+        assert!(editor.insert_text("X"));
+        assert!(!editor.has_preedit());
+        assert_eq!(editor.document().plain_text(), "a你Xd");
     }
 }
