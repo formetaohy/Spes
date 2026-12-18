@@ -17,6 +17,7 @@ spes-geometry = { workspace = true }
 spes-gpu = { workspace = true }
 spes-layout = { workspace = true }
 spes-paint = { workspace = true }
+spes-platform = { workspace = true }
 spes-render = { workspace = true }
 spes-text = { workspace = true }
 spes-ui = { workspace = true }

@@ -14,14 +14,138 @@ use taffy::style::{
     LengthPercentageAuto, Overflow, Position, Style as TaffyStyle,
 };
 
-#[derive(Default)]
 pub struct LayoutEngine {
+    tree: TaffyTree<NodeId>,
+    nodes: HashMap<NodeId, taffy::NodeId>,
+    styles: HashMap<NodeId, TaffyStyle>,
     rects: HashMap<NodeId, Rect>,
+    built: bool,
+}
+
+impl Default for LayoutEngine {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 impl LayoutEngine {
     pub fn new() -> Self {
-        Self::default()
+        Self {
+            tree: TaffyTree::new(),
+            nodes: HashMap::new(),
+            styles: HashMap::new(),
+            rects: HashMap::new(),
+            built: false,
+        }
+    }
+
+    pub fn rebuild(
+        &mut self,
+        document: &Document,
+        resolved: &HashMap<NodeId, ResolvedNode>,
+        text: &mut TextEngine,
+        viewport: Size,
+    ) -> &HashMap<NodeId, Rect> {
+        self.tree = TaffyTree::new();
+        self.nodes.clear();
+        self.styles.clear();
+        self.rects.clear();
+        build_tree(
+            &mut self.tree,
+            document,
+            resolved,
+            document.root(),
+            &mut self.nodes,
+            &mut self.styles,
+        );
+        self.built = true;
+        self.compute(document, resolved, text, viewport)
+    }
+
+    pub fn insert_node(
+        &mut self,
+        document: &Document,
+        resolved: &HashMap<NodeId, ResolvedNode>,
+        id: NodeId,
+        parent: NodeId,
+    ) {
+        assert!(
+            self.built,
+            "the layout tree is built before incremental updates"
+        );
+        let resolved_node = resolved
+            .get(&id)
+            .unwrap_or_else(|| panic!("inserted node {id:?} is resolved"));
+        let style = taffy_style(&resolved_node.style, resolved_node.visible);
+        let taffy_id = self
+            .tree
+            .new_leaf_with_context(style.clone(), id)
+            .expect("taffy accepts a leaf node");
+        self.nodes.insert(id, taffy_id);
+        self.styles.insert(id, style);
+        self.sync_children(document, parent);
+    }
+
+    pub fn remove_subtree(&mut self, document: &Document, parent: NodeId, subtree: &[NodeId]) {
+        assert!(
+            self.built,
+            "the layout tree is built before incremental updates"
+        );
+        for id in subtree.iter().rev() {
+            if let Some(taffy_id) = self.nodes.remove(id) {
+                self.tree
+                    .remove(taffy_id)
+                    .expect("taffy removes a known node");
+            }
+            self.styles.remove(id);
+            self.rects.remove(id);
+        }
+        self.sync_children(document, parent);
+    }
+
+    fn sync_children(&mut self, document: &Document, parent: NodeId) {
+        let parent_taffy = self.nodes[&parent];
+        let children: Vec<taffy::NodeId> = document
+            .node(parent)
+            .children()
+            .iter()
+            .map(|child| self.nodes[child])
+            .collect();
+        self.tree
+            .set_children(parent_taffy, &children)
+            .expect("taffy accepts the document children");
+    }
+
+    pub fn update_node(
+        &mut self,
+        resolved: &HashMap<NodeId, ResolvedNode>,
+        id: NodeId,
+        text_changed: bool,
+    ) -> bool {
+        assert!(
+            self.built,
+            "the layout tree is built before incremental updates"
+        );
+        let taffy_id = self.nodes[&id];
+        let resolved_node = resolved
+            .get(&id)
+            .unwrap_or_else(|| panic!("updated node {id:?} is resolved"));
+        let style = taffy_style(&resolved_node.style, resolved_node.visible);
+        let mut changed = false;
+        if self.styles.get(&id) != Some(&style) {
+            self.tree
+                .set_style(taffy_id, style.clone())
+                .expect("taffy updates a known node style");
+            self.styles.insert(id, style);
+            changed = true;
+        }
+        if text_changed {
+            self.tree
+                .mark_dirty(taffy_id)
+                .expect("taffy marks a known node dirty");
+            changed = true;
+        }
+        changed
     }
 
     pub fn compute(
@@ -31,58 +155,59 @@ impl LayoutEngine {
         text: &mut TextEngine,
         viewport: Size,
     ) -> &HashMap<NodeId, Rect> {
-        let mut tree: TaffyTree<NodeId> = TaffyTree::new();
-        let mut mapping = HashMap::new();
-        let root_taffy = build_tree(&mut tree, document, resolved, document.root(), &mut mapping);
+        assert!(self.built, "the layout tree is built before computing");
+        let root_taffy = self.nodes[&document.root()];
         let available = TaffySize {
             width: AvailableSpace::Definite(viewport.width),
             height: AvailableSpace::Definite(viewport.height),
         };
-        tree.compute_layout_with_measure(
-            root_taffy,
-            available,
-            |inputs, _node_id, context, style| {
-                let document_id = *context.expect("a measured leaf carries its document node id");
-                if document.node(document_id).kind() != NodeKind::Text {
-                    return taffy::compute_leaf_layout(
+        self.tree
+            .compute_layout_with_measure(
+                root_taffy,
+                available,
+                |inputs, _node_id, context, style| {
+                    let document_id =
+                        *context.expect("a measured leaf carries its document node id");
+                    if document.node(document_id).kind() != NodeKind::Text {
+                        return taffy::compute_leaf_layout(
+                            inputs,
+                            style,
+                            |_, _| 0.0,
+                            |_, _| TaffySize::ZERO,
+                        );
+                    }
+                    let resolved_node = resolved
+                        .get(&document_id)
+                        .expect("every measured node is resolved");
+                    let format = text_format(&resolved_node.style.text);
+                    let content = resolved_node.text.as_deref().unwrap_or("");
+                    taffy::compute_leaf_layout(
                         inputs,
                         style,
                         |_, _| 0.0,
-                        |_, _| TaffySize::ZERO,
-                    );
-                }
-                let format = text_format(&document.node(document_id).style().text);
-                let content = resolved
-                    .get(&document_id)
-                    .and_then(|node| node.text.as_deref())
-                    .unwrap_or("");
-                taffy::compute_leaf_layout(
-                    inputs,
-                    style,
-                    |_, _| 0.0,
-                    |known, space| {
-                        if let (Some(width), Some(height)) = (known.width, known.height) {
-                            return TaffySize { width, height };
-                        }
-                        let max_width = match space.width {
-                            AvailableSpace::Definite(width) => Some(width.max(0.0)),
-                            AvailableSpace::MinContent => Some(0.0),
-                            AvailableSpace::MaxContent => None,
-                        };
-                        let shaped = text.shape(content, &format, max_width);
-                        TaffySize {
-                            width: shaped.size.width,
-                            height: shaped.size.height,
-                        }
-                    },
-                )
-            },
-        )
-        .expect("the document tree is valid for taffy");
+                        |known, space| {
+                            if let (Some(width), Some(height)) = (known.width, known.height) {
+                                return TaffySize { width, height };
+                            }
+                            let max_width = match space.width {
+                                AvailableSpace::Definite(width) => Some(width.max(0.0)),
+                                AvailableSpace::MinContent => Some(0.0),
+                                AvailableSpace::MaxContent => None,
+                            };
+                            let shaped = text.shape(content, &format, max_width);
+                            TaffySize {
+                                width: shaped.size.width,
+                                height: shaped.size.height,
+                            }
+                        },
+                    )
+                },
+            )
+            .expect("the document tree is valid for taffy");
         self.rects.clear();
         collect_rects(
-            &tree,
-            &mapping,
+            &self.tree,
+            &self.nodes,
             document,
             document.root(),
             Point::ZERO,
@@ -91,8 +216,19 @@ impl LayoutEngine {
         &self.rects
     }
 
+    pub fn rects(&self) -> &HashMap<NodeId, Rect> {
+        &self.rects
+    }
+
     pub fn rect(&self, id: NodeId) -> Option<&Rect> {
         self.rects.get(&id)
+    }
+
+    pub fn node_dirty(&self, id: NodeId) -> bool {
+        let taffy_id = self.nodes.get(&id).expect("the node is laid out");
+        self.tree
+            .dirty(*taffy_id)
+            .expect("taffy reports dirtiness for a known node")
     }
 }
 
@@ -102,17 +238,16 @@ fn build_tree(
     resolved: &HashMap<NodeId, ResolvedNode>,
     id: NodeId,
     mapping: &mut HashMap<NodeId, taffy::NodeId>,
+    styles: &mut HashMap<NodeId, TaffyStyle>,
 ) -> taffy::NodeId {
     let node = document.node(id);
-    let visible = resolved
-        .get(&id)
-        .expect("every document node is resolved")
-        .visible;
-    let style = taffy_style(node.style(), visible);
+    let resolved_node = resolved.get(&id).expect("every document node is resolved");
+    let style = taffy_style(&resolved_node.style, resolved_node.visible);
+    styles.insert(id, style.clone());
     let children: Vec<taffy::NodeId> = node
         .children()
         .iter()
-        .map(|child| build_tree(tree, document, resolved, *child, mapping))
+        .map(|child| build_tree(tree, document, resolved, *child, mapping, styles))
         .collect();
     let taffy_id = if children.is_empty() {
         tree.new_leaf_with_context(style, id)
@@ -274,20 +409,17 @@ pub fn text_format(style: &TextStyle) -> TextFormat {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use spes_data::Store;
+    use spes_data::{Store, Template};
     use spes_document::parse_document;
 
-    fn resolve(document: &Document, store: &Store) -> HashMap<NodeId, ResolvedNode> {
-        document
-            .preorder()
-            .into_iter()
-            .map(|id| {
-                let node = document.node(id);
-                let visible = node.visible().resolve(store).as_bool();
-                let text = node.text().map(|template| template.resolve(store));
-                (id, ResolvedNode { text, visible })
-            })
-            .collect()
+    fn compute(
+        layout: &mut LayoutEngine,
+        document: &Document,
+        resolved: &HashMap<NodeId, ResolvedNode>,
+        text: &mut TextEngine,
+        viewport: Size,
+    ) -> HashMap<NodeId, Rect> {
+        layout.compute(document, resolved, text, viewport).clone()
     }
 
     #[test]
@@ -312,10 +444,10 @@ mod tests {
             "##,
         );
         let store = Store::new(file.data);
-        let resolved = resolve(&file.document, &store);
+        let resolved = file.document.resolve(&store);
         let mut text = TextEngine::new();
         let mut layout = LayoutEngine::new();
-        let rects = layout.compute(
+        let rects = layout.rebuild(
             &file.document,
             &resolved,
             &mut text,
@@ -344,10 +476,10 @@ mod tests {
             "##,
         );
         let store = Store::new(file.data);
-        let resolved = resolve(&file.document, &store);
+        let resolved = file.document.resolve(&store);
         let mut text = TextEngine::new();
         let mut layout = LayoutEngine::new();
-        let rects = layout.compute(
+        let rects = layout.rebuild(
             &file.document,
             &resolved,
             &mut text,
@@ -381,10 +513,10 @@ mod tests {
             "##,
         );
         let store = Store::new(file.data);
-        let resolved = resolve(&file.document, &store);
+        let resolved = file.document.resolve(&store);
         let mut text = TextEngine::new();
         let mut layout = LayoutEngine::new();
-        let rects = layout.compute(
+        let rects = layout.rebuild(
             &file.document,
             &resolved,
             &mut text,
@@ -394,5 +526,70 @@ mod tests {
         let visible = rects[&file.document.find("visible").unwrap()];
         assert_eq!(hidden.size, Size::ZERO);
         assert_eq!(visible.origin, Point::new(0.0, 0.0));
+    }
+
+    #[test]
+    fn incremental_updates_reuse_cached_layout() {
+        let file = parse_document(
+            r##"
+            [ui]
+            direction = "column"
+            width = 100
+            height = 100
+
+            [[ui.children]]
+            name = "first"
+            height = 30
+            background = "#ff0000"
+
+            [[ui.children]]
+            name = "second"
+            text = "hello"
+            height = 20
+            "##,
+        );
+        let store = Store::new(file.data);
+        let mut resolved = file.document.resolve(&store);
+        let mut text = TextEngine::new();
+        let mut layout = LayoutEngine::new();
+        let mut document = file.document;
+        layout.rebuild(&document, &resolved, &mut text, Size::new(100.0, 100.0));
+        let first = document.find("first").unwrap();
+        let second = document.find("second").unwrap();
+        let mut style = resolved[&first].style.clone();
+        style.background = spes_document::Background::None;
+        resolved.get_mut(&first).unwrap().style = style;
+        assert!(!layout.update_node(&resolved, first, false));
+        assert!(!layout.node_dirty(first));
+
+        let mut style = resolved[&second].style.clone();
+        style.height = DocumentDimension::Length(60.0);
+        resolved.get_mut(&second).unwrap().style = style;
+        assert!(layout.update_node(&resolved, second, false));
+        assert!(layout.node_dirty(second));
+        let rects = compute(
+            &mut layout,
+            &document,
+            &resolved,
+            &mut text,
+            Size::new(100.0, 100.0),
+        );
+        assert_eq!(rects[&second].origin.y, 30.0);
+        assert!(!layout.node_dirty(second));
+
+        let added = document.add_node(
+            document.root(),
+            spes_document::Node::new_text(Some("third".into()), Template::literal("new")),
+        );
+        resolved.insert(added, document.node(added).resolve(&store));
+        layout.insert_node(&document, &resolved, added, document.root());
+        let rects = compute(
+            &mut layout,
+            &document,
+            &resolved,
+            &mut text,
+            Size::new(100.0, 100.0),
+        );
+        assert!(rects.contains_key(&added));
     }
 }

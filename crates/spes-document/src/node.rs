@@ -1,8 +1,18 @@
-use crate::style::Style;
+use crate::style::{Role, StateFlags, StateStyles, Style, Transition};
 use spes_data::{Path, Store, Template, Value};
 
 slotmap::new_key_type! {
     pub struct NodeId;
+}
+
+impl NodeId {
+    pub fn as_u64(self) -> u64 {
+        slotmap::Key::data(&self).as_ffi()
+    }
+
+    pub fn from_u64(value: u64) -> Self {
+        slotmap::KeyData::from_ffi(value).into()
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -14,7 +24,10 @@ pub enum NodeKind {
 #[derive(Clone, Debug, PartialEq)]
 pub struct ResolvedNode {
     pub text: Option<String>,
+    pub label: Option<String>,
     pub visible: bool,
+    pub disabled: bool,
+    pub style: Style,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -60,8 +73,14 @@ pub struct Node {
     children: Vec<NodeId>,
     kind: NodeKind,
     text: Option<Template>,
+    label: Option<Template>,
     visible: Binding,
+    disabled: Binding,
+    focusable: bool,
+    role: Option<Role>,
     style: Style,
+    states: StateStyles,
+    transition: Transition,
 }
 
 impl Node {
@@ -72,8 +91,14 @@ impl Node {
             children: Vec::new(),
             kind: NodeKind::Container,
             text: None,
+            label: None,
             visible: Binding::Literal(Value::Bool(true)),
+            disabled: Binding::Literal(Value::Bool(false)),
+            focusable: false,
+            role: None,
             style: Style::default(),
+            states: StateStyles::default(),
+            transition: Transition::Instant,
         }
     }
 
@@ -84,8 +109,14 @@ impl Node {
             children: Vec::new(),
             kind: NodeKind::Text,
             text: Some(text),
+            label: None,
             visible: Binding::Literal(Value::Bool(true)),
+            disabled: Binding::Literal(Value::Bool(false)),
+            focusable: false,
+            role: None,
             style: Style::default(),
+            states: StateStyles::default(),
+            transition: Transition::Instant,
         }
     }
 
@@ -94,8 +125,38 @@ impl Node {
         self
     }
 
+    pub fn with_states(mut self, states: StateStyles) -> Self {
+        self.states = states;
+        self
+    }
+
+    pub fn with_transition(mut self, transition: Transition) -> Self {
+        self.transition = transition;
+        self
+    }
+
     pub fn with_visible(mut self, visible: Binding) -> Self {
         self.visible = visible;
+        self
+    }
+
+    pub fn with_disabled(mut self, disabled: Binding) -> Self {
+        self.disabled = disabled;
+        self
+    }
+
+    pub fn with_focusable(mut self, focusable: bool) -> Self {
+        self.focusable = focusable;
+        self
+    }
+
+    pub fn with_role(mut self, role: Option<Role>) -> Self {
+        self.role = role;
+        self
+    }
+
+    pub fn with_label(mut self, label: Option<Template>) -> Self {
+        self.label = label;
         self
     }
 
@@ -136,16 +197,81 @@ impl Node {
         self.text.as_ref()
     }
 
+    pub fn label(&self) -> Option<&Template> {
+        self.label.as_ref()
+    }
+
     pub fn visible(&self) -> &Binding {
         &self.visible
+    }
+
+    pub fn disabled(&self) -> &Binding {
+        &self.disabled
+    }
+
+    pub fn focusable(&self) -> bool {
+        self.focusable
+    }
+
+    pub fn role(&self) -> Role {
+        self.role.unwrap_or(match self.kind {
+            NodeKind::Container => Role::Generic,
+            NodeKind::Text => Role::Label,
+        })
     }
 
     pub fn style(&self) -> &Style {
         &self.style
     }
 
+    pub fn states(&self) -> &StateStyles {
+        &self.states
+    }
+
+    pub fn transition(&self) -> Transition {
+        self.transition
+    }
+
+    pub fn resolve_style(&self, flags: StateFlags) -> Style {
+        self.states.apply(&self.style, flags)
+    }
+
+    pub fn resolve(&self, store: &Store) -> ResolvedNode {
+        let visible = self.visible.resolve(store).as_bool();
+        let disabled = self.disabled.resolve(store).as_bool();
+        let text = self.text.as_ref().map(|template| template.resolve(store));
+        let label = self.label.as_ref().map(|template| template.resolve(store));
+        let style = self.resolve_style(StateFlags {
+            disabled,
+            ..StateFlags::default()
+        });
+        ResolvedNode {
+            text,
+            label,
+            visible,
+            disabled,
+            style,
+        }
+    }
+
+    pub fn dependencies(&self) -> Vec<Path> {
+        let mut paths = self.visible.dependencies();
+        paths.extend(self.disabled.dependencies());
+        if let Some(template) = &self.text {
+            paths.extend(template.dependencies());
+        }
+        if let Some(template) = &self.label {
+            paths.extend(template.dependencies());
+        }
+        paths
+    }
+
     pub(crate) fn set_style(&mut self, style: Style) {
         self.style = style;
+    }
+
+    pub(crate) fn set_states(&mut self, states: StateStyles) {
+        self.states = states;
     }
 
     pub(crate) fn set_text(&mut self, text: Template) {
@@ -156,7 +282,15 @@ impl Node {
         self.text = Some(text);
     }
 
+    pub(crate) fn set_label(&mut self, label: Option<Template>) {
+        self.label = label;
+    }
+
     pub(crate) fn set_visible(&mut self, visible: Binding) {
         self.visible = visible;
+    }
+
+    pub(crate) fn set_disabled(&mut self, disabled: Binding) {
+        self.disabled = disabled;
     }
 }

@@ -1,0 +1,22 @@
+[package]
+name = "spes-platform"
+version.workspace = true
+edition.workspace = true
+description.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+accesskit = { workspace = true }
+accesskit_winit = { workspace = true }
+arboard = { workspace = true }
+spes-document = { workspace = true }
+spes-geometry = { workspace = true }
+spes-gpu = { workspace = true }
+spes-render = { workspace = true }
+spes-ui = { workspace = true }
+wgpu = { workspace = true }
+winit = { workspace = true }

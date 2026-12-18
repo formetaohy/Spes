@@ -1,4 +1,6 @@
 use std::fmt::{self, Display, Formatter};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Backend {
@@ -65,6 +67,7 @@ pub struct GpuDevice {
     device: wgpu::Device,
     queue: wgpu::Queue,
     info: wgpu::AdapterInfo,
+    lost: Arc<AtomicBool>,
 }
 
 impl GpuDevice {
@@ -126,13 +129,23 @@ impl GpuDevice {
             ..Default::default()
         }))
         .map_err(|error| GpuError::NoDevice(error.to_string()))?;
+        let lost = Arc::new(AtomicBool::new(false));
+        let lost_flag = Arc::clone(&lost);
+        device.set_device_lost_callback(move |_reason, _message| {
+            lost_flag.store(true, Ordering::Relaxed);
+        });
         Ok(Self {
             instance,
             adapter,
             device,
             queue,
             info,
+            lost,
         })
+    }
+
+    pub fn is_lost(&self) -> bool {
+        self.lost.load(Ordering::Relaxed)
     }
 
     pub fn device(&self) -> &wgpu::Device {
@@ -215,30 +228,29 @@ impl Surface {
         self.surface.configure(device, &self.config);
     }
 
-    pub fn acquire(&mut self, device: &wgpu::Device) -> Option<wgpu::SurfaceTexture> {
-        let mut reconfigured = false;
-        loop {
-            match self.surface.get_current_texture() {
-                wgpu::CurrentSurfaceTexture::Success(frame)
-                | wgpu::CurrentSurfaceTexture::Suboptimal(frame) => return Some(frame),
-                wgpu::CurrentSurfaceTexture::Timeout | wgpu::CurrentSurfaceTexture::Occluded => {
-                    return None;
-                }
-                wgpu::CurrentSurfaceTexture::Outdated => {
-                    assert!(
-                        !reconfigured,
-                        "the surface stays outdated after reconfiguration"
-                    );
-                    reconfigured = true;
-                    self.surface.configure(device, &self.config);
-                }
-                wgpu::CurrentSurfaceTexture::Lost => {
-                    panic!("the present surface was lost");
-                }
-                wgpu::CurrentSurfaceTexture::Validation => {
-                    panic!("the present surface failed validation");
-                }
+    pub fn reconfigure(&mut self, device: &wgpu::Device) {
+        self.surface.configure(device, &self.config);
+    }
+
+    pub fn acquire(&mut self) -> AcquiredSurface {
+        match self.surface.get_current_texture() {
+            wgpu::CurrentSurfaceTexture::Success(frame)
+            | wgpu::CurrentSurfaceTexture::Suboptimal(frame) => AcquiredSurface::Frame(frame),
+            wgpu::CurrentSurfaceTexture::Timeout | wgpu::CurrentSurfaceTexture::Occluded => {
+                AcquiredSurface::Skipped
+            }
+            wgpu::CurrentSurfaceTexture::Outdated => AcquiredSurface::Outdated,
+            wgpu::CurrentSurfaceTexture::Lost => AcquiredSurface::Lost,
+            wgpu::CurrentSurfaceTexture::Validation => {
+                panic!("the present surface failed validation");
             }
         }
     }
+}
+
+pub enum AcquiredSurface {
+    Frame(wgpu::SurfaceTexture),
+    Outdated,
+    Lost,
+    Skipped,
 }

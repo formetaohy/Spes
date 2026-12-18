@@ -534,38 +534,20 @@ fn compute_pipeline(
 mod tests {
     use super::*;
     use spes_data::Store;
-    use spes_document::{Document, NodeId, ResolvedNode, parse_document};
+    use spes_document::parse_document;
     use spes_gpu::Backend;
     use spes_layout::LayoutEngine;
     use spes_paint::Painter;
     use spes_text::TextEngine;
-    use std::collections::HashMap;
-
-    fn resolve(document: &Document, store: &Store) -> HashMap<NodeId, ResolvedNode> {
-        document
-            .preorder()
-            .into_iter()
-            .map(|id| {
-                let node = document.node(id);
-                (
-                    id,
-                    ResolvedNode {
-                        text: node.text().map(|template| template.resolve(store)),
-                        visible: node.visible().resolve(store).as_bool(),
-                    },
-                )
-            })
-            .collect()
-    }
 
     fn paint(text: &str, width: f32, height: f32, scale: f32) -> (Scene, GlyphAtlas) {
         let file = parse_document(text);
         let store = Store::new(file.data);
-        let resolved = resolve(&file.document, &store);
+        let resolved = file.document.resolve(&store);
         let mut engine = TextEngine::new();
         let mut atlas = GlyphAtlas::default();
         let mut layout = LayoutEngine::new();
-        let rects = layout.compute(
+        let rects = layout.rebuild(
             &file.document,
             &resolved,
             &mut engine,

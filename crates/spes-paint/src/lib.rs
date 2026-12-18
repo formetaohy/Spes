@@ -99,7 +99,7 @@ impl<'a> Painter<'a> {
             return;
         }
         let node = self.document.node(id);
-        let style = node.style();
+        let style = &resolved.style;
         let rect = self.rects[&id];
         let has_border = style.border_width.top > 0.0
             || style.border_width.right > 0.0
@@ -164,7 +164,13 @@ impl<'a> Painter<'a> {
         if node.kind() == NodeKind::Text
             && let Some(content) = resolved.text.as_deref()
         {
-            self.paint_text(style.text.color, content, rect, style, content_clip);
+            self.paint_text(
+                resolved.style.text.color,
+                content,
+                rect,
+                &resolved.style,
+                content_clip,
+            );
         }
         for child in node.children() {
             self.paint_node(*child, content_clip);
@@ -263,25 +269,11 @@ mod tests {
             "##,
         );
         let store = Store::new(file.data);
-        let resolved: HashMap<NodeId, ResolvedNode> = file
-            .document
-            .preorder()
-            .into_iter()
-            .map(|id| {
-                let node = file.document.node(id);
-                (
-                    id,
-                    ResolvedNode {
-                        text: node.text().map(|template| template.resolve(&store)),
-                        visible: node.visible().resolve(&store).as_bool(),
-                    },
-                )
-            })
-            .collect();
+        let resolved = file.document.resolve(&store);
         let mut text = TextEngine::new();
         let mut atlas = GlyphAtlas::new(256);
         let mut layout = LayoutEngine::new();
-        let rects = layout.compute(
+        let rects = layout.rebuild(
             &file.document,
             &resolved,
             &mut text,
@@ -319,25 +311,11 @@ mod tests {
             "##,
         );
         let store = Store::new(file.data);
-        let resolved: HashMap<NodeId, ResolvedNode> = file
-            .document
-            .preorder()
-            .into_iter()
-            .map(|id| {
-                let node = file.document.node(id);
-                (
-                    id,
-                    ResolvedNode {
-                        text: node.text().map(|template| template.resolve(&store)),
-                        visible: node.visible().resolve(&store).as_bool(),
-                    },
-                )
-            })
-            .collect();
+        let resolved = file.document.resolve(&store);
         let mut text = TextEngine::new();
         let mut atlas = GlyphAtlas::new(512);
         let mut layout = LayoutEngine::new();
-        let rects = layout.compute(
+        let rects = layout.rebuild(
             &file.document,
             &resolved,
             &mut text,

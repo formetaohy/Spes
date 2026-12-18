@@ -1,14 +1,29 @@
 use crate::node::{Binding, Node, NodeId, NodeKind};
-use crate::style::Style;
+use crate::style::{StateStyles, Style};
 use slotmap::SlotMap;
 use spes_data::Template;
 use std::collections::HashMap;
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum DocumentChange {
+    Added {
+        parent: NodeId,
+        id: NodeId,
+    },
+    Removed {
+        parent: NodeId,
+        id: NodeId,
+        subtree: Vec<NodeId>,
+    },
+    NodeChanged(NodeId),
+}
 
 pub struct Document {
     nodes: SlotMap<NodeId, Node>,
     names: HashMap<String, NodeId>,
     root: NodeId,
     revision: u64,
+    changes: Vec<DocumentChange>,
 }
 
 impl Document {
@@ -20,6 +35,7 @@ impl Document {
             names: HashMap::new(),
             root: root_id,
             revision: 0,
+            changes: Vec::new(),
         };
         document.register_name(root_id);
         document
@@ -31,6 +47,10 @@ impl Document {
 
     pub fn revision(&self) -> u64 {
         self.revision
+    }
+
+    pub fn contains(&self, id: NodeId) -> bool {
+        self.nodes.contains_key(id)
     }
 
     pub fn node(&self, id: NodeId) -> &Node {
@@ -50,6 +70,7 @@ impl Document {
         self.nodes[id].attach(parent);
         self.register_name(id);
         self.revision += 1;
+        self.changes.push(DocumentChange::Added { parent, id });
         id
     }
 
@@ -60,26 +81,60 @@ impl Document {
             .parent()
             .expect("a non-root node has a parent");
         self.nodes[parent].remove_child(id);
+        let mut subtree = Vec::new();
+        collect_subtree(&self.nodes, id, &mut subtree);
         self.remove_subtree(id);
         self.revision += 1;
+        self.changes.push(DocumentChange::Removed {
+            parent,
+            id,
+            subtree,
+        });
     }
 
     pub fn set_style(&mut self, id: NodeId, style: Style) {
         self.node(id);
         self.nodes[id].set_style(style);
-        self.revision += 1;
+        self.changed(id);
+    }
+
+    pub fn set_states(&mut self, id: NodeId, states: StateStyles) {
+        self.node(id);
+        self.nodes[id].set_states(states);
+        self.changed(id);
     }
 
     pub fn set_text(&mut self, id: NodeId, text: Template) {
         self.node(id);
         self.nodes[id].set_text(text);
-        self.revision += 1;
+        self.changed(id);
+    }
+
+    pub fn set_label(&mut self, id: NodeId, label: Option<Template>) {
+        self.node(id);
+        self.nodes[id].set_label(label);
+        self.changed(id);
     }
 
     pub fn set_visible(&mut self, id: NodeId, visible: Binding) {
         self.node(id);
         self.nodes[id].set_visible(visible);
+        self.changed(id);
+    }
+
+    pub fn set_disabled(&mut self, id: NodeId, disabled: Binding) {
+        self.node(id);
+        self.nodes[id].set_disabled(disabled);
+        self.changed(id);
+    }
+
+    pub fn take_changes(&mut self) -> Vec<DocumentChange> {
+        std::mem::take(&mut self.changes)
+    }
+
+    fn changed(&mut self, id: NodeId) {
         self.revision += 1;
+        self.changes.push(DocumentChange::NodeChanged(id));
     }
 
     pub fn preorder(&self) -> Vec<NodeId> {
@@ -119,8 +174,22 @@ impl Document {
     }
 }
 
+fn collect_subtree(nodes: &SlotMap<NodeId, Node>, id: NodeId, order: &mut Vec<NodeId>) {
+    order.push(id);
+    for child in nodes[id].children() {
+        collect_subtree(nodes, *child, order);
+    }
+}
+
 impl Document {
     pub fn kind_of(&self, id: NodeId) -> NodeKind {
         self.node(id).kind()
+    }
+
+    pub fn resolve(&self, store: &spes_data::Store) -> HashMap<NodeId, crate::node::ResolvedNode> {
+        self.preorder()
+            .into_iter()
+            .map(|id| (id, self.node(id).resolve(store)))
+            .collect()
     }
 }
