@@ -416,6 +416,9 @@ impl LayoutEngine {
                     let Some(resolved_node) = resolved.get(&id) else {
                         continue;
                     };
+                    if resolved_node.document.is_some() {
+                        continue;
+                    }
                     requests.push(shape_request(resolved_node, max_width));
                 }
             }
@@ -460,6 +463,19 @@ impl LayoutEngine {
                                 AvailableSpace::MaxContent => None,
                             };
                             measured_widths.insert(document_id, max_width);
+                            if let Some(document) = &resolved_node.document {
+                                let format = text_format(&resolved_node.style.text);
+                                let layout = spes_text::layout_rich_document(
+                                    text,
+                                    document,
+                                    &format,
+                                    max_width.unwrap_or(viewport.width.max(1.0)),
+                                );
+                                return TaffySize {
+                                    width: max_width.unwrap_or(layout.size.width),
+                                    height: layout.size.height,
+                                };
+                            }
                             let shaped = if resolved_node.spans.is_empty() {
                                 let format = text_format(&resolved_node.style.text);
                                 let content = resolved_node.text.as_deref().unwrap_or("");

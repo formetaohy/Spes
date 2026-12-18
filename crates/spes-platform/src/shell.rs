@@ -105,9 +105,51 @@ struct MenuTables {
     actions: HashMap<String, String>,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum MenuShape {
+    Separator,
+    Item {
+        action: String,
+        shortcut: Option<KeyChord>,
+        checked: bool,
+        icon: bool,
+    },
+    Submenu(Vec<MenuShape>),
+}
+
+fn entry_shape(entry: &ResolvedMenuEntry) -> MenuShape {
+    match entry {
+        ResolvedMenuEntry::Separator => MenuShape::Separator,
+        ResolvedMenuEntry::Item(item) => MenuShape::Item {
+            action: item.action.clone(),
+            shortcut: item.shortcut.clone(),
+            checked: item.checked.is_some(),
+            icon: item.icon.is_some(),
+        },
+        ResolvedMenuEntry::Submenu(submenu) => MenuShape::Submenu(
+            submenu
+                .items
+                .iter()
+                .map(entry_shape)
+                .collect::<Vec<MenuShape>>(),
+        ),
+    }
+}
+
+fn menu_shape(resolved: &ResolvedMenu) -> Vec<MenuShape> {
+    resolved.items.iter().map(entry_shape).collect()
+}
+
 struct NativeMenu {
     menu: Menu,
     tables: MenuTables,
+    shape: Vec<MenuShape>,
+}
+
+impl NativeMenu {
+    fn structure_matches(&self, resolved: &ResolvedMenu) -> bool {
+        self.shape == menu_shape(resolved)
+    }
 }
 
 trait MenuContainer {
@@ -409,7 +451,11 @@ impl NativeMenu {
         for (index, entry) in resolved.items.iter().enumerate() {
             append_entry(&menu, prefix, &[index], entry, icons, &mut tables);
         }
-        Self { menu, tables }
+        Self {
+            menu,
+            tables,
+            shape: menu_shape(resolved),
+        }
     }
 
     fn sync(
@@ -419,6 +465,10 @@ impl NativeMenu {
         icons: &dyn Fn(&str) -> Option<muda::Icon>,
         icons_dirty: bool,
     ) {
+        assert!(
+            self.structure_matches(resolved),
+            "the native menu rebuilds before in-place synchronization"
+        );
         self.tables.actions.clear();
         for (index, entry) in resolved.items.iter().enumerate() {
             sync_entry(
@@ -449,6 +499,8 @@ pub(crate) struct Shell {
     app_state: Option<ResolvedMenu>,
     app_revision: Option<u64>,
     app_icon_revision: Option<u64>,
+    #[cfg(target_os = "windows")]
+    attached_windows: Vec<isize>,
     tray: Option<Tray>,
     tray_state: Option<ResolvedMenu>,
     tray_revision: Option<u64>,
@@ -462,6 +514,8 @@ impl Shell {
             app_state: None,
             app_revision: None,
             app_icon_revision: None,
+            #[cfg(target_os = "windows")]
+            attached_windows: Vec::new(),
             tray: None,
             tray_state: None,
             tray_revision: None,
@@ -512,6 +566,10 @@ impl Shell {
                 .expect("the application menu exists")
                 .menu;
             attach_window_menu(&menu.menu, window);
+            let hwnd = window_hwnd(window);
+            if !self.attached_windows.contains(&hwnd) {
+                self.attached_windows.push(hwnd);
+            }
         }
         #[cfg(not(target_os = "windows"))]
         let _ = window;
@@ -521,6 +579,8 @@ impl Shell {
         #[cfg(target_os = "windows")]
         if let Some(app) = &self.app_menu {
             detach_window_menu(&app.menu.menu, window);
+            let hwnd = window_hwnd(window);
+            self.attached_windows.retain(|attached| *attached != hwnd);
         }
         #[cfg(not(target_os = "windows"))]
         let _ = window;
@@ -567,20 +627,52 @@ impl Shell {
     pub fn sync(&mut self, ui: &Ui) {
         let revision = ui.store().revision();
         let icon_revision = ui.image_revision();
-        if let Some(app) = self.app_menu.as_ref()
+        let app_name = self.app_menu.as_ref().map(|app| app.name.clone());
+        if let Some(name) = app_name
             && (self.app_revision != Some(revision)
                 || self.app_icon_revision != Some(icon_revision))
-            && let Some(resolved) = ui.menu_state(&app.name)
+            && let Some(resolved) = ui.menu_state(&name)
         {
             let icons_dirty = self.app_icon_revision != Some(icon_revision);
             if self.app_state.as_ref() != Some(&resolved) || icons_dirty {
-                let prefix = format!("app:{}", app.name);
+                let prefix = format!("app:{name}");
                 let icons = |name: &str| ui.menu_icon(name).and_then(icon_from_data);
-                self.app_menu
-                    .as_mut()
+                let rebuild = !self
+                    .app_menu
+                    .as_ref()
                     .expect("the application menu exists")
                     .menu
-                    .sync(&prefix, &resolved, &icons, icons_dirty);
+                    .structure_matches(&resolved);
+                if rebuild {
+                    #[cfg(target_os = "windows")]
+                    if let Some(menu) = &self.app_menu {
+                        for hwnd in &self.attached_windows {
+                            let _ = unsafe { menu.menu.menu.remove_for_hwnd(*hwnd) };
+                        }
+                    }
+                    #[cfg(target_os = "macos")]
+                    if let Some(menu) = &self.app_menu {
+                        menu.menu.menu.remove_for_nsapp();
+                    }
+                    let next = NativeMenu::build(&prefix, &resolved, &icons);
+                    #[cfg(target_os = "windows")]
+                    for hwnd in &self.attached_windows {
+                        unsafe { next.menu.init_for_hwnd(*hwnd) }
+                            .expect("the rebuilt native menu attaches to its window");
+                    }
+                    #[cfg(target_os = "macos")]
+                    next.menu.init_for_nsapp();
+                    self.app_menu
+                        .as_mut()
+                        .expect("the application menu exists")
+                        .menu = next;
+                } else {
+                    self.app_menu
+                        .as_mut()
+                        .expect("the application menu exists")
+                        .menu
+                        .sync(&prefix, &resolved, &icons, icons_dirty);
+                }
                 self.app_state = Some(resolved);
             }
             self.app_revision = Some(revision);
@@ -604,7 +696,15 @@ impl Shell {
                     if let Some(tray) = self.tray.as_mut()
                         && let Some(menu) = tray.menu.as_mut()
                     {
-                        menu.sync(&prefix, &resolved, &icons, icons_dirty);
+                        if menu.structure_matches(&resolved) {
+                            menu.sync(&prefix, &resolved, &icons, icons_dirty);
+                        } else {
+                            let next = NativeMenu::build(&prefix, &resolved, &icons);
+                            tray.icon.set_menu(Some(
+                                Box::new(next.menu.clone()) as Box<dyn muda::ContextMenu>
+                            ));
+                            tray.menu = Some(next);
+                        }
                     }
                     self.tray_state = Some(resolved);
                 }
@@ -795,6 +895,107 @@ mod tests {
             tray.tables.actions.get("tray:test/0").map(String::as_str),
             Some("go")
         );
+    }
+
+    #[test]
+    #[cfg(not(target_os = "macos"))]
+    fn native_menu_detects_structural_changes_and_rebuilds_tables() {
+        let initial = ResolvedMenu {
+            items: vec![
+                item("Run", "run", true, None),
+                ResolvedMenuEntry::Separator,
+                ResolvedMenuEntry::Submenu(ResolvedSubmenu {
+                    label: "More".to_string(),
+                    icon: None,
+                    enabled: true,
+                    items: vec![item("Nested", "nested", true, None)],
+                }),
+            ],
+        };
+        let menu = NativeMenu::build("test", &initial, &|_| None);
+        let relabeled = ResolvedMenu {
+            items: vec![
+                item("Run again", "run", false, None),
+                ResolvedMenuEntry::Separator,
+                ResolvedMenuEntry::Submenu(ResolvedSubmenu {
+                    label: "More...".to_string(),
+                    icon: None,
+                    enabled: false,
+                    items: vec![item("Nested again", "nested", false, None)],
+                }),
+            ],
+        };
+        assert!(menu.structure_matches(&relabeled));
+        let added = ResolvedMenu {
+            items: vec![
+                item("Fresh", "fresh", true, None),
+                item("Run", "run", true, None),
+                ResolvedMenuEntry::Separator,
+                ResolvedMenuEntry::Submenu(ResolvedSubmenu {
+                    label: "More".to_string(),
+                    icon: None,
+                    enabled: true,
+                    items: vec![item("Nested", "nested", true, None)],
+                }),
+            ],
+        };
+        assert!(!menu.structure_matches(&added));
+        let replaced_submenu = ResolvedMenu {
+            items: vec![
+                item("Run", "run", true, None),
+                ResolvedMenuEntry::Separator,
+                ResolvedMenuEntry::Submenu(ResolvedSubmenu {
+                    label: "More".to_string(),
+                    icon: None,
+                    enabled: true,
+                    items: vec![
+                        item("Nested", "nested", true, None),
+                        item("Other", "other", true, None),
+                    ],
+                }),
+            ],
+        };
+        assert!(!menu.structure_matches(&replaced_submenu));
+        let reordered = ResolvedMenu {
+            items: vec![
+                item("Run", "run", true, None),
+                item("Later", "later", true, None),
+                ResolvedMenuEntry::Separator,
+            ],
+        };
+        assert!(!menu.structure_matches(&reordered));
+        let rebuilt = NativeMenu::build("test", &added, &|_| None);
+        assert!(rebuilt.structure_matches(&added));
+        assert_eq!(
+            rebuilt.tables.actions.get("test/0").map(String::as_str),
+            Some("fresh")
+        );
+        assert_eq!(
+            rebuilt.tables.actions.get("test/1").map(String::as_str),
+            Some("run")
+        );
+        assert_eq!(
+            rebuilt.tables.actions.get("test/3/0").map(String::as_str),
+            Some("nested")
+        );
+        assert!(!rebuilt.tables.actions.contains_key("test/2"));
+        let submenu_rebuilt = NativeMenu::build("test", &replaced_submenu, &|_| None);
+        assert!(submenu_rebuilt.structure_matches(&replaced_submenu));
+        assert_eq!(
+            submenu_rebuilt
+                .tables
+                .actions
+                .get("test/2/1")
+                .map(String::as_str),
+            Some("other")
+        );
+        let mut in_place = NativeMenu::build("test", &initial, &|_| None);
+        in_place.sync("test", &relabeled, &|_| None, false);
+        let NativeItem::Item(run) = in_place.tables.items.get("test/0").expect("run exists") else {
+            panic!("run is an item");
+        };
+        assert_eq!(run.text(), "Run again");
+        assert!(!run.is_enabled());
     }
 
     #[test]

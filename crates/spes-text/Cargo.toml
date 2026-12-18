@@ -13,5 +13,7 @@ workspace = true
 fontique = { workspace = true }
 parley = { workspace = true }
 spes-color = { workspace = true }
+spes-data = { workspace = true }
 spes-geometry = { workspace = true }
 swash = { workspace = true }
+unicode-segmentation = { workspace = true }

@@ -5,7 +5,7 @@ use spes_document::{
 };
 use spes_geometry::{Point, Rect, Size};
 use spes_layout::LayoutEngine;
-use spes_text::TextEditor;
+use spes_text::{RichTextEditor, TextEditor};
 use std::collections::HashMap;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -96,6 +96,7 @@ struct Builder<'a> {
     layout: &'a LayoutEngine,
     scrolls: &'a HashMap<NodeId, ScrollState>,
     editors: &'a HashMap<NodeId, TextEditor>,
+    rich_editors: &'a HashMap<NodeId, RichTextEditor>,
     focused: Option<NodeId>,
     nodes: Vec<SemanticsNode>,
 }
@@ -107,6 +108,7 @@ pub fn build(
     focused: Option<NodeId>,
     scrolls: &HashMap<NodeId, ScrollState>,
     editors: &HashMap<NodeId, TextEditor>,
+    rich_editors: &HashMap<NodeId, RichTextEditor>,
 ) -> Semantics {
     let mut builder = Builder {
         document,
@@ -114,6 +116,7 @@ pub fn build(
         layout,
         scrolls,
         editors,
+        rich_editors,
         focused,
         nodes: Vec::new(),
     };
@@ -273,10 +276,20 @@ impl Builder<'_> {
         } else {
             None
         };
+        let rich_editor = if editable {
+            self.rich_editors.get(&id)
+        } else {
+            None
+        };
         let node_value = if editable {
-            Some(editor.map_or_else(
-                || value.text.clone().unwrap_or_default(),
-                |editor| editor.content().to_string(),
+            Some(rich_editor.map_or_else(
+                || {
+                    editor.map_or_else(
+                        || value.text.clone().unwrap_or_default(),
+                        |editor| editor.content().to_string(),
+                    )
+                },
+                |editor| editor.document().plain_text(),
             ))
         } else if value_bearing {
             value.text.clone()
@@ -284,14 +297,19 @@ impl Builder<'_> {
             None
         };
         let text_selection = if editable {
-            let (anchor, focus) = editor.map_or_else(
-                || {
-                    let end = node_value.as_deref().map_or(0, str::len);
-                    (end, end)
-                },
-                TextEditor::selection_offsets,
-            );
-            Some(SemanticsTextSelection { anchor, focus })
+            if let Some(editor) = rich_editor {
+                let (anchor, focus) = editor.selection_plain_offsets();
+                Some(SemanticsTextSelection { anchor, focus })
+            } else {
+                let (anchor, focus) = editor.map_or_else(
+                    || {
+                        let end = node_value.as_deref().map_or(0, str::len);
+                        (end, end)
+                    },
+                    TextEditor::selection_offsets,
+                );
+                Some(SemanticsTextSelection { anchor, focus })
+            }
         } else {
             None
         };

@@ -70,7 +70,8 @@ The runtime provides:
 - device and swapchain recovery on loss, outdated or skipped frames;
 - DPI migration, monitor-based frame pacing and window state persistence;
 - system theme, backdrop materials, custom titlebar controls and window actions;
-- native or client menus, tray icons, shortcuts and declarative action dispatch;
+- native or client menus, tray icons, shortcuts and declarative action dispatch, including native menu rebuilds on structural menu changes;
+- structured rich text documents bound through the data store (`Value::RichDocument` or TOML `blocks`), rendered and edited with headings, lists, tables, links, paragraph alignment, inline styles and rich clipboard round trips through `RichCommand`;
 - asynchronous clipboard and drag payloads with format negotiation;
 - AccessKit semantic tree updates on demand.
 

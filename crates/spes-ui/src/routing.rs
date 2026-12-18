@@ -274,6 +274,9 @@ impl Ui {
         id: NodeId,
         input: &KeyInput,
     ) -> EditableOutcome {
+        if self.is_rich_node(id) {
+            return self.key_rich_editable(resources, id, input);
+        }
         match &input.key {
             Key::Named(NamedKey::Tab) => EditableOutcome::Unhandled,
             Key::Named(NamedKey::Escape) => {
@@ -427,6 +430,149 @@ impl Ui {
                     .get_mut(&id)
                     .is_some_and(|editor| editor.insert(text));
                 self.finish_edit(resources, id, changed);
+                EditableOutcome::Consumed(None)
+            }
+            _ => EditableOutcome::Unhandled,
+        }
+    }
+
+    fn key_rich_editable(
+        &mut self,
+        resources: &mut UiResources,
+        id: NodeId,
+        input: &KeyInput,
+    ) -> EditableOutcome {
+        match &input.key {
+            Key::Named(NamedKey::Tab) => EditableOutcome::Unhandled,
+            Key::Named(NamedKey::Escape) => {
+                let cleared = self
+                    .rich_editors
+                    .get_mut(&id)
+                    .is_some_and(|editor| editor.clear_selection());
+                if cleared {
+                    self.refresh_editor_scene(resources);
+                    return EditableOutcome::Consumed(None);
+                }
+                EditableOutcome::Unhandled
+            }
+            Key::Named(NamedKey::Enter) => {
+                if self
+                    .rich_editors
+                    .get_mut(&id)
+                    .is_some_and(|editor| editor.enter())
+                {
+                    self.rich_edit_finished(resources, id, true);
+                }
+                EditableOutcome::Consumed(None)
+            }
+            Key::Named(NamedKey::Space) => {
+                if self
+                    .rich_editors
+                    .get_mut(&id)
+                    .is_some_and(|editor| editor.insert_text(" "))
+                {
+                    self.rich_edit_finished(resources, id, true);
+                }
+                EditableOutcome::Consumed(None)
+            }
+            Key::Named(NamedKey::Backspace) => {
+                if input.modifiers.alt || input.modifiers.super_key {
+                    return EditableOutcome::Unhandled;
+                }
+                let changed = self
+                    .rich_editors
+                    .get_mut(&id)
+                    .is_some_and(|editor| editor.backspace());
+                self.rich_edit_finished(resources, id, changed);
+                EditableOutcome::Consumed(None)
+            }
+            Key::Named(NamedKey::Delete) => {
+                if input.modifiers.alt || input.modifiers.super_key {
+                    return EditableOutcome::Unhandled;
+                }
+                let changed = self
+                    .rich_editors
+                    .get_mut(&id)
+                    .is_some_and(|editor| editor.delete());
+                self.rich_edit_finished(resources, id, changed);
+                EditableOutcome::Consumed(None)
+            }
+            Key::Named(
+                NamedKey::Home
+                | NamedKey::End
+                | NamedKey::ArrowLeft
+                | NamedKey::ArrowRight
+                | NamedKey::ArrowUp
+                | NamedKey::ArrowDown,
+            ) => {
+                if input.modifiers.alt || input.modifiers.super_key {
+                    return EditableOutcome::Unhandled;
+                }
+                let motion = match input.key {
+                    Key::Named(NamedKey::Home) if input.modifiers.control => {
+                        EditorMotion::BufferStart
+                    }
+                    Key::Named(NamedKey::End) if input.modifiers.control => EditorMotion::BufferEnd,
+                    Key::Named(NamedKey::Home) => EditorMotion::Home,
+                    Key::Named(NamedKey::End) => EditorMotion::End,
+                    Key::Named(NamedKey::ArrowLeft) if input.modifiers.control => {
+                        EditorMotion::WordLeft
+                    }
+                    Key::Named(NamedKey::ArrowRight) if input.modifiers.control => {
+                        EditorMotion::WordRight
+                    }
+                    Key::Named(NamedKey::ArrowLeft) => EditorMotion::Left,
+                    Key::Named(NamedKey::ArrowRight) => EditorMotion::Right,
+                    Key::Named(NamedKey::ArrowUp) => EditorMotion::Up,
+                    Key::Named(NamedKey::ArrowDown) => EditorMotion::Down,
+                    _ => return EditableOutcome::Unhandled,
+                };
+                self.rich_move_cursor(resources, id, motion, input.modifiers.shift);
+                EditableOutcome::Consumed(None)
+            }
+            Key::Character(text) => {
+                if input.modifiers.control || input.modifiers.alt || input.modifiers.super_key {
+                    if input.modifiers.control
+                        && !input.modifiers.alt
+                        && !input.modifiers.super_key
+                        && text.chars().count() == 1
+                    {
+                        let shortcut = text
+                            .chars()
+                            .next()
+                            .expect("the character exists")
+                            .to_ascii_lowercase();
+                        match shortcut {
+                            'a' => {
+                                self.rich_select_all(resources, id);
+                                return EditableOutcome::Consumed(None);
+                            }
+                            'b' | 'i' | 'u' => {
+                                self.rich_toggle_style(resources, id, shortcut);
+                                return EditableOutcome::Consumed(None);
+                            }
+                            'z' => {
+                                if input.modifiers.shift {
+                                    self.rich_redo_with(resources, id);
+                                } else {
+                                    self.rich_undo_with(resources, id);
+                                }
+                                return EditableOutcome::Consumed(None);
+                            }
+                            'y' => {
+                                self.rich_redo_with(resources, id);
+                                return EditableOutcome::Consumed(None);
+                            }
+                            _ => {}
+                        }
+                    }
+                    return EditableOutcome::Unhandled;
+                }
+                let changed = self
+                    .rich_editors
+                    .get_mut(&id)
+                    .is_some_and(|editor| editor.insert_text(text));
+                self.rich_edit_finished(resources, id, changed);
                 EditableOutcome::Consumed(None)
             }
             _ => EditableOutcome::Unhandled,

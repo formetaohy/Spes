@@ -1,3 +1,4 @@
+use crate::document::{RichDocument, parse_rich_document};
 use crate::path::Segment;
 use crate::rich::{RichText, RichTextSpan};
 use std::collections::BTreeMap;
@@ -10,6 +11,7 @@ pub enum Value {
     Float(f64),
     Text(String),
     RichText(RichText),
+    RichDocument(RichDocument),
     List(Vec<Value>),
     Table(BTreeMap<String, Value>),
 }
@@ -30,6 +32,9 @@ impl Value {
             toml::Value::Table(table) => {
                 if let Some(rich) = parse_rich_text(&table) {
                     return Self::RichText(rich);
+                }
+                if let Some(document) = parse_rich_document(&table) {
+                    return Self::RichDocument(document);
                 }
                 Self::Table(
                     table
@@ -83,6 +88,13 @@ impl Value {
         }
     }
 
+    pub fn as_document(&self) -> &RichDocument {
+        match self {
+            Self::RichDocument(document) => document,
+            other => panic!("expected a rich document value, found {other:?}"),
+        }
+    }
+
     pub fn as_list(&self) -> &[Value] {
         match self {
             Self::List(items) => items,
@@ -112,6 +124,7 @@ impl Value {
             Self::Float(number) => number.to_string(),
             Self::Text(text) => text.clone(),
             Self::RichText(rich) => rich.text().to_string(),
+            Self::RichDocument(document) => document.plain_text(),
             Self::List(_) | Self::Table(_) => {
                 panic!("a composite value has no display text: {self:?}")
             }

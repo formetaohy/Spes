@@ -2721,6 +2721,7 @@ mod tests {
             resolved: &resolved,
             layout: &layout,
             editors: &mut editors,
+            rich_editors: &mut std::collections::HashMap::new(),
             focused: None,
             focus_visible: false,
             text: &mut engine,

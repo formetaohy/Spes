@@ -3392,8 +3392,10 @@ dependencies = [
  "fontique",
  "parley",
  "spes-color",
+ "spes-data",
  "spes-geometry",
  "swash",
+ "unicode-segmentation",
 ]
 
 [[package]]

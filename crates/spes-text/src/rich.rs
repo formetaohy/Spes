@@ -1,0 +1,3469 @@
+use crate::editor::EditorMotion;
+use crate::engine::{
+    FontFeature, FontStretch, FontStyle, FontVariation, ShapeBrush, ShapedText, TextAlign,
+    TextDecoration, TextEngine, TextFormat, UnderlineStyle,
+};
+use parley::editing::{Cursor, Selection};
+use parley::{Affinity, Layout};
+use spes_color::Color;
+use spes_data::{
+    RichBlock, RichDocument, RichList, RichParagraph, RichRun, RichStyle, RichTable,
+    TextAlign as RichAlign, Value, normalize_runs, parse_color, push_run,
+};
+use spes_geometry::{Point, Rect, Size};
+use std::cmp::Ordering;
+use std::ops::Range;
+use std::sync::Arc;
+use unicode_segmentation::UnicodeSegmentation;
+
+const UNDO_LIMIT: usize = 128;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RichDocumentPos {
+    pub leaf: usize,
+    pub byte: usize,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct RichLayoutRect {
+    pub rect: Rect,
+    pub color: Color,
+    pub radius: f32,
+}
+
+#[derive(Clone, Debug)]
+pub struct RichLeafSpan {
+    pub text: String,
+    pub format: TextFormat,
+    pub background: Option<Color>,
+}
+
+#[derive(Clone, Debug)]
+pub struct RichLeafLayout {
+    pub origin: Point,
+    pub width: f32,
+    pub size: Size,
+    pub text: String,
+    pub spans: Vec<RichLeafSpan>,
+    pub format: TextFormat,
+    pub shaped: Arc<ShapedText>,
+    pub align: TextAlign,
+}
+
+#[derive(Clone, Debug)]
+pub struct RichStaticText {
+    pub origin: Point,
+    pub spans: Vec<RichLeafSpan>,
+    pub shaped: Arc<ShapedText>,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct RichDocumentLayout {
+    pub size: Size,
+    pub rects: Vec<RichLayoutRect>,
+    pub leaves: Vec<RichLeafLayout>,
+    pub static_texts: Vec<RichStaticText>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RichBlockKind {
+    Paragraph,
+    Heading(u8),
+    Code,
+    List { ordered: bool },
+    Quote,
+}
+
+fn parse_style_color(value: &Value) -> Option<Color> {
+    let Value::Text(text) = value else {
+        return None;
+    };
+    let trimmed = text.trim();
+    if trimmed.starts_with('#') && (trimmed.len() == 7 || trimmed.len() == 9) {
+        return Some(Color::from_hex(trimmed));
+    }
+    let text = trimmed.strip_prefix('#').unwrap_or(trimmed);
+    if (text.len() == 6 || text.len() == 8)
+        && text.chars().all(|character| character.is_ascii_hexdigit())
+    {
+        return Some(Color::from_hex(&format!("#{text}")));
+    }
+    parse_color(trimmed).map(|(red, green, blue)| Color::from_rgba8(red, green, blue, 255))
+}
+
+fn style_number(value: &Value) -> Option<f32> {
+    match value {
+        Value::Float(number) => Some(*number as f32),
+        Value::Int(number) => Some(*number as f32),
+        Value::Text(text) => text.parse::<f32>().ok(),
+        _ => None,
+    }
+}
+
+fn style_font_stretch(name: &str) -> Option<FontStretch> {
+    match name.trim().to_ascii_lowercase().as_str() {
+        "ultra_condensed" => Some(FontStretch::UltraCondensed),
+        "extra_condensed" => Some(FontStretch::ExtraCondensed),
+        "condensed" => Some(FontStretch::Condensed),
+        "semi_condensed" => Some(FontStretch::SemiCondensed),
+        "normal" => Some(FontStretch::Normal),
+        "semi_expanded" => Some(FontStretch::SemiExpanded),
+        "expanded" => Some(FontStretch::Expanded),
+        "extra_expanded" => Some(FontStretch::ExtraExpanded),
+        "ultra_expanded" => Some(FontStretch::UltraExpanded),
+        _ => None,
+    }
+}
+
+fn style_decoration(value: &str) -> TextDecoration {
+    let mut decoration = TextDecoration::default();
+    for token in value
+        .split(|character: char| character.is_whitespace() || character == '|')
+        .filter(|token| !token.is_empty())
+    {
+        match token {
+            "none" => {
+                decoration = TextDecoration::default();
+            }
+            "underline" => decoration.underline = UnderlineStyle::Single,
+            "double_underline" => decoration.underline = UnderlineStyle::Double,
+            "strikethrough" | "line_through" | "line-through" => {
+                decoration.strikethrough = true;
+            }
+            "overline" => decoration.overline = true,
+            _ => {}
+        }
+    }
+    decoration
+}
+
+fn tag_from_str(text: &str) -> Option<[u8; 4]> {
+    let bytes = text.as_bytes();
+    let tag = [
+        *bytes.first()?,
+        *bytes.get(1)?,
+        *bytes.get(2)?,
+        *bytes.get(3)?,
+    ];
+    (bytes.len() == 4).then_some(tag)
+}
+
+fn rich_format(style: &RichStyle, base: &TextFormat) -> (TextFormat, Option<Color>) {
+    let mut format = base.clone();
+    let mut background = None;
+    let mut explicit_color = false;
+    let mut link = false;
+    for (key, value) in style {
+        match key.as_str() {
+            "color" => {
+                if let Some(color) = parse_style_color(value) {
+                    format.color = Some(color);
+                    explicit_color = true;
+                }
+            }
+            "background_color" => {
+                background = parse_style_color(value);
+            }
+            "font_family" => {
+                if let Value::Text(family) = value
+                    && !family.is_empty()
+                {
+                    format.family = Some(family.clone());
+                }
+            }
+            "font_size" => {
+                if let Some(size) = style_number(value)
+                    && size > 0.0
+                {
+                    format.size = size;
+                }
+            }
+            "line_height" => {
+                if let Some(height) = style_number(value)
+                    && height > 0.0
+                {
+                    format.line_height = Some(height);
+                }
+            }
+            "font_weight" => {
+                if let Some(weight) = style_number(value)
+                    && weight > 0.0
+                {
+                    format.weight = weight.round().clamp(1.0, 1000.0) as u16;
+                }
+            }
+            "font_style" => {
+                if let Value::Text(name) = value {
+                    format.style = match name.as_str() {
+                        "normal" => FontStyle::Normal,
+                        "italic" => FontStyle::Italic,
+                        "oblique" => FontStyle::Oblique,
+                        _ => format.style,
+                    };
+                }
+            }
+            "font_stretch" => {
+                if let Value::Text(name) = value
+                    && let Some(stretch) = style_font_stretch(name)
+                {
+                    format.stretch = stretch;
+                }
+            }
+            "font_features" => {
+                if let Value::Table(table) = value {
+                    format.features = table
+                        .iter()
+                        .filter_map(|(name, value)| {
+                            let tag = tag_from_str(name)?;
+                            let number = match value {
+                                Value::Int(number) => u32::try_from(*number).ok()?,
+                                Value::Bool(flag) => u32::from(*flag),
+                                _ => return None,
+                            };
+                            Some(FontFeature { tag, value: number })
+                        })
+                        .collect();
+                }
+            }
+            "font_variations" => {
+                if let Value::Table(table) = value {
+                    format.variations = table
+                        .iter()
+                        .filter_map(|(name, value)| {
+                            let tag = tag_from_str(name)?;
+                            let number = style_number(value)?;
+                            Some(FontVariation::new(tag, number))
+                        })
+                        .collect();
+                }
+            }
+            "text_decoration" => {
+                if let Value::Text(tokens) = value {
+                    format.decoration = style_decoration(tokens);
+                }
+            }
+            "text_decoration_color" => {
+                if let Some(color) = parse_style_color(value) {
+                    format.decoration_color = Some(color);
+                }
+            }
+            "link" => {
+                if let Value::Text(value) = value
+                    && !value.is_empty()
+                {
+                    link = true;
+                }
+            }
+            _ => {}
+        }
+    }
+    if link {
+        if !explicit_color {
+            format.color = Some(Color::from_rgba8(48, 105, 215, 255));
+        }
+        if format.decoration.underline == UnderlineStyle::None {
+            format.decoration.underline = UnderlineStyle::Single;
+        }
+    }
+    (format, background)
+}
+
+fn line_height(format: &TextFormat) -> f32 {
+    format.line_height.unwrap_or(format.size * 1.25)
+}
+
+fn map_align(align: RichAlign) -> TextAlign {
+    match align {
+        RichAlign::Left | RichAlign::Justify => TextAlign::Left,
+        RichAlign::Center => TextAlign::Center,
+        RichAlign::Right => TextAlign::Right,
+    }
+}
+
+fn paragraph_spans(paragraph: &RichParagraph, base: &TextFormat) -> (String, Vec<RichLeafSpan>) {
+    let mut text = String::new();
+    let mut spans: Vec<RichLeafSpan> = Vec::new();
+    for run in &paragraph.runs {
+        let (format, background) = rich_format(&run.style, base);
+        text.push_str(&run.text);
+        if let Some(last) = spans.last_mut()
+            && last.format == format
+            && last.background == background
+        {
+            last.text.push_str(&run.text);
+            continue;
+        }
+        spans.push(RichLeafSpan {
+            text: run.text.clone(),
+            format,
+            background,
+        });
+    }
+    if spans.is_empty() {
+        spans.push(RichLeafSpan {
+            text: String::new(),
+            format: base.clone(),
+            background: None,
+        });
+    }
+    (text, spans)
+}
+
+struct Layouter<'a> {
+    engine: &'a mut TextEngine,
+    rects: Vec<RichLayoutRect>,
+    leaves: Vec<RichLeafLayout>,
+    static_texts: Vec<RichStaticText>,
+}
+
+impl Layouter<'_> {
+    fn shape_spans(&mut self, spans: &[RichLeafSpan], width: f32) -> Arc<ShapedText> {
+        let borrowed: Vec<(&str, &TextFormat)> = spans
+            .iter()
+            .map(|span| (span.text.as_str(), &span.format))
+            .collect();
+        self.engine.shape_spans(&borrowed, Some(width))
+    }
+
+    fn shape_single(&mut self, text: &str, format: &TextFormat) -> Arc<ShapedText> {
+        self.engine.shape(text, format, None)
+    }
+
+    fn layout_blocks(
+        &mut self,
+        blocks: &[RichBlock],
+        x: f32,
+        y: f32,
+        width: f32,
+        base: &TextFormat,
+        fallback_align: Option<RichAlign>,
+    ) -> f32 {
+        let gap = base.size * 0.45;
+        let mut cursor = y;
+        for (index, block) in blocks.iter().enumerate() {
+            if index > 0 {
+                cursor += gap;
+            }
+            cursor += self.layout_block(block, x, cursor, width, base, fallback_align);
+        }
+        cursor - y
+    }
+
+    fn layout_block(
+        &mut self,
+        block: &RichBlock,
+        x: f32,
+        y: f32,
+        width: f32,
+        base: &TextFormat,
+        fallback_align: Option<RichAlign>,
+    ) -> f32 {
+        match block {
+            RichBlock::Paragraph(paragraph) => {
+                self.layout_paragraph(paragraph, x, y, width, base, fallback_align)
+            }
+            RichBlock::Heading { level, paragraph } => {
+                let scale = match level {
+                    1 => 1.9,
+                    2 => 1.6,
+                    3 => 1.35,
+                    4 => 1.2,
+                    5 => 1.1,
+                    _ => 1.0,
+                };
+                let mut heading = base.clone();
+                heading.size = base.size * scale;
+                heading.weight = base.weight.max(700);
+                self.layout_paragraph(paragraph, x, y, width, &heading, fallback_align)
+            }
+            RichBlock::CodeBlock { text, .. } => {
+                let padding = base.size * 0.45;
+                let inner_width = (width - padding * 2.0).max(1.0);
+                let mut format = base.clone();
+                format.family = Some("monospace".to_string());
+                format.size = base.size * 0.95;
+                format.align = TextAlign::Left;
+                let shaped = self.shape_single(text, &format);
+                let height = shaped.size.height.max(line_height(&format));
+                let fallback = base.color.unwrap_or(Color::WHITE);
+                self.rects.push(RichLayoutRect {
+                    rect: Rect::new(x, y, width, height + padding * 2.0),
+                    color: fallback.with_alpha(0.08),
+                    radius: 4.0,
+                });
+                let leaf = RichLeafLayout {
+                    origin: Point::new(x + padding, y + padding),
+                    width: inner_width,
+                    size: Size::new(shaped.size.width, height),
+                    text: text.clone(),
+                    spans: vec![RichLeafSpan {
+                        text: text.clone(),
+                        format: format.clone(),
+                        background: None,
+                    }],
+                    format,
+                    shaped,
+                    align: TextAlign::Left,
+                };
+                self.leaves.push(leaf);
+                height + padding * 2.0
+            }
+            RichBlock::BlockQuote(blocks) => {
+                let indent = base.size;
+                let height = self.layout_blocks(
+                    blocks,
+                    x + indent,
+                    y,
+                    (width - indent).max(1.0),
+                    base,
+                    fallback_align,
+                );
+                let fallback = base.color.unwrap_or(Color::WHITE);
+                self.rects.push(RichLayoutRect {
+                    rect: Rect::new(x, y, 3.0, height.max(line_height(base))),
+                    color: fallback.with_alpha(0.35),
+                    radius: 1.5,
+                });
+                height.max(line_height(base))
+            }
+            RichBlock::List(list) => {
+                let indent = base.size * 1.5;
+                let item_width = (width - indent).max(1.0);
+                let item_gap = base.size * 0.25;
+                let mut cursor = y;
+                for (index, item) in list.items.iter().enumerate() {
+                    if index > 0 {
+                        cursor += item_gap;
+                    }
+                    let item_y = cursor;
+                    let marker_text = if list.ordered {
+                        format!("{}. ", list.start + index as u64)
+                    } else {
+                        "• ".to_string()
+                    };
+                    let marker_spans = vec![RichLeafSpan {
+                        text: marker_text.clone(),
+                        format: base.clone(),
+                        background: None,
+                    }];
+                    let marker_shaped = self.shape_single(&marker_text, base);
+                    self.static_texts.push(RichStaticText {
+                        origin: Point::new(x, item_y),
+                        spans: marker_spans,
+                        shaped: marker_shaped,
+                    });
+                    let item_height = self
+                        .layout_blocks(item, x + indent, item_y, item_width, base, fallback_align)
+                        .max(line_height(base));
+                    cursor = item_y + item_height;
+                }
+                cursor - y
+            }
+            RichBlock::Table(table) => self.layout_table(table, x, y, width, base, fallback_align),
+        }
+    }
+
+    fn layout_paragraph(
+        &mut self,
+        paragraph: &RichParagraph,
+        x: f32,
+        y: f32,
+        width: f32,
+        base: &TextFormat,
+        fallback_align: Option<RichAlign>,
+    ) -> f32 {
+        let mut format = base.clone();
+        if let Some(align) = paragraph.align.or(fallback_align) {
+            format.align = map_align(align);
+        }
+        let (text, spans) = paragraph_spans(paragraph, &format);
+        let shaped = self.shape_spans(&spans, width);
+        let height = shaped.size.height.max(line_height(&format));
+        for (span_index, span) in spans.iter().enumerate() {
+            let Some(background) = span.background else {
+                continue;
+            };
+            let mut rows: Vec<(i32, f32, f32)> = Vec::new();
+            for glyph in &shaped.glyphs {
+                if glyph.metadata != span_index {
+                    continue;
+                }
+                let row_key = glyph.y.round() as i32;
+                let start = glyph.x;
+                let end = glyph.x + glyph.advance;
+                if let Some(row) = rows.iter_mut().find(|row| row.0 == row_key) {
+                    row.1 = row.1.min(start);
+                    row.2 = row.2.max(end);
+                } else {
+                    rows.push((row_key, start, end));
+                }
+            }
+            for (row_key, start, end) in rows {
+                self.rects.push(RichLayoutRect {
+                    rect: Rect::new(
+                        x + start,
+                        y + row_key as f32 - span.format.size * 0.85,
+                        (end - start).max(0.0),
+                        span.format.size * 1.1,
+                    ),
+                    color: background,
+                    radius: 0.0,
+                });
+            }
+        }
+        let align = format.align;
+        let leaf = RichLeafLayout {
+            origin: Point::new(x, y),
+            width,
+            size: Size::new(shaped.size.width, height),
+            text,
+            spans,
+            format,
+            shaped,
+            align,
+        };
+        self.leaves.push(leaf);
+        height
+    }
+
+    fn layout_table(
+        &mut self,
+        table: &RichTable,
+        x: f32,
+        y: f32,
+        width: f32,
+        base: &TextFormat,
+        fallback_align: Option<RichAlign>,
+    ) -> f32 {
+        let columns = table.alignments.len().max(
+            table
+                .rows
+                .iter()
+                .map(|row| row.cells.len())
+                .max()
+                .unwrap_or(0),
+        );
+        if columns == 0 {
+            return 0.0;
+        }
+        let column_width = width / columns as f32;
+        let padding = 5.0;
+        let fallback = base.color.unwrap_or(Color::WHITE);
+        let border = fallback.with_alpha(0.25);
+        let mut cursor = y;
+        for row in &table.rows {
+            let row_y = cursor;
+            let mut row_height = line_height(base) + padding * 2.0;
+            let mut heights = Vec::with_capacity(columns);
+            for column in 0..columns {
+                let cell_x = x + column as f32 * column_width;
+                if let Some(cell) = row.cells.get(column) {
+                    let mut cell_base = base.clone();
+                    if cell.header {
+                        cell_base.weight = base.weight.max(700);
+                    }
+                    let fallback_align = cell
+                        .align
+                        .or_else(|| table.alignments.get(column).copied().flatten())
+                        .or(fallback_align);
+                    let height = self.layout_blocks(
+                        &cell.blocks,
+                        cell_x + padding,
+                        row_y + padding,
+                        (column_width - padding * 2.0).max(1.0),
+                        &cell_base,
+                        fallback_align,
+                    );
+                    heights.push(height + padding * 2.0);
+                } else {
+                    heights.push(line_height(base) + padding * 2.0);
+                }
+            }
+            for height in heights {
+                row_height = row_height.max(height);
+            }
+            for column in 0..columns {
+                let cell_x = x + column as f32 * column_width;
+                if let Some(cell) = row.cells.get(column)
+                    && cell.header
+                {
+                    self.rects.push(RichLayoutRect {
+                        rect: Rect::new(cell_x, row_y, column_width, row_height),
+                        color: fallback.with_alpha(0.10),
+                        radius: 0.0,
+                    });
+                }
+                self.rects.push(RichLayoutRect {
+                    rect: Rect::new(cell_x, row_y, 1.0, row_height),
+                    color: border,
+                    radius: 0.0,
+                });
+            }
+            self.rects.push(RichLayoutRect {
+                rect: Rect::new(x + width - 1.0, row_y, 1.0, row_height),
+                color: border,
+                radius: 0.0,
+            });
+            self.rects.push(RichLayoutRect {
+                rect: Rect::new(x, row_y, width, 1.0),
+                color: border,
+                radius: 0.0,
+            });
+            self.rects.push(RichLayoutRect {
+                rect: Rect::new(x, row_y + row_height - 1.0, width, 1.0),
+                color: border,
+                radius: 0.0,
+            });
+            cursor = row_y + row_height;
+        }
+        cursor - y
+    }
+}
+
+pub fn layout_rich_document(
+    engine: &mut TextEngine,
+    document: &RichDocument,
+    base: &TextFormat,
+    width: f32,
+) -> RichDocumentLayout {
+    assert!(
+        width >= 0.0,
+        "a rich document layout has a non-negative width"
+    );
+    let mut layouter = Layouter {
+        engine,
+        rects: Vec::new(),
+        leaves: Vec::new(),
+        static_texts: Vec::new(),
+    };
+    let height = if document.blocks.is_empty() {
+        line_height(base)
+    } else {
+        layouter.layout_blocks(&document.blocks, 0.0, 0.0, width, base, None)
+    };
+    RichDocumentLayout {
+        size: Size::new(width, height),
+        rects: layouter.rects,
+        leaves: layouter.leaves,
+        static_texts: layouter.static_texts,
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum ContainerPath {
+    Root,
+    ListItem {
+        list: Box<BlockPath>,
+        item: usize,
+    },
+    Quote {
+        quote: Box<BlockPath>,
+    },
+    Cell {
+        table: Box<BlockPath>,
+        row: usize,
+        col: usize,
+    },
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct BlockPath {
+    container: ContainerPath,
+    index: usize,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum LeafKind {
+    Paragraph,
+    Heading(u8),
+    CodeBlock,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct LeafAddress {
+    block: BlockPath,
+    kind: LeafKind,
+}
+
+fn container_blocks<'a>(document: &'a RichDocument, path: &ContainerPath) -> &'a [RichBlock] {
+    match path {
+        ContainerPath::Root => &document.blocks,
+        ContainerPath::ListItem { list, item } => match block_ref(document, list) {
+            RichBlock::List(list) => &list.items[*item],
+            _ => panic!("a list item container belongs to a list"),
+        },
+        ContainerPath::Quote { quote } => match block_ref(document, quote) {
+            RichBlock::BlockQuote(blocks) => blocks,
+            _ => panic!("a quote container belongs to a quote block"),
+        },
+        ContainerPath::Cell { table, row, col } => match block_ref(document, table) {
+            RichBlock::Table(table) => &table.rows[*row].cells[*col].blocks,
+            _ => panic!("a cell container belongs to a table"),
+        },
+    }
+}
+
+fn container_blocks_mut<'a>(
+    document: &'a mut RichDocument,
+    path: &ContainerPath,
+) -> &'a mut Vec<RichBlock> {
+    match path {
+        ContainerPath::Root => &mut document.blocks,
+        ContainerPath::ListItem { list, item } => match block_mut(document, list) {
+            RichBlock::List(list) => &mut list.items[*item],
+            _ => panic!("a list item container belongs to a list"),
+        },
+        ContainerPath::Quote { quote } => match block_mut(document, quote) {
+            RichBlock::BlockQuote(blocks) => blocks,
+            _ => panic!("a quote container belongs to a quote block"),
+        },
+        ContainerPath::Cell { table, row, col } => match block_mut(document, table) {
+            RichBlock::Table(table) => &mut table.rows[*row].cells[*col].blocks,
+            _ => panic!("a cell container belongs to a table"),
+        },
+    }
+}
+
+fn block_ref<'a>(document: &'a RichDocument, path: &BlockPath) -> &'a RichBlock {
+    &container_blocks(document, &path.container)[path.index]
+}
+
+fn block_mut<'a>(document: &'a mut RichDocument, path: &BlockPath) -> &'a mut RichBlock {
+    &mut container_blocks_mut(document, &path.container)[path.index]
+}
+
+fn collect_leaves(blocks: &[RichBlock], container: &ContainerPath, out: &mut Vec<LeafAddress>) {
+    for (index, block) in blocks.iter().enumerate() {
+        let block_path = BlockPath {
+            container: container.clone(),
+            index,
+        };
+        match block {
+            RichBlock::Paragraph(_) => out.push(LeafAddress {
+                block: block_path,
+                kind: LeafKind::Paragraph,
+            }),
+            RichBlock::Heading { level, .. } => out.push(LeafAddress {
+                block: block_path,
+                kind: LeafKind::Heading(*level),
+            }),
+            RichBlock::CodeBlock { .. } => out.push(LeafAddress {
+                block: block_path,
+                kind: LeafKind::CodeBlock,
+            }),
+            RichBlock::List(list) => {
+                for (item, blocks) in list.items.iter().enumerate() {
+                    collect_leaves(
+                        blocks,
+                        &ContainerPath::ListItem {
+                            list: Box::new(block_path.clone()),
+                            item,
+                        },
+                        out,
+                    );
+                }
+            }
+            RichBlock::Table(table) => {
+                for (row, row_value) in table.rows.iter().enumerate() {
+                    for (col, cell) in row_value.cells.iter().enumerate() {
+                        collect_leaves(
+                            &cell.blocks,
+                            &ContainerPath::Cell {
+                                table: Box::new(block_path.clone()),
+                                row,
+                                col,
+                            },
+                            out,
+                        );
+                    }
+                }
+            }
+            RichBlock::BlockQuote(blocks) => collect_leaves(
+                blocks,
+                &ContainerPath::Quote {
+                    quote: Box::new(block_path.clone()),
+                },
+                out,
+            ),
+        }
+    }
+}
+
+fn block_leaf_count(block: &RichBlock) -> usize {
+    match block {
+        RichBlock::Paragraph(_) | RichBlock::Heading { .. } | RichBlock::CodeBlock { .. } => 1,
+        RichBlock::List(list) => list.items.iter().map(|item| blocks_leaf_count(item)).sum(),
+        RichBlock::Table(table) => table
+            .rows
+            .iter()
+            .map(|row| {
+                row.cells
+                    .iter()
+                    .map(|cell| blocks_leaf_count(&cell.blocks))
+                    .sum::<usize>()
+            })
+            .sum(),
+        RichBlock::BlockQuote(blocks) => blocks_leaf_count(blocks),
+    }
+}
+
+fn blocks_leaf_count(blocks: &[RichBlock]) -> usize {
+    blocks.iter().map(block_leaf_count).sum()
+}
+
+fn leaf_text(document: &RichDocument, address: &LeafAddress) -> String {
+    match block_ref(document, &address.block) {
+        RichBlock::Paragraph(paragraph) | RichBlock::Heading { paragraph, .. } => paragraph.text(),
+        RichBlock::CodeBlock { text, .. } => text.clone(),
+        _ => panic!("a leaf address names a text block"),
+    }
+}
+
+fn leaf_text_len(document: &RichDocument, address: &LeafAddress) -> usize {
+    match block_ref(document, &address.block) {
+        RichBlock::Paragraph(paragraph) | RichBlock::Heading { paragraph, .. } => {
+            paragraph.text_len()
+        }
+        RichBlock::CodeBlock { text, .. } => text.len(),
+        _ => panic!("a leaf address names a text block"),
+    }
+}
+
+fn clamp_byte(text: &str, byte: usize) -> usize {
+    let mut byte = byte.min(text.len());
+    while byte > 0 && !text.is_char_boundary(byte) {
+        byte -= 1;
+    }
+    byte
+}
+
+fn clamp_position(
+    document: &RichDocument,
+    leaves: &[LeafAddress],
+    position: RichDocumentPos,
+) -> RichDocumentPos {
+    if leaves.is_empty() {
+        return RichDocumentPos { leaf: 0, byte: 0 };
+    }
+    let leaf = position.leaf.min(leaves.len() - 1);
+    let text = leaf_text(document, &leaves[leaf]);
+    RichDocumentPos {
+        leaf,
+        byte: clamp_byte(&text, position.byte),
+    }
+}
+
+fn position_order(left: RichDocumentPos, right: RichDocumentPos) -> Ordering {
+    left.leaf.cmp(&right.leaf).then(left.byte.cmp(&right.byte))
+}
+
+fn build_leaf_parley(engine: &mut TextEngine, leaf: &RichLeafLayout) -> Layout<ShapeBrush> {
+    let borrowed: Vec<(&str, &TextFormat)> = leaf
+        .spans
+        .iter()
+        .map(|span| (span.text.as_str(), &span.format))
+        .collect();
+    engine.build_layout(&borrowed, Some(leaf.width))
+}
+
+fn rect_from_bbox(bbox: parley::BoundingBox) -> Rect {
+    Rect::new(
+        bbox.x0 as f32,
+        bbox.y0 as f32,
+        (bbox.x1 - bbox.x0) as f32,
+        (bbox.y1 - bbox.y0) as f32,
+    )
+}
+
+fn hit_leaf_byte(engine: &mut TextEngine, leaf: &RichLeafLayout, x: f32, y: f32) -> usize {
+    let layout = build_leaf_parley(engine, leaf);
+    let cursor = Cursor::from_point(&layout, x, y);
+    clamp_byte(&leaf.text, cursor.index())
+}
+
+fn caret_in_leaf(engine: &mut TextEngine, leaf: &RichLeafLayout, byte: usize) -> Rect {
+    let layout = build_leaf_parley(engine, leaf);
+    let cursor =
+        Cursor::from_byte_index(&layout, clamp_byte(&leaf.text, byte), Affinity::Downstream);
+    let rect = rect_from_bbox(cursor.geometry(&layout, 1.0));
+    Rect::new(
+        leaf.origin.x + rect.origin.x,
+        leaf.origin.y + rect.origin.y,
+        rect.size.width.max(1.0),
+        rect.size.height.max(leaf.format.size),
+    )
+}
+
+fn motion_in_leaf(
+    engine: &mut TextEngine,
+    leaf: &RichLeafLayout,
+    byte: usize,
+    motion: EditorMotion,
+) -> usize {
+    let layout = build_leaf_parley(engine, leaf);
+    let cursor =
+        Cursor::from_byte_index(&layout, clamp_byte(&leaf.text, byte), Affinity::Downstream);
+    let selection = Selection::new(cursor, cursor);
+    let next = match motion {
+        EditorMotion::Left => selection.previous_visual(&layout, false),
+        EditorMotion::Right => selection.next_visual(&layout, false),
+        EditorMotion::Up => selection.previous_line(&layout, false),
+        EditorMotion::Down => selection.next_line(&layout, false),
+        EditorMotion::Home => selection.line_start(&layout, false),
+        EditorMotion::End => selection.line_end(&layout, false),
+        EditorMotion::WordLeft => selection.previous_visual_word(&layout, false),
+        EditorMotion::WordRight => selection.next_visual_word(&layout, false),
+        EditorMotion::BufferStart => Selection::new(
+            Cursor::from_byte_index(&layout, 0, Affinity::Downstream),
+            Cursor::from_byte_index(&layout, 0, Affinity::Downstream),
+        ),
+        EditorMotion::BufferEnd => {
+            let end = leaf.text.len();
+            Selection::new(
+                Cursor::from_byte_index(&layout, end, Affinity::Downstream),
+                Cursor::from_byte_index(&layout, end, Affinity::Downstream),
+            )
+        }
+    };
+    let index = next.focus().index();
+    clamp_byte(&leaf.text, index)
+}
+
+fn prev_grapheme(text: &str, byte: usize) -> usize {
+    if byte == 0 {
+        return 0;
+    }
+    let prefix = &text[..byte];
+    prefix
+        .grapheme_indices(true)
+        .next_back()
+        .map_or(0, |(index, _)| index)
+}
+
+fn next_grapheme(text: &str, byte: usize) -> usize {
+    if byte >= text.len() {
+        return text.len();
+    }
+    let suffix = &text[byte..];
+    suffix
+        .grapheme_indices(true)
+        .nth(1)
+        .map_or(text.len(), |(index, _)| byte + index)
+}
+
+fn insert_paragraph_text(paragraph: &mut RichParagraph, byte: usize, text: &str) {
+    if text.is_empty() {
+        return;
+    }
+    let paragraph_text = paragraph.text();
+    assert!(
+        byte <= paragraph_text.len() && paragraph_text.is_char_boundary(byte),
+        "an insertion lies on a character boundary"
+    );
+    let align = paragraph.align;
+    let (mut left, right) = paragraph.split_at(byte);
+    let style = if byte > 0 {
+        left.style_at(byte.saturating_sub(1))
+    } else {
+        right.style_at(0)
+    };
+    push_run(&mut left.runs, text, &style);
+    left.append(&right);
+    left.align = align;
+    *paragraph = left;
+}
+
+fn insert_runs_into_paragraph(
+    paragraph: &mut RichParagraph,
+    byte: usize,
+    runs: &[RichRun],
+) -> usize {
+    let text = paragraph.text();
+    assert!(
+        byte <= text.len() && text.is_char_boundary(byte),
+        "a rich insertion lies on a character boundary"
+    );
+    let inserted: usize = runs.iter().map(|run| run.text.len()).sum();
+    let align = paragraph.align;
+    let (mut left, right) = paragraph.split_at(byte);
+    let mut combined = Vec::new();
+    combined.append(&mut left.runs);
+    combined.extend(runs.iter().cloned());
+    combined.extend(right.runs);
+    normalize_runs(&mut combined);
+    left.runs = combined;
+    left.align = align;
+    *paragraph = left;
+    inserted
+}
+
+fn delete_paragraph_range(paragraph: &mut RichParagraph, range: Range<usize>) -> bool {
+    assert!(
+        range.start <= range.end && range.end <= paragraph.text_len(),
+        "a deletion lies within the paragraph"
+    );
+    if range.start == range.end {
+        return false;
+    }
+    let align = paragraph.align;
+    let (left, rest) = paragraph.split_at(range.start);
+    let (_removed, right) = rest.split_at(range.end - range.start);
+    let mut merged = left;
+    merged.append(&right);
+    merged.align = align;
+    *paragraph = merged;
+    true
+}
+
+fn block_from_kind(kind: LeafKind, paragraph: RichParagraph) -> RichBlock {
+    match kind {
+        LeafKind::Paragraph => RichBlock::Paragraph(paragraph),
+        LeafKind::Heading(level) => RichBlock::Heading { level, paragraph },
+        LeafKind::CodeBlock => RichBlock::CodeBlock {
+            language: None,
+            text: paragraph.text(),
+        },
+    }
+}
+
+fn paragraph_like(address: &LeafAddress) -> bool {
+    !matches!(address.kind, LeafKind::CodeBlock)
+}
+
+fn find_root_block(address: &LeafAddress) -> BlockPath {
+    let mut block = address.block.clone();
+    loop {
+        match block.container.clone() {
+            ContainerPath::Root => return block,
+            ContainerPath::ListItem { list, .. } => block = *list,
+            ContainerPath::Quote { quote } => block = *quote,
+            ContainerPath::Cell { table, .. } => block = *table,
+        }
+    }
+}
+
+fn find_list_ancestor(address: &LeafAddress) -> Option<BlockPath> {
+    let mut block = address.block.clone();
+    loop {
+        match block.container.clone() {
+            ContainerPath::Root => return None,
+            ContainerPath::ListItem { list, .. } => return Some(*list),
+            ContainerPath::Quote { quote } => block = *quote,
+            ContainerPath::Cell { table, .. } => block = *table,
+        }
+    }
+}
+
+fn find_quote_ancestor(address: &LeafAddress) -> Option<BlockPath> {
+    let mut block = address.block.clone();
+    loop {
+        match block.container.clone() {
+            ContainerPath::Root => return None,
+            ContainerPath::Quote { quote } => return Some(*quote),
+            ContainerPath::ListItem { list, .. } => block = *list,
+            ContainerPath::Cell { table, .. } => block = *table,
+        }
+    }
+}
+
+fn find_table_ancestor(address: &LeafAddress) -> Option<(BlockPath, usize, usize)> {
+    let mut block = address.block.clone();
+    loop {
+        match block.container.clone() {
+            ContainerPath::Root => return None,
+            ContainerPath::Cell { table, row, col } => return Some((*table, row, col)),
+            ContainerPath::ListItem { list, .. } => block = *list,
+            ContainerPath::Quote { quote } => block = *quote,
+        }
+    }
+}
+
+fn leaf_index_of(document: &RichDocument, target: &LeafAddress) -> Option<usize> {
+    let mut leaves = Vec::new();
+    collect_leaves(&document.blocks, &ContainerPath::Root, &mut leaves);
+    leaves.iter().position(|address| address == target)
+}
+
+fn clip_paragraph_runs(paragraph: &RichParagraph, range: Range<usize>) -> RichParagraph {
+    RichParagraph {
+        align: paragraph.align,
+        runs: paragraph.range_runs(range),
+    }
+}
+
+fn clip_leaf_block(
+    block: &RichBlock,
+    leaf_index: usize,
+    start: RichDocumentPos,
+    end: RichDocumentPos,
+) -> Option<RichBlock> {
+    if leaf_index < start.leaf || leaf_index > end.leaf {
+        return None;
+    }
+    let length = match block {
+        RichBlock::Paragraph(paragraph) | RichBlock::Heading { paragraph, .. } => {
+            paragraph.text_len()
+        }
+        RichBlock::CodeBlock { text, .. } => text.len(),
+        _ => return None,
+    };
+    let range_start = if leaf_index == start.leaf {
+        start.byte
+    } else {
+        0
+    };
+    let range_end = if leaf_index == end.leaf {
+        end.byte
+    } else {
+        length
+    };
+    if range_start >= range_end {
+        return None;
+    }
+    match block {
+        RichBlock::Paragraph(paragraph) => Some(RichBlock::Paragraph(clip_paragraph_runs(
+            paragraph,
+            range_start..range_end,
+        ))),
+        RichBlock::Heading { level, paragraph } => Some(RichBlock::Heading {
+            level: *level,
+            paragraph: clip_paragraph_runs(paragraph, range_start..range_end),
+        }),
+        RichBlock::CodeBlock { language, text } => Some(RichBlock::CodeBlock {
+            language: language.clone(),
+            text: text[range_start..range_end].to_string(),
+        }),
+        _ => None,
+    }
+}
+
+struct SuffixContent {
+    runs: Vec<RichRun>,
+    text: String,
+}
+
+fn suffix_content(
+    document: &RichDocument,
+    leaves: &[LeafAddress],
+    end: RichDocumentPos,
+) -> SuffixContent {
+    let address = &leaves[end.leaf];
+    match block_ref(document, &address.block) {
+        RichBlock::Paragraph(paragraph) | RichBlock::Heading { paragraph, .. } => {
+            let length = paragraph.text_len();
+            let text = paragraph.text();
+            SuffixContent {
+                runs: paragraph.range_runs(end.byte..length),
+                text: text[end.byte..].to_string(),
+            }
+        }
+        RichBlock::CodeBlock { text, .. } => {
+            let suffix = text[end.byte..].to_string();
+            let runs = if suffix.is_empty() {
+                Vec::new()
+            } else {
+                vec![RichRun::plain(suffix.clone())]
+            };
+            SuffixContent { runs, text: suffix }
+        }
+        _ => unreachable!("a leaf position names a text block"),
+    }
+}
+
+fn merge_start_block(block: &mut RichBlock, start_byte: usize, suffix: &SuffixContent) {
+    match block {
+        RichBlock::Paragraph(paragraph) | RichBlock::Heading { paragraph, .. } => {
+            let align = paragraph.align;
+            let (mut left, _right) = paragraph.split_at(start_byte);
+            left.runs.extend(suffix.runs.iter().cloned());
+            normalize_runs(&mut left.runs);
+            left.align = align;
+            *paragraph = left;
+        }
+        RichBlock::CodeBlock { text, .. } => {
+            let prefix = &text[..start_byte];
+            let mut next = String::with_capacity(prefix.len() + suffix.text.len());
+            next.push_str(prefix);
+            next.push_str(&suffix.text);
+            *text = next;
+        }
+        _ => unreachable!("a leaf position names a text block"),
+    }
+}
+
+fn delete_blocks_range(
+    blocks: &mut Vec<RichBlock>,
+    counter: &mut usize,
+    start: RichDocumentPos,
+    end: RichDocumentPos,
+    suffix: &SuffixContent,
+) {
+    let mut index = 0usize;
+    while index < blocks.len() {
+        let count = block_leaf_count(&blocks[index]);
+        if count == 0 {
+            index += 1;
+            continue;
+        }
+        let first = *counter;
+        let last = first + count;
+        if last <= start.leaf || first > end.leaf {
+            *counter = last;
+            index += 1;
+            continue;
+        }
+        if first > start.leaf && last - 1 <= end.leaf {
+            blocks.remove(index);
+            *counter = last;
+            continue;
+        }
+        match &mut blocks[index] {
+            RichBlock::Paragraph(_) | RichBlock::Heading { .. } | RichBlock::CodeBlock { .. } => {
+                if first == start.leaf {
+                    merge_start_block(&mut blocks[index], start.byte, suffix);
+                    *counter = last;
+                    index += 1;
+                } else {
+                    blocks.remove(index);
+                    *counter = last;
+                }
+            }
+            RichBlock::List(list) => {
+                let mut item_index = 0usize;
+                while item_index < list.items.len() {
+                    let item_count = blocks_leaf_count(&list.items[item_index]);
+                    if item_count == 0 {
+                        item_index += 1;
+                        continue;
+                    }
+                    let item_start = *counter;
+                    let item_end = item_start + item_count;
+                    if item_end <= start.leaf || item_start > end.leaf {
+                        *counter = item_end;
+                        item_index += 1;
+                        continue;
+                    }
+                    if item_start > start.leaf && item_end - 1 <= end.leaf {
+                        *counter = item_end;
+                        list.items.remove(item_index);
+                        continue;
+                    }
+                    delete_blocks_range(&mut list.items[item_index], counter, start, end, suffix);
+                    if list.items[item_index].is_empty() {
+                        list.items.remove(item_index);
+                    } else {
+                        item_index += 1;
+                    }
+                }
+                if list.items.is_empty() {
+                    blocks.remove(index);
+                } else {
+                    index += 1;
+                }
+            }
+            RichBlock::Table(table) => {
+                let mut row_index = 0usize;
+                while row_index < table.rows.len() {
+                    let mut cell_index = 0usize;
+                    while cell_index < table.rows[row_index].cells.len() {
+                        let cell_count =
+                            blocks_leaf_count(&table.rows[row_index].cells[cell_index].blocks);
+                        if cell_count == 0 {
+                            cell_index += 1;
+                            continue;
+                        }
+                        let cell_start = *counter;
+                        let cell_end = cell_start + cell_count;
+                        if cell_end <= start.leaf || cell_start > end.leaf {
+                            *counter = cell_end;
+                            cell_index += 1;
+                            continue;
+                        }
+                        if cell_start > start.leaf && cell_end - 1 <= end.leaf {
+                            *counter = cell_end;
+                            table.rows[row_index].cells.remove(cell_index);
+                            continue;
+                        }
+                        delete_blocks_range(
+                            &mut table.rows[row_index].cells[cell_index].blocks,
+                            counter,
+                            start,
+                            end,
+                            suffix,
+                        );
+                        if table.rows[row_index].cells[cell_index].blocks.is_empty() {
+                            table.rows[row_index].cells.remove(cell_index);
+                        } else {
+                            cell_index += 1;
+                        }
+                    }
+                    if table.rows[row_index].cells.is_empty() {
+                        table.rows.remove(row_index);
+                    } else {
+                        row_index += 1;
+                    }
+                }
+                if table.rows.is_empty() {
+                    blocks.remove(index);
+                } else {
+                    index += 1;
+                }
+            }
+            RichBlock::BlockQuote(inner) => {
+                delete_blocks_range(inner, counter, start, end, suffix);
+                if inner.is_empty() {
+                    blocks.remove(index);
+                } else {
+                    index += 1;
+                }
+            }
+        }
+    }
+}
+
+fn clip_blocks(
+    blocks: &[RichBlock],
+    counter: &mut usize,
+    start: RichDocumentPos,
+    end: RichDocumentPos,
+) -> Vec<RichBlock> {
+    let mut out = Vec::new();
+    for block in blocks {
+        let count = block_leaf_count(block);
+        let first = *counter;
+        let last = first + count;
+        if count == 0 {
+            if first >= start.leaf && first <= end.leaf {
+                out.push(block.clone());
+            }
+            continue;
+        }
+        if last <= start.leaf || first > end.leaf {
+            *counter = last;
+            continue;
+        }
+        match block {
+            RichBlock::Paragraph(_) | RichBlock::Heading { .. } | RichBlock::CodeBlock { .. } => {
+                if let Some(clipped) = clip_leaf_block(block, first, start, end) {
+                    out.push(clipped);
+                }
+                *counter = last;
+            }
+            RichBlock::BlockQuote(inner) => {
+                let clipped = clip_blocks(inner, counter, start, end);
+                if !clipped.is_empty() {
+                    out.push(RichBlock::BlockQuote(clipped));
+                }
+            }
+            RichBlock::List(list) => {
+                let mut items = Vec::new();
+                for item in &list.items {
+                    let item_count = blocks_leaf_count(item);
+                    let item_start = *counter;
+                    let item_end = item_start + item_count;
+                    if item_count > 0 && (item_end <= start.leaf || item_start > end.leaf) {
+                        *counter = item_end;
+                        continue;
+                    }
+                    let clipped = clip_blocks(item, counter, start, end);
+                    if !clipped.is_empty() {
+                        items.push(clipped);
+                    }
+                }
+                if !items.is_empty() {
+                    out.push(RichBlock::List(RichList {
+                        ordered: list.ordered,
+                        start: list.start,
+                        items,
+                    }));
+                }
+            }
+            RichBlock::Table(table) => {
+                let table_start = *counter;
+                let mut cell_ranges = Vec::new();
+                let mut cursor = table_start;
+                for row in &table.rows {
+                    let mut row_ranges = Vec::new();
+                    for cell in &row.cells {
+                        let count = blocks_leaf_count(&cell.blocks);
+                        row_ranges.push((cursor, count));
+                        cursor += count;
+                    }
+                    cell_ranges.push(row_ranges);
+                }
+                *counter = cursor;
+                let mut columns: Vec<usize> = Vec::new();
+                for row_ranges in &cell_ranges {
+                    for (col_index, (cell_start, cell_count)) in row_ranges.iter().enumerate() {
+                        if *cell_count == 0 {
+                            continue;
+                        }
+                        let cell_end = *cell_start + *cell_count;
+                        if cell_end <= start.leaf || *cell_start > end.leaf {
+                            continue;
+                        }
+                        if !columns.contains(&col_index) {
+                            columns.push(col_index);
+                        }
+                    }
+                }
+                if columns.is_empty() {
+                    continue;
+                }
+                columns.sort_unstable();
+                let alignments = columns
+                    .iter()
+                    .map(|column| table.alignments.get(*column).copied().flatten())
+                    .collect();
+                let mut rows = Vec::new();
+                for (row_index, row) in table.rows.iter().enumerate() {
+                    let mut has_selected = false;
+                    let mut cells = Vec::new();
+                    for column in &columns {
+                        let Some(cell) = row.cells.get(*column) else {
+                            continue;
+                        };
+                        let (cell_start, cell_count) = cell_ranges[row_index][*column];
+                        let cell_end = cell_start + cell_count;
+                        let selected =
+                            cell_count > 0 && cell_end > start.leaf && cell_start <= end.leaf;
+                        let blocks = if selected {
+                            let mut cell_counter = cell_start;
+                            let clipped = clip_blocks(&cell.blocks, &mut cell_counter, start, end);
+                            if clipped.is_empty() {
+                                vec![RichBlock::Paragraph(RichParagraph::default())]
+                            } else {
+                                has_selected = true;
+                                clipped
+                            }
+                        } else {
+                            vec![RichBlock::Paragraph(RichParagraph::default())]
+                        };
+                        cells.push(spes_data::RichCell {
+                            blocks,
+                            align: cell.align,
+                            header: cell.header,
+                        });
+                    }
+                    if has_selected {
+                        rows.push(spes_data::RichRow { cells });
+                    }
+                }
+                if !rows.is_empty() {
+                    out.push(RichBlock::Table(RichTable { alignments, rows }));
+                }
+            }
+        }
+    }
+    out
+}
+
+fn selection_document(
+    document: &RichDocument,
+    start: RichDocumentPos,
+    end: RichDocumentPos,
+) -> RichDocument {
+    let mut counter = 0usize;
+    let blocks = clip_blocks(&document.blocks, &mut counter, start, end);
+    RichDocument::new(blocks)
+}
+
+fn split_paragraph_at(paragraph: &RichParagraph, byte: usize) -> (RichParagraph, RichParagraph) {
+    let align = paragraph.align;
+    let (mut left, mut right) = paragraph.split_at(byte);
+    left.align = align;
+    right.align = None;
+    (left, right)
+}
+
+fn unwrap_list(list: RichList) -> Vec<RichBlock> {
+    let mut out = Vec::new();
+    for item in list.items {
+        for block in item {
+            match block {
+                RichBlock::List(nested) => out.extend(unwrap_list(nested)),
+                other => out.push(other),
+            }
+        }
+    }
+    out
+}
+
+fn table_with_cells(rows: usize, columns: usize) -> RichTable {
+    let mut table = RichTable::default();
+    for row_index in 0..rows {
+        let mut row = spes_data::RichRow::default();
+        for _ in 0..columns {
+            row.cells.push(spes_data::RichCell {
+                blocks: vec![RichBlock::Paragraph(RichParagraph::default())],
+                align: None,
+                header: row_index == 0,
+            });
+        }
+        table.rows.push(row);
+    }
+    table.alignments = vec![None; columns];
+    table
+}
+
+fn default_empty_paragraph() -> RichBlock {
+    RichBlock::Paragraph(RichParagraph::default())
+}
+
+fn snapshot_document(document: &mut RichDocument) -> Vec<LeafAddress> {
+    if document.blocks.is_empty() {
+        document.blocks.push(default_empty_paragraph());
+    }
+    let mut leaves = Vec::new();
+    collect_leaves(&document.blocks, &ContainerPath::Root, &mut leaves);
+    leaves
+}
+
+#[derive(Clone, Debug)]
+struct RichSnapshot {
+    document: RichDocument,
+    anchor: RichDocumentPos,
+    focus: RichDocumentPos,
+}
+
+pub struct RichTextEditor {
+    document: RichDocument,
+    anchor: RichDocumentPos,
+    focus: RichDocumentPos,
+    revision: u64,
+    undo: Vec<RichSnapshot>,
+    redo: Vec<RichSnapshot>,
+}
+
+impl RichTextEditor {
+    pub fn new(document: RichDocument) -> Self {
+        Self {
+            document,
+            anchor: RichDocumentPos { leaf: 0, byte: 0 },
+            focus: RichDocumentPos { leaf: 0, byte: 0 },
+            revision: 1,
+            undo: Vec::new(),
+            redo: Vec::new(),
+        }
+    }
+
+    pub fn document(&self) -> &RichDocument {
+        &self.document
+    }
+
+    pub fn revision(&self) -> u64 {
+        self.revision
+    }
+
+    pub fn anchor(&self) -> RichDocumentPos {
+        self.anchor
+    }
+
+    pub fn focus(&self) -> RichDocumentPos {
+        self.focus
+    }
+
+    pub fn has_selection(&self) -> bool {
+        self.anchor != self.focus
+    }
+
+    pub fn selection_plain_offsets(&self) -> (usize, usize) {
+        let leaves = self.leaves();
+        if leaves.is_empty() {
+            return (0, 0);
+        }
+        let offset = |position: RichDocumentPos| -> usize {
+            let leaf = position.leaf.min(leaves.len() - 1);
+            let mut cursor = 0usize;
+            for (index, address) in leaves.iter().enumerate() {
+                let length = leaf_text_len(&self.document, address);
+                if index == leaf {
+                    return cursor + position.byte.min(length);
+                }
+                cursor += length + 1;
+            }
+            cursor
+        };
+        (offset(self.anchor), offset(self.focus))
+    }
+
+    pub fn selection_range(&self) -> Option<(RichDocumentPos, RichDocumentPos)> {
+        if self.anchor == self.focus {
+            return None;
+        }
+        if position_order(self.anchor, self.focus) == Ordering::Less {
+            Some((self.anchor, self.focus))
+        } else {
+            Some((self.focus, self.anchor))
+        }
+    }
+
+    pub fn set_document(&mut self, document: RichDocument) -> bool {
+        if self.document == document {
+            return false;
+        }
+        self.document = document;
+        let leaves = self.leaves();
+        self.anchor = clamp_position(&self.document, &leaves, self.anchor);
+        self.focus = clamp_position(&self.document, &leaves, self.focus);
+        self.undo.clear();
+        self.redo.clear();
+        self.revision += 1;
+        true
+    }
+
+    fn leaves(&self) -> Vec<LeafAddress> {
+        let mut leaves = Vec::new();
+        collect_leaves(&self.document.blocks, &ContainerPath::Root, &mut leaves);
+        leaves
+    }
+
+    fn snapshot(&self) -> RichSnapshot {
+        RichSnapshot {
+            document: self.document.clone(),
+            anchor: self.anchor,
+            focus: self.focus,
+        }
+    }
+
+    fn restore(&mut self, snapshot: RichSnapshot) {
+        self.document = snapshot.document;
+        let leaves = self.leaves();
+        self.anchor = clamp_position(&self.document, &leaves, snapshot.anchor);
+        self.focus = clamp_position(&self.document, &leaves, snapshot.focus);
+        self.revision += 1;
+    }
+
+    fn commit_change(&mut self, snapshot: RichSnapshot) -> bool {
+        let document_changed = self.document != snapshot.document;
+        let selection_changed = self.anchor != snapshot.anchor || self.focus != snapshot.focus;
+        let leaves = self.leaves();
+        self.anchor = clamp_position(&self.document, &leaves, self.anchor);
+        self.focus = clamp_position(&self.document, &leaves, self.focus);
+        let clamped_changed = self.anchor != snapshot.anchor || self.focus != snapshot.focus;
+        if document_changed {
+            self.undo.push(snapshot);
+            if self.undo.len() > UNDO_LIMIT {
+                self.undo.remove(0);
+            }
+            self.redo.clear();
+        }
+        if document_changed || selection_changed || clamped_changed {
+            self.revision += 1;
+        }
+        document_changed
+    }
+
+    pub fn undo(&mut self) -> bool {
+        let Some(snapshot) = self.undo.pop() else {
+            return false;
+        };
+        self.redo.push(self.snapshot());
+        self.restore(snapshot);
+        true
+    }
+
+    pub fn redo(&mut self) -> bool {
+        let Some(snapshot) = self.redo.pop() else {
+            return false;
+        };
+        self.undo.push(self.snapshot());
+        self.restore(snapshot);
+        true
+    }
+
+    pub fn ensure_paragraph(&mut self) -> bool {
+        if !self.document.blocks.is_empty() {
+            return false;
+        }
+        self.document.blocks.push(default_empty_paragraph());
+        self.anchor = RichDocumentPos { leaf: 0, byte: 0 };
+        self.focus = RichDocumentPos { leaf: 0, byte: 0 };
+        self.revision += 1;
+        true
+    }
+
+    fn collapse(&mut self, position: RichDocumentPos) {
+        self.anchor = position;
+        self.focus = position;
+    }
+
+    fn delete_leaf_range(&mut self, address: &LeafAddress, range: Range<usize>) -> bool {
+        if range.start >= range.end {
+            return false;
+        }
+        match block_mut(&mut self.document, &address.block) {
+            RichBlock::Paragraph(paragraph) | RichBlock::Heading { paragraph, .. } => {
+                delete_paragraph_range(paragraph, range)
+            }
+            RichBlock::CodeBlock { text, .. } => {
+                text.replace_range(range, "");
+                true
+            }
+            _ => false,
+        }
+    }
+
+    fn delete_selection_internal(&mut self) {
+        let Some((start, end)) = self.selection_range() else {
+            return;
+        };
+        let leaves = self.leaves();
+        if leaves.is_empty() || start.leaf >= leaves.len() || end.leaf >= leaves.len() {
+            self.collapse(RichDocumentPos { leaf: 0, byte: 0 });
+            return;
+        }
+        if start.leaf == end.leaf {
+            let address = leaves[start.leaf].clone();
+            self.delete_leaf_range(&address, start.byte..end.byte);
+            self.collapse(start);
+            return;
+        }
+        let suffix = suffix_content(&self.document, &leaves, end);
+        let mut counter = 0usize;
+        delete_blocks_range(&mut self.document.blocks, &mut counter, start, end, &suffix);
+        let leaves = self.leaves();
+        let position = clamp_position(&self.document, &leaves, start);
+        self.collapse(position);
+    }
+
+    fn insert_paragraph_internal(&mut self) -> RichDocumentPos {
+        let leaves = snapshot_document(&mut self.document);
+        let focus = clamp_position(&self.document, &leaves, self.focus);
+        let address = leaves[focus.leaf].clone();
+        let byte = focus.byte;
+        match address.kind {
+            LeafKind::CodeBlock => {
+                if let RichBlock::CodeBlock { text, .. } =
+                    block_mut(&mut self.document, &address.block)
+                {
+                    text.insert(byte, '\n');
+                }
+                let position = RichDocumentPos {
+                    leaf: focus.leaf,
+                    byte: byte + 1,
+                };
+                self.collapse(position);
+                return position;
+            }
+            LeafKind::Paragraph | LeafKind::Heading(_) => {}
+        }
+        let paragraph = match block_mut(&mut self.document, &address.block) {
+            RichBlock::Paragraph(paragraph) | RichBlock::Heading { paragraph, .. } => {
+                paragraph.clone()
+            }
+            _ => unreachable!(),
+        };
+        let (left, right) = split_paragraph_at(&paragraph, byte);
+        let original_kind = address.kind;
+        let list_parent = match &address.block.container {
+            ContainerPath::ListItem { list, item } => Some((list.clone(), *item)),
+            _ => None,
+        };
+        if let Some((list_path, item)) = list_parent
+            && matches!(original_kind, LeafKind::Paragraph)
+        {
+            let left_block = RichBlock::Paragraph(left);
+            let right_block = RichBlock::Paragraph(right);
+            {
+                let blocks = container_blocks_mut(&mut self.document, &address.block.container);
+                blocks[address.block.index] = left_block;
+            }
+            match block_mut(&mut self.document, &list_path) {
+                RichBlock::List(list) => {
+                    list.items.insert(item + 1, vec![right_block]);
+                }
+                _ => panic!("a list item belongs to a list"),
+            }
+            let new_address = LeafAddress {
+                block: BlockPath {
+                    container: ContainerPath::ListItem {
+                        list: list_path,
+                        item: item + 1,
+                    },
+                    index: 0,
+                },
+                kind: LeafKind::Paragraph,
+            };
+            let leaf = leaf_index_of(&self.document, &new_address)
+                .expect("the inserted list item paragraph exists");
+            let position = RichDocumentPos { leaf, byte: 0 };
+            self.collapse(position);
+            return position;
+        }
+        let left_block = block_from_kind(original_kind, left);
+        let right_kind = match original_kind {
+            LeafKind::Heading(_) => LeafKind::Paragraph,
+            other => other,
+        };
+        let right_block = block_from_kind(right_kind, right);
+        {
+            let blocks = container_blocks_mut(&mut self.document, &address.block.container);
+            blocks[address.block.index] = left_block;
+            blocks.insert(address.block.index + 1, right_block);
+        }
+        let position = RichDocumentPos {
+            leaf: focus.leaf + 1,
+            byte: 0,
+        };
+        self.collapse(position);
+        position
+    }
+
+    pub fn insert_text(&mut self, text: &str) -> bool {
+        if text.is_empty() {
+            return false;
+        }
+        let snapshot = self.snapshot();
+        snapshot_document(&mut self.document);
+        if self.has_selection() {
+            self.delete_selection_internal();
+        }
+        let mut lines = text.split('\n').peekable();
+        while let Some(line) = lines.next() {
+            if !line.is_empty() {
+                let leaves = self.leaves();
+                let focus = clamp_position(&self.document, &leaves, self.focus);
+                if let Some(address) = leaves.get(focus.leaf).cloned() {
+                    match address.kind {
+                        LeafKind::CodeBlock => {
+                            if let RichBlock::CodeBlock { text: code, .. } =
+                                block_mut(&mut self.document, &address.block)
+                            {
+                                code.insert_str(focus.byte, line);
+                            }
+                        }
+                        LeafKind::Paragraph | LeafKind::Heading(_) => {
+                            if let RichBlock::Paragraph(paragraph)
+                            | RichBlock::Heading { paragraph, .. } =
+                                block_mut(&mut self.document, &address.block)
+                            {
+                                insert_paragraph_text(paragraph, focus.byte, line);
+                            }
+                        }
+                    }
+                    let position = RichDocumentPos {
+                        leaf: focus.leaf,
+                        byte: focus.byte + line.len(),
+                    };
+                    self.collapse(position);
+                }
+            }
+            if lines.peek().is_some() {
+                self.insert_paragraph_internal();
+            }
+        }
+        let leaves = self.leaves();
+        self.anchor = clamp_position(&self.document, &leaves, self.anchor);
+        self.focus = clamp_position(&self.document, &leaves, self.focus);
+        self.commit_change(snapshot)
+    }
+
+    pub fn enter(&mut self) -> bool {
+        let snapshot = self.snapshot();
+        snapshot_document(&mut self.document);
+        if self.has_selection() {
+            self.delete_selection_internal();
+        }
+        self.insert_paragraph_internal();
+        self.commit_change(snapshot)
+    }
+
+    pub fn backspace(&mut self) -> bool {
+        let snapshot = self.snapshot();
+        let leaves = self.leaves();
+        if leaves.is_empty() {
+            return false;
+        }
+        if self.has_selection() {
+            self.delete_selection_internal();
+            return self.commit_change(snapshot);
+        }
+        let focus = clamp_position(&self.document, &leaves, self.focus);
+        self.collapse(focus);
+        let address = leaves[focus.leaf].clone();
+        if focus.byte > 0 {
+            let text = leaf_text(&self.document, &address);
+            let previous = prev_grapheme(&text, focus.byte);
+            self.delete_leaf_range(&address, previous..focus.byte);
+            self.collapse(RichDocumentPos {
+                leaf: focus.leaf,
+                byte: previous,
+            });
+            return self.commit_change(snapshot);
+        }
+        if focus.leaf == 0 || !paragraph_like(&address) {
+            return false;
+        }
+        let previous_address = leaves[focus.leaf - 1].clone();
+        if !paragraph_like(&previous_address) {
+            return false;
+        }
+        let previous_len;
+        let same_container = previous_address.block.container == address.block.container;
+        let direct_blocks =
+            same_container && previous_address.block.index + 1 == address.block.index;
+        let current_list_item = match &address.block.container {
+            ContainerPath::ListItem { list, item } if address.block.index == 0 && *item > 0 => {
+                Some((list.clone(), *item))
+            }
+            _ => None,
+        };
+        let list_merge = match (&current_list_item, &previous_address.block.container) {
+            (
+                Some((current_list, current_item)),
+                ContainerPath::ListItem {
+                    list: previous_list,
+                    item: previous_item,
+                },
+            ) => current_list == previous_list && *current_item == previous_item + 1,
+            _ => false,
+        };
+        if direct_blocks || list_merge {
+            let incoming = match block_mut(&mut self.document, &address.block) {
+                RichBlock::Paragraph(paragraph) | RichBlock::Heading { paragraph, .. } => {
+                    paragraph.clone()
+                }
+                _ => unreachable!(),
+            };
+            let previous = match block_mut(&mut self.document, &previous_address.block) {
+                RichBlock::Paragraph(paragraph) | RichBlock::Heading { paragraph, .. } => paragraph,
+                _ => unreachable!(),
+            };
+            previous_len = previous.text_len();
+            previous.append(&incoming);
+            if direct_blocks {
+                let blocks = container_blocks_mut(&mut self.document, &address.block.container);
+                blocks.remove(address.block.index);
+            } else {
+                let (list_path, item) = current_list_item.expect("a list merge has a list item");
+                let item_empty = {
+                    let item_blocks =
+                        container_blocks_mut(&mut self.document, &address.block.container);
+                    item_blocks.remove(address.block.index);
+                    item_blocks.is_empty()
+                };
+                if item_empty {
+                    match block_mut(&mut self.document, &list_path) {
+                        RichBlock::List(list) => {
+                            list.items.remove(item);
+                        }
+                        _ => panic!("a list item belongs to a list"),
+                    }
+                }
+            }
+            self.collapse(RichDocumentPos {
+                leaf: focus.leaf - 1,
+                byte: previous_len,
+            });
+            return self.commit_change(snapshot);
+        }
+        false
+    }
+
+    pub fn delete(&mut self) -> bool {
+        let snapshot = self.snapshot();
+        let leaves = self.leaves();
+        if leaves.is_empty() {
+            return false;
+        }
+        if self.has_selection() {
+            self.delete_selection_internal();
+            return self.commit_change(snapshot);
+        }
+        let focus = clamp_position(&self.document, &leaves, self.focus);
+        self.collapse(focus);
+        let address = leaves[focus.leaf].clone();
+        let text = leaf_text(&self.document, &address);
+        if focus.byte < text.len() {
+            let next = next_grapheme(&text, focus.byte);
+            self.delete_leaf_range(&address, focus.byte..next);
+            return self.commit_change(snapshot);
+        }
+        if focus.leaf + 1 >= leaves.len()
+            || !paragraph_like(&address)
+            || !paragraph_like(&leaves[focus.leaf + 1])
+        {
+            return false;
+        }
+        let next_address = leaves[focus.leaf + 1].clone();
+        if next_address.block.container != address.block.container
+            || next_address.block.index != address.block.index + 1
+        {
+            return false;
+        }
+        let incoming = match block_mut(&mut self.document, &next_address.block) {
+            RichBlock::Paragraph(paragraph) | RichBlock::Heading { paragraph, .. } => {
+                paragraph.clone()
+            }
+            _ => unreachable!(),
+        };
+        if let RichBlock::Paragraph(paragraph) | RichBlock::Heading { paragraph, .. } =
+            block_mut(&mut self.document, &address.block)
+        {
+            paragraph.append(&incoming);
+        }
+        let blocks = container_blocks_mut(&mut self.document, &address.block.container);
+        blocks.remove(next_address.block.index);
+        self.commit_change(snapshot)
+    }
+
+    pub fn paste_text(&mut self, text: &str) -> bool {
+        self.insert_text(text)
+    }
+
+    pub fn paste_document(&mut self, source: &RichDocument) -> bool {
+        if source.blocks.is_empty() {
+            return false;
+        }
+        let mut source_leaves = Vec::new();
+        collect_leaves(&source.blocks, &ContainerPath::Root, &mut source_leaves);
+        if source_leaves.is_empty() {
+            return false;
+        }
+        let snapshot = self.snapshot();
+        snapshot_document(&mut self.document);
+        if self.has_selection() {
+            self.delete_selection_internal();
+        }
+        let leaves_now = self.leaves();
+        let focus = clamp_position(&self.document, &leaves_now, self.focus);
+        self.collapse(focus);
+        let address = leaves_now[focus.leaf].clone();
+        if source.blocks.len() == 1
+            && let RichBlock::Paragraph(paragraph) = &source.blocks[0]
+            && paragraph.align.is_none()
+            && paragraph_like(&address)
+        {
+            let total = paragraph.text_len();
+            let runs = paragraph.runs.clone();
+            if let RichBlock::Paragraph(target)
+            | RichBlock::Heading {
+                paragraph: target, ..
+            } = block_mut(&mut self.document, &address.block)
+            {
+                insert_runs_into_paragraph(target, focus.byte, &runs);
+            }
+            self.collapse(RichDocumentPos {
+                leaf: focus.leaf,
+                byte: focus.byte + total,
+            });
+            return self.commit_change(snapshot);
+        }
+        if !paragraph_like(&address) {
+            let plain = source.plain_text();
+            if let RichBlock::CodeBlock { text, .. } = block_mut(&mut self.document, &address.block)
+            {
+                text.insert_str(focus.byte, &plain);
+            }
+            self.collapse(RichDocumentPos {
+                leaf: focus.leaf,
+                byte: focus.byte + plain.len(),
+            });
+            return self.commit_change(snapshot);
+        }
+        let paragraph = match block_mut(&mut self.document, &address.block) {
+            RichBlock::Paragraph(paragraph) | RichBlock::Heading { paragraph, .. } => {
+                paragraph.clone()
+            }
+            _ => unreachable!(),
+        };
+        let length = paragraph.text_len();
+        let pasted_count = source_leaves.len();
+        let last_source_address = source_leaves.last().expect("source has leaves").clone();
+        let last_source_len = leaf_text_len(source, &last_source_address);
+        let byte = focus.byte;
+        if byte == 0 && length == 0 {
+            let blocks = container_blocks_mut(&mut self.document, &address.block.container);
+            blocks.remove(address.block.index);
+            for (offset, block) in source.blocks.iter().enumerate() {
+                blocks.insert(address.block.index + offset, block.clone());
+            }
+            let leaf = focus.leaf + pasted_count - 1;
+            self.collapse(RichDocumentPos {
+                leaf,
+                byte: last_source_len,
+            });
+            return self.commit_change(snapshot);
+        }
+        let (left, right) = split_paragraph_at(&paragraph, byte);
+        let left_text_len = left.text_len();
+        let right_text_len = right.text_len();
+        if byte == 0 {
+            let blocks = container_blocks_mut(&mut self.document, &address.block.container);
+            for (offset, block) in source.blocks.iter().enumerate() {
+                blocks.insert(address.block.index + offset, block.clone());
+            }
+            let leaf = focus.leaf + pasted_count - 1;
+            self.collapse(RichDocumentPos {
+                leaf,
+                byte: last_source_len,
+            });
+        } else if byte >= length || right_text_len == 0 {
+            let left_block = block_from_kind(address.kind, left);
+            let blocks = container_blocks_mut(&mut self.document, &address.block.container);
+            blocks[address.block.index] = left_block;
+            for (offset, block) in source.blocks.iter().enumerate() {
+                blocks.insert(address.block.index + 1 + offset, block.clone());
+            }
+            let leaf = focus.leaf + pasted_count;
+            self.collapse(RichDocumentPos {
+                leaf,
+                byte: last_source_len,
+            });
+        } else {
+            let left_block = block_from_kind(address.kind, left);
+            let right_block = RichBlock::Paragraph(right);
+            let blocks = container_blocks_mut(&mut self.document, &address.block.container);
+            blocks[address.block.index] = left_block;
+            for (offset, block) in source.blocks.iter().enumerate() {
+                blocks.insert(address.block.index + 1 + offset, block.clone());
+            }
+            blocks.insert(address.block.index + 1 + source.blocks.len(), right_block);
+            let leaf = focus.leaf + pasted_count;
+            self.collapse(RichDocumentPos {
+                leaf,
+                byte: last_source_len,
+            });
+        }
+        let _ = left_text_len;
+        self.commit_change(snapshot)
+    }
+
+    pub fn selected_text(&self) -> Option<String> {
+        let (start, end) = self.selection_range()?;
+        let leaves = self.leaves();
+        if leaves.is_empty() {
+            return None;
+        }
+        let mut out = String::new();
+        let last = end.leaf.min(leaves.len() - 1);
+        for (leaf_index, address) in leaves.iter().enumerate().take(last + 1).skip(start.leaf) {
+            let text = leaf_text(&self.document, address);
+            let range_start = if leaf_index == start.leaf {
+                start.byte
+            } else {
+                0
+            };
+            let range_end = if leaf_index == end.leaf {
+                end.byte.min(text.len())
+            } else {
+                text.len()
+            };
+            if leaf_index > start.leaf {
+                out.push('\n');
+            }
+            if range_start < range_end {
+                out.push_str(&text[range_start..range_end]);
+            }
+        }
+        (!out.is_empty()).then_some(out)
+    }
+
+    pub fn cut_selection(&mut self) -> Option<String> {
+        let selected = self.selected_text()?;
+        let snapshot = self.snapshot();
+        self.delete_selection_internal();
+        self.commit_change(snapshot);
+        Some(selected)
+    }
+
+    pub fn selected_document(&self) -> Option<RichDocument> {
+        let (start, end) = self.selection_range()?;
+        let leaves = self.leaves();
+        if leaves.is_empty() {
+            return None;
+        }
+        let start = clamp_position(&self.document, &leaves, start);
+        let end = clamp_position(&self.document, &leaves, end);
+        if position_order(start, end) != Ordering::Less {
+            return None;
+        }
+        let last = leaves.len() - 1;
+        let last_len = leaf_text_len(&self.document, &leaves[last]);
+        if start.leaf == 0 && start.byte == 0 && end.leaf == last && end.byte == last_len {
+            return Some(self.document.clone());
+        }
+        let document = selection_document(&self.document, start, end);
+        if blocks_leaf_count(&document.blocks) == 0 {
+            None
+        } else {
+            Some(document)
+        }
+    }
+
+    pub fn select_all(&mut self) -> bool {
+        let leaves = self.leaves();
+        let (anchor, focus) = if leaves.is_empty() {
+            (
+                RichDocumentPos { leaf: 0, byte: 0 },
+                RichDocumentPos { leaf: 0, byte: 0 },
+            )
+        } else {
+            let last = leaves.len() - 1;
+            let length = leaf_text_len(&self.document, &leaves[last]);
+            (
+                RichDocumentPos { leaf: 0, byte: 0 },
+                RichDocumentPos {
+                    leaf: last,
+                    byte: length,
+                },
+            )
+        };
+        let changed = self.anchor != anchor || self.focus != focus;
+        self.anchor = anchor;
+        self.focus = focus;
+        if changed {
+            self.revision += 1;
+        }
+        changed
+    }
+
+    pub fn clear_selection(&mut self) -> bool {
+        if self.anchor == self.focus {
+            return false;
+        }
+        self.focus = self.anchor;
+        self.revision += 1;
+        true
+    }
+
+    pub fn set_selection(&mut self, anchor: RichDocumentPos, focus: RichDocumentPos) -> bool {
+        let leaves = self.leaves();
+        let anchor = clamp_position(&self.document, &leaves, anchor);
+        let focus = clamp_position(&self.document, &leaves, focus);
+        if self.anchor == anchor && self.focus == focus {
+            return false;
+        }
+        self.anchor = anchor;
+        self.focus = focus;
+        self.revision += 1;
+        true
+    }
+
+    pub fn click(
+        &mut self,
+        engine: &mut TextEngine,
+        layout: &RichDocumentLayout,
+        x: f32,
+        y: f32,
+    ) -> bool {
+        if layout.leaves.is_empty() || self.leaves().is_empty() {
+            self.ensure_paragraph();
+            self.collapse(RichDocumentPos { leaf: 0, byte: 0 });
+            self.revision += 1;
+            return true;
+        }
+        let leaf_index = layout
+            .leaves
+            .iter()
+            .enumerate()
+            .filter(|(_, leaf)| {
+                y >= leaf.origin.y && y <= leaf.origin.y + leaf.size.height.max(leaf.format.size)
+            })
+            .min_by(|(_, left), (_, right)| {
+                let left_distance = if x < left.origin.x {
+                    left.origin.x - x
+                } else if x > left.origin.x + left.width {
+                    x - (left.origin.x + left.width)
+                } else {
+                    0.0
+                };
+                let right_distance = if x < right.origin.x {
+                    right.origin.x - x
+                } else if x > right.origin.x + right.width {
+                    x - (right.origin.x + right.width)
+                } else {
+                    0.0
+                };
+                left_distance
+                    .partial_cmp(&right_distance)
+                    .unwrap_or(Ordering::Equal)
+            })
+            .map(|(index, _)| index)
+            .or_else(|| {
+                layout
+                    .leaves
+                    .iter()
+                    .enumerate()
+                    .min_by(|(_, left), (_, right)| {
+                        let left_center = left.origin.y + left.size.height * 0.5;
+                        let right_center = right.origin.y + right.size.height * 0.5;
+                        (left_center - y)
+                            .abs()
+                            .partial_cmp(&(right_center - y).abs())
+                            .unwrap_or(Ordering::Equal)
+                    })
+                    .map(|(index, _)| index)
+            })
+            .unwrap_or(0)
+            .min(self.leaves().len().saturating_sub(1));
+        let leaf = &layout.leaves[leaf_index];
+        let local_x = x - leaf.origin.x;
+        let local_y = y - leaf.origin.y;
+        let byte = hit_leaf_byte(engine, leaf, local_x, local_y);
+        self.set_selection(
+            RichDocumentPos {
+                leaf: leaf_index,
+                byte,
+            },
+            RichDocumentPos {
+                leaf: leaf_index,
+                byte,
+            },
+        )
+    }
+
+    pub fn drag(
+        &mut self,
+        engine: &mut TextEngine,
+        layout: &RichDocumentLayout,
+        x: f32,
+        y: f32,
+    ) -> bool {
+        let leaves = self.leaves();
+        if leaves.is_empty() || layout.leaves.is_empty() {
+            return false;
+        }
+        let leaf_index = layout
+            .leaves
+            .iter()
+            .enumerate()
+            .min_by(|(_, left), (_, right)| {
+                let left_distance = if y < left.origin.y {
+                    left.origin.y - y
+                } else if y > left.origin.y + left.size.height.max(left.format.size) {
+                    y - (left.origin.y + left.size.height.max(left.format.size))
+                } else {
+                    0.0
+                };
+                let right_distance = if y < right.origin.y {
+                    right.origin.y - y
+                } else if y > right.origin.y + right.size.height.max(right.format.size) {
+                    y - (right.origin.y + right.size.height.max(right.format.size))
+                } else {
+                    0.0
+                };
+                left_distance
+                    .partial_cmp(&right_distance)
+                    .unwrap_or(Ordering::Equal)
+            })
+            .map(|(index, _)| index)
+            .unwrap_or(0)
+            .min(leaves.len() - 1);
+        let leaf = &layout.leaves[leaf_index];
+        let byte = hit_leaf_byte(engine, leaf, x - leaf.origin.x, y - leaf.origin.y);
+        let target = RichDocumentPos {
+            leaf: leaf_index,
+            byte,
+        };
+        if self.focus == target {
+            return false;
+        }
+        self.focus = target;
+        self.revision += 1;
+        true
+    }
+
+    pub fn move_cursor(
+        &mut self,
+        engine: &mut TextEngine,
+        layout: &RichDocumentLayout,
+        motion: EditorMotion,
+        extend: bool,
+    ) -> bool {
+        let leaves = self.leaves();
+        if leaves.is_empty() || layout.leaves.len() != leaves.len() {
+            let target = match motion {
+                EditorMotion::BufferStart => RichDocumentPos { leaf: 0, byte: 0 },
+                EditorMotion::BufferEnd => {
+                    let length = leaves
+                        .last()
+                        .map_or(0, |address| leaf_text_len(&self.document, address));
+                    RichDocumentPos {
+                        leaf: leaves.len().saturating_sub(1),
+                        byte: length,
+                    }
+                }
+                _ => self.focus,
+            };
+            let changed = self.apply_cursor_target(target, extend);
+            return changed;
+        }
+        let focus = clamp_position(&self.document, &leaves, self.focus);
+        let target = match motion {
+            EditorMotion::BufferStart => RichDocumentPos { leaf: 0, byte: 0 },
+            EditorMotion::BufferEnd => {
+                let last = leaves.len() - 1;
+                RichDocumentPos {
+                    leaf: last,
+                    byte: leaf_text_len(&self.document, &leaves[last]),
+                }
+            }
+            _ => {
+                let leaf = &layout.leaves[focus.leaf];
+                let moved = motion_in_leaf(engine, leaf, focus.byte, motion);
+                let vertical_motion = matches!(motion, EditorMotion::Up | EditorMotion::Down);
+                let moved_vertically = if vertical_motion && moved != focus.byte {
+                    let from = caret_in_leaf(engine, leaf, focus.byte);
+                    let to = caret_in_leaf(engine, leaf, moved);
+                    (from.origin.y - to.origin.y).abs() > 0.5
+                } else {
+                    false
+                };
+                let target = RichDocumentPos {
+                    leaf: focus.leaf,
+                    byte: moved,
+                };
+                if moved != focus.byte && (!vertical_motion || moved_vertically) {
+                    target
+                } else {
+                    match motion {
+                        EditorMotion::Left | EditorMotion::WordLeft => {
+                            if focus.leaf > 0 {
+                                let previous = focus.leaf - 1;
+                                RichDocumentPos {
+                                    leaf: previous,
+                                    byte: leaf_text_len(&self.document, &leaves[previous]),
+                                }
+                            } else {
+                                focus
+                            }
+                        }
+                        EditorMotion::Right | EditorMotion::WordRight => {
+                            if focus.leaf + 1 < leaves.len() {
+                                RichDocumentPos {
+                                    leaf: focus.leaf + 1,
+                                    byte: 0,
+                                }
+                            } else {
+                                focus
+                            }
+                        }
+                        EditorMotion::Up | EditorMotion::Down => {
+                            let next_leaf = if motion == EditorMotion::Up {
+                                focus.leaf.checked_sub(1)
+                            } else {
+                                (focus.leaf + 1 < leaves.len()).then_some(focus.leaf + 1)
+                            };
+                            if let Some(next_index) = next_leaf {
+                                let current = &layout.leaves[focus.leaf];
+                                let caret = caret_in_leaf(engine, current, focus.byte);
+                                let caret_x = caret.origin.x + caret.size.width * 0.5;
+                                let target_leaf = &layout.leaves[next_index];
+                                let local_x = caret_x - target_leaf.origin.x;
+                                let local_y = if motion == EditorMotion::Up {
+                                    (target_leaf.size.height.max(target_leaf.format.size) - 1.0)
+                                        .max(0.0)
+                                } else {
+                                    0.0
+                                };
+                                let byte = hit_leaf_byte(engine, target_leaf, local_x, local_y);
+                                RichDocumentPos {
+                                    leaf: next_index,
+                                    byte,
+                                }
+                            } else {
+                                focus
+                            }
+                        }
+                        _ => focus,
+                    }
+                }
+            }
+        };
+        self.apply_cursor_target(target, extend)
+    }
+
+    fn apply_cursor_target(&mut self, target: RichDocumentPos, extend: bool) -> bool {
+        if extend {
+            if self.focus == target {
+                return false;
+            }
+            self.focus = target;
+            self.revision += 1;
+            true
+        } else {
+            let changed = self.anchor != target || self.focus != target;
+            self.anchor = target;
+            self.focus = target;
+            if changed {
+                self.revision += 1;
+            }
+            changed
+        }
+    }
+
+    pub fn caret_rect(
+        &mut self,
+        engine: &mut TextEngine,
+        layout: &RichDocumentLayout,
+    ) -> Option<Rect> {
+        let leaf = layout.leaves.get(self.focus.leaf)?;
+        Some(caret_in_leaf(engine, leaf, self.focus.byte))
+    }
+
+    pub fn selection_rects(
+        &mut self,
+        engine: &mut TextEngine,
+        layout: &RichDocumentLayout,
+    ) -> Vec<Rect> {
+        let Some((start, end)) = self.selection_range() else {
+            return Vec::new();
+        };
+        let mut rects = Vec::new();
+        for leaf_index in start.leaf..=end.leaf {
+            let Some(leaf) = layout.leaves.get(leaf_index) else {
+                break;
+            };
+            let length = leaf.text.len();
+            let range_start = if leaf_index == start.leaf {
+                clamp_byte(&leaf.text, start.byte)
+            } else {
+                0
+            };
+            let range_end = if leaf_index == end.leaf {
+                clamp_byte(&leaf.text, end.byte)
+            } else {
+                length
+            };
+            if range_start >= range_end {
+                continue;
+            }
+            let parley_layout = build_leaf_parley(engine, leaf);
+            let selection = Selection::new(
+                Cursor::from_byte_index(&parley_layout, range_start, Affinity::Downstream),
+                Cursor::from_byte_index(&parley_layout, range_end, Affinity::Downstream),
+            );
+            selection.geometry_with(&parley_layout, |bbox, _| {
+                let rect = rect_from_bbox(bbox);
+                rects.push(Rect::new(
+                    leaf.origin.x + rect.origin.x,
+                    leaf.origin.y + rect.origin.y,
+                    rect.size.width,
+                    rect.size.height,
+                ));
+            });
+        }
+        rects
+    }
+
+    pub fn apply_style(&mut self, properties: &RichStyle) -> bool {
+        if !self.has_selection() || properties.is_empty() {
+            return false;
+        }
+        let snapshot = self.snapshot();
+        let leaves = self.leaves();
+        let Some((start, end)) = self.selection_range() else {
+            return false;
+        };
+        let last = end.leaf.min(leaves.len().saturating_sub(1));
+        for (leaf_index, address) in leaves.iter().enumerate().take(last + 1).skip(start.leaf) {
+            if !paragraph_like(address) {
+                continue;
+            }
+            let length = leaf_text_len(&self.document, address);
+            let range_start = if leaf_index == start.leaf {
+                start.byte
+            } else {
+                0
+            };
+            let range_end = if leaf_index == end.leaf {
+                end.byte
+            } else {
+                length
+            };
+            if range_start >= range_end {
+                continue;
+            }
+            if let RichBlock::Paragraph(paragraph) | RichBlock::Heading { paragraph, .. } =
+                block_mut(&mut self.document, &address.block)
+            {
+                paragraph.apply_style(range_start..range_end, properties);
+            }
+        }
+        self.commit_change(snapshot)
+    }
+
+    pub fn remove_style_key(&mut self, key: &str) -> bool {
+        if !self.has_selection() {
+            return false;
+        }
+        let snapshot = self.snapshot();
+        let leaves = self.leaves();
+        let Some((start, end)) = self.selection_range() else {
+            return false;
+        };
+        let last = end.leaf.min(leaves.len().saturating_sub(1));
+        for (leaf_index, address) in leaves.iter().enumerate().take(last + 1).skip(start.leaf) {
+            if !paragraph_like(address) {
+                continue;
+            }
+            let length = leaf_text_len(&self.document, address);
+            let range_start = if leaf_index == start.leaf {
+                start.byte
+            } else {
+                0
+            };
+            let range_end = if leaf_index == end.leaf {
+                end.byte
+            } else {
+                length
+            };
+            if range_start >= range_end {
+                continue;
+            }
+            if let RichBlock::Paragraph(paragraph) | RichBlock::Heading { paragraph, .. } =
+                block_mut(&mut self.document, &address.block)
+            {
+                paragraph.remove_style_key(range_start..range_end, key);
+            }
+        }
+        self.commit_change(snapshot)
+    }
+
+    pub fn inline_style_at_cursor(&self) -> Option<RichStyle> {
+        let leaves = self.leaves();
+        let focus = clamp_position(&self.document, &leaves, self.focus);
+        let address = leaves.get(focus.leaf)?;
+        match block_ref(&self.document, &address.block) {
+            RichBlock::Paragraph(paragraph) | RichBlock::Heading { paragraph, .. } => {
+                let length = paragraph.text_len();
+                let byte = if focus.byte >= length && length > 0 {
+                    length - 1
+                } else {
+                    focus.byte
+                };
+                Some(paragraph.style_at(byte))
+            }
+            _ => None,
+        }
+    }
+
+    pub fn set_link(&mut self, link: Option<&str>) -> bool {
+        match link {
+            Some(link) => {
+                let mut style = RichStyle::new();
+                style.insert("link".to_string(), Value::Text(link.to_string()));
+                self.apply_style(&style)
+            }
+            None => self.remove_style_key("link"),
+        }
+    }
+
+    pub fn set_alignment(&mut self, align: Option<RichAlign>) -> bool {
+        let snapshot = self.snapshot();
+        let leaves = self.leaves();
+        if leaves.is_empty() {
+            return false;
+        }
+        let (start, end) = self.selection_range().unwrap_or((self.focus, self.focus));
+        let start = clamp_position(&self.document, &leaves, start);
+        let end = clamp_position(&self.document, &leaves, end);
+        let last = end.leaf.min(leaves.len() - 1);
+        for address in leaves.iter().take(last + 1).skip(start.leaf) {
+            if !paragraph_like(address) {
+                continue;
+            }
+            if let RichBlock::Paragraph(paragraph) | RichBlock::Heading { paragraph, .. } =
+                block_mut(&mut self.document, &address.block)
+            {
+                paragraph.align = align;
+            }
+        }
+        self.commit_change(snapshot)
+    }
+
+    pub fn set_block_kind(&mut self, kind: RichBlockKind) -> bool {
+        let snapshot = self.snapshot();
+        let leaves = snapshot_document(&mut self.document);
+        let focus = clamp_position(&self.document, &leaves, self.focus);
+        self.collapse(focus);
+        let address = leaves[focus.leaf].clone();
+        match kind {
+            RichBlockKind::Paragraph => {
+                if matches!(address.kind, LeafKind::Paragraph) {
+                    return self.commit_change(snapshot);
+                }
+                let paragraph = match block_mut(&mut self.document, &address.block) {
+                    RichBlock::Heading { paragraph, .. } => paragraph.clone(),
+                    RichBlock::CodeBlock { text, .. } => {
+                        RichParagraph::new(vec![RichRun::plain(text.clone())])
+                    }
+                    _ => return self.commit_change(snapshot),
+                };
+                *block_mut(&mut self.document, &address.block) = RichBlock::Paragraph(paragraph);
+            }
+            RichBlockKind::Heading(level) => {
+                assert!(
+                    (1..=6).contains(&level),
+                    "a heading level lies between 1 and 6"
+                );
+                if matches!(address.kind, LeafKind::Heading(current) if current == level) {
+                    return self.commit_change(snapshot);
+                }
+                let paragraph = match block_mut(&mut self.document, &address.block) {
+                    RichBlock::Paragraph(paragraph) | RichBlock::Heading { paragraph, .. } => {
+                        paragraph.clone()
+                    }
+                    RichBlock::CodeBlock { text, .. } => {
+                        RichParagraph::new(vec![RichRun::plain(text.clone())])
+                    }
+                    _ => return self.commit_change(snapshot),
+                };
+                *block_mut(&mut self.document, &address.block) =
+                    RichBlock::Heading { level, paragraph };
+            }
+            RichBlockKind::Code => {
+                if matches!(address.kind, LeafKind::CodeBlock) {
+                    return self.commit_change(snapshot);
+                }
+                let text = match block_mut(&mut self.document, &address.block) {
+                    RichBlock::Paragraph(paragraph) | RichBlock::Heading { paragraph, .. } => {
+                        paragraph.text()
+                    }
+                    _ => return self.commit_change(snapshot),
+                };
+                *block_mut(&mut self.document, &address.block) = RichBlock::CodeBlock {
+                    language: None,
+                    text,
+                };
+            }
+            RichBlockKind::List { ordered } => {
+                if let Some(list_path) = find_list_ancestor(&address) {
+                    let current_ordered = match block_ref(&self.document, &list_path) {
+                        RichBlock::List(list) => list.ordered,
+                        _ => panic!("a list ancestor is a list"),
+                    };
+                    if current_ordered == ordered {
+                        let list_block = block_ref(&self.document, &list_path).clone();
+                        let RichBlock::List(list) = list_block else {
+                            panic!("a list ancestor is a list");
+                        };
+                        let replacement = unwrap_list(list);
+                        let blocks = container_blocks_mut(&mut self.document, &list_path.container);
+                        blocks.remove(list_path.index);
+                        for (offset, block) in replacement.into_iter().enumerate() {
+                            blocks.insert(list_path.index + offset, block);
+                        }
+                    } else if let RichBlock::List(list) = block_mut(&mut self.document, &list_path)
+                    {
+                        list.ordered = ordered;
+                    }
+                } else {
+                    let block = block_ref(&self.document, &address.block).clone();
+                    let wrapped = RichBlock::List(RichList {
+                        ordered,
+                        start: 1,
+                        items: vec![vec![block]],
+                    });
+                    *block_mut(&mut self.document, &address.block) = wrapped;
+                }
+            }
+            RichBlockKind::Quote => {
+                if let Some(quote_path) = find_quote_ancestor(&address) {
+                    let quote_block = block_ref(&self.document, &quote_path).clone();
+                    let RichBlock::BlockQuote(inner) = quote_block else {
+                        panic!("a quote ancestor is a quote");
+                    };
+                    let blocks = container_blocks_mut(&mut self.document, &quote_path.container);
+                    blocks.remove(quote_path.index);
+                    for (offset, block) in inner.into_iter().enumerate() {
+                        blocks.insert(quote_path.index + offset, block);
+                    }
+                } else {
+                    let block = block_ref(&self.document, &address.block).clone();
+                    *block_mut(&mut self.document, &address.block) =
+                        RichBlock::BlockQuote(vec![block]);
+                }
+            }
+        }
+        let leaves = self.leaves();
+        self.anchor = clamp_position(&self.document, &leaves, self.anchor);
+        self.focus = clamp_position(&self.document, &leaves, self.focus);
+        self.commit_change(snapshot)
+    }
+
+    pub fn insert_table(&mut self, rows: usize, columns: usize) -> bool {
+        assert!(
+            rows > 0 && columns > 0,
+            "a table has at least one row and column"
+        );
+        let snapshot = self.snapshot();
+        let leaves = snapshot_document(&mut self.document);
+        let focus = clamp_position(&self.document, &leaves, self.focus);
+        self.collapse(focus);
+        let table = RichBlock::Table(table_with_cells(rows, columns));
+        if self.document.blocks.len() == 1
+            && matches!(&self.document.blocks[0], RichBlock::Paragraph(paragraph) if paragraph.is_empty())
+        {
+            self.document.blocks[0] = table;
+            let leaves = self.leaves();
+            self.collapse(clamp_position(
+                &self.document,
+                &leaves,
+                RichDocumentPos { leaf: 0, byte: 0 },
+            ));
+            return self.commit_change(snapshot);
+        }
+        let root = find_root_block(&leaves[focus.leaf]);
+        let leaf_before = blocks_leaf_count(&self.document.blocks[..=root.index]);
+        self.document.blocks.insert(root.index + 1, table);
+        let leaves = self.leaves();
+        let position = clamp_position(
+            &self.document,
+            &leaves,
+            RichDocumentPos {
+                leaf: leaf_before,
+                byte: 0,
+            },
+        );
+        self.collapse(position);
+        self.commit_change(snapshot)
+    }
+
+    pub fn insert_table_row(&mut self) -> bool {
+        let snapshot = self.snapshot();
+        let leaves = self.leaves();
+        if leaves.is_empty() {
+            return false;
+        }
+        let focus = clamp_position(&self.document, &leaves, self.focus);
+        let Some((table_path, row, _col)) = find_table_ancestor(&leaves[focus.leaf]) else {
+            return false;
+        };
+        let columns = match block_ref(&self.document, &table_path) {
+            RichBlock::Table(table) => table.alignments.len().max(
+                table
+                    .rows
+                    .iter()
+                    .map(|row| row.cells.len())
+                    .max()
+                    .unwrap_or(0),
+            ),
+            _ => return false,
+        };
+        if columns == 0 {
+            return false;
+        }
+        let new_row = spes_data::RichRow {
+            cells: (0..columns)
+                .map(|_| spes_data::RichCell {
+                    blocks: vec![default_empty_paragraph()],
+                    align: None,
+                    header: false,
+                })
+                .collect(),
+        };
+        let insert_at = match block_mut(&mut self.document, &table_path) {
+            RichBlock::Table(table) => {
+                let insert_at = (row + 1).min(table.rows.len());
+                table.rows.insert(insert_at, new_row);
+                insert_at
+            }
+            _ => return false,
+        };
+        let new_cell = LeafAddress {
+            block: BlockPath {
+                container: ContainerPath::Cell {
+                    table: Box::new(table_path),
+                    row: insert_at,
+                    col: 0,
+                },
+                index: 0,
+            },
+            kind: LeafKind::Paragraph,
+        };
+        if let Some(leaf) = leaf_index_of(&self.document, &new_cell) {
+            self.collapse(RichDocumentPos { leaf, byte: 0 });
+        }
+        self.commit_change(snapshot)
+    }
+
+    pub fn remove_table_row(&mut self) -> bool {
+        let snapshot = self.snapshot();
+        let leaves = self.leaves();
+        if leaves.is_empty() {
+            return false;
+        }
+        let focus = clamp_position(&self.document, &leaves, self.focus);
+        let Some((table_path, row, col)) = find_table_ancestor(&leaves[focus.leaf]) else {
+            return false;
+        };
+        match block_mut(&mut self.document, &table_path) {
+            RichBlock::Table(table) => {
+                if table.rows.len() <= 1 {
+                    return false;
+                }
+                table.rows.remove(row);
+                let target_row = row.min(table.rows.len() - 1);
+                let target_col = col.min(table.rows[target_row].cells.len().saturating_sub(1));
+                let new_cell = LeafAddress {
+                    block: BlockPath {
+                        container: ContainerPath::Cell {
+                            table: Box::new(table_path.clone()),
+                            row: target_row,
+                            col: target_col,
+                        },
+                        index: 0,
+                    },
+                    kind: LeafKind::Paragraph,
+                };
+                if let Some(leaf) = leaf_index_of(&self.document, &new_cell) {
+                    self.collapse(RichDocumentPos { leaf, byte: 0 });
+                }
+            }
+            _ => return false,
+        }
+        let leaves = self.leaves();
+        self.anchor = clamp_position(&self.document, &leaves, self.anchor);
+        self.focus = clamp_position(&self.document, &leaves, self.focus);
+        self.commit_change(snapshot)
+    }
+
+    pub fn insert_table_column(&mut self) -> bool {
+        let snapshot = self.snapshot();
+        let leaves = self.leaves();
+        if leaves.is_empty() {
+            return false;
+        }
+        let focus = clamp_position(&self.document, &leaves, self.focus);
+        let Some((table_path, row, col)) = find_table_ancestor(&leaves[focus.leaf]) else {
+            return false;
+        };
+        match block_mut(&mut self.document, &table_path) {
+            RichBlock::Table(table) => {
+                let columns = table.alignments.len().max(
+                    table
+                        .rows
+                        .iter()
+                        .map(|row| row.cells.len())
+                        .max()
+                        .unwrap_or(0),
+                );
+                let insert_col = (col + 1).min(columns);
+                for row in &mut table.rows {
+                    let cell = spes_data::RichCell {
+                        blocks: vec![default_empty_paragraph()],
+                        align: None,
+                        header: false,
+                    };
+                    if insert_col <= row.cells.len() {
+                        row.cells.insert(insert_col, cell);
+                    } else {
+                        row.cells.push(cell);
+                    }
+                }
+                if insert_col <= table.alignments.len() {
+                    table.alignments.insert(insert_col, None);
+                } else {
+                    table.alignments.resize(insert_col + 1, None);
+                }
+                let new_cell = LeafAddress {
+                    block: BlockPath {
+                        container: ContainerPath::Cell {
+                            table: Box::new(table_path.clone()),
+                            row,
+                            col: insert_col,
+                        },
+                        index: 0,
+                    },
+                    kind: LeafKind::Paragraph,
+                };
+                if let Some(leaf) = leaf_index_of(&self.document, &new_cell) {
+                    self.collapse(RichDocumentPos { leaf, byte: 0 });
+                }
+            }
+            _ => return false,
+        }
+        let leaves = self.leaves();
+        self.anchor = clamp_position(&self.document, &leaves, self.anchor);
+        self.focus = clamp_position(&self.document, &leaves, self.focus);
+        self.commit_change(snapshot)
+    }
+
+    pub fn remove_table_column(&mut self) -> bool {
+        let snapshot = self.snapshot();
+        let leaves = self.leaves();
+        if leaves.is_empty() {
+            return false;
+        }
+        let focus = clamp_position(&self.document, &leaves, self.focus);
+        let Some((table_path, row, col)) = find_table_ancestor(&leaves[focus.leaf]) else {
+            return false;
+        };
+        match block_mut(&mut self.document, &table_path) {
+            RichBlock::Table(table) => {
+                let columns = table.alignments.len().max(
+                    table
+                        .rows
+                        .iter()
+                        .map(|row| row.cells.len())
+                        .max()
+                        .unwrap_or(0),
+                );
+                if columns <= 1 {
+                    return false;
+                }
+                for row in &mut table.rows {
+                    if col < row.cells.len() {
+                        row.cells.remove(col);
+                    }
+                }
+                if col < table.alignments.len() {
+                    table.alignments.remove(col);
+                }
+                let target_col = col.min(columns - 2);
+                let new_cell = LeafAddress {
+                    block: BlockPath {
+                        container: ContainerPath::Cell {
+                            table: Box::new(table_path.clone()),
+                            row: row.min(table.rows.len().saturating_sub(1)),
+                            col: target_col,
+                        },
+                        index: 0,
+                    },
+                    kind: LeafKind::Paragraph,
+                };
+                if let Some(leaf) = leaf_index_of(&self.document, &new_cell) {
+                    self.collapse(RichDocumentPos { leaf, byte: 0 });
+                }
+            }
+            _ => return false,
+        }
+        let leaves = self.leaves();
+        self.anchor = clamp_position(&self.document, &leaves, self.anchor);
+        self.focus = clamp_position(&self.document, &leaves, self.focus);
+        self.commit_change(snapshot)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use spes_data::{RichCell, RichRow};
+
+    fn base_format() -> TextFormat {
+        TextFormat {
+            size: 16.0,
+            color: Some(Color::WHITE),
+            ..TextFormat::default()
+        }
+    }
+
+    fn sample_document() -> RichDocument {
+        RichDocument::new(vec![
+            RichBlock::heading(1, "Title"),
+            RichBlock::Paragraph(RichParagraph {
+                align: Some(RichAlign::Center),
+                runs: vec![
+                    RichRun::new(
+                        "Hello ",
+                        RichStyle::from([(
+                            "color".to_string(),
+                            Value::Text("#ff0000".to_string()),
+                        )]),
+                    ),
+                    RichRun::new(
+                        "world",
+                        RichStyle::from([("font_weight".to_string(), Value::Int(700))]),
+                    ),
+                ],
+            }),
+            RichBlock::List(RichList {
+                ordered: true,
+                start: 1,
+                items: vec![
+                    vec![RichBlock::paragraph("one")],
+                    vec![RichBlock::paragraph("two")],
+                ],
+            }),
+            RichBlock::Table(RichTable {
+                alignments: vec![Some(RichAlign::Left), Some(RichAlign::Right)],
+                rows: vec![
+                    RichRow {
+                        cells: vec![
+                            RichCell {
+                                blocks: vec![RichBlock::paragraph("Name")],
+                                align: None,
+                                header: true,
+                            },
+                            RichCell {
+                                blocks: vec![RichBlock::paragraph("Score")],
+                                align: None,
+                                header: true,
+                            },
+                        ],
+                    },
+                    RichRow {
+                        cells: vec![
+                            RichCell {
+                                blocks: vec![RichBlock::paragraph("Ada")],
+                                align: None,
+                                header: false,
+                            },
+                            RichCell {
+                                blocks: vec![RichBlock::paragraph("10")],
+                                align: None,
+                                header: false,
+                            },
+                        ],
+                    },
+                ],
+            }),
+            RichBlock::CodeBlock {
+                language: Some("rust".to_string()),
+                text: "let x = 1;".to_string(),
+            },
+            RichBlock::BlockQuote(vec![RichBlock::paragraph("quoted")]),
+        ])
+    }
+
+    fn editor(document: RichDocument) -> RichTextEditor {
+        RichTextEditor::new(document)
+    }
+
+    fn style(pairs: &[(&str, Value)]) -> RichStyle {
+        pairs
+            .iter()
+            .map(|(key, value)| ((*key).to_string(), value.clone()))
+            .collect()
+    }
+
+    #[test]
+    fn layout_positions_headings_paragraphs_lists_tables_code_and_quotes() {
+        let document = sample_document();
+        let mut engine = TextEngine::new();
+        let base = base_format();
+        let layout = layout_rich_document(&mut engine, &document, &base, 320.0);
+        assert!(layout.size.height > 100.0, "height {}", layout.size.height);
+        assert_eq!(layout.size.width, 320.0);
+        assert_eq!(layout.leaves.len(), 10);
+        assert_eq!(layout.static_texts.len(), 2);
+        assert!(layout.leaves[0].format.size > base.size);
+        assert_eq!(layout.leaves[0].format.weight, 700);
+        assert_eq!(layout.leaves[0].text, "Title");
+        let paragraph = &layout.leaves[1];
+        assert_eq!(paragraph.text, "Hello world");
+        assert_eq!(paragraph.format.align, TextAlign::Center);
+        assert!(paragraph.spans.len() == 2);
+        assert_eq!(
+            paragraph.spans[0].format.color,
+            Some(Color::from_rgba8(255, 0, 0, 255))
+        );
+        assert_eq!(paragraph.spans[1].format.weight, 700);
+        let code = &layout.leaves[8];
+        assert_eq!(code.text, "let x = 1;");
+        assert_eq!(code.format.family.as_deref(), Some("monospace"));
+        let quote = &layout.leaves[9];
+        assert_eq!(quote.text, "quoted");
+        for pair in layout.leaves.windows(2) {
+            assert!(pair[1].origin.y >= pair[0].origin.y, "leaves flow downward");
+        }
+        assert!(layout.leaves.last().unwrap().origin.y > layout.leaves[0].origin.y);
+        assert!(
+            layout
+                .rects
+                .iter()
+                .any(|rect| rect.color == Color::from_rgba8(255, 255, 255, 255).with_alpha(0.10)),
+            "table header background emits a rect"
+        );
+        assert!(layout.rects.len() > 10);
+    }
+
+    #[test]
+    fn editor_splits_merges_and_edits_across_paragraphs() {
+        let document = RichDocument::new(vec![
+            RichBlock::paragraph("Hello"),
+            RichBlock::paragraph("World"),
+        ]);
+        let mut editor = editor(document);
+        editor.set_selection(
+            RichDocumentPos { leaf: 0, byte: 5 },
+            RichDocumentPos { leaf: 0, byte: 5 },
+        );
+        assert!(editor.insert_text(" there"));
+        assert_eq!(editor.document().plain_text(), "Hello there\nWorld");
+        assert!(editor.enter());
+        assert_eq!(editor.document().blocks.len(), 3);
+        assert_eq!(editor.document().plain_text(), "Hello there\nWorld");
+        assert!(editor.insert_text("Page"));
+        assert_eq!(editor.document().plain_text(), "Hello there\nPage\nWorld");
+        let focus = editor.focus();
+        assert_eq!(focus, RichDocumentPos { leaf: 1, byte: 4 });
+        assert!(editor.backspace());
+        assert!(editor.backspace());
+        assert_eq!(editor.document().plain_text(), "Hello there\nPa\nWorld");
+        assert!(editor.backspace());
+        assert!(editor.backspace());
+        assert_eq!(editor.document().plain_text(), "Hello there\nWorld");
+        assert_eq!(editor.document().blocks.len(), 3);
+        assert!(editor.backspace());
+        assert_eq!(editor.document().blocks.len(), 2);
+        assert_eq!(editor.document().plain_text(), "Hello there\nWorld");
+        assert!(editor.delete());
+        assert_eq!(editor.document().blocks.len(), 1);
+        assert_eq!(editor.document().plain_text(), "Hello thereWorld");
+        assert_eq!(editor.focus(), RichDocumentPos { leaf: 0, byte: 11 });
+        assert!(editor.select_all());
+        assert_eq!(editor.selected_text().as_deref(), Some("Hello thereWorld"));
+        assert!(editor.insert_text("All"));
+        assert_eq!(editor.document().plain_text(), "All");
+        assert_eq!(editor.document().blocks.len(), 1);
+        assert!(editor.undo());
+        assert_eq!(editor.document().plain_text(), "Hello thereWorld");
+        assert!(editor.redo());
+        assert_eq!(editor.document().plain_text(), "All");
+    }
+
+    #[test]
+    fn editor_applies_inline_styles_links_and_clipboard_documents() {
+        let document = RichDocument::new(vec![
+            RichBlock::heading(2, "Hello brave world"),
+            RichBlock::paragraph("Second line"),
+            RichBlock::List(RichList {
+                ordered: false,
+                start: 1,
+                items: vec![vec![RichBlock::paragraph("item")]],
+            }),
+        ]);
+        let mut editor = editor(document);
+        editor.set_selection(
+            RichDocumentPos { leaf: 0, byte: 0 },
+            RichDocumentPos { leaf: 0, byte: 5 },
+        );
+        assert!(editor.apply_style(&style(&[
+            ("font_weight", Value::Int(700)),
+            ("color", Value::Text("#112233".to_string())),
+        ])));
+        assert!(editor.set_link(Some("https://example.com")));
+        let blocks = &editor.document().blocks;
+        let RichBlock::Heading { paragraph, .. } = &blocks[0] else {
+            panic!("heading remains");
+        };
+        assert_eq!(paragraph.runs[0].text, "Hello");
+        assert_eq!(
+            paragraph.runs[0].style.get("font_weight"),
+            Some(&Value::Int(700))
+        );
+        assert_eq!(
+            paragraph.runs[0].style.get("link"),
+            Some(&Value::Text("https://example.com".to_string()))
+        );
+        assert!(editor.set_link(None));
+        assert!(editor.select_all());
+        let selected = editor.selected_document().expect("selection document");
+        assert_eq!(selected.blocks.len(), 3);
+        assert!(matches!(
+            selected.blocks[0],
+            RichBlock::Heading { level: 2, .. }
+        ));
+        assert!(matches!(selected.blocks[2], RichBlock::List(_)));
+        let plain = editor.selected_text().unwrap();
+        assert_eq!(plain, "Hello brave world\nSecond line\nitem");
+        assert!(editor.insert_text("Replaced"));
+        assert_eq!(editor.document().plain_text(), "Replaced");
+        assert_eq!(editor.document().blocks.len(), 1);
+        assert!(editor.paste_document(&selected));
+        assert_eq!(editor.document().blocks.len(), 4);
+        assert!(editor.document().plain_text().contains("Second line"));
+        assert!(editor.document().plain_text().ends_with("item"));
+        let (start, _) = (editor.anchor(), editor.focus());
+        assert!(start.leaf >= 1);
+    }
+
+    #[test]
+    fn editor_converts_blocks_and_edits_tables() {
+        let document = RichDocument::new(vec![
+            RichBlock::paragraph("Heading text"),
+            RichBlock::paragraph("List item"),
+            RichBlock::paragraph("Quoted"),
+            RichBlock::paragraph("Code"),
+            RichBlock::paragraph("Table here"),
+        ]);
+        let mut editor = editor(document);
+        editor.set_selection(
+            RichDocumentPos { leaf: 0, byte: 3 },
+            RichDocumentPos { leaf: 0, byte: 3 },
+        );
+        assert!(editor.set_block_kind(RichBlockKind::Heading(1)));
+        assert!(matches!(
+            editor.document().blocks[0],
+            RichBlock::Heading { level: 1, .. }
+        ));
+        assert!(editor.set_alignment(Some(RichAlign::Center)));
+        assert!(matches!(
+            &editor.document().blocks[0],
+            RichBlock::Heading { paragraph, .. } if paragraph.align == Some(RichAlign::Center)
+        ));
+        editor.set_selection(
+            RichDocumentPos { leaf: 1, byte: 0 },
+            RichDocumentPos { leaf: 1, byte: 0 },
+        );
+        assert!(editor.set_block_kind(RichBlockKind::List { ordered: true }));
+        assert!(matches!(&editor.document().blocks[1], RichBlock::List(list) if list.ordered));
+        assert!(editor.set_block_kind(RichBlockKind::List { ordered: true }));
+        assert!(matches!(
+            editor.document().blocks[1],
+            RichBlock::Paragraph(_)
+        ));
+        assert!(editor.set_block_kind(RichBlockKind::List { ordered: false }));
+        editor.set_selection(
+            RichDocumentPos { leaf: 2, byte: 0 },
+            RichDocumentPos { leaf: 2, byte: 0 },
+        );
+        assert!(editor.set_block_kind(RichBlockKind::Quote));
+        assert!(matches!(
+            editor.document().blocks[2],
+            RichBlock::BlockQuote(_)
+        ));
+        assert!(editor.set_block_kind(RichBlockKind::Quote));
+        assert!(matches!(
+            editor.document().blocks[2],
+            RichBlock::Paragraph(_)
+        ));
+        editor.set_selection(
+            RichDocumentPos { leaf: 3, byte: 4 },
+            RichDocumentPos { leaf: 3, byte: 4 },
+        );
+        assert!(editor.set_block_kind(RichBlockKind::Code));
+        assert!(matches!(
+            editor.document().blocks[3],
+            RichBlock::CodeBlock { .. }
+        ));
+        assert!(editor.insert_text("\nlet y = 2;"));
+        assert!(matches!(
+            &editor.document().blocks[3],
+            RichBlock::CodeBlock { text, .. } if text == "Code\nlet y = 2;"
+        ));
+        assert!(editor.set_block_kind(RichBlockKind::Paragraph));
+        assert!(matches!(
+            editor.document().blocks[3],
+            RichBlock::Paragraph(_)
+        ));
+        let leaf = editor.leaves().len() - 1;
+        editor.set_selection(
+            RichDocumentPos { leaf, byte: 0 },
+            RichDocumentPos { leaf, byte: 0 },
+        );
+        assert!(editor.insert_table(2, 2));
+        let table_index = editor
+            .document()
+            .blocks
+            .iter()
+            .position(|block| matches!(block, RichBlock::Table(_)))
+            .expect("table inserted");
+        assert!(matches!(
+            editor.document().blocks[table_index],
+            RichBlock::Table(_)
+        ));
+        assert!(editor.insert_text("Cell"));
+        assert!(editor.insert_table_row());
+        assert!(editor.insert_table_column());
+        assert!(editor.remove_table_row());
+        assert!(editor.remove_table_column());
+        assert!(matches!(
+            &editor.document().blocks[table_index],
+            RichBlock::Table(table) if table.rows.len() == 2 && table.rows[0].cells.len() == 2
+        ));
+        assert!(editor.document().plain_text().contains("Cell"));
+    }
+
+    #[test]
+    fn editor_clips_partial_selections_and_preserves_table_structure() {
+        let document = RichDocument::new(vec![RichBlock::Table(RichTable {
+            alignments: vec![Some(RichAlign::Left), Some(RichAlign::Right)],
+            rows: vec![
+                RichRow {
+                    cells: vec![
+                        RichCell {
+                            blocks: vec![RichBlock::paragraph("Alpha")],
+                            align: None,
+                            header: true,
+                        },
+                        RichCell {
+                            blocks: vec![RichBlock::paragraph("Beta")],
+                            align: None,
+                            header: true,
+                        },
+                    ],
+                },
+                RichRow {
+                    cells: vec![
+                        RichCell {
+                            blocks: vec![RichBlock::paragraph("Gamma")],
+                            align: None,
+                            header: false,
+                        },
+                        RichCell {
+                            blocks: vec![RichBlock::paragraph("Delta")],
+                            align: None,
+                            header: false,
+                        },
+                    ],
+                },
+            ],
+        })]);
+        let mut editor = editor(document);
+        editor.set_selection(
+            RichDocumentPos { leaf: 0, byte: 1 },
+            RichDocumentPos { leaf: 2, byte: 3 },
+        );
+        let selected = editor.selected_document().expect("selected table");
+        assert_eq!(selected.blocks.len(), 1);
+        let RichBlock::Table(table) = &selected.blocks[0] else {
+            panic!("selected content stays a table");
+        };
+        assert_eq!(table.rows.len(), 2);
+        assert_eq!(table.rows[0].cells.len(), 2);
+        assert_eq!(
+            table.rows[0].cells[0].blocks,
+            vec![RichBlock::paragraph("lpha")]
+        );
+        assert_eq!(
+            table.rows[0].cells[1].blocks,
+            vec![RichBlock::paragraph("Beta")]
+        );
+        assert_eq!(table.rows[1].cells.len(), 2);
+        assert_eq!(
+            table.rows[1].cells[0].blocks,
+            vec![RichBlock::paragraph("Gam")]
+        );
+        assert_eq!(
+            table.rows[1].cells[1].blocks,
+            vec![RichBlock::Paragraph(RichParagraph::default())]
+        );
+    }
+
+    #[test]
+    fn layout_and_editor_cursor_geometry_interact() {
+        let document = RichDocument::new(vec![
+            RichBlock::heading(1, "Title"),
+            RichBlock::paragraph("Body text"),
+        ]);
+        let mut engine = TextEngine::new();
+        let base = base_format();
+        let layout = layout_rich_document(&mut engine, &document, &base, 240.0);
+        let mut editor = editor(document);
+        let target = &layout.leaves[1];
+        editor.click(
+            &mut engine,
+            &layout,
+            target.origin.x + 10.0,
+            target.origin.y + target.size.height * 0.5,
+        );
+        assert_eq!(editor.focus().leaf, 1);
+        assert!(editor.caret_rect(&mut engine, &layout).is_some());
+        editor.set_selection(
+            RichDocumentPos { leaf: 0, byte: 0 },
+            RichDocumentPos { leaf: 1, byte: 4 },
+        );
+        assert!(!editor.selection_rects(&mut engine, &layout).is_empty());
+        assert!(editor.move_cursor(&mut engine, &layout, EditorMotion::BufferStart, false));
+        assert_eq!(editor.focus(), RichDocumentPos { leaf: 0, byte: 0 });
+        assert!(editor.move_cursor(&mut engine, &layout, EditorMotion::Down, false));
+        assert_eq!(editor.focus().leaf, 1);
+        assert!(editor.move_cursor(&mut engine, &layout, EditorMotion::BufferEnd, false));
+        assert_eq!(editor.focus(), RichDocumentPos { leaf: 1, byte: 9 });
+    }
+}

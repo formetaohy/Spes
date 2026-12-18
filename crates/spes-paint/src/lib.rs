@@ -7,7 +7,10 @@ use spes_document::{
 use spes_geometry::{Corners, Edges, Point, Rect, Size, Transform};
 use spes_image::{AtlasImage, ImageAtlas, ImageIntrinsic, ImageStore};
 use spes_layout::{LayoutEngine, text_format, text_format_with_patch};
-use spes_text::{GlyphAtlas, GlyphKey, ShapedGlyph, TextEditor, TextEngine, TextFormat};
+use spes_text::{
+    GlyphAtlas, GlyphKey, RichTextEditor, ShapedGlyph, ShapedText, TextEditor, TextEngine,
+    TextFormat, layout_rich_document,
+};
 use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 
@@ -296,6 +299,7 @@ pub struct PaintInput<'a> {
     pub resolved: &'a HashMap<NodeId, ResolvedNode>,
     pub layout: &'a LayoutEngine,
     pub editors: &'a mut HashMap<NodeId, TextEditor>,
+    pub rich_editors: &'a mut HashMap<NodeId, RichTextEditor>,
     pub focused: Option<NodeId>,
     pub focus_visible: bool,
     pub text: &'a mut TextEngine,
@@ -417,6 +421,7 @@ impl ScenePainter {
             resolved,
             layout,
             editors,
+            rich_editors,
             focused,
             focus_visible,
             text,
@@ -439,6 +444,7 @@ impl ScenePainter {
             resolved,
             layout,
             editors,
+            rich_editors,
             focused,
             focus_visible,
             text,
@@ -482,6 +488,7 @@ struct Assembler<'a> {
     resolved: &'a HashMap<NodeId, ResolvedNode>,
     layout: &'a LayoutEngine,
     editors: &'a mut HashMap<NodeId, TextEditor>,
+    rich_editors: &'a mut HashMap<NodeId, RichTextEditor>,
     focused: Option<NodeId>,
     focus_visible: bool,
     text: &'a mut TextEngine,
@@ -576,10 +583,24 @@ impl Assembler<'_> {
             return;
         }
         let node = self.document.node(id);
-        let is_editor = node.role().is_text_input()
+        let resolved_node = self
+            .resolved
+            .get(&id)
+            .unwrap_or_else(|| panic!("node {id:?} is resolved"));
+        let is_rich_editor = resolved_node.document.is_some()
             && self.focused == Some(id)
-            && self.editors.contains_key(&id);
-        let editor_revision = if is_editor {
+            && self.rich_editors.contains_key(&id);
+        let is_editor = (node.role().is_text_input()
+            && resolved_node.document.is_none()
+            && self.focused == Some(id)
+            && self.editors.contains_key(&id))
+            || is_rich_editor;
+        let editor_revision = if is_rich_editor {
+            self.rich_editors
+                .get(&id)
+                .expect("the focused rich editor exists")
+                .revision()
+        } else if is_editor {
             self.editors
                 .get(&id)
                 .expect("the focused editor exists")
@@ -609,8 +630,13 @@ impl Assembler<'_> {
         let fragment = match reusable {
             Some(fragment) => fragment,
             None => {
-                let editor = if is_editor {
+                let editor = if is_editor && !is_rich_editor {
                     self.editors.get_mut(&id)
+                } else {
+                    None
+                };
+                let rich_editor = if is_rich_editor {
+                    self.rich_editors.get_mut(&id)
                 } else {
                     None
                 };
@@ -628,6 +654,7 @@ impl Assembler<'_> {
                     viewport: self.viewport,
                     scale: self.scale,
                     editor,
+                    rich_editor,
                     text: self.text,
                     atlas: self.atlas,
                     images: self.images,
@@ -813,6 +840,7 @@ struct FragmentBuildInput<'a> {
     viewport: Size,
     scale: f32,
     editor: Option<&'a mut TextEditor>,
+    rich_editor: Option<&'a mut RichTextEditor>,
     text: &'a mut TextEngine,
     atlas: &'a mut GlyphAtlas,
     images: &'a mut ImageStore,
@@ -830,6 +858,7 @@ fn build_fragment(input: FragmentBuildInput<'_>) -> NodeFragment {
         viewport,
         scale,
         editor,
+        rich_editor,
         text,
         atlas,
         images,
@@ -837,7 +866,7 @@ fn build_fragment(input: FragmentBuildInput<'_>) -> NodeFragment {
     } = input;
     let node = document.node(node_id);
     let style = &resolved.style;
-    let has_editor = editor.is_some();
+    let has_editor = editor.is_some() || rich_editor.is_some();
     let opacity = style.opacity.clamp(0.0, 1.0);
     let blur = style.blur;
     let backdrop_blur = style.backdrop_blur;
@@ -930,7 +959,86 @@ fn build_fragment(input: FragmentBuildInput<'_>) -> NodeFragment {
     if node.kind() == NodeKind::Text {
         let content_rect = content_rect(rect, style);
         if content_rect.is_empty() {
-            editor_revision = editor.as_deref().map_or(0, TextEditor::revision);
+            editor_revision = editor
+                .as_deref()
+                .map_or(0, TextEditor::revision)
+                .max(rich_editor.as_deref().map_or(0, RichTextEditor::revision));
+        } else if let Some(document) = &resolved.document {
+            let base = text_format(&style.text);
+            let layout =
+                layout_rich_document(builder.text, document, &base, content_rect.size.width);
+            let (selection_rects, caret, revision) = if let Some(editor) = rich_editor {
+                let selection = editor.selection_rects(builder.text, &layout);
+                let caret = editor.caret_rect(builder.text, &layout);
+                (selection, caret, editor.revision())
+            } else {
+                (Vec::new(), None, 0)
+            };
+            editor_revision = revision;
+            let mut brush = Brush {
+                ops: &mut builder.inner,
+                text: builder.text,
+                atlas: builder.atlas,
+                glyph_keys: &mut builder.glyph_keys,
+                scale: builder.scale,
+            };
+            for entry in &layout.rects {
+                let rect = Rect::new(
+                    content_rect.origin.x + entry.rect.origin.x,
+                    content_rect.origin.y + entry.rect.origin.y,
+                    entry.rect.size.width,
+                    entry.rect.size.height,
+                );
+                if !rect.is_empty() {
+                    brush.solid_rect(rect, entry.color, Corners::all(entry.radius));
+                }
+            }
+            let color = resolved.style.text.color;
+            let selection_color = color.with_alpha(0.25);
+            for highlight in selection_rects {
+                brush.solid_rect(
+                    Rect::new(
+                        content_rect.origin.x + highlight.origin.x,
+                        content_rect.origin.y + highlight.origin.y,
+                        highlight.size.width,
+                        highlight.size.height,
+                    ),
+                    selection_color,
+                    Corners::ZERO,
+                );
+            }
+            for leaf in &layout.leaves {
+                brush.shaped(
+                    &leaf.shaped,
+                    color,
+                    Point::new(
+                        content_rect.origin.x + leaf.origin.x,
+                        content_rect.origin.y + leaf.origin.y,
+                    ),
+                );
+            }
+            for text in &layout.static_texts {
+                brush.shaped(
+                    &text.shaped,
+                    color,
+                    Point::new(
+                        content_rect.origin.x + text.origin.x,
+                        content_rect.origin.y + text.origin.y,
+                    ),
+                );
+            }
+            if let Some(caret) = caret {
+                brush.solid_rect(
+                    Rect::new(
+                        content_rect.origin.x + caret.origin.x,
+                        content_rect.origin.y + caret.origin.y,
+                        caret.size.width.max(1.0),
+                        caret.size.height,
+                    ),
+                    color,
+                    Corners::ZERO,
+                );
+            }
         } else if let Some(editor) = editor {
             let mut brush = Brush {
                 ops: &mut builder.inner,
@@ -1317,6 +1425,16 @@ struct EditorDraw<'a> {
 }
 
 impl Brush<'_> {
+    fn shaped(&mut self, shaped: &ShapedText, fallback: Color, origin: Point) {
+        for glyph in &shaped.glyphs {
+            self.glyph(glyph, fallback, origin);
+        }
+        for decoration in &shaped.decorations {
+            let color = decoration.color.unwrap_or(fallback);
+            self.decoration(decoration, color, origin);
+        }
+    }
+
     fn text(&mut self, draw: TextDraw<'_>) {
         if draw.content.is_empty() {
             return;
@@ -1641,6 +1759,7 @@ mod tests {
             resolved: &resolved,
             layout: &layout,
             editors: &mut editors,
+            rich_editors: &mut HashMap::new(),
             focused: None,
             focus_visible: false,
             text: &mut text_engine,
@@ -1698,6 +1817,7 @@ mod tests {
             resolved: &resolved,
             layout: &layout,
             editors: &mut editors,
+            rich_editors: &mut HashMap::new(),
             focused: None,
             focus_visible: false,
             text: &mut text,
@@ -1877,6 +1997,7 @@ mod tests {
             resolved: &resolved,
             layout: &layout,
             editors: &mut editors,
+            rich_editors: &mut HashMap::new(),
             focused: None,
             focus_visible: false,
             text: &mut text,
@@ -2009,6 +2130,7 @@ mod tests {
                 resolved,
                 layout,
                 editors: &mut self.editors,
+                rich_editors: &mut HashMap::new(),
                 focused: None,
                 focus_visible: false,
                 text: &mut self.text,
@@ -2033,6 +2155,7 @@ mod tests {
             resolved,
             layout,
             editors: &mut HashMap::new(),
+            rich_editors: &mut HashMap::new(),
             focused: None,
             focus_visible: false,
             text: &mut TextEngine::new(),

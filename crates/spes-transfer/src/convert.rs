@@ -5,17 +5,16 @@ mod rtf;
 
 pub use html::parse_html as html_to_document;
 pub use markdown::parse_markdown as markdown_to_document;
-pub use rich::{
-    RichBlock, RichCell, RichDocument, RichList, RichParagraph, RichRow, RichRun, RichStyle,
-    RichTable, TextAlign, escape_html, escape_markdown,
-};
+pub use rich::{escape_html, escape_markdown};
 pub use rtf::{parse as rtf_to_document, parse_bytes as rtf_from_bytes, render as document_to_rtf};
 
 use rich::{
     push_run, push_style_html, style_background, style_color, style_font_family, style_font_size,
     style_is_bold, style_is_italic,
 };
-use spes_data::{RichText, RichTextSpan, Value};
+use spes_data::{
+    RichBlock, RichDocument, RichParagraph, RichRun, RichStyle, RichText, RichTextSpan, Value,
+};
 
 pub fn document_to_html(document: &RichDocument) -> String {
     html::render_html(document)
@@ -414,7 +413,7 @@ pub fn rtf_to_markdown(rtf: &str) -> String {
 mod tests {
     use super::*;
     use crate::TransferData;
-    use spes_data::Value;
+    use spes_data::{RichCell, RichList, RichRow, RichTable, TextAlign, Value};
 
     fn styled(text: &str, pairs: &[(&str, Value)]) -> RichRun {
         let mut style = RichStyle::new();

@@ -5,7 +5,9 @@ use crate::style::{
 };
 use crate::validation::Validation;
 use crate::window::WindowAction;
-use spes_data::{Path, Scope, Store, Template, Value, path_dependencies, resolve_value};
+use spes_data::{
+    Path, RichDocument, Scope, Store, Template, Value, path_dependencies, resolve_value,
+};
 use spes_input::KeyChord;
 use std::borrow::Cow;
 use std::collections::HashMap;
@@ -57,6 +59,7 @@ pub struct ResolvedSpan {
 pub struct ResolvedNode {
     pub text: Option<String>,
     pub spans: Vec<ResolvedSpan>,
+    pub document: Option<RichDocument>,
     pub label: Option<String>,
     pub description: Option<String>,
     pub placeholder: Option<String>,
@@ -689,21 +692,36 @@ impl Node {
         let disabled = self.disabled.resolve_scoped(store, scope).as_bool();
         let mut text = String::new();
         let mut spans = Vec::new();
+        let mut document = None;
         for span in &self.text {
-            let resolved_value = span
+            let bound_value = span
                 .text
                 .single_binding()
                 .map(|path| resolve_value(store, path, scope));
-            let rich = resolved_value.as_ref().and_then(|value| match &**value {
+            let rich = bound_value.as_ref().and_then(|value| match &**value {
                 Value::RichText(rich) => Some(rich),
                 _ => None,
             });
+            let bound_document = match bound_value.as_deref() {
+                Some(Value::RichDocument(bound)) => Some(bound),
+                _ => None,
+            };
             let mut style = span.style.clone();
             for binding in &span.bindings {
                 let value = binding.resolve(store, scope);
                 let mut patch = crate::style::StylePatch::default();
                 crate::parse::apply_text_style_property(&mut patch, binding.property, &value);
                 style.merge(patch.text_patch());
+            }
+            if let Some(bound) = bound_document {
+                assert!(
+                    document.is_none() && self.text.len() == 1 && self.text[0].style.is_empty(),
+                    "a rich document binds a single unstyled text span"
+                );
+                let bound = bound.clone();
+                text.push_str(&bound.plain_text());
+                document = Some(bound);
+                continue;
             }
             if let Some(rich) = rich {
                 text.push_str(rich.text());
@@ -755,6 +773,7 @@ impl Node {
         ResolvedNode {
             text,
             spans,
+            document,
             label,
             description,
             placeholder,

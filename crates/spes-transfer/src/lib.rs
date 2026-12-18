@@ -1,12 +1,15 @@
 mod convert;
 
 pub use convert::{
+    document_to_html, document_to_markdown, document_to_plain, document_to_rich_text,
+    document_to_rtf, html_to_document, html_to_markdown, html_to_plain, html_to_rich,
+    markdown_to_document, markdown_to_html, markdown_to_plain, markdown_to_rich, rich_to_document,
+    rich_to_html, rich_to_markdown, rich_to_rtf, rtf_from_bytes, rtf_to_document, rtf_to_html,
+    rtf_to_markdown, rtf_to_plain, rtf_to_rich,
+};
+pub use spes_data::{
     RichBlock, RichCell, RichDocument, RichList, RichParagraph, RichRow, RichRun, RichStyle,
-    RichTable, TextAlign, document_to_html, document_to_markdown, document_to_plain,
-    document_to_rich_text, document_to_rtf, html_to_document, html_to_markdown, html_to_plain,
-    html_to_rich, markdown_to_document, markdown_to_html, markdown_to_plain, markdown_to_rich,
-    rich_to_document, rich_to_html, rich_to_markdown, rich_to_rtf, rtf_from_bytes, rtf_to_document,
-    rtf_to_html, rtf_to_markdown, rtf_to_plain, rtf_to_rich,
+    RichTable, TextAlign,
 };
 
 use spes_data::RichText;

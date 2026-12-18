@@ -5,6 +5,7 @@ mod lists;
 mod menu;
 mod pointer;
 mod resources;
+mod rich;
 mod routing;
 mod scroll;
 mod selection;
@@ -16,6 +17,7 @@ pub use input::{
     ScrollPhase, ScrollSource, UiEvent,
 };
 pub use resources::UiResources;
+pub use rich::RichCommand;
 pub use semantics::{SemanticAction, Semantics, SemanticsNode, SemanticsTextSelection};
 pub use spes_input::KeyChord;
 
@@ -33,7 +35,7 @@ use spes_geometry::{Corners, Edges, Point, Rect, Size};
 use spes_image::{ImageSource, ImageStore};
 use spes_layout::{LayoutEngine, text_format, text_format_with_patch};
 use spes_paint::{PaintInput, Scene, ScenePainter};
-use spes_text::TextEditor;
+use spes_text::{RichTextEditor, TextEditor};
 use spes_transfer::{DropEffect, TransferData};
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
@@ -80,6 +82,7 @@ pub struct Ui {
     paused: bool,
     reduce_motion: bool,
     editors: HashMap<NodeId, TextEditor>,
+    rich_editors: HashMap<NodeId, RichTextEditor>,
     scrolls: HashMap<NodeId, ScrollState>,
     lists: HashMap<NodeId, ListView>,
     events: Vec<UiEvent>,
@@ -154,6 +157,7 @@ impl Ui {
             paused: false,
             reduce_motion: false,
             editors: HashMap::new(),
+            rich_editors: HashMap::new(),
             scrolls: HashMap::new(),
             lists: HashMap::new(),
             events: Vec::new(),
@@ -303,6 +307,7 @@ impl Ui {
         self.clock.reset();
         self.paused = false;
         self.editors.clear();
+        self.rich_editors.clear();
         self.scrolls.clear();
         self.lists.clear();
         self.events.clear();
@@ -353,6 +358,7 @@ impl Ui {
         self.dirty_lists.remove(&id);
         self.animations.remove(&id);
         self.editors.remove(&id);
+        self.rich_editors.remove(&id);
         self.scrolls.remove(&id);
         self.scene_painter.forget(id);
         if let Some(mut view) = self.lists.remove(&id) {
@@ -518,6 +524,14 @@ impl Ui {
         let editable: Vec<NodeId> = self.pending_editable.drain().collect();
         for id in editable {
             if !self.document.contains(id) || !self.editable_nodes.contains(&id) {
+                continue;
+            }
+            if let Some(document) = self
+                .resolved
+                .get(&id)
+                .and_then(|resolved| resolved.document.clone())
+            {
+                self.sync_rich_editor(id, &document, false);
                 continue;
             }
             let Some((text, rich, format)) = self.resolved.get(&id).map(|resolved| {
@@ -932,9 +946,11 @@ impl Ui {
                     .insert(id, NodeAnimation::Transition(animation));
             }
         }
+        let document_changed = old.document != resolved.document;
         let text_changed = old.text != resolved.text
             || old.spans != resolved.spans
-            || old.style.text != resolved.style.text;
+            || old.style.text != resolved.style.text
+            || document_changed;
         let validation_changed = old.validation_error != resolved.validation_error;
         let scene_changed = old != resolved;
         let text_value = resolved.text.clone().unwrap_or_default();
@@ -979,7 +995,16 @@ impl Ui {
             self.scene_painter.invalidate(id);
         }
         if is_text_input {
-            self.sync_editor(resources, id, &text_value, &rich, &format, text_changed);
+            if let Some(document) = self
+                .resolved
+                .get(&id)
+                .and_then(|resolved| resolved.document.clone())
+            {
+                self.sync_rich_editor(id, &document, document_changed);
+            } else {
+                self.rich_editors.remove(&id);
+                self.sync_editor(resources, id, &text_value, &rich, &format, text_changed);
+            }
         }
         if let Some(event) = validation_event {
             self.events.push(event);
@@ -1019,6 +1044,7 @@ impl Ui {
             resolved,
             layout,
             editors,
+            rich_editors,
             focused,
             focus_visible,
             scene,
@@ -1040,6 +1066,7 @@ impl Ui {
             resolved,
             layout,
             editors,
+            rich_editors,
             focused: *focused,
             focus_visible: *focus_visible,
             text,
@@ -1378,6 +1405,10 @@ impl Ui {
     }
 
     fn editor_click(&mut self, resources: &mut UiResources, id: NodeId, point: Point) {
+        if self.is_rich_node(id) {
+            self.rich_editor_click(resources, id, point);
+            return;
+        }
         let Some((origin, width)) = self.text_input_geometry(id) else {
             return;
         };
@@ -1395,6 +1426,10 @@ impl Ui {
     }
 
     fn editor_drag(&mut self, resources: &mut UiResources, id: NodeId, point: Point) {
+        if self.is_rich_node(id) {
+            self.rich_editor_drag(resources, id, point);
+            return;
+        }
         let Some((origin, width)) = self.text_input_geometry(id) else {
             return;
         };
@@ -1886,9 +1921,11 @@ impl Ui {
     }
 
     pub fn copy_selection(&self) -> Option<String> {
-        self.focused
-            .and_then(|id| self.editors.get(&id))
-            .and_then(|editor| editor.copy_selection())
+        self.rich_copy_selection().or_else(|| {
+            self.focused
+                .and_then(|id| self.editors.get(&id))
+                .and_then(|editor| editor.copy_selection())
+        })
     }
 
     pub fn cut_selection(&mut self) -> Option<String> {
@@ -1897,6 +1934,9 @@ impl Ui {
             let id = ui.focused?;
             if !ui.is_editable_enabled(id) {
                 return None;
+            }
+            if ui.is_rich_node(id) {
+                return ui.rich_cut_selection_with(resources, id);
             }
             ui.cancel_preedit_for(Some(id));
             let text = ui.editors.get_mut(&id)?.cut_selection()?;
@@ -1914,6 +1954,9 @@ impl Ui {
         let Some(id) = self.focused.filter(|id| self.is_editable_enabled(*id)) else {
             return false;
         };
+        if self.is_rich_node(id) {
+            return self.rich_undo_with(resources, id);
+        }
         let cancelled = self.cancel_preedit_for(Some(id));
         let changed = self
             .editors
@@ -1936,6 +1979,9 @@ impl Ui {
         let Some(id) = self.focused.filter(|id| self.is_editable_enabled(*id)) else {
             return false;
         };
+        if self.is_rich_node(id) {
+            return self.rich_redo_with(resources, id);
+        }
         let cancelled = self.cancel_preedit_for(Some(id));
         let changed = self
             .editors
@@ -1955,6 +2001,9 @@ impl Ui {
             let Some(id) = ui.focused.filter(|id| ui.is_editable_enabled(*id)) else {
                 return false;
             };
+            if ui.is_rich_node(id) {
+                return ui.rich_paste_text(resources, id, text);
+            }
             let changed = if let Some(editor) = ui.editors.get_mut(&id) {
                 if editor.has_preedit() {
                     editor.cancel_preedit();
@@ -1981,6 +2030,10 @@ impl Ui {
             let Some(id) = ui.focused.filter(|id| ui.is_editable_enabled(*id)) else {
                 return Ok(false);
             };
+            if ui.is_rich_node(id) {
+                let changed = ui.rich_paste_transfer(resources, id, &plain, data);
+                return Ok(changed);
+            }
             let rich = if data.raw_html().is_some()
                 || data.raw_rtf().is_some()
                 || data.raw_markdown().is_some()
@@ -2016,6 +2069,9 @@ impl Ui {
     }
 
     pub fn selection_transfer(&self) -> Option<TransferData> {
+        if let Some(transfer) = self.rich_selection_transfer() {
+            return Some(transfer);
+        }
         let id = self.focused?;
         let editor = self.editors.get(&id)?;
         let range = editor.selection_range()?;
@@ -2093,6 +2149,9 @@ impl Ui {
             let Some(id) = ui.focused.filter(|id| ui.is_editable_enabled(*id)) else {
                 return false;
             };
+            if ui.is_rich_node(id) {
+                return ui.rich_select_all(resources, id);
+            }
             ui.cancel_preedit_for(Some(id));
             if let Some(editor) = ui.editors.get_mut(&id) {
                 editor.select_all();
@@ -2108,6 +2167,9 @@ impl Ui {
             let Some(id) = ui.focused.filter(|id| ui.is_editable_enabled(*id)) else {
                 return false;
             };
+            if ui.is_rich_node(id) {
+                return ui.rich_apply_patch(resources, id, &patch);
+            }
             ui.apply_editor_patch(resources, id, &patch)
         })
     }
@@ -2141,6 +2203,9 @@ impl Ui {
         id: NodeId,
         shortcut: char,
     ) -> bool {
+        if self.is_rich_node(id) {
+            return self.rich_toggle_style(resources, id, shortcut);
+        }
         let Some(editor) = self.editors.get(&id) else {
             return false;
         };
@@ -2334,6 +2399,27 @@ impl Ui {
         self.with_resources(|ui, resources| {
             ui.update_with(resources);
             let focused = ui.focused.filter(|id| ui.is_editable_enabled(*id));
+            if focused.is_some_and(|id| ui.is_rich_node(id)) {
+                let id = focused.expect("the focused rich editor exists");
+                match &event {
+                    ImeEvent::Preedit { text, cursor } => {
+                        if text.is_empty() {
+                            ui.ime_preedit = None;
+                        } else {
+                            ui.ime_preedit = Some((text.clone(), *cursor));
+                        }
+                    }
+                    ImeEvent::Commit(text) => {
+                        ui.ime_preedit = None;
+                        ui.rich_insert_ime(resources, id, text);
+                    }
+                    ImeEvent::Disabled => {
+                        ui.ime_preedit = None;
+                    }
+                    ImeEvent::Enabled => {}
+                }
+                return UiEvent::Ime(event);
+            }
             match &event {
                 ImeEvent::Preedit { text, cursor } => {
                     if text.is_empty() {
@@ -2387,6 +2473,7 @@ impl Ui {
             self.focused,
             &self.scrolls,
             &self.editors,
+            &self.rich_editors,
         )
     }
 
@@ -2554,6 +2641,10 @@ impl Ui {
                     if !ui.is_editable_enabled(id) {
                         return None;
                     }
+                    if ui.is_rich_node(id) {
+                        ui.rich_set_value(resources, id, &text);
+                        return Some(UiEvent::TextChanged { node: id, text });
+                    }
                     if let Some(editor) = ui.editors.get_mut(&id) {
                         editor.set_text(&mut resources.text, &text);
                     }
@@ -2562,6 +2653,16 @@ impl Ui {
                 }
                 SemanticAction::SetTextSelection { anchor, focus } => {
                     if !ui.is_editable(id) {
+                        return None;
+                    }
+                    if ui.is_rich_node(id) {
+                        let content = ui.rich_editor_value(id)?;
+                        let anchor = grapheme_byte_offset(&content, anchor);
+                        let focus = grapheme_byte_offset(&content, focus);
+                        if ui.is_focusable_node(id) && ui.focused != Some(id) {
+                            ui.set_focus_with(resources, Some(id));
+                        }
+                        ui.rich_set_text_selection(resources, id, anchor, focus);
                         return None;
                     }
                     let content = ui
@@ -2582,6 +2683,13 @@ impl Ui {
                 SemanticAction::ReplaceSelectedText(text) => {
                     if !ui.is_editable_enabled(id) {
                         return None;
+                    }
+                    if ui.is_rich_node(id) {
+                        let value = ui.rich_replace_selected_text(resources, id, &text)?;
+                        return Some(UiEvent::TextChanged {
+                            node: id,
+                            text: value,
+                        });
                     }
                     ui.cancel_preedit_for(Some(id));
                     let changed = ui
