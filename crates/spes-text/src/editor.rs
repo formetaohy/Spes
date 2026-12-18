@@ -54,6 +54,7 @@ pub struct TextEditor {
     runs: Vec<StyledRange>,
     layout: Option<Layout<ShapeBrush>>,
     layout_dirty: bool,
+    layout_font_revision: u64,
     anchor: usize,
     anchor_affinity: Affinity,
     focus: usize,
@@ -81,6 +82,7 @@ impl TextEditor {
             runs,
             layout: None,
             layout_dirty: true,
+            layout_font_revision: 0,
             anchor: end,
             anchor_affinity: Affinity::Downstream,
             focus: end,
@@ -106,6 +108,7 @@ impl TextEditor {
             width,
             layout: None,
             layout_dirty: true,
+            layout_font_revision: 0,
             anchor: 0,
             anchor_affinity: Affinity::Downstream,
             focus: 0,
@@ -775,6 +778,10 @@ impl TextEditor {
     }
 
     fn ensure_layout(&mut self, engine: &mut TextEngine) {
+        if self.layout_font_revision != engine.font_revision() {
+            self.layout_font_revision = engine.font_revision();
+            self.layout_dirty = true;
+        }
         if !self.layout_dirty && self.layout.is_some() {
             return;
         }

@@ -8,8 +8,8 @@ Spes is a pure Rust workspace. Applications depend on the facade crate `spes`, w
 | `spes-data` | TOML data model, reactive store, templates, rich text |
 | `spes-document` | Document parsing, style resolution, menus, actions, animation |
 | `spes-geometry` | Geometry primitives and affine transforms |
-| `spes-layout` | Incremental Taffy layout, scroll ranges, bounds |
-| `spes-text` | Parley shaping, glyph atlas, text editor |
+| `spes-layout` | Incremental Taffy layout, sticky positioning, scroll ranges, bounds |
+| `spes-text` | Parley shaping, system and custom font registration, glyph atlas, text editor |
 | `spes-image` | Raster and SVG loading, background worker pipeline, image atlas |
 | `spes-paint` | Scene compilation, clipping, layers, effects, hit testing |
 | `spes-gpu` | Backend selection, surfaces, HDR format negotiation |
@@ -82,7 +82,7 @@ The runtime provides:
 - DPI migration, monitor-based frame pacing and window state persistence;
 - system theme, backdrop materials, custom titlebar controls and window actions, with runtime window resizing and chrome updates through `RuntimeContext`;
 - native or client menus, tray icons, shortcuts and declarative action dispatch, including native menu rebuilds on structural menu changes and active-view switches;
-- layout through Taffy with flex wrap, independent row and column gaps, aspect ratio, baseline and self alignment, RTL-aware direction, and CSS grid templates, auto tracks, auto flow and line/span placement;
+- layout through Taffy with flex wrap, independent row and column gaps, aspect ratio, baseline and self alignment, RTL-aware direction, CSS grid templates, auto tracks, auto flow and line/span placement, and sticky positioning constrained to the nearest scroll viewport and containing block;
 - structured rich text documents bound through the data store (`Value::RichDocument` or TOML `blocks`), rendered and edited with headings, lists, tables, links, paragraph alignment, inline styles, multi-block block conversion, nested list indentation, container-preserving deletion and merging, contextual table row/column commands, cell Tab navigation, header-row toggling, column alignment, table operation undo, rich clipboard round trips and IME preedit composition with caret placement through `RichCommand`; rich documents also expose their heading levels, paragraphs, lists, table rows/cells, links and canonical text selection to the accessibility tree, with focus and next/previous structure navigation actions;
 - accessibility text runs for plain text and rich editors with visual-line bounds, character positions and advance widths, word starts, line links, 255-cluster segmentation, inline typography/color/decoration attributes, canonical selection mapping across runs and document blocks, and equivalent AccessKit text ranges;
 - asynchronous clipboard and drag payloads with format negotiation;
@@ -93,6 +93,8 @@ The runtime provides:
 - text justification, letter and word spacing, line clamping and ellipsis truncation with width-aware fitting;
 - hover and focus tooltips with a show delay, viewport edge flipping and horizontal shifting, Escape dismissal and AccessKit tooltip semantics;
 - physics-based scrolling with draggable scrollbar thumbs, track paging, wheel and touch scrolling, and keyboard Page Up, Page Down, Home and End scrolling for the focused scroll container;
+- typed scroll snapping on either or both axes with proximity or mandatory strictness, start/center/end alignment, scroll padding, scroll margins, physics-driven settle targets and immediate snapping under reduced motion;
+- application font registration through `TextEngine`, `UiResources` or `Ui`, including family aliases, invalid-font rejection, shape cache clearing and shared layout, editor and atlas refresh across views;
 - modal nodes that confine pointer hit testing, drops, scroll targeting and Tab focus to the topmost visible modal subtree, restore previous focus when dismissed, exclude background content from semantics, and expose the AccessKit modal state;
 - AccessKit semantic tree updates on demand.
 

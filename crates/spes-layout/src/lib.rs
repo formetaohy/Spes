@@ -3,12 +3,12 @@ use spes_document::{
     Dimension as DocumentDimension, Direction as DocumentDirection, Display as DocumentDisplay,
     Document, FlexWrap as DocumentFlexWrap, FontStretch, FontStyle,
     GridAutoFlow as DocumentGridAutoFlow, GridAxisPlacement as DocumentGridAxisPlacement,
-    GridPlacement as DocumentGridPlacement, GridTrack, GridTrackBreadth,
+    GridPlacement as DocumentGridPlacement, GridTrack, GridTrackBreadth, Insets as DocumentInsets,
     Justify as DocumentJustify, NodeId, NodeKind, Overflow as DocumentOverflow,
     Position as DocumentPosition, ResolvedNode, Style, TextAlign, TextDirection, TextStyle,
     TextStylePatch, TextWrap, UnderlineStyle,
 };
-use spes_geometry::{Point, Rect, Size, Transform};
+use spes_geometry::{Edges, Point, Rect, Size, Transform};
 use spes_text::{TextEngine, TextFormat, TextOverflow};
 use std::collections::{HashMap, HashSet};
 use taffy::TaffyTree;
@@ -34,6 +34,7 @@ pub struct LayoutEngine {
     effect_bounds: HashMap<NodeId, Rect>,
     subtree_bounds: HashMap<NodeId, Rect>,
     transform_specs: HashMap<NodeId, StyleTransform>,
+    meta: HashMap<NodeId, LayoutMeta>,
     transform_dirty: HashSet<NodeId>,
     scroll_offsets: HashMap<NodeId, Point>,
     scroll_ranges: HashMap<NodeId, Size>,
@@ -86,6 +87,118 @@ impl StyleTransform {
             * Transform::scale(self.scale_x, self.scale_y)
             * Transform::translation(-center_x, -center_y)
     }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct LayoutMeta {
+    position: DocumentPosition,
+    inset: DocumentInsets,
+    border: Edges,
+    content_insets: Edges,
+}
+
+impl LayoutMeta {
+    fn of(style: &Style) -> Self {
+        Self {
+            position: style.position,
+            inset: style.inset,
+            border: style.border_width,
+            content_insets: Edges::new(
+                style.border_width.top + style.padding.top,
+                style.border_width.right + style.padding.right,
+                style.border_width.bottom + style.padding.bottom,
+                style.border_width.left + style.padding.left,
+            ),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+struct StickyScope {
+    viewport: Rect,
+}
+
+fn scroll_scope(rect: Rect, meta: &LayoutMeta) -> StickyScope {
+    StickyScope {
+        viewport: rect.inset(meta.border),
+    }
+}
+
+fn child_block(is_scroll: bool, rect: Rect, meta: &LayoutMeta, offset: Point, range: Size) -> Rect {
+    if is_scroll {
+        let viewport = rect.inset(meta.border);
+        Rect::new(
+            viewport.origin.x - offset.x,
+            viewport.origin.y - offset.y,
+            viewport.size.width + range.width,
+            viewport.size.height + range.height,
+        )
+    } else {
+        rect.inset(meta.content_insets)
+    }
+}
+
+fn sticky_inset(value: DocumentDimension, extent: f32) -> Option<f32> {
+    match value {
+        DocumentDimension::Auto => None,
+        DocumentDimension::Length(length) => Some(length),
+        DocumentDimension::Percent(percent) => Some(percent / 100.0 * extent),
+    }
+}
+
+fn sticky_axis_shift(
+    base: Rect,
+    viewport: Rect,
+    block: Rect,
+    horizontal: bool,
+    inset_start: Option<f32>,
+    inset_end: Option<f32>,
+) -> f32 {
+    let (base_start, base_size) = if horizontal {
+        (base.origin.x, base.size.width)
+    } else {
+        (base.origin.y, base.size.height)
+    };
+    let (viewport_start, viewport_size) = if horizontal {
+        (viewport.origin.x, viewport.size.width)
+    } else {
+        (viewport.origin.y, viewport.size.height)
+    };
+    let (block_start, block_size) = if horizontal {
+        (block.origin.x, block.size.width)
+    } else {
+        (block.origin.y, block.size.height)
+    };
+    let base_end = base_start + base_size;
+    let start_shift = inset_start
+        .map(|inset| (viewport_start + inset - base_start).max(0.0))
+        .unwrap_or(0.0);
+    let end_shift = inset_end
+        .map(|inset| (viewport_start + viewport_size - inset - base_end).min(0.0))
+        .unwrap_or(0.0);
+    let mut shift = if start_shift > 0.0 {
+        start_shift
+    } else {
+        end_shift
+    };
+    let min_shift = block_start - base_start;
+    let max_shift = block_start + block_size - base_end;
+    if min_shift <= max_shift {
+        shift = shift.clamp(min_shift, max_shift);
+    }
+    shift
+}
+
+fn sticky_shift(meta: &LayoutMeta, base: Rect, block: Rect, scope: &StickyScope) -> Point {
+    let viewport = scope.viewport;
+    let top = sticky_inset(meta.inset.top, viewport.size.height);
+    let bottom = sticky_inset(meta.inset.bottom, viewport.size.height);
+    let left = sticky_inset(meta.inset.left, viewport.size.width);
+    let right = sticky_inset(meta.inset.right, viewport.size.width);
+    Point::new(
+        sticky_axis_shift(base, viewport, block, true, left, right),
+        sticky_axis_shift(base, viewport, block, false, top, bottom),
+    )
 }
 
 fn effect_rect(rect: Rect, style: &Style) -> Rect {
@@ -147,6 +260,7 @@ impl LayoutEngine {
             effect_bounds: HashMap::new(),
             subtree_bounds: HashMap::new(),
             transform_specs: HashMap::new(),
+            meta: HashMap::new(),
             transform_dirty: HashSet::new(),
             scroll_offsets: HashMap::new(),
             scroll_ranges: HashMap::new(),
@@ -190,6 +304,7 @@ impl LayoutEngine {
         self.effect_bounds.clear();
         self.subtree_bounds.clear();
         self.transform_specs.clear();
+        self.meta.clear();
         self.transform_dirty.clear();
         self.scroll_offsets.clear();
         self.scroll_ranges.clear();
@@ -214,6 +329,7 @@ impl LayoutEngine {
                 .unwrap_or_else(|| panic!("node {id:?} is resolved"))
                 .style;
             self.transform_specs.insert(id, StyleTransform::of(style));
+            self.meta.insert(id, LayoutMeta::of(style));
         }
         self.built = true;
         self.viewport = Size::ZERO;
@@ -245,6 +361,7 @@ impl LayoutEngine {
         self.styles.insert(id, style);
         self.transform_specs
             .insert(id, StyleTransform::of(&resolved_node.style));
+        self.meta.insert(id, LayoutMeta::of(&resolved_node.style));
         self.transform_dirty.insert(id);
         if resolved_node.style.overflow == DocumentOverflow::Scroll {
             self.scroll_nodes.insert(id);
@@ -282,6 +399,7 @@ impl LayoutEngine {
             self.effect_bounds.remove(id);
             self.subtree_bounds.remove(id);
             self.transform_specs.remove(id);
+            self.meta.remove(id);
             self.transform_dirty.remove(id);
             self.scroll_offsets.remove(id);
             self.scroll_ranges.remove(id);
@@ -374,6 +492,11 @@ impl LayoutEngine {
         if self.transform_specs.get(&id) != Some(&transform) {
             self.transform_specs.insert(id, transform);
             self.transform_dirty.insert(id);
+        }
+        let meta = LayoutMeta::of(&resolved_node.style);
+        if self.meta.get(&id) != Some(&meta) {
+            self.meta.insert(id, meta);
+            changed = true;
         }
         if changed {
             self.dirty_roots.insert(id);
@@ -557,19 +680,18 @@ impl LayoutEngine {
         if full {
             self.local_rects.clear();
             self.rects.clear();
-            let mut maps = RectMaps {
+            let mut walk = RectWalk {
+                tree: &self.tree,
+                mapping: &self.nodes,
+                document,
                 local: &mut self.local_rects,
                 world: &mut self.rects,
                 scroll_offsets: &self.scroll_offsets,
+                scroll_ranges: &self.scroll_ranges,
+                scroll_nodes: &self.scroll_nodes,
+                meta: &self.meta,
             };
-            collect_rects(
-                &self.tree,
-                &self.nodes,
-                document,
-                root,
-                Point::ZERO,
-                &mut maps,
-            );
+            walk.collect(root, Point::ZERO, None, None);
             self.transform_dirty.insert(root);
             self.refresh_transforms(document, resolved);
             return &self.rects;
@@ -751,7 +873,7 @@ impl LayoutEngine {
         covered: &mut HashSet<NodeId>,
     ) {
         self.transform_dirty.insert(root);
-        let origin = match document.node(root).parent() {
+        let (origin, block, scope) = match document.node(root).parent() {
             Some(parent) => {
                 let parent_rect = *self
                     .rects
@@ -762,14 +884,44 @@ impl LayoutEngine {
                     .get(&parent)
                     .copied()
                     .unwrap_or(Point::ZERO);
-                Point::new(
+                let origin = Point::new(
                     parent_rect.origin.x - offset.x,
                     parent_rect.origin.y - offset.y,
-                )
+                );
+                let parent_is_scroll = self.scroll_nodes.contains(&parent);
+                let parent_meta = self
+                    .meta
+                    .get(&parent)
+                    .expect("the parent carries layout metadata");
+                let range = self
+                    .scroll_ranges
+                    .get(&parent)
+                    .copied()
+                    .unwrap_or(Size::ZERO);
+                let block = child_block(parent_is_scroll, parent_rect, parent_meta, offset, range);
+                let scope = if parent_is_scroll {
+                    Some(scroll_scope(parent_rect, parent_meta))
+                } else {
+                    self.ancestor_scope(document, parent)
+                };
+                (origin, Some(block), scope)
             }
-            None => Point::ZERO,
+            None => (Point::ZERO, None, None),
         };
-        self.refresh_world_node(document, root, origin, covered);
+        self.refresh_world_node(document, root, origin, block, scope, covered);
+    }
+
+    fn ancestor_scope(&self, document: &Document, start: NodeId) -> Option<StickyScope> {
+        let mut current = Some(start);
+        while let Some(id) = current {
+            if self.scroll_nodes.contains(&id) {
+                let rect = *self.rects.get(&id)?;
+                let meta = self.meta.get(&id)?;
+                return Some(scroll_scope(rect, meta));
+            }
+            current = document.node(id).parent();
+        }
+        None
     }
 
     fn refresh_world_node(
@@ -777,6 +929,8 @@ impl LayoutEngine {
         document: &Document,
         id: NodeId,
         origin: Point,
+        parent_block: Option<Rect>,
+        scope: Option<StickyScope>,
         covered: &mut HashSet<NodeId>,
     ) {
         let taffy_id = self.nodes[&id];
@@ -791,22 +945,52 @@ impl LayoutEngine {
             layout.size.height,
         );
         self.local_rects.insert(id, local);
-        let rect = Rect::new(
+        let meta = self
+            .meta
+            .get(&id)
+            .copied()
+            .expect("every document node carries layout metadata");
+        let mut rect = Rect::new(
             origin.x + local.origin.x,
             origin.y + local.origin.y,
             local.size.width,
             local.size.height,
         );
+        if meta.position == DocumentPosition::Sticky
+            && let (Some(block), Some(scope)) = (parent_block, scope)
+        {
+            let shift = sticky_shift(&meta, rect, block, &scope);
+            rect.origin.x += shift.x;
+            rect.origin.y += shift.y;
+        }
         if self.rects.get(&id) != Some(&rect) {
             self.changed_rects.insert(id);
         }
         self.rects.insert(id, rect);
         covered.insert(id);
+        let is_scroll = self.scroll_nodes.contains(&id);
         let offset = self.scroll_offsets.get(&id).copied().unwrap_or(Point::ZERO);
+        let range = self.scroll_ranges.get(&id).copied().unwrap_or(Size::ZERO);
         let child_origin = Point::new(rect.origin.x - offset.x, rect.origin.y - offset.y);
+        let next_scope = if is_scroll {
+            Some(scroll_scope(rect, &meta))
+        } else {
+            scope
+        };
+        let next_block = Some(child_block(is_scroll, rect, &meta, offset, range));
         let children = document.node(id).children().to_vec();
         for child in children {
-            self.refresh_world_node(document, child, child_origin, covered);
+            if !self.nodes.contains_key(&child) {
+                continue;
+            }
+            self.refresh_world_node(
+                document,
+                child,
+                child_origin,
+                next_block,
+                next_scope,
+                covered,
+            );
         }
     }
 
@@ -924,38 +1108,68 @@ fn build_tree(
     taffy_id
 }
 
-struct RectMaps<'a> {
+struct RectWalk<'a> {
+    tree: &'a TaffyTree<NodeId>,
+    mapping: &'a HashMap<NodeId, taffy::NodeId>,
+    document: &'a Document,
     local: &'a mut HashMap<NodeId, Rect>,
     world: &'a mut HashMap<NodeId, Rect>,
     scroll_offsets: &'a HashMap<NodeId, Point>,
+    scroll_ranges: &'a HashMap<NodeId, Size>,
+    scroll_nodes: &'a HashSet<NodeId>,
+    meta: &'a HashMap<NodeId, LayoutMeta>,
 }
 
-fn collect_rects(
-    tree: &TaffyTree<NodeId>,
-    mapping: &HashMap<NodeId, taffy::NodeId>,
-    document: &Document,
-    id: NodeId,
-    origin: Point,
-    maps: &mut RectMaps<'_>,
-) {
-    let layout = tree
-        .layout(mapping[&id])
-        .expect("every document node has a taffy layout");
-    let local = Rect::new(
-        layout.location.x,
-        layout.location.y,
-        layout.size.width,
-        layout.size.height,
-    );
-    maps.local.insert(id, local);
-    let x = origin.x + layout.location.x;
-    let y = origin.y + layout.location.y;
-    maps.world
-        .insert(id, Rect::new(x, y, layout.size.width, layout.size.height));
-    let offset = maps.scroll_offsets.get(&id).copied().unwrap_or(Point::ZERO);
-    let child_origin = Point::new(x - offset.x, y - offset.y);
-    for child in document.node(id).children() {
-        collect_rects(tree, mapping, document, *child, child_origin, maps);
+impl RectWalk<'_> {
+    fn collect(
+        &mut self,
+        id: NodeId,
+        origin: Point,
+        parent_block: Option<Rect>,
+        scope: Option<StickyScope>,
+    ) {
+        let layout = self
+            .tree
+            .layout(self.mapping[&id])
+            .expect("every document node has a taffy layout");
+        let local = Rect::new(
+            layout.location.x,
+            layout.location.y,
+            layout.size.width,
+            layout.size.height,
+        );
+        self.local.insert(id, local);
+        let meta = *self
+            .meta
+            .get(&id)
+            .expect("every document node carries layout metadata");
+        let mut rect = Rect::new(
+            origin.x + layout.location.x,
+            origin.y + layout.location.y,
+            layout.size.width,
+            layout.size.height,
+        );
+        if meta.position == DocumentPosition::Sticky
+            && let (Some(block), Some(scope)) = (parent_block, scope)
+        {
+            let shift = sticky_shift(&meta, rect, block, &scope);
+            rect.origin.x += shift.x;
+            rect.origin.y += shift.y;
+        }
+        self.world.insert(id, rect);
+        let is_scroll = self.scroll_nodes.contains(&id);
+        let offset = self.scroll_offsets.get(&id).copied().unwrap_or(Point::ZERO);
+        let range = self.scroll_ranges.get(&id).copied().unwrap_or(Size::ZERO);
+        let child_origin = Point::new(rect.origin.x - offset.x, rect.origin.y - offset.y);
+        let next_scope = if is_scroll {
+            Some(scroll_scope(rect, &meta))
+        } else {
+            scope
+        };
+        let next_block = Some(child_block(is_scroll, rect, &meta, offset, range));
+        for child in self.document.node(id).children() {
+            self.collect(*child, child_origin, next_block, next_scope);
+        }
     }
 }
 
@@ -1047,12 +1261,22 @@ fn taffy_style(style: &Style, visible: bool) -> TaffyStyle {
         position: match style.position {
             DocumentPosition::Relative => Position::Relative,
             DocumentPosition::Absolute => Position::Absolute,
+            DocumentPosition::Sticky => Position::Relative,
         },
-        inset: TaffyRect {
-            left: dimension_auto(style.inset.left),
-            right: dimension_auto(style.inset.right),
-            top: dimension_auto(style.inset.top),
-            bottom: dimension_auto(style.inset.bottom),
+        inset: if style.position == DocumentPosition::Sticky {
+            TaffyRect {
+                left: LengthPercentageAuto::auto(),
+                right: LengthPercentageAuto::auto(),
+                top: LengthPercentageAuto::auto(),
+                bottom: LengthPercentageAuto::auto(),
+            }
+        } else {
+            TaffyRect {
+                left: dimension_auto(style.inset.left),
+                right: dimension_auto(style.inset.right),
+                top: dimension_auto(style.inset.top),
+                bottom: dimension_auto(style.inset.bottom),
+            }
         },
         overflow: TaffyPoint {
             x: overflow(style.overflow),

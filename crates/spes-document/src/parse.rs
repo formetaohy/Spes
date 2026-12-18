@@ -9,7 +9,8 @@ use crate::style::{
     Direction, Display, Easing, FilterMatrix, FlexWrap, FontFeature, FontStretch, FontStyle,
     FontVariation, Gradient, GradientDirection, GradientKind, GradientStop, GridAutoFlow,
     GridAxisPlacement, GridPlacement, GridTrack, GridTrackBreadth, ImageBackground, ImageFit,
-    Justify, LiveRegion, Overflow, Position, Role, STYLE_PROPERTIES, Spring, StateStyles, Style,
+    Justify, LiveRegion, Overflow, Position, Role, STYLE_PROPERTIES, ScrollSnapAlign,
+    ScrollSnapAxis, ScrollSnapStrictness, ScrollSnapType, SnapAlign, Spring, StateStyles, Style,
     StyleBinding, StyleLayer, StylePatch, TextAlign, TextDecoration, TextDirection, TextOverflow,
     TextStylePatch, TextWrap, Transition, UnderlineStyle, VisualStylePatch, is_style_property,
     is_text_style_property,
@@ -643,6 +644,10 @@ const NODE_KEYS: &[&str] = &[
     "scale_x",
     "scale_y",
     "overflow",
+    "scroll_snap_type",
+    "scroll_snap_align",
+    "scroll_padding",
+    "scroll_margin",
     "background",
     "box_shadow",
     "radius",
@@ -1311,6 +1316,7 @@ pub(crate) fn apply_style_property(patch: &mut StylePatch, key: &str, value: &Va
             patch.position = Some(match parse_name_value(value) {
                 "relative" => Position::Relative,
                 "absolute" => Position::Absolute,
+                "sticky" => Position::Sticky,
                 other => panic!("unknown position {other:?}"),
             })
         }
@@ -1357,6 +1363,12 @@ pub(crate) fn apply_style_property(patch: &mut StylePatch, key: &str, value: &Va
                 other => panic!("unknown overflow {other:?}"),
             })
         }
+        "scroll_snap_type" => patch.scroll_snap_type = Some(parse_scroll_snap_type(value)),
+        "scroll_snap_align" => patch.scroll_snap_align = Some(parse_scroll_snap_align(value)),
+        "scroll_padding" => {
+            patch.scroll_padding = Some(parse_scroll_edges(value, "scroll_padding"))
+        }
+        "scroll_margin" => patch.scroll_margin = Some(parse_scroll_edges(value, "scroll_margin")),
         "background" => patch.background = Some(parse_background(value)),
         "box_shadow" => patch.shadows = Some(parse_box_shadows(value)),
         "radius" => patch.radius = Some(parse_corners(value)),
@@ -1500,6 +1512,73 @@ pub(crate) fn apply_style_property(patch: &mut StylePatch, key: &str, value: &Va
         "cursor" => patch.cursor = Some(CursorStyle::parse(parse_name_value(value))),
         other => panic!("unknown style property {other:?}"),
     }
+}
+
+fn parse_scroll_snap_type(value: &Value) -> ScrollSnapType {
+    let text = value.as_text();
+    let mut tokens = text.split_whitespace();
+    let axis = match tokens.next().expect("scroll_snap_type names an axis") {
+        "none" => ScrollSnapAxis::None,
+        "x" | "inline" => ScrollSnapAxis::X,
+        "y" | "block" => ScrollSnapAxis::Y,
+        "both" => ScrollSnapAxis::Both,
+        other => panic!("unknown scroll_snap_type axis {other:?}"),
+    };
+    let strictness = match tokens.next() {
+        Some("mandatory") => ScrollSnapStrictness::Mandatory,
+        Some("proximity") => ScrollSnapStrictness::Proximity,
+        Some(other) => panic!("unknown scroll_snap_type strictness {other:?}"),
+        None => ScrollSnapStrictness::Proximity,
+    };
+    assert!(
+        tokens.next().is_none(),
+        "scroll_snap_type carries at most one strictness keyword"
+    );
+    if axis == ScrollSnapAxis::None {
+        assert_eq!(
+            strictness,
+            ScrollSnapStrictness::Proximity,
+            "scroll_snap_type none does not take a strictness"
+        );
+    }
+    ScrollSnapType { axis, strictness }
+}
+
+fn parse_snap_align(token: &str) -> SnapAlign {
+    match token {
+        "none" => SnapAlign::None,
+        "start" => SnapAlign::Start,
+        "center" => SnapAlign::Center,
+        "end" => SnapAlign::End,
+        other => panic!("unknown scroll_snap_align {other:?}"),
+    }
+}
+
+fn parse_scroll_snap_align(value: &Value) -> ScrollSnapAlign {
+    let text = value.as_text();
+    let tokens: Vec<&str> = text.split_whitespace().collect();
+    match tokens.as_slice() {
+        [block] => {
+            let align = parse_snap_align(block);
+            ScrollSnapAlign { x: align, y: align }
+        }
+        [block, inline] => ScrollSnapAlign {
+            y: parse_snap_align(block),
+            x: parse_snap_align(inline),
+        },
+        _ => panic!("scroll_snap_align takes one or two alignment keywords"),
+    }
+}
+
+fn parse_scroll_edges(value: &Value, property: &str) -> Edges {
+    let edges = parse_edges(value);
+    for edge in [edges.top, edges.right, edges.bottom, edges.left] {
+        assert!(
+            edge.is_finite() && edge >= 0.0,
+            "{property} edges are non-negative and finite"
+        );
+    }
+    edges
 }
 
 fn parse_font_stretch(value: &Value) -> FontStretch {

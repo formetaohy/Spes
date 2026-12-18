@@ -114,6 +114,7 @@ pub enum Dimension {
 pub enum Position {
     Relative,
     Absolute,
+    Sticky,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -121,6 +122,59 @@ pub enum Overflow {
     Visible,
     Hidden,
     Scroll,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum ScrollSnapAxis {
+    #[default]
+    None,
+    X,
+    Y,
+    Both,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum ScrollSnapStrictness {
+    #[default]
+    Proximity,
+    Mandatory,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ScrollSnapType {
+    pub axis: ScrollSnapAxis,
+    pub strictness: ScrollSnapStrictness,
+}
+
+impl ScrollSnapType {
+    pub fn snaps_x(self) -> bool {
+        matches!(self.axis, ScrollSnapAxis::X | ScrollSnapAxis::Both)
+    }
+
+    pub fn snaps_y(self) -> bool {
+        matches!(self.axis, ScrollSnapAxis::Y | ScrollSnapAxis::Both)
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum SnapAlign {
+    #[default]
+    None,
+    Start,
+    Center,
+    End,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ScrollSnapAlign {
+    pub x: SnapAlign,
+    pub y: SnapAlign,
+}
+
+impl ScrollSnapAlign {
+    pub fn is_none(self) -> bool {
+        self.x == SnapAlign::None && self.y == SnapAlign::None
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -829,6 +883,10 @@ pub struct Style {
     pub scale_x: f32,
     pub scale_y: f32,
     pub overflow: Overflow,
+    pub scroll_snap_type: ScrollSnapType,
+    pub scroll_snap_align: ScrollSnapAlign,
+    pub scroll_padding: Edges,
+    pub scroll_margin: Edges,
     pub background: Background,
     pub shadows: Vec<BoxShadow>,
     pub radius: Corners,
@@ -903,6 +961,10 @@ impl Default for Style {
             scale_x: 1.0,
             scale_y: 1.0,
             overflow: Overflow::Visible,
+            scroll_snap_type: ScrollSnapType::default(),
+            scroll_snap_align: ScrollSnapAlign::default(),
+            scroll_padding: Edges::ZERO,
+            scroll_margin: Edges::ZERO,
             background: Background::None,
             shadows: Vec::new(),
             radius: Corners::ZERO,
@@ -971,6 +1033,10 @@ pub struct StylePatch {
     pub scale_x: Option<f32>,
     pub scale_y: Option<f32>,
     pub overflow: Option<Overflow>,
+    pub scroll_snap_type: Option<ScrollSnapType>,
+    pub scroll_snap_align: Option<ScrollSnapAlign>,
+    pub scroll_padding: Option<Edges>,
+    pub scroll_margin: Option<Edges>,
     pub background: Option<Background>,
     pub shadows: Option<Vec<BoxShadow>>,
     pub radius: Option<Corners>,
@@ -1141,6 +1207,18 @@ impl StylePatch {
         }
         if let Some(value) = self.overflow {
             style.overflow = value;
+        }
+        if let Some(value) = self.scroll_snap_type {
+            style.scroll_snap_type = value;
+        }
+        if let Some(value) = self.scroll_snap_align {
+            style.scroll_snap_align = value;
+        }
+        if let Some(value) = self.scroll_padding {
+            style.scroll_padding = value;
+        }
+        if let Some(value) = self.scroll_margin {
+            style.scroll_margin = value;
         }
         if let Some(value) = &self.background {
             style.background = value.clone();
@@ -1345,6 +1423,10 @@ pub const STYLE_PROPERTIES: &[&str] = &[
     "scale_x",
     "scale_y",
     "overflow",
+    "scroll_snap_type",
+    "scroll_snap_align",
+    "scroll_padding",
+    "scroll_margin",
     "background",
     "box_shadow",
     "radius",

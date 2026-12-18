@@ -13,6 +13,7 @@ pub struct UiResources {
     pub(crate) image_atlas: ImageAtlas,
     pub(crate) image_revision: u64,
     pub(crate) image_budget: usize,
+    pub(crate) font_revision: u64,
 }
 
 impl Default for UiResources {
@@ -38,6 +39,7 @@ impl UiResources {
             image_atlas,
             image_revision: 1,
             image_budget: DEFAULT_IMAGE_BUDGET,
+            font_revision: 1,
         }
     }
 
@@ -97,6 +99,32 @@ impl UiResources {
 
     pub fn image_state(&self, name: &str) -> Option<ImageState> {
         self.images.state(name)
+    }
+
+    pub fn font_revision(&self) -> u64 {
+        self.font_revision
+    }
+
+    pub fn register_font(&mut self, data: impl AsRef<[u8]>) -> Vec<String> {
+        let families = self.text.register_font(data);
+        self.font_revision += 1;
+        families
+    }
+
+    pub fn register_font_as(&mut self, data: impl AsRef<[u8]>, family: &str) -> Vec<String> {
+        let families = self.text.register_font_as(data, family);
+        self.font_revision += 1;
+        families
+    }
+
+    pub fn register_font_path(&mut self, path: impl AsRef<std::path::Path>) -> Vec<String> {
+        let families = self.text.register_font_path(path);
+        self.font_revision += 1;
+        families
+    }
+
+    pub fn font_families(&mut self) -> Vec<String> {
+        self.text.font_families()
     }
 
     pub fn load_image(&mut self, name: impl Into<String>, source: ImageSource) {

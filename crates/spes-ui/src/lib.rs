@@ -33,7 +33,8 @@ use scroll::ScrollState;
 use spes_data::{Path, RichText, RichTextSpan, Store, Template, Value, resolve_path};
 use spes_document::{
     ColorScheme, CursorStyle, Display, Document, DocumentChange, NodeId, Overflow, ResolvedNode,
-    StateFlags, Transition, VisualStyle, WindowAction,
+    ScrollSnapAlign, ScrollSnapAxis, ScrollSnapStrictness, SnapAlign, StateFlags, Transition,
+    VisualStyle, WindowAction,
 };
 use spes_geometry::{Corners, Edges, Point, Rect, Size};
 use spes_image::{ImageSource, ImageStore};
@@ -71,6 +72,7 @@ pub struct Ui {
     built_viewport: Size,
     built_scale: f32,
     image_revision: u64,
+    font_revision: u64,
     atlas_placement: u64,
     image_placement: u64,
     generation: u64,
@@ -150,6 +152,7 @@ impl Ui {
             built_viewport: Size::ZERO,
             built_scale: 0.0,
             image_revision: 0,
+            font_revision: 0,
             atlas_placement: 0,
             image_placement: 0,
             generation: 0,
@@ -338,7 +341,22 @@ impl Ui {
         self.built_viewport = self.viewport;
         self.built_scale = self.scale;
         self.image_revision = resources.image_revision;
+        self.font_revision = resources.font_revision;
         self.generation = 1;
+    }
+
+    fn sync_fonts(&mut self, resources: &UiResources) -> bool {
+        if resources.font_revision == self.font_revision {
+            return false;
+        }
+        self.font_revision = resources.font_revision;
+        for id in self.document.preorder() {
+            if self.resolved.contains_key(&id) {
+                self.layout.update_node(&self.resolved, id, true);
+            }
+        }
+        self.scene_painter.invalidate_all();
+        true
     }
 
     fn mark_containing_list(&mut self, id: NodeId) {
@@ -459,8 +477,10 @@ impl Ui {
         if viewport_changed {
             self.dirty_lists.extend(self.list_nodes.iter().copied());
         }
-        let mut layout_changed = viewport_changed;
-        let mut scene_changed = viewport_changed || scale_changed || self.sync_shared(resources);
+        let font_changed = self.sync_fonts(resources);
+        let mut layout_changed = viewport_changed || font_changed;
+        let mut scene_changed =
+            viewport_changed || scale_changed || font_changed || self.sync_shared(resources);
         for change in changes {
             match change {
                 DocumentChange::Added { parent, id } => {
@@ -676,7 +696,8 @@ impl Ui {
         }
         self.advance_menu_with(resources);
         let ids: Vec<NodeId> = self.animations.keys().copied().collect();
-        let mut scene_changed = self.sync_shared(resources);
+        let font_changed = self.sync_fonts(resources);
+        let mut scene_changed = self.sync_shared(resources) || font_changed;
         let mut transform_changed = false;
         for id in ids {
             let animation = self.animations.get_mut(&id).expect("the animation exists");
@@ -707,25 +728,61 @@ impl Ui {
         }
         let scroll_ids: Vec<NodeId> = self.scrolls.keys().copied().collect();
         let mut scroll_moved = false;
-        for id in scroll_ids {
-            let Some(state) = self.scrolls.get_mut(&id) else {
-                continue;
-            };
-            if !state.is_active() {
-                continue;
-            }
-            if state.step_fixed(delta.fixed_step, delta.fixed_steps) {
-                let offset = state.offset;
-                if self.layout.set_scroll_offset(id, offset) {
-                    scroll_moved = true;
+        for id in &scroll_ids {
+            let stepped = {
+                let Some(state) = self.scrolls.get_mut(id) else {
+                    continue;
+                };
+                if !state.is_active() {
+                    continue;
                 }
+                let changed = state.step_fixed(delta.fixed_step, delta.fixed_steps);
+                (changed, state.offset)
+            };
+            if stepped.0 && self.layout.set_scroll_offset(*id, stepped.1) {
+                scroll_moved = true;
             }
         }
         if scroll_moved {
             self.layout.refresh_scrolled(&self.document);
         }
-        if scroll_moved || transform_changed {
-            scene_changed = self.reconcile_layout(resources, false, scene_changed);
+        let mut snapped = false;
+        for id in &scroll_ids {
+            let Some(state) = self.scrolls.get(id) else {
+                continue;
+            };
+            if !state.is_resting() {
+                continue;
+            }
+            let offset = state.offset;
+            let limit = state.limit;
+            let Some(target) = self.snap_target_for(*id, offset, limit) else {
+                continue;
+            };
+            if self.reduce_motion {
+                let moved = {
+                    let state = self.scrolls.get_mut(id).expect("the scroll state exists");
+                    if state.scroll_to(target) {
+                        Some(state.offset)
+                    } else {
+                        None
+                    }
+                };
+                if let Some(offset) = moved
+                    && self.layout.set_scroll_offset(*id, offset)
+                {
+                    snapped = true;
+                }
+            } else if let Some(state) = self.scrolls.get_mut(id) {
+                state.snap_to(target);
+            }
+        }
+        if snapped {
+            scroll_moved = true;
+            self.layout.refresh_scrolled(&self.document);
+        }
+        if scroll_moved || transform_changed || font_changed {
+            scene_changed = self.reconcile_layout(resources, font_changed, scene_changed);
         }
         if scene_changed {
             self.paint_scene(resources);
@@ -1258,6 +1315,34 @@ impl Ui {
 
     pub fn image_state(&self, name: &str) -> Option<spes_image::ImageState> {
         self.lock_resources().image_state(name)
+    }
+
+    pub fn register_font(&mut self, data: impl AsRef<[u8]>) -> Vec<String> {
+        self.with_resources(|ui, resources| {
+            let families = resources.register_font(data);
+            ui.update_with(resources);
+            families
+        })
+    }
+
+    pub fn register_font_as(&mut self, data: impl AsRef<[u8]>, family: &str) -> Vec<String> {
+        self.with_resources(|ui, resources| {
+            let families = resources.register_font_as(data, family);
+            ui.update_with(resources);
+            families
+        })
+    }
+
+    pub fn register_font_path(&mut self, path: impl AsRef<std::path::Path>) -> Vec<String> {
+        self.with_resources(|ui, resources| {
+            let families = resources.register_font_path(path);
+            ui.update_with(resources);
+            families
+        })
+    }
+
+    pub fn font_families(&mut self) -> Vec<String> {
+        self.with_resources(|_, resources| resources.font_families())
     }
 
     fn refresh_images(&mut self, resources: &mut UiResources) {
@@ -2508,11 +2593,108 @@ impl Ui {
 
     fn settle_scroll(&mut self, resources: &mut UiResources) {
         self.layout.refresh_scrolled(&self.document);
+        if self.reduce_motion {
+            let ids: Vec<NodeId> = self.scrolls.keys().copied().collect();
+            let mut snapped = false;
+            for id in ids {
+                let Some(state) = self.scrolls.get(&id) else {
+                    continue;
+                };
+                if !state.is_resting() {
+                    continue;
+                }
+                let Some(target) = self.snap_target_for(id, state.offset, state.limit) else {
+                    continue;
+                };
+                let moved = {
+                    let state = self.scrolls.get_mut(&id).expect("the scroll state exists");
+                    state.scroll_to(target).then_some(state.offset)
+                };
+                if let Some(offset) = moved
+                    && self.layout.set_scroll_offset(id, offset)
+                {
+                    snapped = true;
+                }
+            }
+            if snapped {
+                self.layout.refresh_scrolled(&self.document);
+            }
+        }
         self.reconcile_layout(resources, false, true);
         self.refresh_editor_scene(resources);
         if self.tooltip.is_some() && self.sync_tooltip_with(resources) {
             self.update_with(resources);
         }
+    }
+
+    fn snap_target_for(&self, id: NodeId, offset: Point, limit: Size) -> Option<Point> {
+        let style = &self.resolved.get(&id)?.style;
+        let snap = style.scroll_snap_type;
+        if snap.axis == ScrollSnapAxis::None {
+            return None;
+        }
+        let rect = *self.layout.rect(id)?;
+        let border = style.border_width;
+        let viewport = Rect::new(
+            rect.origin.x + border.left,
+            rect.origin.y + border.top,
+            (rect.size.width - border.left - border.right).max(0.0),
+            (rect.size.height - border.top - border.bottom).max(0.0),
+        );
+        if viewport.is_empty() {
+            return None;
+        }
+        let padding = style.scroll_padding;
+        let mut screens: Vec<(Rect, ScrollSnapAlign, Edges)> = Vec::new();
+        let mut stack: Vec<NodeId> = self
+            .document
+            .node(id)
+            .children()
+            .iter()
+            .rev()
+            .copied()
+            .collect();
+        while let Some(node) = stack.pop() {
+            let Some(resolved) = self.resolved.get(&node) else {
+                continue;
+            };
+            if !resolved.visible || resolved.style.display == Display::None {
+                continue;
+            }
+            let node_style = &resolved.style;
+            let is_nested_scroll = node_style.overflow == Overflow::Scroll;
+            if !node_style.scroll_snap_align.is_none()
+                && let Some(rect) = self.layout.rect(node).copied()
+            {
+                screens.push((rect, node_style.scroll_snap_align, node_style.scroll_margin));
+            }
+            if is_nested_scroll {
+                continue;
+            }
+            for child in self.document.node(node).children().iter().rev() {
+                stack.push(*child);
+            }
+        }
+        let mut target = offset;
+        if snap.snaps_x() {
+            let candidates =
+                axis_snap_candidates(&screens, true, viewport, padding, offset.x, limit.width);
+            if let Some(value) =
+                select_snap(&candidates, offset.x, viewport.size.width, snap.strictness)
+            {
+                target.x = value;
+            }
+        }
+        if snap.snaps_y() {
+            let candidates =
+                axis_snap_candidates(&screens, false, viewport, padding, offset.y, limit.height);
+            if let Some(value) =
+                select_snap(&candidates, offset.y, viewport.size.height, snap.strictness)
+            {
+                target.y = value;
+            }
+        }
+        ((target.x - offset.x).abs() > 0.01 || (target.y - offset.y).abs() > 0.01).then_some(target)
     }
 
     pub fn scroll_offset(&self, id: NodeId) -> Option<Point> {
@@ -3161,6 +3343,97 @@ fn grapheme_byte_offset(text: &str, index: usize) -> usize {
         "a text selection index lies within the grapheme clusters"
     );
     text.len()
+}
+
+fn axis_snap_candidates(
+    screens: &[(Rect, ScrollSnapAlign, Edges)],
+    horizontal: bool,
+    viewport: Rect,
+    padding: Edges,
+    offset: f32,
+    limit: f32,
+) -> Vec<f32> {
+    let mut candidates = Vec::new();
+    for &(rect, align, margin) in screens {
+        let (
+            align,
+            start,
+            size,
+            margin_start,
+            margin_end,
+            viewport_start,
+            viewport_extent,
+            pad_start,
+            pad_end,
+        ) = if horizontal {
+            (
+                align.x,
+                rect.origin.x,
+                rect.size.width,
+                margin.left,
+                margin.right,
+                viewport.origin.x,
+                viewport.size.width,
+                padding.left,
+                padding.right,
+            )
+        } else {
+            (
+                align.y,
+                rect.origin.y,
+                rect.size.height,
+                margin.top,
+                margin.bottom,
+                viewport.origin.y,
+                viewport.size.height,
+                padding.top,
+                padding.bottom,
+            )
+        };
+        if align == SnapAlign::None {
+            continue;
+        }
+        let snap_size = size + margin_start + margin_end;
+        if snap_size <= 0.0 {
+            continue;
+        }
+        let content_start = start - margin_start - viewport_start + offset;
+        let snapport_size = (viewport_extent - pad_start - pad_end).max(0.0);
+        let target = match align {
+            SnapAlign::None => continue,
+            SnapAlign::Start => content_start - pad_start,
+            SnapAlign::Center => {
+                content_start + snap_size * 0.5 - (pad_start + snapport_size * 0.5)
+            }
+            SnapAlign::End => content_start + snap_size - viewport_extent + pad_end,
+        }
+        .clamp(0.0, limit);
+        let visible_start = content_start - target;
+        let visible_end = visible_start + snap_size;
+        if visible_end > 0.0 && visible_start < viewport_extent {
+            candidates.push(target);
+        }
+    }
+    candidates
+}
+
+fn select_snap(
+    candidates: &[f32],
+    current: f32,
+    viewport_extent: f32,
+    strictness: ScrollSnapStrictness,
+) -> Option<f32> {
+    let best = candidates
+        .iter()
+        .copied()
+        .min_by(|left, right| (*left - current).abs().total_cmp(&(*right - current).abs()))?;
+    match strictness {
+        ScrollSnapStrictness::Mandatory => Some(best),
+        ScrollSnapStrictness::Proximity => {
+            let threshold = (viewport_extent * 0.25).max(24.0);
+            ((best - current).abs() <= threshold).then_some(best)
+        }
+    }
 }
 
 fn text_style_patch_from_text(patch: &spes_text::TextFormatPatch) -> spes_document::TextStylePatch {
@@ -3954,6 +4227,306 @@ mod tests {
                 .is_none()
         );
         assert!(ui.scroll_offset(viewport).unwrap().y < limit.height);
+    }
+
+    #[test]
+    fn sticky_nodes_pin_within_scroll_viewport_and_containing_block() {
+        let source = r##"
+            [ui]
+            width = 120
+            height = 80
+            direction = "column"
+
+            [[ui.children]]
+            name = "viewport"
+            width = 100
+            height = 60
+            direction = "column"
+            overflow = "scroll"
+            pointer = true
+
+            [[ui.children.children]]
+            name = "header"
+            width = 100
+            height = 20
+            flex_shrink = 0
+            position = "sticky"
+            top = 0
+            pointer = true
+            background = "#ffffff"
+
+            [[ui.children.children]]
+            name = "wrapper"
+            width = 100
+            height = 100
+            flex_shrink = 0
+            direction = "column"
+
+            [[ui.children.children.children]]
+            name = "wrapper_sticky"
+            width = 100
+            height = 20
+            flex_shrink = 0
+            position = "sticky"
+            top = 0
+            pointer = true
+
+            [[ui.children.children.children]]
+            name = "wrapper_body"
+            width = 100
+            height = 80
+            flex_shrink = 0
+
+            [[ui.children.children]]
+            name = "tail"
+            width = 100
+            height = 100
+            flex_shrink = 0
+            "##;
+        let mut ui = Ui::from_toml(source, Size::new(120.0, 80.0));
+        let viewport = ui.document().find("viewport").unwrap();
+        let header = ui.document().find("header").unwrap();
+        let wrapper = ui.document().find("wrapper").unwrap();
+        let wrapper_sticky = ui.document().find("wrapper_sticky").unwrap();
+        let tail = ui.document().find("tail").unwrap();
+        assert_eq!(ui.rect(header).unwrap().origin.y, 0.0);
+        assert_eq!(ui.rect(wrapper_sticky).unwrap().origin.y, 20.0);
+        assert_eq!(ui.rect(tail).unwrap().origin.y, 120.0);
+
+        assert!(ui.scroll_to(viewport, Point::new(0.0, 50.0)));
+        assert_eq!(ui.rect(header).unwrap().origin.y, 0.0);
+        assert_eq!(ui.rect(wrapper).unwrap().origin.y, -30.0);
+        assert_eq!(ui.rect(wrapper_sticky).unwrap().origin.y, 0.0);
+        assert_eq!(ui.rect(tail).unwrap().origin.y, 70.0);
+
+        assert!(ui.scroll_to(viewport, Point::new(0.0, 110.0)));
+        assert_eq!(ui.rect(header).unwrap().origin.y, 0.0);
+        assert_eq!(ui.rect(wrapper).unwrap().origin.y, -90.0);
+        assert_eq!(ui.rect(wrapper_sticky).unwrap().origin.y, -10.0);
+        assert_eq!(ui.rect(tail).unwrap().origin.y, 10.0);
+        assert_eq!(ui.hit_test(Point::new(50.0, 15.0)), Some(header));
+
+        assert!(ui.scroll_to(viewport, Point::new(0.0, 160.0)));
+        assert_eq!(ui.rect(header).unwrap().origin.y, 0.0);
+        assert_eq!(ui.rect(wrapper).unwrap().origin.y, -140.0);
+        assert_eq!(ui.rect(wrapper_sticky).unwrap().origin.y, -60.0);
+        assert_eq!(ui.rect(tail).unwrap().origin.y, -40.0);
+    }
+
+    #[test]
+    fn sticky_horizontal_pins_inside_row_viewport() {
+        let source = r##"
+            [ui]
+            width = 100
+            height = 40
+
+            [[ui.children]]
+            name = "viewport"
+            width = 60
+            height = 40
+            overflow = "scroll"
+
+            [[ui.children.children]]
+            name = "leading"
+            width = 20
+            height = 40
+            flex_shrink = 0
+            position = "sticky"
+            left = 0
+
+            [[ui.children.children]]
+            name = "trailing"
+            width = 140
+            height = 40
+            flex_shrink = 0
+            "##;
+        let mut ui = Ui::from_toml(source, Size::new(100.0, 40.0));
+        let viewport = ui.document().find("viewport").unwrap();
+        let leading = ui.document().find("leading").unwrap();
+        let trailing = ui.document().find("trailing").unwrap();
+        assert_eq!(ui.rect(leading).unwrap().origin.x, 0.0);
+        assert_eq!(ui.rect(trailing).unwrap().origin.x, 20.0);
+        assert!(ui.scroll_to(viewport, Point::new(50.0, 0.0)));
+        assert_eq!(ui.rect(leading).unwrap().origin.x, 0.0);
+        assert_eq!(ui.rect(trailing).unwrap().origin.x, -30.0);
+    }
+
+    #[test]
+    fn scroll_snap_settles_to_aligned_targets_with_padding_and_margins() {
+        let source = r##"
+            [ui]
+            width = 120
+            height = 100
+            direction = "column"
+
+            [[ui.children]]
+            name = "viewport"
+            width = 100
+            height = 100
+            direction = "column"
+            overflow = "scroll"
+            scroll_snap_type = "y mandatory"
+            scroll_padding = 10
+            pointer = true
+
+            [[ui.children.children]]
+            name = "first"
+            width = 100
+            height = 100
+            flex_shrink = 0
+            scroll_snap_align = "start"
+
+            [[ui.children.children]]
+            name = "second"
+            width = 100
+            height = 100
+            flex_shrink = 0
+            scroll_snap_align = "start"
+            scroll_margin = { top = 10 }
+
+            [[ui.children.children]]
+            name = "third"
+            width = 100
+            height = 100
+            flex_shrink = 0
+            scroll_snap_align = "start"
+            "##;
+        let mut ui = Ui::from_toml(source, Size::new(120.0, 100.0));
+        let viewport = ui.document().find("viewport").unwrap();
+        assert_eq!(ui.scroll_limit(viewport).unwrap().height, 200.0);
+        assert!(ui.scroll_to(viewport, Point::new(0.0, 60.0)));
+        for _ in 0..600 {
+            if !ui.advance(1.0 / 60.0) {
+                break;
+            }
+        }
+        assert!(!ui.is_animating());
+        let offset = ui.scroll_offset(viewport).unwrap().y;
+        assert!((offset - 80.0).abs() < 0.01, "snap offset {offset}");
+
+        ui.set_reduce_motion(true);
+        assert!(ui.scroll_to(viewport, Point::new(0.0, 60.0)));
+        assert!((ui.scroll_offset(viewport).unwrap().y - 80.0).abs() < 0.01);
+        assert!(!ui.is_animating());
+
+        ui.set_reduce_motion(false);
+        ui.scroll_to(viewport, Point::ZERO);
+        assert!(ui.scroll_at(Point::new(50.0, 50.0), Point::new(0.0, 120.0)));
+        for _ in 0..600 {
+            if !ui.advance(1.0 / 60.0) {
+                break;
+            }
+        }
+        assert!(!ui.is_animating());
+        let wheel_offset = ui.scroll_offset(viewport).unwrap().y;
+        assert!(
+            [0.0, 80.0, 190.0]
+                .iter()
+                .any(|target| (wheel_offset - target).abs() < 0.01),
+            "wheel snap offset {wheel_offset}"
+        );
+    }
+
+    #[test]
+    fn proximity_and_center_snap_respect_threshold_and_axis() {
+        let vertical = r##"
+            [ui]
+            width = 120
+            height = 100
+            direction = "column"
+
+            [[ui.children]]
+            name = "viewport"
+            width = 100
+            height = 100
+            direction = "column"
+            overflow = "scroll"
+            scroll_snap_type = "y proximity"
+            pointer = true
+
+            [[ui.children.children]]
+            name = "first"
+            width = 100
+            height = 100
+            flex_shrink = 0
+            scroll_snap_align = "start"
+
+            [[ui.children.children]]
+            name = "second"
+            width = 100
+            height = 100
+            flex_shrink = 0
+            scroll_snap_align = "start"
+
+            [[ui.children.children]]
+            name = "third"
+            width = 100
+            height = 100
+            flex_shrink = 0
+            scroll_snap_align = "start"
+            "##;
+        let mut ui = Ui::from_toml(vertical, Size::new(120.0, 100.0));
+        let viewport = ui.document().find("viewport").unwrap();
+        assert!(ui.scroll_to(viewport, Point::new(0.0, 165.0)));
+        assert!(!ui.advance(1.0 / 60.0));
+        assert!((ui.scroll_offset(viewport).unwrap().y - 165.0).abs() < 0.01);
+        assert!(ui.scroll_to(viewport, Point::new(0.0, 180.0)));
+        for _ in 0..600 {
+            if !ui.advance(1.0 / 60.0) {
+                break;
+            }
+        }
+        assert!((ui.scroll_offset(viewport).unwrap().y - 200.0).abs() < 0.01);
+
+        let horizontal = r##"
+            [ui]
+            width = 100
+            height = 40
+
+            [[ui.children]]
+            name = "viewport"
+            width = 100
+            height = 40
+            gap = 20
+            overflow = "scroll"
+            scroll_snap_type = "x mandatory"
+            pointer = true
+
+            [[ui.children.children]]
+            name = "first"
+            width = 80
+            height = 40
+            flex_shrink = 0
+            scroll_snap_align = "center"
+
+            [[ui.children.children]]
+            name = "second"
+            width = 80
+            height = 40
+            flex_shrink = 0
+            scroll_snap_align = "center"
+
+            [[ui.children.children]]
+            name = "third"
+            width = 80
+            height = 40
+            flex_shrink = 0
+            scroll_snap_align = "center"
+            "##;
+        let mut ui = Ui::from_toml(horizontal, Size::new(100.0, 40.0));
+        let viewport = ui.document().find("viewport").unwrap();
+        let second = ui.document().find("second").unwrap();
+        assert!(ui.scroll_to(viewport, Point::new(50.0, 0.0)));
+        for _ in 0..600 {
+            if !ui.advance(1.0 / 60.0) {
+                break;
+            }
+        }
+        let offset = ui.scroll_offset(viewport).unwrap();
+        assert_eq!(offset.x, 90.0);
+        assert_eq!(offset.y, 0.0);
+        let rect = *ui.rect(second).unwrap();
+        assert_eq!(rect.origin.x, 10.0);
     }
 
     #[test]

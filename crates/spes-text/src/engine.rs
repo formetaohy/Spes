@@ -1,4 +1,4 @@
-use fontique::{Collection, CollectionOptions, SourceCache};
+use fontique::{Collection, CollectionOptions, FontInfoOverride, SourceCache};
 use parley::setting::{FontFeature as ParleyFeature, FontVariation as ParleyVariation, Tag};
 use parley::style::{
     FontFamily, FontFeatures, FontStyle as ParleyStyle, FontVariations, FontWeight, FontWidth,
@@ -584,6 +584,7 @@ pub struct TextEngine {
     scale_context: ScaleContext,
     cache: HashMap<ShapeKey, Arc<ShapedText>>,
     pool: Option<ShaperPool>,
+    font_revision: u64,
 }
 
 impl Default for TextEngine {
@@ -609,7 +610,72 @@ impl TextEngine {
             scale_context: ScaleContext::new(),
             cache: HashMap::new(),
             pool: None,
+            font_revision: 0,
         }
+    }
+
+    pub fn font_revision(&self) -> u64 {
+        self.font_revision
+    }
+
+    pub fn register_font(&mut self, data: impl AsRef<[u8]>) -> Vec<String> {
+        self.register_font_data(data.as_ref(), None)
+    }
+
+    pub fn register_font_as(&mut self, data: impl AsRef<[u8]>, family: &str) -> Vec<String> {
+        assert!(!family.is_empty(), "a custom font family is non-empty");
+        self.register_font_data(data.as_ref(), Some(family))
+    }
+
+    pub fn register_font_path(&mut self, path: impl AsRef<std::path::Path>) -> Vec<String> {
+        let data = std::fs::read(path.as_ref()).expect("the font file is readable");
+        self.register_font(data)
+    }
+
+    pub fn font_families(&mut self) -> Vec<String> {
+        let mut families: Vec<String> = self
+            .font
+            .collection
+            .family_names()
+            .map(str::to_string)
+            .collect();
+        families.sort();
+        families
+    }
+
+    fn register_font_data(&mut self, data: &[u8], family: Option<&str>) -> Vec<String> {
+        assert!(!data.is_empty(), "font data contains bytes");
+        let info = family.map(|name| FontInfoOverride {
+            family_name: Some(name),
+            width: None,
+            style: None,
+            weight: None,
+            axes: None,
+            unicode_range: None,
+        });
+        let registered = self
+            .font
+            .collection
+            .register_fonts(fontique::Blob::from(data.to_vec()), info);
+        assert!(!registered.is_empty(), "font data describes a valid font");
+        let ids: Vec<_> = registered.into_iter().map(|(id, _)| id).collect();
+        let mut families = Vec::new();
+        for id in ids {
+            let name = self
+                .font
+                .collection
+                .family_name(id)
+                .expect("a registered font family carries a name")
+                .to_string();
+            if !families.contains(&name) {
+                families.push(name);
+            }
+        }
+        families.sort();
+        self.cache.clear();
+        self.pool = None;
+        self.font_revision += 1;
+        families
     }
 
     pub fn prewarm(&mut self, requests: &[ShapeRequest]) {

@@ -15,6 +15,7 @@ pub struct ScrollState {
     pub velocity: Point,
     pub limit: Size,
     pub tracking: bool,
+    snap: Option<Point>,
 }
 
 impl ScrollState {
@@ -24,6 +25,7 @@ impl ScrollState {
             velocity: Point::ZERO,
             limit,
             tracking: false,
+            snap: None,
         }
     }
 
@@ -38,14 +40,32 @@ impl ScrollState {
         );
         let changed = next != self.offset;
         self.offset = next;
+        self.snap = None;
         if changed {
             self.velocity = Point::ZERO;
         }
         changed
     }
 
+    pub fn snap_to(&mut self, target: Point) {
+        self.tracking = false;
+        self.velocity = Point::ZERO;
+        self.snap = Some(target);
+    }
+
+    pub fn is_resting(&self) -> bool {
+        !self.tracking
+            && self.snap.is_none()
+            && self.velocity == Point::ZERO
+            && self.offset.x >= 0.0
+            && self.offset.x <= self.limit.width
+            && self.offset.y >= 0.0
+            && self.offset.y <= self.limit.height
+    }
+
     pub fn scroll_by(&mut self, delta: Point) -> bool {
         self.tracking = false;
+        self.snap = None;
         let before = self.offset;
         self.offset.x = overscroll(self.offset.x, delta.x, self.limit.width);
         self.offset.y = overscroll(self.offset.y, delta.y, self.limit.height);
@@ -73,6 +93,7 @@ impl ScrollState {
     }
 
     pub fn scroll_phase(&mut self, delta: Point, phase: ScrollPhase) -> bool {
+        self.snap = None;
         let before = self.offset;
         match phase {
             ScrollPhase::Started => {
@@ -110,11 +131,13 @@ impl ScrollState {
     pub fn cancel_tracking(&mut self) {
         self.tracking = false;
         self.velocity = Point::ZERO;
+        self.snap = None;
     }
 
     pub fn finish(&mut self) {
         self.tracking = false;
         self.velocity = Point::ZERO;
+        self.snap = None;
         self.offset = Point::new(
             clamp_axis(self.offset.x, self.limit.width),
             clamp_axis(self.offset.y, self.limit.height),
@@ -135,6 +158,7 @@ impl ScrollState {
         self.offset = next;
         self.velocity = Point::ZERO;
         self.tracking = false;
+        self.snap = None;
         changed
     }
 
@@ -145,6 +169,21 @@ impl ScrollState {
         let before = self.offset;
         if self.tracking {
             return false;
+        }
+        if let Some(target) = self.snap {
+            for _ in 0..steps {
+                let settled_x =
+                    step_snap_axis(&mut self.offset.x, &mut self.velocity.x, target.x, step);
+                let settled_y =
+                    step_snap_axis(&mut self.offset.y, &mut self.velocity.y, target.y, step);
+                if settled_x && settled_y {
+                    self.offset = target;
+                    self.velocity = Point::ZERO;
+                    self.snap = None;
+                    break;
+                }
+            }
+            return self.offset != before;
         }
         for _ in 0..steps {
             step_axis(
@@ -167,7 +206,8 @@ impl ScrollState {
         if self.tracking {
             return false;
         }
-        self.velocity.x != 0.0
+        self.snap.is_some()
+            || self.velocity.x != 0.0
             || self.velocity.y != 0.0
             || self.offset.x < 0.0
             || self.offset.x > self.limit.width
@@ -211,6 +251,26 @@ fn overscroll(current: f32, delta: f32, limit: f32) -> f32 {
         }
     } else {
         next
+    }
+}
+
+fn step_snap_axis(offset: &mut f32, velocity: &mut f32, target: f32, step: f32) -> bool {
+    let displacement = target - *offset;
+    if displacement.abs() <= 0.25 && velocity.abs() <= 2.0 {
+        *offset = target;
+        *velocity = 0.0;
+        return true;
+    }
+    let acceleration = displacement * SPRING_STIFFNESS - *velocity * SPRING_DAMPING;
+    *velocity += acceleration * step;
+    let next = *offset + *velocity * step;
+    if (displacement > 0.0 && next >= target) || (displacement < 0.0 && next <= target) {
+        *offset = target;
+        *velocity = 0.0;
+        true
+    } else {
+        *offset = next;
+        false
     }
 }
 
