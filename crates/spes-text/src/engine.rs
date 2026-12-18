@@ -5,7 +5,7 @@ use parley::style::{
     OverflowWrap, TextWrapMode, WordBreak,
 };
 use parley::{
-    Alignment, AlignmentOptions, FontContext, Layout, LayoutContext, LineHeight,
+    Alignment, AlignmentOptions, BaseDirection, FontContext, Layout, LayoutContext, LineHeight,
     PositionedLayoutItem, StyleProperty,
 };
 use spes_color::Color;
@@ -34,6 +34,13 @@ pub enum TextAlign {
     Left,
     Center,
     Right,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum TextDirection {
+    Auto,
+    Ltr,
+    Rtl,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -162,6 +169,7 @@ pub struct TextFormat {
     pub color: Option<Color>,
     pub wrap: TextWrap,
     pub align: TextAlign,
+    pub direction: TextDirection,
 }
 
 impl Default for TextFormat {
@@ -180,6 +188,7 @@ impl Default for TextFormat {
             color: None,
             wrap: TextWrap::WordOrGlyph,
             align: TextAlign::Left,
+            direction: TextDirection::Auto,
         }
     }
 }
@@ -486,6 +495,7 @@ struct FormatKey {
     color: Option<[u32; 4]>,
     wrap: TextWrap,
     align: TextAlign,
+    direction: TextDirection,
 }
 
 impl FormatKey {
@@ -504,6 +514,7 @@ impl FormatKey {
             color: format.color.map(color_bits),
             wrap: format.wrap,
             align: format.align,
+            direction: format.direction,
         }
     }
 }
@@ -839,6 +850,11 @@ pub(crate) fn build_layout(
         text.push_str(span_text);
     }
     let mut builder = layout_context.ranged_builder(font, &text, 1.0, true);
+    builder.set_base_direction(match base.direction {
+        TextDirection::Auto => BaseDirection::Auto,
+        TextDirection::Ltr => BaseDirection::Ltr,
+        TextDirection::Rtl => BaseDirection::Rtl,
+    });
     push_defaults(&mut builder, base);
     let mut offset = 0;
     for (index, (span_text, format)) in spans.iter().enumerate() {
@@ -1165,6 +1181,105 @@ mod tests {
             assert!(shaped.size.width > 0.0);
         }
         assert_eq!(engine.cache.len(), before + requests.len());
+    }
+
+    #[test]
+    fn explicit_direction_controls_alignment_and_mixed_scripts_shape() {
+        let mut engine = TextEngine::new();
+        let base = TextFormat {
+            size: 20.0,
+            align: TextAlign::Left,
+            ..TextFormat::default()
+        };
+        let ltr = TextFormat {
+            direction: TextDirection::Ltr,
+            ..base.clone()
+        };
+        let rtl = TextFormat {
+            direction: TextDirection::Rtl,
+            ..base.clone()
+        };
+        let left = engine.shape("abc", &ltr, Some(200.0));
+        let right = engine.shape("abc", &rtl, Some(200.0));
+        let min_x = |shaped: &ShapedText| {
+            shaped
+                .glyphs
+                .iter()
+                .map(|glyph| glyph.x)
+                .fold(f32::INFINITY, f32::min)
+        };
+        assert!(min_x(&left) < 1.0);
+        assert!(min_x(&right) > 100.0);
+        for text in ["abc مرحبا def", "שלום עולם 123", "नमस्ते दुनिया", "😀👍🏽"]
+        {
+            let shaped = engine.shape(text, &base, Some(120.0));
+            assert!(!shaped.glyphs.is_empty(), "glyphs for {text:?}");
+            assert!(shaped.size.width > 0.0, "width for {text:?}");
+        }
+        let fallback = TextFormat {
+            family: Some("__spes_missing_font_family__".to_string()),
+            ..base.clone()
+        };
+        let shaped = engine.shape("Hello مرحبا 你好 नमस्ते", &fallback, Some(180.0));
+        assert!(!shaped.glyphs.is_empty());
+        assert!(shaped.glyphs.iter().any(|glyph| glyph.glyph_id != 0));
+        let listed = TextFormat {
+            family: Some("\"__spes_missing_font_family__\", sans-serif".to_string()),
+            ..base.clone()
+        };
+        let listed_shaped = engine.shape("Fallback text 你好", &listed, None);
+        assert!(listed_shaped.glyphs.iter().any(|glyph| glyph.glyph_id != 0));
+    }
+
+    #[test]
+    fn wraps_complex_scripts_at_dictionary_word_boundaries() {
+        let mut engine = TextEngine::new();
+        let format = TextFormat {
+            size: 24.0,
+            wrap: TextWrap::Word,
+            ..TextFormat::default()
+        };
+        let word = "สวัสดี";
+        let single = engine.shape(word, &format, None);
+        let text = format!("{word}{word}{word}{word}");
+        let max_width = single.size.width * 1.75;
+        let layout = engine.build_layout(&[(&text, &format)], Some(max_width));
+        assert!(
+            layout.lines().count() >= 4,
+            "Thai dictionary breaks keep words intact: {} lines",
+            layout.lines().count()
+        );
+        let shaped = engine.shape(&text, &format, Some(max_width));
+        let mut lines: HashMap<i32, (f32, f32)> = HashMap::new();
+        for glyph in &shaped.glyphs {
+            let entry = lines
+                .entry((glyph.y * 4.0).round() as i32)
+                .or_insert((f32::INFINITY, f32::NEG_INFINITY));
+            entry.0 = entry.0.min(glyph.x);
+            entry.1 = entry.1.max(glyph.x + glyph.advance);
+        }
+        assert!(lines.len() >= 4);
+        for (min, max) in lines.values() {
+            assert!(
+                *max - *min <= max_width + 2.0,
+                "line width {} exceeds {max_width}",
+                max - min
+            );
+        }
+        let cjk = "中文字符排版测试内容";
+        let unwrapped = engine.shape(cjk, &format, None);
+        let wrapped = engine.shape(cjk, &format, Some(72.0));
+        assert!(unwrapped.size.width > 72.0);
+        assert!(wrapped.size.width <= 74.0);
+        assert!(wrapped.size.height > unwrapped.size.height);
+        let devanagari = "क्षत्रिय संस्कृत";
+        let unwrapped = engine.shape(devanagari, &format, None);
+        let wrapped = engine.shape(devanagari, &format, Some(100.0));
+        assert!(unwrapped.size.width > 100.0);
+        assert!(wrapped.size.height > unwrapped.size.height);
+        let khmer = engine.shape("ភាសាខ្មែរ", &format, Some(72.0));
+        assert!(khmer.glyphs.len() > 1);
+        assert!(khmer.size.width > 0.0);
     }
 
     #[test]

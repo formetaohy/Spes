@@ -17,7 +17,7 @@ pub use style::{
     Align, Background, BlendMode, BoxShadow, Dimension, Direction, Display, Easing, FontFeature,
     FontStretch, FontStyle, FontVariation, Gradient, GradientDirection, GradientStop,
     ImageBackground, ImageFit, Insets, Justify, Overflow, Position, Role, Spring, StateFlags,
-    StateStyles, Style, StyleBinding, StyleLayer, StylePatch, TextAlign, TextDecoration, TextStyle,
-    TextStylePatch, TextWrap, Transition, UnderlineStyle, VisualStyle,
+    StateStyles, Style, StyleBinding, StyleLayer, StylePatch, TextAlign, TextDecoration,
+    TextDirection, TextStyle, TextStylePatch, TextWrap, Transition, UnderlineStyle, VisualStyle,
 };
 pub use validation::Validation;

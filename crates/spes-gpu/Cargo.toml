@@ -11,4 +11,5 @@ workspace = true
 
 [dependencies]
 pollster = { workspace = true }
+spes-color = { workspace = true }
 wgpu = { workspace = true }

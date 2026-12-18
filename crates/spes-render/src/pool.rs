@@ -4,7 +4,7 @@ use wgpu::{
     TextureView, TextureViewDescriptor,
 };
 
-pub const LAYER_FORMAT: TextureFormat = TextureFormat::Rgba8UnormSrgb;
+pub const LAYER_FORMAT: TextureFormat = TextureFormat::Rgba16Float;
 const RETAINED_PER_SIZE: usize = 8;
 
 pub struct PooledTexture {

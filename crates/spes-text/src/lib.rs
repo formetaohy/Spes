@@ -7,5 +7,6 @@ pub use editor::{EditorLayout, EditorMotion, TextEditor};
 pub use engine::{
     FontFeature, FontStretch, FontStyle, FontVariation, GlyphContent, GlyphKey, GlyphRaster,
     PhysicalGlyph, ShapeRequest, ShapedDecoration, ShapedGlyph, ShapedText, TextAlign,
-    TextDecoration, TextEngine, TextFormat, TextFormatPatch, TextWrap, UnderlineStyle,
+    TextDecoration, TextDirection, TextEngine, TextFormat, TextFormatPatch, TextWrap,
+    UnderlineStyle,
 };

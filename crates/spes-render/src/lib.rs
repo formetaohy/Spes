@@ -1,10 +1,11 @@
 mod pool;
 mod target;
 
-pub use target::{OFFSCREEN_FORMAT, Offscreen, RenderTarget};
+pub use target::{OFFSCREEN_FORMAT, Offscreen, RenderTarget, supports_output};
 
 use bytemuck::{Pod, Zeroable};
-use pool::{PooledTexture, TexturePool};
+use pool::{LAYER_FORMAT, PooledTexture, TexturePool};
+use spes_color::ColorSpace;
 use spes_document::BlendMode;
 use spes_geometry::{Rect, Size};
 use spes_gpu::GpuDevice;
@@ -114,6 +115,20 @@ struct BlurUniforms {
     direction: [f32; 2],
     sigma: f32,
     pad: [f32; 3],
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable)]
+struct BlitUniforms {
+    pq_scale: f32,
+    hlg_scale: f32,
+    pad: [f32; 2],
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+struct BlitKey {
+    format: TextureFormat,
+    color_space: ColorSpace,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -512,7 +527,8 @@ pub struct Renderer {
     blit_layout: BindGroupLayout,
     blit_pipeline_layout: PipelineLayout,
     blit_shader: wgpu::ShaderModule,
-    blit_pipelines: HashMap<TextureFormat, RenderPipeline>,
+    blit_pipelines: HashMap<BlitKey, RenderPipeline>,
+    blit_uniforms: Buffer,
     cull_pipeline: ComputePipeline,
     scan_pipeline: ComputePipeline,
     batch_pipeline: ComputePipeline,
@@ -677,7 +693,11 @@ impl Renderer {
         });
         let blit_layout = device.create_bind_group_layout(&BindGroupLayoutDescriptor {
             label: Some("spes.blit.layout"),
-            entries: &[texture_entry(0), sampler_entry(1)],
+            entries: &[
+                texture_entry(0),
+                sampler_entry(1),
+                uniform_entry(2, ShaderStages::FRAGMENT),
+            ],
         });
         let compute_pipeline_layout = device.create_pipeline_layout(&PipelineLayoutDescriptor {
             label: Some("spes.compute.pipeline_layout"),
@@ -753,7 +773,7 @@ impl Renderer {
                 entry_point: Some("fs_main"),
                 compilation_options: Default::default(),
                 targets: &[Some(ColorTargetState {
-                    format: OFFSCREEN_FORMAT,
+                    format: LAYER_FORMAT,
                     blend: Some(PREMULTIPLIED),
                     write_mask: ColorWrites::ALL,
                 })],
@@ -768,7 +788,7 @@ impl Renderer {
             "spes.composite",
             "vs_main",
             "fs_main",
-            OFFSCREEN_FORMAT,
+            LAYER_FORMAT,
         );
         let blur_pipeline = fullscreen_pipeline(
             device,
@@ -777,7 +797,7 @@ impl Renderer {
             "spes.blur",
             "vs_main",
             "fs_main",
-            OFFSCREEN_FORMAT,
+            LAYER_FORMAT,
         );
         let (atlas_texture, atlas_view) = glyph_texture(device, spes_text::ATLAS_SIZE, 1);
         let (image_texture, image_view) =
@@ -809,6 +829,12 @@ impl Renderer {
             dynamic_uniform_buffer(device, "spes.composite_uniforms", INITIAL_COMPOSITE_SLOTS);
         let blur_uniforms =
             dynamic_uniform_buffer(device, "spes.blur_uniforms", INITIAL_BLUR_SLOTS);
+        let blit_uniforms = device.create_buffer(&BufferDescriptor {
+            label: Some("spes.blit_uniforms"),
+            size: size_of::<BlitUniforms>() as u64,
+            usage: BufferUsages::UNIFORM | BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
         let timestamps = gpu.supports_timestamp_profiling();
         let readback_free = (0..GPU_READBACK_SLOTS)
             .map(|_| {
@@ -853,6 +879,7 @@ impl Renderer {
             blit_pipeline_layout,
             blit_shader,
             blit_pipelines: HashMap::new(),
+            blit_uniforms,
             cull_pipeline,
             scan_pipeline,
             batch_pipeline,
@@ -1090,26 +1117,35 @@ impl Renderer {
         let device = gpu.device();
         let queue = gpu.queue();
         let target_format = target.format();
-        let blit_pipeline = if let Some(pipeline) = self.blit_pipelines.get(&target_format) {
+        let encoding = target.encoding();
+        let blit_key = BlitKey {
+            format: target_format,
+            color_space: encoding.color_space,
+        };
+        let blit_pipeline = if let Some(pipeline) = self.blit_pipelines.get(&blit_key) {
             pipeline.clone()
         } else {
-            let encode_blit = !target_format.is_srgb()
-                && matches!(
-                    target_format,
-                    TextureFormat::Rgba8Unorm | TextureFormat::Bgra8Unorm
-                );
             let pipeline = fullscreen_pipeline(
                 device,
                 &self.blit_pipeline_layout,
                 &self.blit_shader,
                 "spes.blit",
                 "vs_main",
-                if encode_blit { "fs_encode" } else { "fs_main" },
+                blit_fragment(target_format, encoding.color_space),
                 target_format,
             );
-            self.blit_pipelines.insert(target_format, pipeline.clone());
+            self.blit_pipelines.insert(blit_key, pipeline.clone());
             pipeline
         };
+        queue.write_buffer(
+            &self.blit_uniforms,
+            0,
+            bytemuck::bytes_of(&BlitUniforms {
+                pq_scale: encoding.reference_white_nits / 10_000.0,
+                hlg_scale: encoding.reference_white_nits / encoding.peak_nits,
+                pad: [0.0; 2],
+            }),
+        );
         let mut textures_changed = false;
         let pages = atlas.page_count().max(1);
         let atlas_switched = atlas.id() != self.atlas_id;
@@ -1410,6 +1446,10 @@ impl Renderer {
                 BindGroupEntry {
                     binding: 1,
                     resource: BindingResource::Sampler(&self.sampler),
+                },
+                BindGroupEntry {
+                    binding: 2,
+                    resource: self.blit_uniforms.as_entire_binding(),
                 },
             ],
         });
@@ -2268,6 +2308,19 @@ fn compute_pipeline(
     })
 }
 
+fn blit_fragment(format: TextureFormat, color_space: ColorSpace) -> &'static str {
+    match (color_space, format.is_srgb()) {
+        (ColorSpace::Srgb, true) => "fs_main",
+        (ColorSpace::Srgb, false) => "fs_srgb",
+        (ColorSpace::DisplayP3, _) => "fs_display_p3",
+        (ColorSpace::ExtendedSrgbLinear, _) => "fs_linear",
+        (ColorSpace::ExtendedSrgb, _) => "fs_extended_srgb",
+        (ColorSpace::ExtendedDisplayP3, _) => "fs_extended_display_p3",
+        (ColorSpace::Bt2100Pq, _) => "fs_bt2100_pq",
+        (ColorSpace::Bt2100Hlg, _) => "fs_bt2100_hlg",
+    }
+}
+
 fn fullscreen_pipeline(
     device: &Device,
     layout: &PipelineLayout,
@@ -2311,6 +2364,7 @@ fn fullscreen_pipeline(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use spes_color::{Color, OutputEncoding};
     use spes_data::Store;
     use spes_document::parse_document;
     use spes_gpu::{AdapterKind, Backend};
@@ -2441,6 +2495,231 @@ mod tests {
             1.0,
         );
         target.read_rgba8(gpu)
+    }
+
+    fn pixel_f32(pixels: &[[f32; 4]], width: u32, x: u32, y: u32) -> [f32; 4] {
+        pixels[(y * width + x) as usize]
+    }
+
+    fn set_background(ui: &mut Ui, name: &str, color: Color) {
+        let id = ui.document().find(name).expect("the styled node exists");
+        let mut style = ui.document().node(id).style().clone();
+        style.background = spes_document::Background::Solid(color);
+        ui.document_mut().set_style(id, style);
+        ui.update();
+    }
+
+    #[test]
+    fn renders_linear_blending_and_color_spaces_consistently_across_backends() {
+        let source = r##"
+            [ui]
+            width = 64
+            height = 64
+            background = "#0000ff"
+
+            [[ui.children]]
+            name = "swatch"
+            position = "absolute"
+            left = 0
+            top = 0
+            width = 64
+            height = 64
+            background = "#ff000040"
+            "##;
+        let expected = [0.25098, 0.0, 0.74902, 1.0];
+        let expected_bytes = Color::linear(expected[0], expected[1], expected[2], 1.0).to_rgba8();
+        let devices = available_devices();
+        assert!(
+            !devices.is_empty(),
+            "at least one modern hardware or software adapter is available"
+        );
+        for gpu in devices {
+            let name = gpu.info().name.clone();
+            let ui = Ui::from_toml(source, Size::new(64.0, 64.0));
+            let mut renderer = Renderer::new(&gpu);
+            let srgb_target = Offscreen::new(gpu.device(), 64, 64);
+            render_ui_target(
+                &mut renderer,
+                &ui,
+                &gpu,
+                srgb_target.target(),
+                Size::new(64.0, 64.0),
+                1.0,
+            );
+            let srgb_bytes = srgb_target.read_rgba8(&gpu);
+            let srgb_pixel = pixel(&srgb_bytes, 64, 32, 32);
+            for channel in 0..3 {
+                assert!(
+                    i16::from(srgb_pixel[channel]).abs_diff(i16::from(expected_bytes[channel]))
+                        <= 2,
+                    "sRGB blending on {name}: {srgb_pixel:?} expected {expected_bytes:?}"
+                );
+            }
+            let encoded_target = Offscreen::with_output(
+                gpu.device(),
+                64,
+                64,
+                TextureFormat::Rgba8Unorm,
+                OutputEncoding::srgb(),
+            );
+            render_ui_target(
+                &mut renderer,
+                &ui,
+                &gpu,
+                encoded_target.target(),
+                Size::new(64.0, 64.0),
+                1.0,
+            );
+            let encoded_bytes = encoded_target.read_rgba8(&gpu);
+            let encoded_pixel = pixel(&encoded_bytes, 64, 32, 32);
+            for channel in 0..3 {
+                assert!(
+                    i16::from(encoded_pixel[channel]).abs_diff(i16::from(srgb_pixel[channel])) <= 1,
+                    "encoded sRGB target on {name}: {encoded_pixel:?} vs {srgb_pixel:?}"
+                );
+            }
+            let linear_encoding =
+                OutputEncoding::new(ColorSpace::ExtendedSrgbLinear, 203.0, 1000.0);
+            let linear_target = Offscreen::with_output(
+                gpu.device(),
+                64,
+                64,
+                TextureFormat::Rgba16Float,
+                linear_encoding,
+            );
+            render_ui_target(
+                &mut renderer,
+                &ui,
+                &gpu,
+                linear_target.target(),
+                Size::new(64.0, 64.0),
+                1.0,
+            );
+            let linear_pixels = linear_target.read_rgba16_float(&gpu);
+            let linear_pixel = pixel_f32(&linear_pixels, 64, 32, 32);
+            for channel in 0..4 {
+                assert!(
+                    (linear_pixel[channel] - expected[channel]).abs() < 2e-3,
+                    "linear blending on {name}: {linear_pixel:?} expected {expected:?}"
+                );
+            }
+            let mut ui_wide = Ui::from_toml(source, Size::new(64.0, 64.0));
+            set_background(&mut ui_wide, "swatch", Color::linear(1.0, 0.0, 0.0, 1.0));
+            let wide_encoding = OutputEncoding::new(ColorSpace::DisplayP3, 203.0, 1000.0);
+            let wide_target = Offscreen::with_output(
+                gpu.device(),
+                64,
+                64,
+                TextureFormat::Rgba8Unorm,
+                wide_encoding,
+            );
+            render_ui_target(
+                &mut renderer,
+                &ui_wide,
+                &gpu,
+                wide_target.target(),
+                Size::new(64.0, 64.0),
+                1.0,
+            );
+            let wide_bytes = wide_target.read_rgba8(&gpu);
+            let wide_pixel = pixel(&wide_bytes, 64, 32, 32);
+            let expected_p3 = Color::linear(1.0, 0.0, 0.0, 1.0)
+                .encode(wide_encoding)
+                .map(|channel| (channel.clamp(0.0, 1.0) * 255.0).round() as u8);
+            for channel in 0..3 {
+                assert!(
+                    i16::from(wide_pixel[channel]).abs_diff(i16::from(expected_p3[channel])) <= 2,
+                    "Display P3 encoding on {name}: {wide_pixel:?} expected {expected_p3:?}"
+                );
+            }
+            let hdr_color = Color::linear(2.0, 0.5, 0.25, 1.0);
+            let mut ui_hdr = Ui::from_toml(source, Size::new(64.0, 64.0));
+            set_background(&mut ui_hdr, "swatch", hdr_color);
+            let extended_encoding =
+                OutputEncoding::new(ColorSpace::ExtendedSrgbLinear, 203.0, 1000.0);
+            let extended_target = Offscreen::with_output(
+                gpu.device(),
+                64,
+                64,
+                TextureFormat::Rgba16Float,
+                extended_encoding,
+            );
+            render_ui_target(
+                &mut renderer,
+                &ui_hdr,
+                &gpu,
+                extended_target.target(),
+                Size::new(64.0, 64.0),
+                1.0,
+            );
+            let extended_pixels = extended_target.read_rgba16_float(&gpu);
+            let extended_pixel = pixel_f32(&extended_pixels, 64, 32, 32);
+            assert!(
+                (extended_pixel[0] - 2.0).abs() < 3e-3,
+                "extended linear HDR on {name}: {extended_pixel:?}"
+            );
+            for space in [ColorSpace::Bt2100Pq, ColorSpace::Bt2100Hlg] {
+                let encoding = OutputEncoding::new(space, 203.0, 1000.0);
+                let target = Offscreen::with_output(
+                    gpu.device(),
+                    64,
+                    64,
+                    TextureFormat::Rgb10a2Unorm,
+                    encoding,
+                );
+                render_ui_target(
+                    &mut renderer,
+                    &ui_hdr,
+                    &gpu,
+                    target.target(),
+                    Size::new(64.0, 64.0),
+                    1.0,
+                );
+                let pixels = target.read_rgb10a2(&gpu);
+                let actual = pixel_f32(&pixels, 64, 32, 32);
+                let expected_encoded = hdr_color.encode(encoding);
+                for channel in 0..3 {
+                    assert!(
+                        (actual[channel] - expected_encoded[channel]).abs() < 3.0 / 1023.0,
+                        "{} encoding on {name}: {actual:?} expected {expected_encoded:?}",
+                        space.name()
+                    );
+                }
+                let decoded = encoding.decode([actual[0], actual[1], actual[2]]);
+                assert!(
+                    (decoded.r - 2.0).abs() < 0.06
+                        && (decoded.g - 0.5).abs() < 0.03
+                        && (decoded.b - 0.25).abs() < 0.02,
+                    "{} decode on {name}: {decoded:?}",
+                    space.name()
+                );
+            }
+            let extended_srgb = OutputEncoding::new(ColorSpace::ExtendedSrgb, 203.0, 1000.0);
+            let target = Offscreen::with_output(
+                gpu.device(),
+                64,
+                64,
+                TextureFormat::Rgba16Float,
+                extended_srgb,
+            );
+            render_ui_target(
+                &mut renderer,
+                &ui_hdr,
+                &gpu,
+                target.target(),
+                Size::new(64.0, 64.0),
+                1.0,
+            );
+            let pixels = target.read_rgba16_float(&gpu);
+            let actual = pixel_f32(&pixels, 64, 32, 32);
+            let expected_encoded = hdr_color.encode(extended_srgb);
+            for channel in 0..3 {
+                assert!(
+                    (actual[channel] - expected_encoded[channel]).abs() < 2e-3,
+                    "extended sRGB encoding on {name}: {actual:?} expected {expected_encoded:?}"
+                );
+            }
+        }
     }
 
     #[test]

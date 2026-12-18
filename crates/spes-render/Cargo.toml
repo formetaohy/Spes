@@ -11,6 +11,7 @@ workspace = true
 
 [dependencies]
 bytemuck = { workspace = true }
+spes-color = { workspace = true }
 spes-document = { workspace = true }
 spes-geometry = { workspace = true }
 spes-gpu = { workspace = true }

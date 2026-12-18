@@ -40,7 +40,9 @@ struct EditorSnapshot {
     content: String,
     runs: Vec<StyledRange>,
     anchor: usize,
+    anchor_affinity: Affinity,
     focus: usize,
+    focus_affinity: Affinity,
 }
 
 const UNDO_LIMIT: usize = 256;
@@ -53,7 +55,9 @@ pub struct TextEditor {
     layout: Option<Layout<ShapeBrush>>,
     layout_dirty: bool,
     anchor: usize,
+    anchor_affinity: Affinity,
     focus: usize,
+    focus_affinity: Affinity,
     preedit: Option<Range<usize>>,
     revision: u64,
     undo: Vec<EditorSnapshot>,
@@ -78,7 +82,9 @@ impl TextEditor {
             layout: None,
             layout_dirty: true,
             anchor: end,
+            anchor_affinity: Affinity::Downstream,
             focus: end,
+            focus_affinity: Affinity::Downstream,
             preedit: None,
             revision: 1,
             undo: Vec::new(),
@@ -101,7 +107,9 @@ impl TextEditor {
             layout: None,
             layout_dirty: true,
             anchor: 0,
+            anchor_affinity: Affinity::Downstream,
             focus: 0,
+            focus_affinity: Affinity::Downstream,
             preedit: None,
             revision: 1,
             undo: Vec::new(),
@@ -134,7 +142,9 @@ impl TextEditor {
             content: self.content.clone(),
             runs: self.runs.clone(),
             anchor: self.anchor,
+            anchor_affinity: self.anchor_affinity,
             focus: self.focus,
+            focus_affinity: self.focus_affinity,
         }
     }
 
@@ -150,7 +160,9 @@ impl TextEditor {
         self.content = snapshot.content;
         self.runs = snapshot.runs;
         self.anchor = snapshot.anchor;
+        self.anchor_affinity = snapshot.anchor_affinity;
         self.focus = snapshot.focus;
+        self.focus_affinity = snapshot.focus_affinity;
         self.preedit = None;
         self.layout_dirty = true;
         self.touch();
@@ -227,7 +239,9 @@ impl TextEditor {
         self.content = text.to_string();
         self.runs = initial_runs(self.content.len());
         self.anchor = self.content.len();
+        self.anchor_affinity = Affinity::Downstream;
         self.focus = self.content.len();
+        self.focus_affinity = Affinity::Downstream;
         self.layout_dirty = true;
         self.undo.clear();
         self.redo.clear();
@@ -259,7 +273,9 @@ impl TextEditor {
         self.preedit = None;
         if content_changed {
             self.anchor = self.content.len();
+            self.anchor_affinity = Affinity::Downstream;
             self.focus = self.content.len();
+            self.focus_affinity = Affinity::Downstream;
             self.undo.clear();
             self.redo.clear();
         } else {
@@ -335,7 +351,9 @@ impl TextEditor {
         let start = range.start;
         self.replace(start, range.end, text);
         self.anchor = start + text.len();
+        self.anchor_affinity = Affinity::Downstream;
         self.focus = self.anchor;
+        self.focus_affinity = Affinity::Downstream;
         self.touch();
         true
     }
@@ -346,7 +364,9 @@ impl TextEditor {
             self.record();
             self.replace(range.start, range.end, "");
             self.anchor = range.start;
+            self.anchor_affinity = Affinity::Downstream;
             self.focus = range.start;
+            self.focus_affinity = Affinity::Downstream;
             self.touch();
             return true;
         }
@@ -356,18 +376,18 @@ impl TextEditor {
         self.ensure_layout(engine);
         let previous = {
             let layout = self.layout.as_ref().expect("the editor layout exists");
-            Cursor::from_byte_index(layout, self.focus, Affinity::Downstream)
-                .previous_visual(layout)
-                .index()
+            Cursor::from_byte_index(layout, self.focus, self.focus_affinity).previous_visual(layout)
         };
-        if previous == self.focus {
+        if previous.index() == self.focus {
             return false;
         }
         self.preedit = None;
         self.record();
-        self.replace(previous, self.focus, "");
-        self.anchor = previous;
-        self.focus = previous;
+        self.replace(previous.index(), self.focus, "");
+        self.anchor = previous.index();
+        self.anchor_affinity = previous.affinity();
+        self.focus = previous.index();
+        self.focus_affinity = previous.affinity();
         self.touch();
         true
     }
@@ -378,7 +398,9 @@ impl TextEditor {
             self.record();
             self.replace(range.start, range.end, "");
             self.anchor = range.start;
+            self.anchor_affinity = Affinity::Downstream;
             self.focus = range.start;
+            self.focus_affinity = Affinity::Downstream;
             self.touch();
             return true;
         }
@@ -388,16 +410,17 @@ impl TextEditor {
         self.ensure_layout(engine);
         let next = {
             let layout = self.layout.as_ref().expect("the editor layout exists");
-            Cursor::from_byte_index(layout, self.focus, Affinity::Downstream)
-                .next_visual(layout)
-                .index()
+            Cursor::from_byte_index(layout, self.focus, self.focus_affinity).next_visual(layout)
         };
-        if next == self.focus {
+        if next.index() == self.focus {
             return false;
         }
         self.preedit = None;
         self.record();
-        self.replace(self.focus, next, "");
+        self.replace(self.focus, next.index(), "");
+        self.anchor = self.focus;
+        self.anchor_affinity = Affinity::Downstream;
+        self.focus_affinity = Affinity::Downstream;
         self.touch();
         true
     }
@@ -410,8 +433,8 @@ impl TextEditor {
         self.ensure_layout(engine);
         let layout = self.layout.as_ref().expect("the editor layout exists");
         let selection = Selection::new(
-            Cursor::from_byte_index(layout, self.anchor, Affinity::Downstream),
-            Cursor::from_byte_index(layout, self.focus, Affinity::Downstream),
+            Cursor::from_byte_index(layout, self.anchor, self.anchor_affinity),
+            Cursor::from_byte_index(layout, self.focus, self.focus_affinity),
         );
         let next = match motion {
             EditorMotion::Left => selection.previous_visual(layout, extend),
@@ -441,10 +464,18 @@ impl TextEditor {
             }
         };
         let anchor = next.anchor().index();
+        let anchor_affinity = next.anchor().affinity();
         let focus = next.focus().index();
-        if anchor != self.anchor || focus != self.focus {
+        let focus_affinity = next.focus().affinity();
+        if anchor != self.anchor
+            || focus != self.focus
+            || anchor_affinity != self.anchor_affinity
+            || focus_affinity != self.focus_affinity
+        {
             self.anchor = anchor;
+            self.anchor_affinity = anchor_affinity;
             self.focus = focus;
+            self.focus_affinity = focus_affinity;
             self.touch();
         }
     }
@@ -452,13 +483,21 @@ impl TextEditor {
     pub fn click(&mut self, engine: &mut TextEngine, x: f32, y: f32, width: f32) {
         self.set_width(width);
         self.ensure_layout(engine);
-        let index = {
+        let cursor = {
             let layout = self.layout.as_ref().expect("the editor layout exists");
-            Cursor::from_point(layout, x, y).index()
+            Cursor::from_point(layout, x, y)
         };
-        if self.anchor != index || self.focus != index {
+        let index = cursor.index();
+        let affinity = cursor.affinity();
+        if self.anchor != index
+            || self.focus != index
+            || self.anchor_affinity != affinity
+            || self.focus_affinity != affinity
+        {
             self.anchor = index;
+            self.anchor_affinity = affinity;
             self.focus = index;
+            self.focus_affinity = affinity;
             self.touch();
         }
     }
@@ -466,27 +505,37 @@ impl TextEditor {
     pub fn drag(&mut self, engine: &mut TextEngine, x: f32, y: f32, width: f32) {
         self.set_width(width);
         self.ensure_layout(engine);
-        let index = {
+        let cursor = {
             let layout = self.layout.as_ref().expect("the editor layout exists");
-            Cursor::from_point(layout, x, y).index()
+            Cursor::from_point(layout, x, y)
         };
-        if self.focus != index {
+        let index = cursor.index();
+        let affinity = cursor.affinity();
+        if self.focus != index || self.focus_affinity != affinity {
             self.focus = index;
+            self.focus_affinity = affinity;
             self.touch();
         }
     }
 
     pub fn clear_selection(&mut self, _engine: &mut TextEngine) {
-        if self.focus != self.anchor {
+        if self.focus != self.anchor || self.focus_affinity != self.anchor_affinity {
             self.focus = self.anchor;
+            self.focus_affinity = self.anchor_affinity;
             self.touch();
         }
     }
 
     pub fn select_all(&mut self) {
-        if self.anchor != 0 || self.focus != self.content.len() {
+        if self.anchor != 0
+            || self.focus != self.content.len()
+            || self.anchor_affinity != Affinity::Downstream
+            || self.focus_affinity != Affinity::Downstream
+        {
             self.anchor = 0;
+            self.anchor_affinity = Affinity::Downstream;
             self.focus = self.content.len();
+            self.focus_affinity = Affinity::Downstream;
             self.touch();
         }
     }
@@ -499,9 +548,15 @@ impl TextEditor {
                 && self.content.is_char_boundary(range.end),
             "the selection range lies on text boundaries"
         );
-        if self.anchor != range.start || self.focus != range.end {
+        if self.anchor != range.start
+            || self.focus != range.end
+            || self.anchor_affinity != Affinity::Downstream
+            || self.focus_affinity != Affinity::Downstream
+        {
             self.anchor = range.start;
+            self.anchor_affinity = Affinity::Downstream;
             self.focus = range.end;
+            self.focus_affinity = Affinity::Downstream;
             self.touch();
         }
     }
@@ -521,7 +576,9 @@ impl TextEditor {
         self.record();
         self.replace(range.start, range.end, "");
         self.anchor = range.start;
+        self.anchor_affinity = Affinity::Downstream;
         self.focus = range.start;
+        self.focus_affinity = Affinity::Downstream;
         self.touch();
         Some(selected)
     }
@@ -530,11 +587,15 @@ impl TextEditor {
         if let Some(range) = self.preedit.take() {
             self.replace(range.start, range.end, "");
             self.anchor = range.start;
+            self.anchor_affinity = Affinity::Downstream;
             self.focus = range.start;
+            self.focus_affinity = Affinity::Downstream;
         } else if let Some(range) = self.selection_range() {
             self.replace(range.start, range.end, "");
             self.anchor = range.start;
+            self.anchor_affinity = Affinity::Downstream;
             self.focus = range.start;
+            self.focus_affinity = Affinity::Downstream;
         }
         let start = self.focus;
         if text.is_empty() {
@@ -543,7 +604,9 @@ impl TextEditor {
         }
         self.replace(start, start, text);
         self.focus = start + text.len();
+        self.focus_affinity = Affinity::Downstream;
         self.anchor = self.focus;
+        self.anchor_affinity = Affinity::Downstream;
         self.preedit = Some(start..self.focus);
         self.touch();
     }
@@ -554,7 +617,9 @@ impl TextEditor {
         };
         self.replace(range.start, range.end, "");
         self.anchor = range.start;
+        self.anchor_affinity = Affinity::Downstream;
         self.focus = range.start;
+        self.focus_affinity = Affinity::Downstream;
         self.touch();
         true
     }
@@ -585,10 +650,9 @@ impl TextEditor {
         self.ensure_layout(engine);
         let layout = self.layout.as_ref().expect("the editor layout exists");
         let shaped = convert_layout(layout);
-        let selection = Selection::new(
-            Cursor::from_byte_index(layout, self.anchor, Affinity::Downstream),
-            Cursor::from_byte_index(layout, self.focus, Affinity::Downstream),
-        );
+        let anchor = Cursor::from_byte_index(layout, self.anchor, self.anchor_affinity);
+        let focus = Cursor::from_byte_index(layout, self.focus, self.focus_affinity);
+        let selection = Selection::new(anchor, focus);
         let mut selection_rects = Vec::new();
         selection.geometry_with(layout, |rect, _| {
             selection_rects.push(rect_from_bbox(rect));
@@ -765,4 +829,115 @@ fn rect_from_bbox(bbox: parley::BoundingBox) -> Rect {
         (bbox.x1 - bbox.x0) as f32,
         (bbox.y1 - bbox.y0) as f32,
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::engine::TextDirection;
+
+    fn format(size: f32) -> TextFormat {
+        TextFormat {
+            size,
+            ..TextFormat::default()
+        }
+    }
+
+    #[test]
+    fn bidi_clicks_motion_selection_and_caret_geometry() {
+        let mut engine = TextEngine::new();
+        let rtl = TextFormat {
+            direction: TextDirection::Rtl,
+            ..format(20.0)
+        };
+        let text = "مرحبا";
+        let mut editor = TextEditor::new(&mut engine, text, &rtl, Some(200.0));
+        let layout = editor.layout(&mut engine, text, &rtl, Some(200.0));
+        let y = layout.size.height * 0.5;
+        editor.click(&mut engine, 199.5, y, 200.0);
+        assert!(
+            editor.focus <= 2,
+            "right edge is the logical start in RTL: {}",
+            editor.focus
+        );
+        editor.click(&mut engine, 0.5, y, 200.0);
+        assert_eq!(
+            editor.focus,
+            text.len(),
+            "left edge is the logical end in RTL"
+        );
+        editor.move_cursor(&mut engine, EditorMotion::BufferStart, false);
+        assert_eq!(editor.focus, 0);
+        let limit = text.chars().count() + 2;
+        let mut steps = 0;
+        while editor.focus < text.len() && steps < limit {
+            editor.move_cursor(&mut engine, EditorMotion::Left, false);
+            steps += 1;
+        }
+        assert_eq!(editor.focus, text.len());
+        editor.select(0..text.len());
+        let selected = editor.layout(&mut engine, text, &rtl, Some(200.0));
+        assert!(!selected.selection.is_empty());
+        assert!(
+            selected
+                .selection
+                .iter()
+                .all(|rect| rect.size.height > 0.0 && rect.size.width >= 0.0)
+        );
+        assert!(selected.caret.is_some());
+
+        let mixed_format = format(20.0);
+        let mixed = "abc مرحبا def";
+        let mut mixed_editor = TextEditor::new(&mut engine, mixed, &mixed_format, None);
+        let mixed_layout = mixed_editor.layout(&mut engine, mixed, &mixed_format, Some(220.0));
+        let line_height = mixed_layout.size.height;
+        let mut saw_upstream = false;
+        for step in 0..=48 {
+            let x = 220.0 * step as f32 / 48.0;
+            mixed_editor.click(&mut engine, x, line_height * 0.5, 220.0);
+            assert!(mixed.is_char_boundary(mixed_editor.focus));
+            saw_upstream |= mixed_editor.focus_affinity == Affinity::Upstream;
+            let first = mixed_editor.layout(&mut engine, mixed, &mixed_format, Some(220.0));
+            let second = mixed_editor.layout(&mut engine, mixed, &mixed_format, Some(220.0));
+            assert_eq!(first.caret, second.caret);
+            assert_eq!(first.selection, second.selection);
+        }
+        assert!(
+            saw_upstream,
+            "bidi boundary clicks retain upstream affinity"
+        );
+        mixed_editor.move_cursor(&mut engine, EditorMotion::BufferEnd, false);
+        mixed_editor.move_cursor(&mut engine, EditorMotion::BufferStart, false);
+        mixed_editor.move_cursor(&mut engine, EditorMotion::WordRight, true);
+        let layout = mixed_editor.layout(&mut engine, mixed, &mixed_format, Some(220.0));
+        assert!(!layout.selection.is_empty());
+    }
+
+    #[test]
+    fn ime_preedit_preserves_character_boundaries_and_selection_geometry() {
+        let mut engine = TextEngine::new();
+        let base = format(20.0);
+        let mut editor = TextEditor::new(&mut engine, "abcd", &base, Some(160.0));
+        editor.select(1..3);
+        editor.set_preedit("你好");
+        assert_eq!(editor.content(), "a你好d");
+        assert!(editor.has_preedit());
+        let layout = editor.layout(&mut engine, "abcd", &base, Some(160.0));
+        assert!(!layout.preedit.is_empty());
+        assert!(editor.content().is_char_boundary(editor.focus));
+        editor.set_preedit("世界");
+        assert_eq!(editor.content(), "a世界d");
+        layout_with(&mut editor, &mut engine, &base);
+        assert!(editor.finish_preedit());
+        assert!(!editor.has_preedit());
+        assert!(editor.insert("!"));
+        assert_eq!(editor.content(), "a世界!d");
+        editor.backspace(&mut engine);
+        assert_eq!(editor.content(), "a世界d");
+    }
+
+    fn layout_with(editor: &mut TextEditor, engine: &mut TextEngine, format: &TextFormat) {
+        let text = editor.content().to_string();
+        let _ = editor.layout(engine, &text, format, Some(160.0));
+    }
 }

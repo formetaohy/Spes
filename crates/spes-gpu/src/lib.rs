@@ -1,3 +1,4 @@
+use spes_color::{ColorSpace, OutputEncoding};
 use std::fmt::{self, Display, Formatter};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -239,23 +240,24 @@ impl GpuDevice {
         target: impl Into<wgpu::SurfaceTarget<'static>>,
         width: u32,
         height: u32,
+        options: SurfaceOptions,
     ) -> Surface {
+        assert!(
+            width > 0 && height > 0,
+            "a surface has a non-zero pixel size"
+        );
         let surface = self
             .instance
             .create_surface(target)
             .expect("the window provides a present surface");
         let capabilities = surface.get_capabilities(&self.adapter);
-        let format = capabilities
-            .formats
-            .iter()
-            .copied()
-            .find(wgpu::TextureFormat::is_srgb)
-            .or_else(|| capabilities.formats.first().copied())
-            .expect("the surface supports at least one texture format");
+        let hdr_info = surface.display_hdr_info(&self.adapter);
+        let choice = select_output(&capabilities, &hdr_info, options.color_space)
+            .expect("the present surface supports a renderable color space");
         let config = wgpu::SurfaceConfiguration {
             usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
-            format,
-            color_space: wgpu::SurfaceColorSpace::Auto,
+            format: choice.format,
+            color_space: to_wgpu_color_space(choice.color_space),
             width,
             height,
             present_mode: wgpu::PresentMode::Fifo,
@@ -267,35 +269,228 @@ impl GpuDevice {
         Surface {
             surface,
             config,
-            format,
+            color_space: choice.color_space,
+            encoding: output_encoding(choice.color_space, &hdr_info),
+            preference: options.color_space,
+            hdr_info,
         }
     }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub struct SurfaceOptions {
+    pub color_space: ColorSpacePreference,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum ColorSpacePreference {
+    #[default]
+    Auto,
+    Srgb,
+    WideGamut,
+    Hdr,
+}
+
+impl ColorSpacePreference {
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Auto => "auto",
+            Self::Srgb => "srgb",
+            Self::WideGamut => "wide-gamut",
+            Self::Hdr => "hdr",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SurfaceOutput {
+    pub format: wgpu::TextureFormat,
+    pub color_space: ColorSpace,
+}
+
+pub fn select_output(
+    capabilities: &wgpu::SurfaceCapabilities,
+    hdr_info: &wgpu::DisplayHdrInfo,
+    preference: ColorSpacePreference,
+) -> Option<SurfaceOutput> {
+    let hdr_order = [
+        ColorSpace::Bt2100Pq,
+        ColorSpace::ExtendedSrgbLinear,
+        ColorSpace::ExtendedSrgb,
+        ColorSpace::ExtendedDisplayP3,
+        ColorSpace::Bt2100Hlg,
+    ];
+    let wide_order = [ColorSpace::DisplayP3];
+    let sdr_order = [ColorSpace::Srgb];
+    let spaces: Vec<ColorSpace> = match preference {
+        ColorSpacePreference::Srgb => sdr_order.to_vec(),
+        ColorSpacePreference::WideGamut => wide_order.into_iter().chain(sdr_order).collect(),
+        ColorSpacePreference::Hdr => hdr_order
+            .into_iter()
+            .chain(wide_order)
+            .chain(sdr_order)
+            .collect(),
+        ColorSpacePreference::Auto => {
+            if hdr_is_active(hdr_info) {
+                hdr_order
+                    .into_iter()
+                    .chain(wide_order)
+                    .chain(sdr_order)
+                    .collect()
+            } else {
+                wide_order.into_iter().chain(sdr_order).collect()
+            }
+        }
+    };
+    for color_space in spaces {
+        let Some(flag) = to_wgpu_color_space(color_space).to_color_spaces() else {
+            continue;
+        };
+        for format in format_order(color_space) {
+            let supported = capabilities
+                .format_capabilities
+                .iter()
+                .any(|entry| entry.format == *format && entry.color_spaces.contains(flag));
+            if supported {
+                return Some(SurfaceOutput {
+                    format: *format,
+                    color_space,
+                });
+            }
+        }
+    }
+    None
+}
+
+fn hdr_is_active(info: &wgpu::DisplayHdrInfo) -> bool {
+    info.tone_map_headroom()
+        .is_some_and(|headroom| headroom > 1.0)
+        || info.coarse.and_then(|coarse| coarse.high_dynamic_range) == Some(true)
+}
+
+fn format_order(color_space: ColorSpace) -> &'static [wgpu::TextureFormat] {
+    use wgpu::TextureFormat;
+    match color_space {
+        ColorSpace::Srgb => &[
+            TextureFormat::Bgra8UnormSrgb,
+            TextureFormat::Rgba8UnormSrgb,
+            TextureFormat::Bgra8Unorm,
+            TextureFormat::Rgba8Unorm,
+            TextureFormat::Rgba16Float,
+            TextureFormat::Rgb10a2Unorm,
+        ],
+        ColorSpace::DisplayP3 => &[
+            TextureFormat::Bgra8Unorm,
+            TextureFormat::Rgba8Unorm,
+            TextureFormat::Rgba16Float,
+        ],
+        ColorSpace::ExtendedSrgbLinear
+        | ColorSpace::ExtendedSrgb
+        | ColorSpace::ExtendedDisplayP3 => &[TextureFormat::Rgba16Float],
+        ColorSpace::Bt2100Pq | ColorSpace::Bt2100Hlg => {
+            &[TextureFormat::Rgb10a2Unorm, TextureFormat::Rgba16Float]
+        }
+    }
+}
+
+fn to_wgpu_color_space(color_space: ColorSpace) -> wgpu::SurfaceColorSpace {
+    match color_space {
+        ColorSpace::Srgb => wgpu::SurfaceColorSpace::Srgb,
+        ColorSpace::ExtendedSrgbLinear => wgpu::SurfaceColorSpace::ExtendedSrgbLinear,
+        ColorSpace::DisplayP3 => wgpu::SurfaceColorSpace::DisplayP3,
+        ColorSpace::Bt2100Pq => wgpu::SurfaceColorSpace::Bt2100Pq,
+        ColorSpace::Bt2100Hlg => wgpu::SurfaceColorSpace::Bt2100Hlg,
+        ColorSpace::ExtendedSrgb => wgpu::SurfaceColorSpace::ExtendedSrgb,
+        ColorSpace::ExtendedDisplayP3 => wgpu::SurfaceColorSpace::ExtendedDisplayP3,
+    }
+}
+
+fn output_encoding(color_space: ColorSpace, hdr_info: &wgpu::DisplayHdrInfo) -> OutputEncoding {
+    let reference_white_nits = hdr_info
+        .luminance
+        .and_then(|luminance| luminance.sdr_white_nits)
+        .filter(|nits| nits.is_finite() && *nits > 0.0)
+        .unwrap_or(203.0);
+    let peak_nits = hdr_info
+        .luminance
+        .and_then(|luminance| luminance.max_nits)
+        .filter(|nits| nits.is_finite() && *nits > 0.0)
+        .unwrap_or(1000.0)
+        .max(reference_white_nits);
+    OutputEncoding::new(color_space, reference_white_nits, peak_nits)
 }
 
 pub struct Surface {
     surface: wgpu::Surface<'static>,
     config: wgpu::SurfaceConfiguration,
-    format: wgpu::TextureFormat,
+    color_space: ColorSpace,
+    encoding: OutputEncoding,
+    preference: ColorSpacePreference,
+    hdr_info: wgpu::DisplayHdrInfo,
 }
 
 impl Surface {
     pub fn format(&self) -> wgpu::TextureFormat {
-        self.format
+        self.config.format
+    }
+
+    pub fn color_space(&self) -> ColorSpace {
+        self.color_space
+    }
+
+    pub fn encoding(&self) -> OutputEncoding {
+        self.encoding
+    }
+
+    pub fn preference(&self) -> ColorSpacePreference {
+        self.preference
+    }
+
+    pub fn hdr_info(&self) -> &wgpu::DisplayHdrInfo {
+        &self.hdr_info
     }
 
     pub fn size(&self) -> (u32, u32) {
         (self.config.width, self.config.height)
     }
 
-    pub fn resize(&mut self, device: &wgpu::Device, width: u32, height: u32) {
+    pub fn resize(&mut self, gpu: &GpuDevice, width: u32, height: u32) {
         assert!(width > 0 && height > 0, "a surface has a non-zero size");
         self.config.width = width;
         self.config.height = height;
-        self.surface.configure(device, &self.config);
+        self.surface.configure(&gpu.device, &self.config);
     }
 
-    pub fn reconfigure(&mut self, device: &wgpu::Device) {
-        self.surface.configure(device, &self.config);
+    pub fn reconfigure(&mut self, gpu: &GpuDevice) {
+        self.surface.configure(&gpu.device, &self.config);
+    }
+
+    pub fn set_color_space_preference(
+        &mut self,
+        gpu: &GpuDevice,
+        preference: ColorSpacePreference,
+    ) -> bool {
+        self.preference = preference;
+        self.renegotiate(gpu)
+    }
+
+    pub fn renegotiate(&mut self, gpu: &GpuDevice) -> bool {
+        let capabilities = self.surface.get_capabilities(&gpu.adapter);
+        let hdr_info = self.surface.display_hdr_info(&gpu.adapter);
+        let choice = select_output(&capabilities, &hdr_info, self.preference)
+            .expect("the present surface supports a renderable color space");
+        let encoding = output_encoding(choice.color_space, &hdr_info);
+        self.hdr_info = hdr_info;
+        if choice.format == self.config.format && choice.color_space == self.color_space {
+            self.encoding = encoding;
+            return false;
+        }
+        self.config.format = choice.format;
+        self.config.color_space = to_wgpu_color_space(choice.color_space);
+        self.surface.configure(&gpu.device, &self.config);
+        self.color_space = choice.color_space;
+        self.encoding = encoding;
+        true
     }
 
     pub fn acquire(&mut self) -> AcquiredSurface {
@@ -319,4 +514,124 @@ pub enum AcquiredSurface {
     Outdated,
     Lost,
     Skipped,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use wgpu::{
+        DisplayCoarseRange, DisplayGamut, DisplayLuminance, SurfaceColorSpaces,
+        SurfaceFormatCapabilities,
+    };
+
+    fn capabilities(
+        entries: &[(wgpu::TextureFormat, SurfaceColorSpaces)],
+    ) -> wgpu::SurfaceCapabilities {
+        wgpu::SurfaceCapabilities {
+            formats: entries
+                .iter()
+                .filter(|(_, color_spaces)| color_spaces.contains(SurfaceColorSpaces::SRGB))
+                .map(|(format, _)| *format)
+                .collect(),
+            format_capabilities: entries
+                .iter()
+                .map(|(format, color_spaces)| SurfaceFormatCapabilities {
+                    format: *format,
+                    color_spaces: *color_spaces,
+                })
+                .collect(),
+            present_modes: vec![wgpu::PresentMode::Fifo],
+            alpha_modes: vec![wgpu::CompositeAlphaMode::Auto],
+            usages: wgpu::TextureUsages::RENDER_ATTACHMENT,
+        }
+    }
+
+    #[test]
+    fn color_space_maps_to_wgpu_surface_spaces() {
+        for space in ColorSpace::ALL {
+            assert!(to_wgpu_color_space(space).is_hdr() == space.is_hdr());
+            assert_ne!(to_wgpu_color_space(space), wgpu::SurfaceColorSpace::Auto);
+        }
+    }
+
+    #[test]
+    fn negotiates_hdr_wide_gamut_and_sdr_surfaces() {
+        use wgpu::TextureFormat;
+        let caps = capabilities(&[
+            (TextureFormat::Bgra8UnormSrgb, SurfaceColorSpaces::SRGB),
+            (
+                TextureFormat::Bgra8Unorm,
+                SurfaceColorSpaces::SRGB | SurfaceColorSpaces::DISPLAY_P3,
+            ),
+            (
+                TextureFormat::Rgba16Float,
+                SurfaceColorSpaces::EXTENDED_SRGB_LINEAR | SurfaceColorSpaces::EXTENDED_SRGB,
+            ),
+            (TextureFormat::Rgb10a2Unorm, SurfaceColorSpaces::BT2100_PQ),
+        ]);
+        let sdr = wgpu::DisplayHdrInfo {
+            coarse: Some(DisplayCoarseRange {
+                high_dynamic_range: Some(false),
+                gamut: Some(DisplayGamut::DisplayP3),
+            }),
+            ..Default::default()
+        };
+        assert_eq!(
+            select_output(&caps, &sdr, ColorSpacePreference::Auto),
+            Some(SurfaceOutput {
+                format: TextureFormat::Bgra8Unorm,
+                color_space: ColorSpace::DisplayP3,
+            })
+        );
+        assert_eq!(
+            select_output(&caps, &sdr, ColorSpacePreference::Srgb),
+            Some(SurfaceOutput {
+                format: TextureFormat::Bgra8UnormSrgb,
+                color_space: ColorSpace::Srgb,
+            })
+        );
+        let hdr = wgpu::DisplayHdrInfo {
+            luminance: Some(DisplayLuminance {
+                max_nits: Some(1000.0),
+                max_full_frame_nits: Some(600.0),
+                min_nits: Some(0.05),
+                sdr_white_nits: Some(160.0),
+            }),
+            coarse: Some(DisplayCoarseRange {
+                high_dynamic_range: Some(true),
+                gamut: Some(DisplayGamut::Rec2020),
+            }),
+            ..Default::default()
+        };
+        let choice = select_output(&caps, &hdr, ColorSpacePreference::Auto).unwrap();
+        assert_eq!(choice.color_space, ColorSpace::Bt2100Pq);
+        assert_eq!(choice.format, TextureFormat::Rgb10a2Unorm);
+        let encoding = output_encoding(choice.color_space, &hdr);
+        assert_eq!(encoding.reference_white_nits, 160.0);
+        assert_eq!(encoding.peak_nits, 1000.0);
+        let no_pq = capabilities(&[(
+            TextureFormat::Rgba16Float,
+            SurfaceColorSpaces::EXTENDED_SRGB_LINEAR,
+        )]);
+        assert_eq!(
+            select_output(&no_pq, &hdr, ColorSpacePreference::Hdr),
+            Some(SurfaceOutput {
+                format: TextureFormat::Rgba16Float,
+                color_space: ColorSpace::ExtendedSrgbLinear,
+            })
+        );
+        let sdr_only = capabilities(&[(TextureFormat::Rgba8UnormSrgb, SurfaceColorSpaces::SRGB)]);
+        assert_eq!(
+            select_output(&sdr_only, &hdr, ColorSpacePreference::Hdr),
+            Some(SurfaceOutput {
+                format: TextureFormat::Rgba8UnormSrgb,
+                color_space: ColorSpace::Srgb,
+            })
+        );
+        let empty = capabilities(&[]);
+        assert_eq!(
+            select_output(&empty, &hdr, ColorSpacePreference::Auto),
+            None
+        );
+    }
 }

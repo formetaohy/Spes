@@ -113,6 +113,13 @@ pub enum TextAlign {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TextDirection {
+    Auto,
+    Ltr,
+    Rtl,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum TextWrap {
     None,
     Word,
@@ -295,6 +302,7 @@ pub struct TextStyle {
     pub decoration_color: Option<Color>,
     pub align: TextAlign,
     pub wrap: TextWrap,
+    pub direction: TextDirection,
 }
 
 impl Default for TextStyle {
@@ -313,6 +321,7 @@ impl Default for TextStyle {
             decoration_color: None,
             align: TextAlign::Left,
             wrap: TextWrap::WordOrGlyph,
+            direction: TextDirection::Auto,
         }
     }
 }
@@ -588,6 +597,7 @@ pub struct StylePatch {
     pub font_variations: Option<Vec<FontVariation>>,
     pub text_decoration: Option<TextDecoration>,
     pub text_decoration_color: Option<Color>,
+    pub text_direction: Option<TextDirection>,
 }
 
 impl StylePatch {
@@ -742,6 +752,9 @@ impl StylePatch {
         if let Some(value) = self.text_decoration_color {
             style.text.decoration_color = Some(value);
         }
+        if let Some(value) = self.text_direction {
+            style.text.direction = value;
+        }
     }
 
     pub fn text_patch(&self) -> TextStylePatch {
@@ -851,6 +864,7 @@ pub const STYLE_PROPERTIES: &[&str] = &[
     "text_decoration",
     "text_decoration_color",
     "text_align",
+    "text_direction",
     "wrap",
 ];
 

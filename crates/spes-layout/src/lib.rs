@@ -1089,6 +1089,11 @@ pub fn text_format(style: &TextStyle) -> TextFormat {
             TextAlign::Center => spes_text::TextAlign::Center,
             TextAlign::Right => spes_text::TextAlign::Right,
         },
+        direction: match style.direction {
+            spes_document::TextDirection::Auto => spes_text::TextDirection::Auto,
+            spes_document::TextDirection::Ltr => spes_text::TextDirection::Ltr,
+            spes_document::TextDirection::Rtl => spes_text::TextDirection::Rtl,
+        },
     }
 }
 
@@ -1277,5 +1282,32 @@ mod tests {
             Size::new(100.0, 100.0),
         );
         assert!(rects.contains_key(&added));
+    }
+
+    #[test]
+    fn maps_text_direction_into_layout_style() {
+        let file = parse_document(
+            r##"
+            [ui]
+            width = 160
+            height = 40
+
+            [[ui.children]]
+            name = "rtl"
+            text = "abc"
+            text_direction = "rtl"
+            text_align = "left"
+            font_size = 20
+            "##,
+        );
+        let store = Store::new(file.data);
+        let resolved = file.document.resolve(&store);
+        let rtl = file.document.find("rtl").unwrap();
+        assert_eq!(
+            resolved[&rtl].style.text.direction,
+            spes_document::TextDirection::Rtl
+        );
+        let format = text_format(&resolved[&rtl].style.text);
+        assert_eq!(format.direction, spes_text::TextDirection::Rtl);
     }
 }

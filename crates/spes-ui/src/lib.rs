@@ -2913,6 +2913,18 @@ mod tests {
         );
         assert_eq!(ui.store().expect(&Path::parse("name")).as_text(), "Reset");
         assert!(!ui.scene().is_empty());
+        ui.set_focus(Some(field));
+        assert!(ui.select_all());
+        let preedit = ImeEvent::Preedit {
+            text: "世界".into(),
+            cursor: Some((3, 3)),
+        };
+        ui.ime(preedit);
+        assert_eq!(ui.store().expect(&Path::parse("name")).as_text(), "Reset");
+        let commit = ImeEvent::Commit("世界!".into());
+        ui.ime(commit);
+        assert_eq!(ui.store().expect(&Path::parse("name")).as_text(), "世界!");
+        assert_eq!(ui.ime_preedit(), None);
     }
 
     #[test]

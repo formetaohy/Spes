@@ -2704,6 +2704,7 @@ name = "spes-gpu"
 version = "0.1.0"
 dependencies = [
  "pollster",
+ "spes-color",
  "wgpu",
 ]
 
@@ -2760,6 +2761,7 @@ dependencies = [
  "spes-gpu",
  "spes-render",
  "spes-ui",
+ "toml",
  "wgpu",
  "winit",
 ]
@@ -2770,6 +2772,7 @@ version = "0.1.0"
 dependencies = [
  "bytemuck",
  "pollster",
+ "spes-color",
  "spes-data",
  "spes-document",
  "spes-geometry",

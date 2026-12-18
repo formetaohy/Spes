@@ -7,7 +7,7 @@ use crate::style::{
     FontStretch, FontStyle, FontVariation, Gradient, GradientDirection, GradientStop,
     ImageBackground, ImageFit, Justify, Overflow, Position, Role, STYLE_PROPERTIES, Spring,
     StateStyles, Style, StyleBinding, StyleLayer, StylePatch, TextAlign, TextDecoration,
-    TextStylePatch, TextWrap, Transition, UnderlineStyle, is_style_property,
+    TextDirection, TextStylePatch, TextWrap, Transition, UnderlineStyle, is_style_property,
     is_text_style_property,
 };
 use crate::validation::Validation;
@@ -508,6 +508,7 @@ const NODE_KEYS: &[&str] = &[
     "text_decoration",
     "text_decoration_color",
     "text_align",
+    "text_direction",
     "wrap",
     "pointer",
     "for_each",
@@ -1057,6 +1058,14 @@ pub(crate) fn apply_style_property(patch: &mut StylePatch, key: &str, value: &Va
                 "center" => TextAlign::Center,
                 "right" => TextAlign::Right,
                 other => panic!("unknown text_align {other:?}"),
+            })
+        }
+        "text_direction" => {
+            patch.text_direction = Some(match parse_name_value(value) {
+                "auto" => TextDirection::Auto,
+                "ltr" => TextDirection::Ltr,
+                "rtl" => TextDirection::Rtl,
+                other => panic!("unknown text_direction {other:?}"),
             })
         }
         "wrap" => {

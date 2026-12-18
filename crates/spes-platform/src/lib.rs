@@ -1,15 +1,21 @@
 mod accessibility;
 mod clipboard;
 mod input;
+pub mod schedule;
+pub mod state;
 
 pub use clipboard::{Clipboard, RuntimeContext};
+pub use schedule::FramePacer;
+use schedule::earliest_deadline;
+pub use state::{MonitorRect, WindowState, clamp_position};
 
 use spes_document::NodeId;
 use spes_geometry::{Point, Size};
-use spes_gpu::{AcquiredSurface, GpuDevice};
+use spes_gpu::{AcquiredSurface, ColorSpacePreference, GpuDevice, SurfaceOptions};
 use spes_render::{RenderFrame, RenderTarget, Renderer};
 use spes_ui::{GestureInput, KeyInput, PointerEvent, PointerPhase, Ui, UiEvent};
 use std::collections::HashMap;
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Instant;
 use winit::application::ApplicationHandler;
@@ -46,6 +52,8 @@ pub struct WindowOptions {
     pub width: u32,
     pub height: u32,
     pub debug_stats: bool,
+    pub color_space: ColorSpacePreference,
+    pub state_file: Option<PathBuf>,
 }
 
 impl Default for WindowOptions {
@@ -55,6 +63,8 @@ impl Default for WindowOptions {
             width: 800,
             height: 600,
             debug_stats: false,
+            color_space: ColorSpacePreference::Auto,
+            state_file: None,
         }
     }
 }
@@ -89,13 +99,17 @@ struct ViewEntry {
     accessibility: accesskit_winit::Adapter,
     accessibility_state: Option<(u64, Option<NodeId>)>,
     surface: Option<spes_gpu::Surface>,
+    color_space: ColorSpacePreference,
+    state_file: Option<PathBuf>,
     modifiers: ModifiersState,
-    cursor: Point,
+    cursor: PhysicalPosition<f64>,
     primary_touch: Option<u64>,
     last_frame: Instant,
     smoothed_frame_nanos: f64,
     ime_allowed: bool,
     debug_stats: bool,
+    pacer: FramePacer,
+    occluded: bool,
 }
 
 struct Runtime<A: Application> {
@@ -138,24 +152,108 @@ pub fn run(application: impl Application, windows: Vec<WindowOptions>) {
         .expect("the event loop runs");
 }
 
+fn monitor_refresh(window: &Window) -> Option<u32> {
+    window
+        .current_monitor()
+        .and_then(|monitor| monitor.refresh_rate_millihertz())
+}
+
+fn monitor_rects(event_loop: &ActiveEventLoop) -> Vec<MonitorRect> {
+    event_loop
+        .available_monitors()
+        .map(|monitor| MonitorRect {
+            position: monitor.position(),
+            size: monitor.size(),
+        })
+        .collect()
+}
+
+fn persist_state(entry: &ViewEntry) {
+    let Some(path) = &entry.state_file else {
+        return;
+    };
+    let physical = entry.window.inner_size();
+    if physical.width == 0 || physical.height == 0 {
+        return;
+    }
+    let scale = entry.window.scale_factor();
+    let state = WindowState {
+        logical_size: LogicalSize::new(
+            f64::from(physical.width) / scale,
+            f64::from(physical.height) / scale,
+        ),
+        position: entry.window.outer_position().ok(),
+        maximized: entry.window.is_maximized(),
+    };
+    state.save(path);
+}
+
 impl<A: Application> Runtime<A> {
+    fn cursor_point(&mut self, id: ViewId) -> Point {
+        let scale = self.application.ui(id).scale();
+        self.views.get(&id).map_or(Point::ZERO, |entry| {
+            Point::new(entry.cursor.x as f32 / scale, entry.cursor.y as f32 / scale)
+        })
+    }
+
+    fn sync_monitor(&mut self, id: ViewId) {
+        let Some(entry) = self.views.get_mut(&id) else {
+            return;
+        };
+        entry.pacer.refresh(monitor_refresh(&entry.window));
+    }
+
+    fn sync_surface_display(&mut self, id: ViewId) {
+        let Runtime { gpu, views, .. } = self;
+        let Some(gpu) = gpu.as_ref() else {
+            return;
+        };
+        let Some(entry) = views.get_mut(&id) else {
+            return;
+        };
+        if let Some(surface) = entry.surface.as_mut()
+            && surface.renegotiate(gpu)
+        {
+            entry.window.request_redraw();
+        }
+    }
+
     fn spawn_window(&mut self, event_loop: &ActiveEventLoop, options: WindowOptions) {
         assert!(
             options.width > 0 && options.height > 0,
             "the window has a non-zero logical size"
         );
+        let saved = options
+            .state_file
+            .as_ref()
+            .and_then(|path| WindowState::load(path));
+        let logical = saved.as_ref().map_or_else(
+            || LogicalSize::new(f64::from(options.width), f64::from(options.height)),
+            |state| state.logical_size,
+        );
         let attributes = Window::default_attributes()
             .with_title(options.title.clone())
-            .with_inner_size(LogicalSize::new(
-                f64::from(options.width),
-                f64::from(options.height),
-            ))
+            .with_inner_size(logical)
             .with_visible(false);
         let window = Arc::new(
             event_loop
                 .create_window(attributes)
                 .expect("the operating system creates a window"),
         );
+        if let Some(position) = saved.as_ref().and_then(|state| state.position) {
+            let scale = window.scale_factor();
+            let physical = window.inner_size();
+            let size = if physical.width > 0 && physical.height > 0 {
+                physical
+            } else {
+                PhysicalSize::new(
+                    (logical.width * scale).round().max(1.0) as u32,
+                    (logical.height * scale).round().max(1.0) as u32,
+                )
+            };
+            let monitors = monitor_rects(event_loop);
+            window.set_outer_position(clamp_position(position, size, &monitors));
+        }
         let accessibility = accesskit_winit::Adapter::with_event_loop_proxy(
             event_loop,
             &window,
@@ -183,24 +281,40 @@ impl<A: Application> Runtime<A> {
             ui.set_viewport(Size::new(width as f32 / scale, height as f32 / scale));
         }
         let gpu = self.gpu.as_ref().expect("the gpu is initialized");
-        let surface = gpu.create_surface(Arc::clone(&window), width, height);
+        let surface = gpu.create_surface(
+            Arc::clone(&window),
+            width,
+            height,
+            SurfaceOptions {
+                color_space: options.color_space,
+            },
+        );
         let window_id = window.id();
+        let mut pacer = FramePacer::default();
+        pacer.refresh(monitor_refresh(&window));
         let entry = ViewEntry {
             window: Arc::clone(&window),
             accessibility,
             accessibility_state: None,
             surface: Some(surface),
+            color_space: options.color_space,
+            state_file: options.state_file.clone(),
             modifiers: ModifiersState::empty(),
-            cursor: Point::ZERO,
+            cursor: PhysicalPosition::new(0.0, 0.0),
             primary_touch: None,
             last_frame: Instant::now(),
             smoothed_frame_nanos: 0.0,
             ime_allowed: false,
             debug_stats: options.debug_stats,
+            pacer,
+            occluded: false,
         };
         self.windows.insert(window_id, id);
         self.views.insert(id, entry);
         window.set_visible(true);
+        if saved.as_ref().is_some_and(|state| state.maximized) {
+            window.set_maximized(true);
+        }
         self.sync_ime(id);
         self.sync_accessibility(id);
         window.request_redraw();
@@ -210,6 +324,7 @@ impl<A: Application> Runtime<A> {
         let Some(entry) = self.views.remove(&id) else {
             return;
         };
+        persist_state(&entry);
         self.windows.remove(&entry.window.id());
         drop(entry);
         self.application.close(id);
@@ -219,14 +334,22 @@ impl<A: Application> Runtime<A> {
     }
 
     fn ensure_surface(&mut self, id: ViewId) {
-        let gpu = self.gpu.as_ref().expect("the gpu is initialized");
-        let Some(entry) = self.views.get_mut(&id) else {
+        let Runtime { gpu, views, .. } = self;
+        let gpu = gpu.as_ref().expect("the gpu is initialized");
+        let Some(entry) = views.get_mut(&id) else {
             return;
         };
         let physical = entry.window.inner_size();
         let width = physical.width.max(1);
         let height = physical.height.max(1);
-        entry.surface = Some(gpu.create_surface(Arc::clone(&entry.window), width, height));
+        entry.surface = Some(gpu.create_surface(
+            Arc::clone(&entry.window),
+            width,
+            height,
+            SurfaceOptions {
+                color_space: entry.color_space,
+            },
+        ));
         entry.ime_allowed = false;
     }
 
@@ -265,7 +388,7 @@ impl<A: Application> Runtime<A> {
         if let (Some(surface), Some(gpu)) = (entry.surface.as_mut(), self.gpu.as_ref()) {
             let (current_width, current_height) = surface.size();
             if current_width != physical.width || current_height != physical.height {
-                surface.resize(gpu.device(), physical.width, physical.height);
+                surface.resize(gpu, physical.width, physical.height);
             }
         }
         let ui = self.application.ui(id);
@@ -440,6 +563,7 @@ impl<A: Application> Runtime<A> {
             return FrameOutcome::Skipped;
         };
         let format = surface.format();
+        let encoding = surface.encoding();
         let acquired = {
             let entry = self.views.get_mut(&id).expect("the view exists");
             let surface = entry.surface.as_mut().expect("the surface exists");
@@ -496,7 +620,7 @@ impl<A: Application> Runtime<A> {
                     .expect("ui resources are not borrowed recursively");
                 renderer.render_with_images(
                     gpu,
-                    RenderTarget::new(&view, format),
+                    RenderTarget::new(&view, format, encoding),
                     ui.viewport(),
                     ui.scale(),
                     RenderFrame {
@@ -519,7 +643,7 @@ impl<A: Application> Runtime<A> {
         }
     }
 
-    fn render(&mut self, event_loop: &ActiveEventLoop, window_id: WindowId) {
+    fn render(&mut self, window_id: WindowId) {
         let Some(id) = self.windows.get(&window_id).copied() else {
             return;
         };
@@ -529,6 +653,17 @@ impl<A: Application> Runtime<A> {
         let now = Instant::now();
         let (seconds, frame_nanos) = {
             let entry = self.views.get_mut(&id).expect("the view exists");
+            if entry.occluded {
+                entry.pacer.cancel();
+                entry.last_frame = now;
+                return;
+            }
+            let physical = entry.window.inner_size();
+            if physical.width == 0 || physical.height == 0 {
+                entry.pacer.cancel();
+                entry.last_frame = now;
+                return;
+            }
             let seconds = now.duration_since(entry.last_frame).as_secs_f32();
             entry.last_frame = now;
             let frame_nanos = (f64::from(seconds) * 1e9).round() as u64;
@@ -546,6 +681,9 @@ impl<A: Application> Runtime<A> {
             ui.update();
             ui.advance(seconds)
         };
+        if let Some(entry) = self.views.get_mut(&id) {
+            entry.pacer.schedule(now, animating);
+        }
         let render_signature = self.resource_signature(id);
         let shared_changed = render_signature != signature;
         match self.render_frame(id, frame_nanos) {
@@ -554,7 +692,7 @@ impl<A: Application> Runtime<A> {
                 if let (Some(entry), Some(gpu)) = (self.views.get_mut(&id), self.gpu.as_ref())
                     && let Some(surface) = entry.surface.as_mut()
                 {
-                    surface.reconfigure(gpu.device());
+                    surface.reconfigure(gpu);
                 }
                 if let Some(entry) = self.views.get(&id) {
                     entry.window.request_redraw();
@@ -573,14 +711,6 @@ impl<A: Application> Runtime<A> {
         }
         if !animating {
             self.sync_accessibility(id);
-        }
-        if animating {
-            event_loop.set_control_flow(ControlFlow::Poll);
-            if let Some(entry) = self.views.get(&id) {
-                entry.window.request_redraw();
-            }
-        } else {
-            event_loop.set_control_flow(ControlFlow::Wait);
         }
     }
 
@@ -715,16 +845,43 @@ impl<A: Application> ApplicationHandler<RuntimeEvent> for Runtime<A> {
             }
             WindowEvent::ScaleFactorChanged { scale_factor, .. } => {
                 self.sync_viewport(id, scale_factor as f32);
-                self.sync_accessibility(id);
+                self.sync_monitor(id);
+                self.sync_surface_display(id);
+                let point = self.cursor_point(id);
+                let produced = self
+                    .application
+                    .ui(id)
+                    .pointer_event(PointerEvent::mouse(PointerPhase::Moved, point));
+                self.emit_many(id, produced);
                 window.request_redraw();
             }
-            WindowEvent::RedrawRequested => self.render(event_loop, window_id),
-            WindowEvent::CursorMoved { position, .. } => {
-                let scale = self.application.ui(id).scale();
-                let point = Point::new(position.x as f32 / scale, position.y as f32 / scale);
+            WindowEvent::Moved(_) => {
+                self.sync_monitor(id);
+                self.sync_surface_display(id);
+                window.request_redraw();
+            }
+            WindowEvent::Occluded(occluded) => {
                 if let Some(entry) = self.views.get_mut(&id) {
-                    entry.cursor = point;
+                    entry.occluded = occluded;
+                    if occluded {
+                        entry.pacer.cancel();
+                    } else {
+                        entry.last_frame = Instant::now();
+                    }
                 }
+                if !occluded {
+                    self.sync_monitor(id);
+                    self.sync_surface_display(id);
+                    self.sync_ime(id);
+                    window.request_redraw();
+                }
+            }
+            WindowEvent::RedrawRequested => self.render(window_id),
+            WindowEvent::CursorMoved { position, .. } => {
+                if let Some(entry) = self.views.get_mut(&id) {
+                    entry.cursor = position;
+                }
+                let point = self.cursor_point(id);
                 let produced = self
                     .application
                     .ui(id)
@@ -737,10 +894,7 @@ impl<A: Application> ApplicationHandler<RuntimeEvent> for Runtime<A> {
             }
             WindowEvent::MouseWheel { delta, phase, .. } => {
                 let scale = self.application.ui(id).scale();
-                let cursor = self
-                    .views
-                    .get(&id)
-                    .map_or(Point::ZERO, |entry| entry.cursor);
+                let cursor = self.cursor_point(id);
                 let input = input::scroll(delta, phase, scale);
                 self.application.ui(id).scroll(cursor, input);
                 self.emit(id, None);
@@ -750,10 +904,7 @@ impl<A: Application> ApplicationHandler<RuntimeEvent> for Runtime<A> {
                 button: MouseButton::Left,
                 ..
             } => {
-                let cursor = self
-                    .views
-                    .get(&id)
-                    .map_or(Point::ZERO, |entry| entry.cursor);
+                let cursor = self.cursor_point(id);
                 let phase = match state {
                     ElementState::Pressed => PointerPhase::Started,
                     ElementState::Released => PointerPhase::Ended,
@@ -801,10 +952,7 @@ impl<A: Application> ApplicationHandler<RuntimeEvent> for Runtime<A> {
                 self.emit_many(id, produced);
             }
             WindowEvent::PinchGesture { delta, phase, .. } => {
-                let cursor = self
-                    .views
-                    .get(&id)
-                    .map_or(Point::ZERO, |entry| entry.cursor);
+                let cursor = self.cursor_point(id);
                 let produced = self.application.ui(id).gesture(GestureInput {
                     kind: spes_ui::GestureKind::Pinch {
                         scale: if delta.is_finite() {
@@ -819,10 +967,7 @@ impl<A: Application> ApplicationHandler<RuntimeEvent> for Runtime<A> {
                 self.emit(id, produced);
             }
             WindowEvent::RotationGesture { delta, phase, .. } => {
-                let cursor = self
-                    .views
-                    .get(&id)
-                    .map_or(Point::ZERO, |entry| entry.cursor);
+                let cursor = self.cursor_point(id);
                 let produced = self.application.ui(id).gesture(GestureInput {
                     kind: spes_ui::GestureKind::Rotate {
                         radians: if delta.is_finite() {
@@ -838,10 +983,7 @@ impl<A: Application> ApplicationHandler<RuntimeEvent> for Runtime<A> {
             }
             WindowEvent::PanGesture { delta, phase, .. } => {
                 let scale = self.application.ui(id).scale();
-                let cursor = self
-                    .views
-                    .get(&id)
-                    .map_or(Point::ZERO, |entry| entry.cursor);
+                let cursor = self.cursor_point(id);
                 let produced = self.application.ui(id).gesture(GestureInput {
                     kind: spes_ui::GestureKind::Pan {
                         delta: Point::new(delta.x / scale, delta.y / scale),
@@ -852,10 +994,7 @@ impl<A: Application> ApplicationHandler<RuntimeEvent> for Runtime<A> {
                 self.emit(id, produced);
             }
             WindowEvent::DoubleTapGesture { .. } => {
-                let cursor = self
-                    .views
-                    .get(&id)
-                    .map_or(Point::ZERO, |entry| entry.cursor);
+                let cursor = self.cursor_point(id);
                 let produced = self.application.ui(id).gesture(GestureInput {
                     kind: spes_ui::GestureKind::DoubleTap,
                     phase: spes_ui::GesturePhase::Ended,
@@ -894,6 +1033,8 @@ impl<A: Application> ApplicationHandler<RuntimeEvent> for Runtime<A> {
                 if let Some(entry) = self.views.get_mut(&id) {
                     entry.ime_allowed = false;
                 }
+                self.sync_monitor(id);
+                self.sync_surface_display(id);
                 self.sync_ime(id);
             }
             _ => {}
@@ -901,20 +1042,38 @@ impl<A: Application> ApplicationHandler<RuntimeEvent> for Runtime<A> {
     }
 
     fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
+        let now = Instant::now();
         let ids: Vec<ViewId> = self.views.keys().copied().collect();
-        let mut any_animating = false;
+        let mut deadlines = Vec::new();
         for id in ids {
-            if self.application.ui(id).is_animating() {
-                any_animating = true;
-                if let Some(entry) = self.views.get(&id) {
-                    entry.window.request_redraw();
-                }
+            let animating = self.application.ui(id).is_animating();
+            let Some(entry) = self.views.get_mut(&id) else {
+                continue;
+            };
+            if entry.occluded || !animating {
+                entry.pacer.cancel();
+                continue;
+            }
+            let Some(deadline) = entry.pacer.deadline() else {
+                entry.window.request_redraw();
+                continue;
+            };
+            if entry.pacer.is_due(now) {
+                entry.window.request_redraw();
+            } else {
+                deadlines.push(Some(deadline));
             }
         }
-        if any_animating {
-            event_loop.set_control_flow(ControlFlow::Poll);
+        if let Some(deadline) = earliest_deadline(deadlines) {
+            event_loop.set_control_flow(ControlFlow::WaitUntil(deadline));
         } else {
             event_loop.set_control_flow(ControlFlow::Wait);
+        }
+    }
+
+    fn exiting(&mut self, _event_loop: &ActiveEventLoop) {
+        for entry in self.views.values() {
+            persist_state(entry);
         }
     }
 }

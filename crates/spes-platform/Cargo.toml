@@ -18,5 +18,6 @@ spes-geometry = { workspace = true }
 spes-gpu = { workspace = true }
 spes-render = { workspace = true }
 spes-ui = { workspace = true }
+toml = { workspace = true }
 wgpu = { workspace = true }
 winit = { workspace = true }
