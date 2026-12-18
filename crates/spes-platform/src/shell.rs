@@ -3,62 +3,23 @@ use muda::{
     CheckMenuItem, IconMenuItem, IsMenuItem, Menu, MenuId, MenuItem, PredefinedMenuItem, Submenu,
 };
 use spes_document::{ResolvedMenu, ResolvedMenuEntry, ResolvedMenuItem, ResolvedSubmenu};
+use spes_image::ImageData;
 use spes_ui::{Key, KeyChord, NamedKey, Ui};
 use std::collections::HashMap;
 use tray_icon::{TrayIcon, TrayIconBuilder, TrayIconEvent};
 use winit::window::Window;
 
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct TrayIconData {
-    width: u32,
-    height: u32,
-    rgba: Vec<u8>,
-}
-
-impl TrayIconData {
-    pub fn from_rgba(width: u32, height: u32, rgba: Vec<u8>) -> Self {
-        assert!(width > 0 && height > 0, "a tray icon has a non-zero size");
-        let expected = width
-            .checked_mul(height)
-            .and_then(|pixels| usize::try_from(pixels).ok())
-            .and_then(|pixels| pixels.checked_mul(4))
-            .expect("the tray icon byte count fits in memory");
-        assert_eq!(
-            rgba.len(),
-            expected,
-            "a tray icon stores tightly packed RGBA pixels"
-        );
-        Self {
-            width,
-            height,
-            rgba,
-        }
-    }
-
-    pub fn width(&self) -> u32 {
-        self.width
-    }
-
-    pub fn height(&self) -> u32 {
-        self.height
-    }
-
-    pub fn rgba(&self) -> &[u8] {
-        &self.rgba
-    }
-}
-
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct TrayOptions {
     pub tooltip: String,
-    pub icon: TrayIconData,
+    pub icon: ImageData,
     pub menu: Option<String>,
     pub on_click: Option<String>,
     pub menu_on_left_click: bool,
 }
 
 impl TrayOptions {
-    pub fn new(tooltip: impl Into<String>, icon: TrayIconData) -> Self {
+    pub fn new(tooltip: impl Into<String>, icon: ImageData) -> Self {
         Self {
             tooltip: tooltip.into(),
             icon,
@@ -710,9 +671,9 @@ impl Shell {
         });
         self.tray_state = resolved.cloned();
         let icon = tray_icon::Icon::from_rgba(
-            options.icon.rgba.clone(),
-            options.icon.width,
-            options.icon.height,
+            options.icon.pixels().to_vec(),
+            options.icon.width(),
+            options.icon.height(),
         )
         .expect("the tray icon pixels are valid");
         let tray_menu = menu

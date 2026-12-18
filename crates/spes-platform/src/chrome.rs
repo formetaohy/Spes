@@ -51,6 +51,11 @@ pub fn preferred_theme(preference: ThemePreference) -> Option<Theme> {
     }
 }
 
+pub fn window_icon(data: &spes_image::ImageData) -> winit::window::Icon {
+    winit::window::Icon::from_rgba(data.pixels().to_vec(), data.width(), data.height())
+        .expect("the window icon pixels are valid")
+}
+
 pub fn effective_scheme(preference: ThemePreference, window: &Window) -> ColorScheme {
     match preference {
         ThemePreference::Light => ColorScheme::Light,

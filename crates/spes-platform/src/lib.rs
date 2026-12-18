@@ -1,6 +1,7 @@
 mod accessibility;
 mod chrome;
 mod clipboard;
+mod context;
 mod drag;
 mod drag_source;
 mod input;
@@ -8,15 +9,22 @@ mod motion;
 pub mod schedule;
 mod shell;
 pub mod state;
+mod system;
 
 pub use chrome::{BackdropMaterial, ThemePreference, WindowChrome};
-pub use clipboard::{Clipboard, ClipboardEvent, ClipboardRequestId, RuntimeContext};
+pub use clipboard::{Clipboard, ClipboardEvent, ClipboardRequestId};
+pub use context::RuntimeContext;
 pub use drag::DragEvent;
 use drag::Shared as DragShared;
 pub use schedule::FramePacer;
 use schedule::earliest_deadline;
-pub use shell::{TrayIconData, TrayOptions};
+pub use shell::TrayOptions;
+pub use spes_image::ImageData;
 pub use state::{MonitorRect, WindowState, clamp_position};
+pub use system::{
+    FileDialogFilter, FileDialogKind, FileDialogOptions, FileDialogResult, SystemError,
+    SystemEvent, SystemRequestId,
+};
 
 pub fn native_app_menu_supported() -> bool {
     shell::Shell::native_app_menu_supported()
@@ -24,7 +32,10 @@ pub fn native_app_menu_supported() -> bool {
 
 #[cfg(feature = "automation")]
 pub mod automation {
-    use crate::{FrameOutcome, RuntimeContext, RuntimeEvent, ViewId};
+    use crate::{
+        FileDialogResult, FrameOutcome, RuntimeContext, RuntimeEvent, SystemError, SystemEvent,
+        SystemRequestId, ViewId,
+    };
 
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
     pub enum SurfaceFault {
@@ -57,6 +68,48 @@ pub mod automation {
                 id: muda::MenuId::new(id),
             }));
         }
+
+        pub fn inject_file_dialog(
+            &self,
+            view: ViewId,
+            result: FileDialogResult,
+        ) -> SystemRequestId {
+            let request = self.allocate_system_request();
+            self.send(RuntimeEvent::System(SystemEvent::Dialog {
+                request,
+                view,
+                result,
+            }));
+            request
+        }
+
+        pub fn inject_open_url(
+            &self,
+            view: ViewId,
+            result: Result<(), SystemError>,
+        ) -> SystemRequestId {
+            let request = self.allocate_system_request();
+            self.send(RuntimeEvent::System(SystemEvent::OpenUrl {
+                request,
+                view,
+                result,
+            }));
+            request
+        }
+
+        pub fn inject_reveal_path(
+            &self,
+            view: ViewId,
+            result: Result<(), SystemError>,
+        ) -> SystemRequestId {
+            let request = self.allocate_system_request();
+            self.send(RuntimeEvent::System(SystemEvent::RevealPath {
+                request,
+                view,
+                result,
+            }));
+            request
+        }
     }
 }
 use spes_document::{NodeId, WindowAction};
@@ -74,7 +127,7 @@ use winit::dpi::{LogicalSize, PhysicalPosition, PhysicalSize};
 use winit::event::{ElementState, MouseButton, TouchPhase, WindowEvent};
 use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop, EventLoopProxy};
 use winit::keyboard::{Key as WinitKey, ModifiersState};
-use winit::window::{CursorIcon, ResizeDirection, Window, WindowId};
+use winit::window::{CursorIcon, Fullscreen, ResizeDirection, Window, WindowId};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct ViewId(u32);
@@ -83,6 +136,28 @@ impl ViewId {
     pub fn raw(self) -> u32 {
         self.0
     }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct MonitorStatus {
+    pub name: Option<String>,
+    pub position: PhysicalPosition<i32>,
+    pub size: PhysicalSize<u32>,
+    pub scale_factor: f64,
+    pub refresh_rate_millihertz: Option<u32>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct WindowStatus {
+    pub title: String,
+    pub icon: Option<(u32, u32)>,
+    pub fullscreen: bool,
+    pub maximized: bool,
+    pub focused: bool,
+    pub scale_factor: f64,
+    pub inner_size: PhysicalSize<u32>,
+    pub position: Option<PhysicalPosition<i32>>,
+    pub monitor: Option<MonitorStatus>,
 }
 
 pub enum RuntimeEvent {
@@ -98,6 +173,42 @@ pub enum RuntimeEvent {
         view: ViewId,
         chrome: WindowChrome,
     },
+    SetFullscreen {
+        view: ViewId,
+        fullscreen: bool,
+    },
+    ToggleFullscreen {
+        view: ViewId,
+    },
+    SetWindowTitle {
+        view: ViewId,
+        title: String,
+    },
+    SetWindowIcon {
+        view: ViewId,
+        icon: Option<ImageData>,
+    },
+    RequestFileDialog {
+        request: SystemRequestId,
+        view: ViewId,
+        options: FileDialogOptions,
+    },
+    RequestOpenUrl {
+        request: SystemRequestId,
+        view: ViewId,
+        url: String,
+    },
+    RequestOpenPath {
+        request: SystemRequestId,
+        view: ViewId,
+        path: PathBuf,
+    },
+    RequestRevealPath {
+        request: SystemRequestId,
+        view: ViewId,
+        path: PathBuf,
+    },
+    System(SystemEvent),
     RequestRedraw(ViewId),
     Clipboard(ClipboardEvent),
     RequestCapture(ViewId),
@@ -123,8 +234,10 @@ impl From<accesskit_winit::Event> for RuntimeEvent {
 
 pub struct WindowOptions {
     pub title: String,
+    pub icon: Option<ImageData>,
     pub width: u32,
     pub height: u32,
+    pub fullscreen: bool,
     pub debug_stats: bool,
     pub color_space: ColorSpacePreference,
     pub state_file: Option<PathBuf>,
@@ -136,8 +249,10 @@ impl Default for WindowOptions {
     fn default() -> Self {
         Self {
             title: "Spes".to_string(),
+            icon: None,
             width: 800,
             height: 600,
+            fullscreen: false,
             debug_stats: false,
             color_space: ColorSpacePreference::Auto,
             state_file: None,
@@ -185,6 +300,14 @@ pub trait Application: 'static {
     fn close(&mut self, view: ViewId, context: &mut RuntimeContext) {
         let _ = (view, context);
     }
+
+    fn window_state(&mut self, view: ViewId, status: &WindowStatus, context: &mut RuntimeContext) {
+        let _ = (view, status, context);
+    }
+
+    fn system(&mut self, event: SystemEvent, context: &mut RuntimeContext) {
+        let _ = (event, context);
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -220,6 +343,14 @@ struct ViewEntry {
     pacer: FramePacer,
     occluded: bool,
     chrome: WindowChrome,
+    title: String,
+    title_override: Option<String>,
+    icon: Option<ImageData>,
+    icon_override: Option<Option<ImageData>>,
+    metadata_revision: Option<(u64, u64, u64)>,
+    cursor_icon: CursorIcon,
+    windowed_state: WindowState,
+    window_status: Option<WindowStatus>,
     last_title_click: Option<Instant>,
     alt_armed: bool,
     alt_used: bool,
@@ -308,20 +439,30 @@ fn persist_state(entry: &ViewEntry) {
     let Some(path) = &entry.state_file else {
         return;
     };
+    entry.windowed_state.save(path);
+}
+
+fn update_windowed_state(entry: &mut ViewEntry) {
+    if entry.window.fullscreen().is_some() || entry.window.is_minimized().unwrap_or(false) {
+        return;
+    }
+    if entry.window.is_maximized() {
+        entry.windowed_state.maximized = true;
+        return;
+    }
     let physical = entry.window.inner_size();
     if physical.width == 0 || physical.height == 0 {
         return;
     }
     let scale = entry.window.scale_factor();
-    let state = WindowState {
+    entry.windowed_state = WindowState {
         logical_size: LogicalSize::new(
             f64::from(physical.width) / scale,
             f64::from(physical.height) / scale,
         ),
         position: entry.window.outer_position().ok(),
-        maximized: entry.window.is_maximized(),
+        maximized: false,
     };
-    state.save(path);
 }
 
 impl<A: Application> Runtime<A> {
@@ -354,6 +495,105 @@ impl<A: Application> Runtime<A> {
         }
     }
 
+    fn sync_window_metadata(&mut self, id: ViewId) -> bool {
+        if !self.views.contains_key(&id) {
+            return false;
+        }
+        let revision = self.application.ui(id).window_metadata_revision();
+        if self
+            .views
+            .get(&id)
+            .is_some_and(|entry| entry.metadata_revision == Some(revision))
+        {
+            return false;
+        }
+        let (title, icon) = {
+            let ui = self.application.ui(id);
+            (ui.window_title(), ui.window_icon())
+        };
+        let Some(entry) = self.views.get_mut(&id) else {
+            return false;
+        };
+        entry.metadata_revision = Some(revision);
+        let mut changed = false;
+        let title = entry.title_override.clone().or(title);
+        if let Some(title) = title
+            && entry.title != title
+        {
+            entry.window.set_title(&title);
+            entry.title = title;
+            changed = true;
+        }
+        if entry.icon_override.is_none()
+            && let Some(icon) = icon
+            && entry.icon.as_ref() != Some(&icon)
+        {
+            entry
+                .window
+                .set_window_icon(Some(chrome::window_icon(&icon)));
+            entry.icon = Some(icon);
+            changed = true;
+        }
+        changed
+    }
+
+    fn sync_window_status(&mut self, id: ViewId) {
+        let status = {
+            let Some(entry) = self.views.get_mut(&id) else {
+                return;
+            };
+            let window = &entry.window;
+            let monitor = window.current_monitor().map(|monitor| MonitorStatus {
+                name: monitor.name(),
+                position: monitor.position(),
+                size: monitor.size(),
+                scale_factor: monitor.scale_factor(),
+                refresh_rate_millihertz: monitor.refresh_rate_millihertz(),
+            });
+            WindowStatus {
+                title: entry.title.clone(),
+                icon: entry
+                    .icon
+                    .as_ref()
+                    .map(|icon| (icon.width(), icon.height())),
+                fullscreen: window.fullscreen().is_some(),
+                maximized: window.is_maximized(),
+                focused: window.has_focus(),
+                scale_factor: window.scale_factor(),
+                inner_size: window.inner_size(),
+                position: window.outer_position().ok(),
+                monitor,
+            }
+        };
+        let changed = self
+            .views
+            .get(&id)
+            .is_some_and(|entry| entry.window_status.as_ref() != Some(&status));
+        if !changed {
+            return;
+        }
+        if let Some(entry) = self.views.get_mut(&id) {
+            entry.window_status = Some(status.clone());
+        }
+        self.application
+            .window_state(id, &status, &mut self.context);
+    }
+
+    fn apply_fullscreen(&mut self, id: ViewId, fullscreen: bool) {
+        if let Some(entry) = self.views.get_mut(&id) {
+            if fullscreen {
+                update_windowed_state(entry);
+            }
+            entry
+                .window
+                .set_fullscreen(fullscreen.then_some(Fullscreen::Borderless(None)));
+        }
+        self.sync_window_status(id);
+        if let Some(entry) = self.views.get(&id) {
+            entry.window.request_redraw();
+        }
+    }
+
     fn spawn_window(&mut self, event_loop: &ActiveEventLoop, options: WindowOptions) {
         assert!(
             options.width > 0 && options.height > 0,
@@ -367,20 +607,27 @@ impl<A: Application> Runtime<A> {
             || LogicalSize::new(f64::from(options.width), f64::from(options.height)),
             |state| state.logical_size,
         );
-        let attributes = chrome::configure_attributes(
-            Window::default_attributes()
-                .with_title(options.title.clone())
-                .with_inner_size(logical)
-                .with_visible(false),
-            &options.chrome,
-        );
+        let mut windowed_state = saved.clone().unwrap_or(WindowState {
+            logical_size: logical,
+            position: None,
+            maximized: false,
+        });
+        let mut attributes = Window::default_attributes()
+            .with_title(options.title.clone())
+            .with_inner_size(logical)
+            .with_visible(false)
+            .with_fullscreen(options.fullscreen.then_some(Fullscreen::Borderless(None)));
+        if let Some(icon) = &options.icon {
+            attributes = attributes.with_window_icon(Some(chrome::window_icon(icon)));
+        }
+        let attributes = chrome::configure_attributes(attributes, &options.chrome);
         let window = Arc::new(
             event_loop
                 .create_window(attributes)
                 .expect("the operating system creates a window"),
         );
         chrome::apply_chrome(&window, &options.chrome);
-        if let Some(position) = saved.as_ref().and_then(|state| state.position) {
+        if let Some(position) = windowed_state.position {
             let scale = window.scale_factor();
             let physical = window.inner_size();
             let size = if physical.width > 0 && physical.height > 0 {
@@ -392,7 +639,9 @@ impl<A: Application> Runtime<A> {
                 )
             };
             let monitors = monitor_rects(event_loop);
-            window.set_outer_position(clamp_position(position, size, &monitors));
+            let clamped = clamp_position(position, size, &monitors);
+            window.set_outer_position(clamped);
+            windowed_state.position = Some(clamped);
         }
         let accessibility = accesskit_winit::Adapter::with_event_loop_proxy(
             event_loop,
@@ -463,6 +712,14 @@ impl<A: Application> Runtime<A> {
             pacer,
             occluded: false,
             chrome: options.chrome.clone(),
+            title: options.title.clone(),
+            title_override: None,
+            icon: options.icon.clone(),
+            icon_override: None,
+            metadata_revision: None,
+            cursor_icon: CursorIcon::Default,
+            windowed_state,
+            window_status: None,
             last_title_click: None,
             alt_armed: false,
             alt_used: false,
@@ -476,6 +733,7 @@ impl<A: Application> Runtime<A> {
         self.windows.insert(window_id, id);
         self.views.insert(id, entry);
         self.active_view.get_or_insert(id);
+        self.sync_window_metadata(id);
         let ui = self.application.ui(id);
         self.shell.attach_window(ui, &window);
         self.sync_shell();
@@ -488,8 +746,12 @@ impl<A: Application> Runtime<A> {
         if saved.as_ref().is_some_and(|state| state.maximized) {
             window.set_maximized(true);
         }
+        if let Some(entry) = self.views.get_mut(&id) {
+            update_windowed_state(entry);
+        }
         self.sync_ime(id);
         self.sync_accessibility(id);
+        self.sync_window_status(id);
         window.request_redraw();
     }
 
@@ -732,6 +994,9 @@ impl<A: Application> Runtime<A> {
             self.request_all_redraw();
         }
         self.sync_accessibility(id);
+        if self.sync_window_metadata(id) {
+            self.sync_window_status(id);
+        }
         self.sync_shell();
     }
 
@@ -1066,6 +1331,9 @@ impl<A: Application> Runtime<A> {
         if !animating {
             self.sync_accessibility(id);
         }
+        if self.views.contains_key(&id) && self.sync_window_metadata(id) {
+            self.sync_window_status(id);
+        }
         self.sync_shell();
     }
 
@@ -1351,6 +1619,103 @@ impl<A: Application> ApplicationHandler<RuntimeEvent> for Runtime<A> {
                 self.application.ui(view).set_color_scheme(scheme);
                 self.emit(view, None);
             }
+            RuntimeEvent::SetFullscreen { view, fullscreen } => {
+                self.apply_fullscreen(view, fullscreen);
+            }
+            RuntimeEvent::ToggleFullscreen { view } => {
+                let Some(entry) = self.views.get(&view) else {
+                    return;
+                };
+                let fullscreen = entry.window.fullscreen().is_none();
+                self.apply_fullscreen(view, fullscreen);
+            }
+            RuntimeEvent::SetWindowTitle { view, title } => {
+                if let Some(entry) = self.views.get_mut(&view) {
+                    entry.title_override = Some(title.clone());
+                    entry.window.set_title(&title);
+                    entry.title = title;
+                }
+                self.sync_window_status(view);
+            }
+            RuntimeEvent::SetWindowIcon { view, icon } => {
+                if let Some(entry) = self.views.get_mut(&view) {
+                    entry.icon_override = Some(icon.clone());
+                    entry
+                        .window
+                        .set_window_icon(icon.as_ref().map(chrome::window_icon));
+                    entry.icon = icon;
+                }
+                self.sync_window_status(view);
+            }
+            RuntimeEvent::RequestFileDialog {
+                request,
+                view,
+                options,
+            } => {
+                let window = self
+                    .views
+                    .get(&view)
+                    .map(|entry| Arc::clone(&entry.window))
+                    .unwrap_or_else(|| panic!("the file dialog parent view {view:?} exists"));
+                system::spawn_file_dialog(request, view, options, Some(window), self.proxy.clone());
+            }
+            RuntimeEvent::RequestOpenUrl { request, view, url } => {
+                assert!(
+                    self.views.contains_key(&view),
+                    "the external operation view {view:?} exists"
+                );
+                system::spawn_external(
+                    request,
+                    view,
+                    system::ExternalOperation::OpenUrl(url),
+                    self.proxy.clone(),
+                );
+            }
+            RuntimeEvent::RequestOpenPath {
+                request,
+                view,
+                path,
+            } => {
+                assert!(
+                    self.views.contains_key(&view),
+                    "the external operation view {view:?} exists"
+                );
+                system::spawn_external(
+                    request,
+                    view,
+                    system::ExternalOperation::OpenPath(path),
+                    self.proxy.clone(),
+                );
+            }
+            RuntimeEvent::RequestRevealPath {
+                request,
+                view,
+                path,
+            } => {
+                assert!(
+                    self.views.contains_key(&view),
+                    "the external operation view {view:?} exists"
+                );
+                system::spawn_external(
+                    request,
+                    view,
+                    system::ExternalOperation::RevealPath(path),
+                    self.proxy.clone(),
+                );
+            }
+            RuntimeEvent::System(event) => {
+                let view = event.view();
+                self.application.system(event, &mut self.context);
+                if self.views.contains_key(&view) {
+                    self.application.ui(view).update();
+                    if self.sync_window_metadata(view) {
+                        self.sync_window_status(view);
+                    }
+                    if let Some(entry) = self.views.get(&view) {
+                        entry.window.request_redraw();
+                    }
+                }
+            }
             RuntimeEvent::RequestRedraw(view) => {
                 if let Some(entry) = self.views.get(&view) {
                     entry.window.request_redraw();
@@ -1428,6 +1793,9 @@ impl<A: Application> ApplicationHandler<RuntimeEvent> for Runtime<A> {
                     self.application.ui(id).update();
                     self.sync_ime(id);
                     self.sync_accessibility(id);
+                    if self.views.contains_key(&id) && self.sync_window_metadata(id) {
+                        self.sync_window_status(id);
+                    }
                     if let Some(entry) = self.views.get(&id) {
                         entry.window.request_redraw();
                     }
@@ -1457,7 +1825,12 @@ impl<A: Application> ApplicationHandler<RuntimeEvent> for Runtime<A> {
                 if size.width > 0 && size.height > 0 {
                     let scale = window.scale_factor() as f32;
                     self.sync_viewport(id, scale);
+                    self.sync_monitor(id);
+                    if let Some(entry) = self.views.get_mut(&id) {
+                        update_windowed_state(entry);
+                    }
                     self.sync_accessibility(id);
+                    self.sync_window_status(id);
                     window.request_redraw();
                 }
             }
@@ -1465,6 +1838,9 @@ impl<A: Application> ApplicationHandler<RuntimeEvent> for Runtime<A> {
                 self.sync_viewport(id, scale_factor as f32);
                 self.sync_monitor(id);
                 self.sync_surface_display(id);
+                if let Some(entry) = self.views.get_mut(&id) {
+                    update_windowed_state(entry);
+                }
                 let point = self.cursor_point(id);
                 let modifiers = self
                     .views
@@ -1475,11 +1851,16 @@ impl<A: Application> ApplicationHandler<RuntimeEvent> for Runtime<A> {
                         .with_modifiers(input::modifiers(modifiers)),
                 );
                 self.emit_many(id, produced);
+                self.sync_window_status(id);
                 window.request_redraw();
             }
             WindowEvent::Moved(_) => {
                 self.sync_monitor(id);
                 self.sync_surface_display(id);
+                if let Some(entry) = self.views.get_mut(&id) {
+                    update_windowed_state(entry);
+                }
+                self.sync_window_status(id);
                 window.request_redraw();
             }
             WindowEvent::Occluded(occluded) => {
@@ -1535,15 +1916,6 @@ impl<A: Application> ApplicationHandler<RuntimeEvent> for Runtime<A> {
                     }
                     return;
                 }
-                if let Some(direction) = self.resize_direction(id) {
-                    window.set_cursor(CursorIcon::from(direction));
-                } else if self
-                    .views
-                    .get(&id)
-                    .is_some_and(|entry| !entry.chrome.decorations)
-                {
-                    window.set_cursor(CursorIcon::Default);
-                }
                 let point = self.cursor_point(id);
                 let modifiers = self
                     .views
@@ -1554,9 +1926,28 @@ impl<A: Application> ApplicationHandler<RuntimeEvent> for Runtime<A> {
                         .with_modifiers(input::modifiers(modifiers)),
                 );
                 self.emit_many(id, produced);
+                let icon = match self.resize_direction(id) {
+                    Some(direction) => CursorIcon::from(direction),
+                    None if self.views.contains_key(&id) => {
+                        input::cursor(self.application.ui(id).cursor_at(point))
+                    }
+                    None => CursorIcon::Default,
+                };
+                if let Some(entry) = self.views.get_mut(&id)
+                    && entry.cursor_icon != icon
+                {
+                    entry.window.set_cursor(icon);
+                    entry.cursor_icon = icon;
+                }
             }
             WindowEvent::CursorLeft { .. } => {
                 self.application.ui(id).pointer_leave();
+                if let Some(entry) = self.views.get_mut(&id)
+                    && entry.cursor_icon != CursorIcon::Default
+                {
+                    entry.window.set_cursor(CursorIcon::Default);
+                    entry.cursor_icon = CursorIcon::Default;
+                }
                 self.emit(id, None);
             }
             WindowEvent::MouseWheel { delta, phase, .. } => {
@@ -1623,6 +2014,11 @@ impl<A: Application> ApplicationHandler<RuntimeEvent> for Runtime<A> {
                         }
                         WindowAction::ToggleMaximize => {
                             window.set_maximized(!window.is_maximized());
+                            return;
+                        }
+                        WindowAction::ToggleFullscreen => {
+                            let fullscreen = window.fullscreen().is_none();
+                            self.apply_fullscreen(id, fullscreen);
                             return;
                         }
                         WindowAction::Close => {
@@ -1805,12 +2201,17 @@ impl<A: Application> ApplicationHandler<RuntimeEvent> for Runtime<A> {
                     entry.primary_touch = None;
                     entry.alt_armed = false;
                     entry.pending_drag = None;
+                    if entry.cursor_icon != CursorIcon::Default {
+                        entry.window.set_cursor(CursorIcon::Default);
+                        entry.cursor_icon = CursorIcon::Default;
+                    }
                 }
                 self.application.ui(id).window_blur();
                 if self.application.ui(id).menu_open() {
                     self.application.ui(id).close_menu();
                 }
                 self.emit(id, None);
+                self.sync_window_status(id);
             }
             WindowEvent::Focused(true) => {
                 if let Some(entry) = self.views.get_mut(&id) {
@@ -1826,6 +2227,7 @@ impl<A: Application> ApplicationHandler<RuntimeEvent> for Runtime<A> {
                 self.sync_surface_display(id);
                 self.sync_ime(id);
                 self.sync_shell();
+                self.sync_window_status(id);
             }
             _ => {}
         }

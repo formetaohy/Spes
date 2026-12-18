@@ -5,6 +5,7 @@ use crate::menu::{Menu, MenuEntry};
 use crate::node::{Binding, Node, NodeId, NodeKind, NodeTemplate};
 use crate::style::{Align, Dimension, Direction, Insets, Justify, Position, StateStyles, Style};
 use crate::theme::ThemeSet;
+use crate::window::WindowSpec;
 use slotmap::SlotMap;
 use spes_data::{Scope, Template, resolve_path};
 use spes_geometry::Edges;
@@ -40,6 +41,7 @@ pub struct Document {
     menus: HashMap<String, Menu>,
     app_menu: Option<String>,
     menu_revision: u64,
+    window: WindowSpec,
 }
 
 impl Document {
@@ -61,6 +63,7 @@ impl Document {
             menus: HashMap::new(),
             app_menu: None,
             menu_revision: 0,
+            window: WindowSpec::default(),
         };
         document.register_name(root_id);
         document
@@ -192,6 +195,15 @@ impl Document {
     pub fn set_app_menu(&mut self, app_menu: Option<String>) {
         self.app_menu = app_menu;
         self.menu_revision += 1;
+    }
+
+    pub fn set_window(&mut self, window: WindowSpec) {
+        self.window = window;
+        self.revision += 1;
+    }
+
+    pub fn window(&self) -> &WindowSpec {
+        &self.window
     }
 
     pub fn menu_revision(&self) -> u64 {

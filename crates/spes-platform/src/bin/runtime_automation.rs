@@ -1,12 +1,13 @@
 use spes_color::Color;
 use spes_data::Path;
-use spes_document::{ColorScheme, ResolvedMenuEntry, parse_document};
+use spes_document::{ColorScheme, CursorStyle, ResolvedMenuEntry, parse_document};
 use spes_geometry::{Point, Size};
+use spes_image::{ImageData, ImageSource};
 use spes_platform::automation::{SurfaceFault, os_clipboard_available};
 use spes_platform::{
-    Application, BackdropMaterial, ClipboardEvent, ClipboardRequestId, DragEvent, FrameOutcome,
-    RuntimeContext, RuntimeEvent, ThemePreference, TrayIconData, TrayOptions, ViewId, WindowChrome,
-    WindowOptions, native_app_menu_supported, run,
+    Application, BackdropMaterial, ClipboardEvent, ClipboardRequestId, DragEvent, FileDialogResult,
+    FrameOutcome, RuntimeContext, RuntimeEvent, SystemEvent, SystemRequestId, ThemePreference,
+    TrayOptions, ViewId, WindowChrome, WindowOptions, WindowStatus, native_app_menu_supported, run,
 };
 use spes_render::{CapturedFrame, FrameStats};
 use spes_transfer::{DropEffect, TransferData, TransferFormats, TransferImage};
@@ -20,10 +21,14 @@ use std::time::Duration;
 
 const MAIN_TITLE: &str = "Spes Automation Main";
 const SECONDARY_TITLE: &str = "Spes Automation Secondary";
-const WAIT_LIMIT: u32 = 300;
+const WAIT_LIMIT: u32 = 600;
 
 const MAIN_DOCUMENT: &str = r##"
 app_menu = "main"
+
+[window]
+title = "Spes {count}"
+icon = "app-icon"
 
 [data]
 count = 0
@@ -77,6 +82,7 @@ background = "#18202c"
 [[ui.children]]
 name = "titlebar"
 window_action = "drag"
+cursor = "grab"
 width = "100%"
 height = 32
 background = "#243040"
@@ -95,6 +101,7 @@ background = "#101820"
 name = "drop"
 drop_target = true
 on_drop = "drop_mark"
+cursor = "copy"
 width = "100%"
 height = 80
 background = "#203040"
@@ -102,6 +109,7 @@ background = "#203040"
 [[ui.children]]
 name = "source"
 drag_source = { text = "source text", html = "<b>source text</b>" }
+cursor = "grab"
 width = "100%"
 height = 40
 background = "#304050"
@@ -218,6 +226,11 @@ struct Automation {
     drag_over_seen: bool,
     drop_seen: bool,
     actions_seen: Vec<String>,
+    system_sent: Vec<SystemRequestId>,
+    system_events: Vec<SystemEvent>,
+    window_status: Option<WindowStatus>,
+    initial_size: Option<(u32, u32)>,
+    fullscreen_frames: u32,
     file_path: PathBuf,
     tray_supported: bool,
     clipboard_available: bool,
@@ -252,6 +265,11 @@ impl Automation {
             drag_over_seen: false,
             drop_seen: false,
             actions_seen: Vec::new(),
+            system_sent: Vec::new(),
+            system_events: Vec::new(),
+            window_status: None,
+            initial_size: None,
+            fullscreen_frames: 0,
             file_path,
             tray_supported: native_app_menu_supported(),
             clipboard_available: os_clipboard_available(),
@@ -300,6 +318,60 @@ impl Automation {
             .as_bool()
     }
 
+    fn check_system_events(&mut self, view: ViewId) {
+        let requests = self.system_sent.clone();
+        if requests.len() != 4 {
+            self.check(false, "the automation issues the system requests");
+            return;
+        }
+        let expected = [
+            (
+                requests[0],
+                SystemEvent::Dialog {
+                    request: requests[0],
+                    view,
+                    result: FileDialogResult::Selected(vec![self.file_path.clone()]),
+                },
+                "the file dialog callback returns the selected path",
+            ),
+            (
+                requests[1],
+                SystemEvent::Dialog {
+                    request: requests[1],
+                    view,
+                    result: FileDialogResult::Cancelled,
+                },
+                "the file dialog callback reports cancellation",
+            ),
+            (
+                requests[2],
+                SystemEvent::OpenUrl {
+                    request: requests[2],
+                    view,
+                    result: Ok(()),
+                },
+                "the external open URL callback reports completion",
+            ),
+            (
+                requests[3],
+                SystemEvent::RevealPath {
+                    request: requests[3],
+                    view,
+                    result: Ok(()),
+                },
+                "the reveal path callback reports completion",
+            ),
+        ];
+        for (request, event, message) in expected {
+            self.check(
+                self.system_events
+                    .iter()
+                    .any(|received| received.request() == request && received == &event),
+                message,
+            );
+        }
+    }
+
     fn drive_main(&mut self, view: ViewId, stats: &FrameStats, context: &mut RuntimeContext) {
         self.check(
             stats.instances > 0,
@@ -323,6 +395,12 @@ impl Automation {
                     instances > 0 && viewport.width > 0.0 && viewport.height > 0.0,
                     "the main view renders its document",
                 );
+                self.check(
+                    self.window_status.as_ref().is_some_and(|status| {
+                        status.title == "Spes 0" && status.icon == Some((16, 16))
+                    }),
+                    "the runtime applies the bound document title and icon on window creation",
+                );
                 context.request_capture(view);
                 self.capture_phase = 1;
                 self.advance(1);
@@ -335,9 +413,10 @@ impl Automation {
                     && self.clipboard_ok
                     && self.formats_ok
                     && self.drag_over_seen
-                    && self.drop_seen)
+                    && self.drop_seen
+                    && self.system_events.len() >= self.system_sent.len())
                 {
-                    self.wait_redraw(context, view, "menu, drop and clipboard events");
+                    self.wait_redraw(context, view, "menu, drop, clipboard and system events");
                     return;
                 }
                 let menus = parse_document(UPDATED_MENUS).document.menus().clone();
@@ -574,6 +653,138 @@ impl Automation {
                     "the main window remains alive after the secondary closes",
                 );
                 self.advance(15);
+                context.request_redraw(view);
+            }
+            15 => {
+                let Some(status) = self.window_status.clone() else {
+                    self.wait_redraw(context, view, "window status");
+                    return;
+                };
+                let (title, icon, scale, viewport) = {
+                    let ui = &self.views.get(&view).expect("the main view exists").ui;
+                    (
+                        ui.window_title(),
+                        ui.window_icon().map(|icon| (icon.width(), icon.height())),
+                        ui.scale(),
+                        ui.viewport(),
+                    )
+                };
+                let (editor_point, source_point, drop_point) = {
+                    let ui = &self.views.get(&view).expect("the main view exists").ui;
+                    let center = |name: &str| {
+                        let node = ui
+                            .document()
+                            .find(name)
+                            .unwrap_or_else(|| panic!("the cursor probe node {name:?} exists"));
+                        let rect = *ui
+                            .bounds(node)
+                            .unwrap_or_else(|| panic!("the cursor probe node {name:?} has bounds"));
+                        Point::new(
+                            rect.origin.x + rect.size.width * 0.5,
+                            rect.origin.y + rect.size.height * 0.5,
+                        )
+                    };
+                    (center("editor"), center("source"), center("drop"))
+                };
+                let cursors = {
+                    let slot = self.views.get_mut(&view).expect("the main view exists");
+                    (
+                        slot.ui.cursor_at(editor_point),
+                        slot.ui.cursor_at(source_point),
+                        slot.ui.cursor_at(drop_point),
+                        slot.ui.cursor_at(Point::new(10.0, 10.0)),
+                    )
+                };
+                let expected_title = format!("Spes {}", self.count(view));
+                self.check(
+                    status.title == expected_title,
+                    "the window status tracks the bound title",
+                );
+                self.check(
+                    title.as_deref() == Some(expected_title.as_str()),
+                    "the document resolves the bound window title",
+                );
+                self.check(
+                    icon == Some((16, 16)) && status.icon == Some((16, 16)),
+                    "the window icon comes from the document image resource",
+                );
+                self.check(
+                    (scale - status.scale_factor as f32).abs() <= 0.001
+                        && viewport.width > 0.0
+                        && viewport.height > 0.0,
+                    "the view scale stays synchronized with the window",
+                );
+                self.check(
+                    status.monitor.as_ref().is_some_and(|monitor| {
+                        (monitor.scale_factor - status.scale_factor).abs() < 1e-6
+                    }),
+                    "the window monitor status stays synchronized with the display scale",
+                );
+                self.check(
+                    cursors.0 == CursorStyle::Text,
+                    "a text input resolves the text cursor",
+                );
+                self.check(
+                    cursors.1 == CursorStyle::Grab && cursors.3 == CursorStyle::Grab,
+                    "an explicit grab cursor applies to configured nodes and their ancestors",
+                );
+                self.check(
+                    cursors.2 == CursorStyle::Copy,
+                    "an explicit copy cursor applies to the configured node",
+                );
+                self.check_system_events(view);
+                self.initial_size = Some((status.inner_size.width, status.inner_size.height));
+                self.fullscreen_frames = 0;
+                context.set_fullscreen(view, true);
+                self.advance(16);
+                context.request_redraw(view);
+            }
+            16 => {
+                let Some(status) = self.window_status.clone() else {
+                    self.wait_redraw(context, view, "fullscreen window state");
+                    return;
+                };
+                let synchronized = self
+                    .views
+                    .get(&view)
+                    .is_some_and(|slot| viewport_matches_status(&slot.ui, &status));
+                if !status.fullscreen || !synchronized {
+                    self.wait_redraw(context, view, "fullscreen window state");
+                    return;
+                }
+                self.fullscreen_frames += 1;
+                if self.fullscreen_frames < 6 {
+                    context.request_redraw(view);
+                    return;
+                }
+                context.set_fullscreen(view, false);
+                self.advance(17);
+                context.request_redraw(view);
+            }
+            17 => {
+                let Some(status) = self.window_status.clone() else {
+                    self.wait_redraw(context, view, "restored window state");
+                    return;
+                };
+                let initial = self
+                    .initial_size
+                    .expect("the windowed size is captured before fullscreen");
+                let restored = (i64::from(status.inner_size.width) - i64::from(initial.0)).abs()
+                    <= 8
+                    && (i64::from(status.inner_size.height) - i64::from(initial.1)).abs() <= 8;
+                let synchronized = self
+                    .views
+                    .get(&view)
+                    .is_some_and(|slot| viewport_matches_status(&slot.ui, &status));
+                if status.fullscreen || !restored || !synchronized {
+                    self.wait_redraw(context, view, "restored window state");
+                    return;
+                }
+                self.check(
+                    status.title == format!("Spes {}", self.count(view)),
+                    "the bound title remains synchronized after fullscreen transitions",
+                );
+                self.advance(18);
                 context.close_window(view);
             }
             _ => {}
@@ -581,12 +792,12 @@ impl Automation {
     }
 }
 
-fn tray_icon() -> TrayIconData {
+fn tray_icon() -> ImageData {
     let mut rgba = vec![0u8; 16 * 16 * 4];
     for pixel in rgba.as_chunks_mut::<4>().0 {
         *pixel = [64, 148, 196, 255];
     }
-    TrayIconData::from_rgba(16, 16, rgba)
+    ImageData::new(16, 16, rgba)
 }
 
 fn secondary_options() -> WindowOptions {
@@ -636,6 +847,14 @@ impl Application for Automation {
             return;
         }
         let mut ui = Ui::from_toml(MAIN_DOCUMENT, viewport);
+        let mut icon_pixels = vec![0u8; 16 * 16 * 4];
+        for pixel in icon_pixels.as_chunks_mut::<4>().0 {
+            *pixel = [64, 148, 196, 255];
+        }
+        ui.define_image(
+            "app-icon",
+            ImageSource::Raster(ImageData::new(16, 16, icon_pixels)),
+        );
         let editor = ui.document().find("editor");
         if let Some(editor) = editor {
             ui.set_focus(Some(editor));
@@ -695,6 +914,16 @@ impl Application for Automation {
         {
             context.request_redraw(main);
         }
+    }
+
+    fn window_state(&mut self, view: ViewId, status: &WindowStatus, _context: &mut RuntimeContext) {
+        if self.main == Some(view) {
+            self.window_status = Some(status.clone());
+        }
+    }
+
+    fn system(&mut self, event: SystemEvent, _context: &mut RuntimeContext) {
+        self.system_events.push(event);
     }
 
     fn clipboard(&mut self, event: ClipboardEvent, context: &mut RuntimeContext) {
@@ -896,12 +1125,25 @@ impl Automation {
         self.run_accessibility_checks(view);
         self.run_rich_checks(view);
         self.run_drag_checks(view, context);
+        self.run_system_checks(view, context);
         if self.clipboard_available {
             self.start_clipboard_round_trip(view, context);
         }
         if native_app_menu_supported() {
             context.trigger_menu("app:main/0");
         }
+    }
+
+    fn run_system_checks(&mut self, view: ViewId, context: &RuntimeContext) {
+        self.system_sent.push(context.inject_file_dialog(
+            view,
+            FileDialogResult::Selected(vec![self.file_path.clone()]),
+        ));
+        self.system_sent
+            .push(context.inject_file_dialog(view, FileDialogResult::Cancelled));
+        self.system_sent.push(context.inject_open_url(view, Ok(())));
+        self.system_sent
+            .push(context.inject_reveal_path(view, Ok(())));
     }
 
     fn run_accessibility_checks(&mut self, view: ViewId) {
@@ -1126,6 +1368,19 @@ impl Automation {
         self.clipboard_formats = Some(context.clipboard().query_formats());
         self.clipboard_read = Some(context.clipboard().read_all());
     }
+}
+
+fn viewport_matches_status(ui: &Ui, status: &WindowStatus) -> bool {
+    if status.scale_factor <= 0.0 || status.inner_size.width == 0 || status.inner_size.height == 0 {
+        return false;
+    }
+    let scale = ui.scale();
+    let viewport = ui.viewport();
+    let expected_width = status.inner_size.width as f32 / status.scale_factor as f32;
+    let expected_height = status.inner_size.height as f32 / status.scale_factor as f32;
+    (scale - status.scale_factor as f32).abs() <= 0.001
+        && (viewport.width - expected_width).abs() <= 1.0
+        && (viewport.height - expected_height).abs() <= 1.0
 }
 
 fn table_columns(document: &spes_data::RichDocument) -> usize {

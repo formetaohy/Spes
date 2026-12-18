@@ -5,8 +5,8 @@ use crate::machine::Machine;
 use crate::menu::parse_menu;
 use crate::node::{Binding, Node, NodeId, NodeKind, NodeTemplate, TextSpan};
 use crate::style::{
-    Align, Background, BlendMode, BoxShadow, Dimension, Direction, Display, Easing, FontFeature,
-    FontStretch, FontStyle, FontVariation, Gradient, GradientDirection, GradientStop,
+    Align, Background, BlendMode, BoxShadow, CursorStyle, Dimension, Direction, Display, Easing,
+    FontFeature, FontStretch, FontStyle, FontVariation, Gradient, GradientDirection, GradientStop,
     ImageBackground, ImageFit, Justify, LiveRegion, Overflow, Position, Role, STYLE_PROPERTIES,
     Spring, StateStyles, Style, StyleBinding, StyleLayer, StylePatch, TextAlign, TextDecoration,
     TextDirection, TextStylePatch, TextWrap, Transition, UnderlineStyle, VisualStylePatch,
@@ -14,7 +14,7 @@ use crate::style::{
 };
 use crate::theme::{ColorScheme, ThemeSet};
 use crate::validation::Validation;
-use crate::window::WindowAction;
+use crate::window::{WindowAction, WindowSpec};
 use spes_color::Color;
 use spes_data::{Path, Scope, ScopeBinding, Store, Template, Value};
 use spes_geometry::{Corners, Edges};
@@ -49,6 +49,7 @@ pub fn parse_document(text: &str) -> DocumentFile {
                     | "animations"
                     | "menus"
                     | "app_menu"
+                    | "window"
             ),
             "unknown document section {key:?}"
         );
@@ -168,6 +169,10 @@ pub fn parse_document(text: &str) -> DocumentFile {
     let app_menu = root
         .get("app_menu")
         .map(|value| value.as_str().expect("app_menu names a menu").to_string());
+    let window = match root.get("window") {
+        Some(value) => parse_window_spec(value.as_table().expect("the window section is a table")),
+        None => WindowSpec::default(),
+    };
     let components = match root.get("components") {
         Some(Toml::Table(table)) => table
             .iter()
@@ -200,6 +205,7 @@ pub fn parse_document(text: &str) -> DocumentFile {
             theme,
             menus,
             app_menu,
+            window,
         },
     );
     DocumentFile {
@@ -215,6 +221,28 @@ fn value_table(table: &Table) -> BTreeMap<String, Value> {
         .collect()
 }
 
+fn parse_window_spec(table: &Table) -> WindowSpec {
+    for key in table.keys() {
+        assert!(
+            matches!(key.as_str(), "title" | "icon"),
+            "unknown window property {key:?}"
+        );
+    }
+    let mut spec = WindowSpec::default();
+    if let Some(title) = table.get("title") {
+        spec = spec.with_title(Template::parse(
+            title.as_str().expect("window title is a string template"),
+        ));
+    }
+    if let Some(icon) = table.get("icon") {
+        spec = spec.with_icon(
+            icon.as_str()
+                .expect("window icon is an image resource name"),
+        );
+    }
+    spec
+}
+
 struct DocumentSections {
     components: HashMap<String, Table>,
     actions: HashMap<String, Action>,
@@ -224,6 +252,7 @@ struct DocumentSections {
     theme: ThemeSet,
     menus: HashMap<String, crate::menu::Menu>,
     app_menu: Option<String>,
+    window: WindowSpec,
 }
 
 fn build_document(ui: &Table, sections: DocumentSections) -> Document {
@@ -236,6 +265,7 @@ fn build_document(ui: &Table, sections: DocumentSections) -> Document {
         theme,
         menus,
         app_menu,
+        window,
     } = sections;
     let expander = Expander {
         components: &components,
@@ -253,6 +283,7 @@ fn build_document(ui: &Table, sections: DocumentSections) -> Document {
     document.set_theme(theme);
     document.set_menus(menus);
     document.set_app_menu(app_menu);
+    document.set_window(window);
     document.validate_interactions();
     document
 }
@@ -618,6 +649,7 @@ const NODE_KEYS: &[&str] = &[
     "text_direction",
     "wrap",
     "pointer",
+    "cursor",
     "for_each",
     "item_extent",
     "item_key",
@@ -1287,6 +1319,7 @@ pub(crate) fn apply_style_property(patch: &mut StylePatch, key: &str, value: &Va
             })
         }
         "pointer" => patch.pointer = Some(value.as_bool()),
+        "cursor" => patch.cursor = Some(CursorStyle::parse(parse_name_value(value))),
         other => panic!("unknown style property {other:?}"),
     }
 }

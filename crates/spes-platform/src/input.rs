@@ -1,9 +1,50 @@
+use spes_document::CursorStyle;
 use spes_ui::{
     GesturePhase, ImeEvent, Key, KeyState, Modifiers, NamedKey, PointerPhase, ScrollInput,
     ScrollPhase, ScrollSource,
 };
 use winit::event::{ElementState, Ime, MouseScrollDelta, TouchPhase};
 use winit::keyboard::{Key as WinitKey, ModifiersState, NamedKey as WinitNamedKey};
+use winit::window::CursorIcon;
+
+pub fn cursor(style: CursorStyle) -> CursorIcon {
+    match style {
+        CursorStyle::Auto | CursorStyle::Default => CursorIcon::Default,
+        CursorStyle::Pointer => CursorIcon::Pointer,
+        CursorStyle::Text => CursorIcon::Text,
+        CursorStyle::VerticalText => CursorIcon::VerticalText,
+        CursorStyle::Crosshair => CursorIcon::Crosshair,
+        CursorStyle::Cell => CursorIcon::Cell,
+        CursorStyle::Wait => CursorIcon::Wait,
+        CursorStyle::Progress => CursorIcon::Progress,
+        CursorStyle::Help => CursorIcon::Help,
+        CursorStyle::Move => CursorIcon::Move,
+        CursorStyle::Grab => CursorIcon::Grab,
+        CursorStyle::Grabbing => CursorIcon::Grabbing,
+        CursorStyle::NotAllowed => CursorIcon::NotAllowed,
+        CursorStyle::NoDrop => CursorIcon::NoDrop,
+        CursorStyle::Copy => CursorIcon::Copy,
+        CursorStyle::Alias => CursorIcon::Alias,
+        CursorStyle::ContextMenu => CursorIcon::ContextMenu,
+        CursorStyle::AllScroll => CursorIcon::AllScroll,
+        CursorStyle::ZoomIn => CursorIcon::ZoomIn,
+        CursorStyle::ZoomOut => CursorIcon::ZoomOut,
+        CursorStyle::NResize => CursorIcon::NResize,
+        CursorStyle::SResize => CursorIcon::SResize,
+        CursorStyle::EResize => CursorIcon::EResize,
+        CursorStyle::WResize => CursorIcon::WResize,
+        CursorStyle::NeResize => CursorIcon::NeResize,
+        CursorStyle::NwResize => CursorIcon::NwResize,
+        CursorStyle::SeResize => CursorIcon::SeResize,
+        CursorStyle::SwResize => CursorIcon::SwResize,
+        CursorStyle::EwResize => CursorIcon::EwResize,
+        CursorStyle::NsResize => CursorIcon::NsResize,
+        CursorStyle::NeswResize => CursorIcon::NeswResize,
+        CursorStyle::NwseResize => CursorIcon::NwseResize,
+        CursorStyle::ColResize => CursorIcon::ColResize,
+        CursorStyle::RowResize => CursorIcon::RowResize,
+    }
+}
 
 pub fn key(key: &WinitKey) -> Key {
     match key {
@@ -126,5 +167,9 @@ mod tests {
         );
         assert_eq!(wheel.source, ScrollSource::Wheel);
         assert_eq!(wheel.delta, Point::new(-40.0, 80.0));
+        assert_eq!(cursor(CursorStyle::Pointer), CursorIcon::Pointer);
+        assert_eq!(cursor(CursorStyle::Text), CursorIcon::Text);
+        assert_eq!(cursor(CursorStyle::Auto), CursorIcon::Default);
+        assert_eq!(cursor(CursorStyle::EwResize), CursorIcon::EwResize);
     }
 }

@@ -1,5 +1,4 @@
-use crate::{RuntimeEvent, ViewId, WindowChrome, WindowOptions};
-use spes_render::RenderDiagnosticsConfig;
+use crate::RuntimeEvent;
 use spes_transfer::{
     TransferData, TransferError, TransferFormats, TransferImage, html_to_markdown,
 };
@@ -492,90 +491,4 @@ fn change_token(clipboard: &mut arboard::Clipboard) -> Option<u64> {
 #[cfg(not(any(target_os = "windows", target_os = "macos", target_os = "linux")))]
 fn change_token(_clipboard: &mut arboard::Clipboard) -> Option<u64> {
     None
-}
-
-#[derive(Clone)]
-pub struct RuntimeContext {
-    clipboard: Clipboard,
-    proxy: Option<EventLoopProxy<RuntimeEvent>>,
-}
-
-impl Default for RuntimeContext {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
-impl RuntimeContext {
-    pub fn new() -> Self {
-        Self {
-            clipboard: Clipboard::new(),
-            proxy: None,
-        }
-    }
-
-    pub(crate) fn attach(&mut self, proxy: EventLoopProxy<RuntimeEvent>) {
-        self.clipboard.attach(proxy.clone());
-        self.proxy = Some(proxy);
-    }
-
-    pub fn clipboard(&mut self) -> &mut Clipboard {
-        &mut self.clipboard
-    }
-
-    fn proxy(&self, message: &str) -> &EventLoopProxy<RuntimeEvent> {
-        self.proxy
-            .as_ref()
-            .unwrap_or_else(|| panic!("the runtime context belongs to an event loop: {message}"))
-    }
-
-    pub fn send(&self, event: RuntimeEvent) {
-        if self.proxy("runtime events").send_event(event).is_err() {
-            panic!("the event loop accepts runtime events");
-        }
-    }
-
-    pub fn open_window(&self, options: WindowOptions) {
-        self.send(RuntimeEvent::OpenWindow(options));
-    }
-
-    pub fn close_window(&self, view: ViewId) {
-        self.send(RuntimeEvent::CloseWindow(view));
-    }
-
-    pub fn resize_window(&self, view: ViewId, width: u32, height: u32) {
-        assert!(
-            width > 0 && height > 0,
-            "a window resize has a non-zero logical size"
-        );
-        self.send(RuntimeEvent::ResizeWindow {
-            view,
-            width,
-            height,
-        });
-    }
-
-    pub fn set_chrome(&self, view: ViewId, chrome: WindowChrome) {
-        self.send(RuntimeEvent::SetWindowChrome { view, chrome });
-    }
-
-    pub fn request_redraw(&self, view: ViewId) {
-        self.send(RuntimeEvent::RequestRedraw(view));
-    }
-
-    pub fn request_capture(&self, view: ViewId) {
-        self.send(RuntimeEvent::RequestCapture(view));
-    }
-
-    pub fn set_diagnostics(&self, config: RenderDiagnosticsConfig) {
-        self.send(RuntimeEvent::SetDiagnostics(config));
-    }
-
-    pub fn set_tray(&self, options: crate::TrayOptions) {
-        self.send(RuntimeEvent::SetTray(options));
-    }
-
-    pub fn exit(&self) {
-        self.send(RuntimeEvent::Exit);
-    }
 }

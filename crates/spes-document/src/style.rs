@@ -127,6 +127,89 @@ pub enum TextWrap {
     WordOrGlyph,
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum CursorStyle {
+    #[default]
+    Auto,
+    Default,
+    Pointer,
+    Text,
+    VerticalText,
+    Crosshair,
+    Cell,
+    Wait,
+    Progress,
+    Help,
+    Move,
+    Grab,
+    Grabbing,
+    NotAllowed,
+    NoDrop,
+    Copy,
+    Alias,
+    ContextMenu,
+    AllScroll,
+    ZoomIn,
+    ZoomOut,
+    NResize,
+    SResize,
+    EResize,
+    WResize,
+    NeResize,
+    NwResize,
+    SeResize,
+    SwResize,
+    EwResize,
+    NsResize,
+    NeswResize,
+    NwseResize,
+    ColResize,
+    RowResize,
+}
+
+impl CursorStyle {
+    pub fn parse(name: &str) -> Self {
+        match name {
+            "auto" => Self::Auto,
+            "default" => Self::Default,
+            "pointer" => Self::Pointer,
+            "text" => Self::Text,
+            "vertical_text" => Self::VerticalText,
+            "crosshair" => Self::Crosshair,
+            "cell" => Self::Cell,
+            "wait" => Self::Wait,
+            "progress" => Self::Progress,
+            "help" => Self::Help,
+            "move" => Self::Move,
+            "grab" => Self::Grab,
+            "grabbing" => Self::Grabbing,
+            "not_allowed" => Self::NotAllowed,
+            "no_drop" => Self::NoDrop,
+            "copy" => Self::Copy,
+            "alias" => Self::Alias,
+            "context_menu" => Self::ContextMenu,
+            "all_scroll" => Self::AllScroll,
+            "zoom_in" => Self::ZoomIn,
+            "zoom_out" => Self::ZoomOut,
+            "n_resize" => Self::NResize,
+            "s_resize" => Self::SResize,
+            "e_resize" => Self::EResize,
+            "w_resize" => Self::WResize,
+            "ne_resize" => Self::NeResize,
+            "nw_resize" => Self::NwResize,
+            "se_resize" => Self::SeResize,
+            "sw_resize" => Self::SwResize,
+            "ew_resize" => Self::EwResize,
+            "ns_resize" => Self::NsResize,
+            "nesw_resize" => Self::NeswResize,
+            "nwse_resize" => Self::NwseResize,
+            "col_resize" => Self::ColResize,
+            "row_resize" => Self::RowResize,
+            other => panic!("unknown cursor style {other:?}"),
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Role {
     Generic,
@@ -588,6 +671,7 @@ pub struct Style {
     pub focus_ring_offset: f32,
     pub blend_mode: BlendMode,
     pub pointer: bool,
+    pub cursor: CursorStyle,
 }
 
 impl Style {
@@ -643,6 +727,7 @@ impl Default for Style {
             focus_ring_offset: 2.0,
             blend_mode: BlendMode::Normal,
             pointer: false,
+            cursor: CursorStyle::Auto,
         }
     }
 }
@@ -689,6 +774,7 @@ pub struct StylePatch {
     pub focus_ring_offset: Option<f32>,
     pub blend_mode: Option<BlendMode>,
     pub pointer: Option<bool>,
+    pub cursor: Option<CursorStyle>,
     pub text_color: Option<Color>,
     pub font_size: Option<f32>,
     pub line_height: Option<f32>,
@@ -826,6 +912,9 @@ impl StylePatch {
         }
         if let Some(value) = self.pointer {
             style.pointer = value;
+        }
+        if let Some(value) = self.cursor {
+            style.cursor = value;
         }
         if let Some(value) = self.text_color {
             style.text.color = value;
@@ -969,6 +1058,7 @@ pub const STYLE_PROPERTIES: &[&str] = &[
     "focus_ring_offset",
     "blend_mode",
     "pointer",
+    "cursor",
     "color",
     "font_size",
     "line_height",

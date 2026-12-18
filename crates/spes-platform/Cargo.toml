@@ -23,6 +23,8 @@ accesskit_winit = { workspace = true }
 arboard = { workspace = true }
 image = { workspace = true }
 muda = { workspace = true }
+opener = { workspace = true }
+rfd = { workspace = true }
 spes-color = { workspace = true }
 spes-data = { workspace = true }
 spes-document = { workspace = true }
@@ -35,6 +37,7 @@ spes-transfer = { workspace = true }
 spes-ui = { workspace = true }
 toml = { workspace = true }
 unicode-segmentation = { workspace = true }
+url = { workspace = true }
 wgpu = { workspace = true }
 winit = { workspace = true }
 

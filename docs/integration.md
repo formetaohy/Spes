@@ -31,8 +31,11 @@ Spes is a pure Rust workspace. Applications depend on the facade crate `spes`, w
 | Clipboard change notification | Native clipboard sequence number | Native pasteboard change count | Native XFixes / Wayland data-control selection events |
 | Incoming drag and drop | Native OLE target with text, HTML, PNG/DIBV5, file list | Files through the window backend | Files through the window backend |
 | Outgoing drag and drop | Native OLE source with text, HTML, Markdown, PNG/DIBV5, file list | In-app drag events only | In-app drag events only |
+| Native file dialog | Native open file, save file and folder dialogs with asynchronous parented results | Native open file, save file and folder dialogs with asynchronous results | XDG Desktop Portal file dialog with asynchronous results |
+| External open and reveal | ShellExecuteW for URLs and paths, Explorer for reveal | `open` for URLs and paths, `open -R` for reveal | XDG open and FileManager1/OpenURI portal for reveal |
+| Window integration | Runtime fullscreen, icon, bound title, configurable cursor and window status events | Same | Same |
 
-Wayland clipboard support requires a compositor that exposes the data-control protocol, or a working XWayland X11 clipboard. Without either, clipboard operations cannot be created.
+Wayland clipboard support requires a compositor that exposes the data-control protocol, or a working XWayland X11 clipboard. Without either, clipboard operations cannot be created. Native Linux file dialogs require an XDG Desktop Portal backend and use Zenity as a fallback when the portal is unavailable.
 
 ## Requirements
 
@@ -82,6 +85,8 @@ The runtime provides:
 - structured rich text documents bound through the data store (`Value::RichDocument` or TOML `blocks`), rendered and edited with headings, lists, tables, links, paragraph alignment, inline styles, multi-block block conversion, nested list indentation, container-preserving deletion and merging, contextual table row/column commands, cell Tab navigation, header-row toggling, column alignment, table operation undo, rich clipboard round trips and IME preedit composition with caret placement through `RichCommand`; rich documents also expose their heading levels, paragraphs, lists, table rows/cells, links and canonical text selection to the accessibility tree, with focus and next/previous structure navigation actions;
 - accessibility text runs for plain text and rich editors with visual-line bounds, character positions and advance widths, word starts, line links, 255-cluster segmentation, inline typography/color/decoration attributes, canonical selection mapping across runs and document blocks, and equivalent AccessKit text ranges;
 - asynchronous clipboard and drag payloads with format negotiation;
+- asynchronous native file dialogs for opening files, saving files and picking folders, parented to a view and returning selections or cancellation through `SystemEvent`, plus asynchronous open URL, open path and reveal path operations;
+- declarative `[window]` title templates bound to the data store and icon resources, runtime title and icon overrides, fullscreen and restore controls, configurable node cursor styles with inheritance and text-input defaults, and `WindowStatus` updates carrying title, icon, fullscreen, maximized, focus, scale factor, geometry and monitor details, including windowed geometry persistence across fullscreen;
 - AccessKit semantic tree updates on demand.
 
 Platform capabilities that differ between operating systems are selected automatically by `spes-platform`. No per-machine configuration is required.

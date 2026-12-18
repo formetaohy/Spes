@@ -31,8 +31,8 @@ use pointer::{PointerState, TouchGesture};
 use scroll::ScrollState;
 use spes_data::{Path, RichText, RichTextSpan, Store, Template, Value, resolve_path};
 use spes_document::{
-    ColorScheme, Display, Document, DocumentChange, NodeId, Overflow, ResolvedNode, StateFlags,
-    Transition, VisualStyle, WindowAction,
+    ColorScheme, CursorStyle, Display, Document, DocumentChange, NodeId, Overflow, ResolvedNode,
+    StateFlags, Transition, VisualStyle, WindowAction,
 };
 use spes_geometry::{Corners, Edges, Point, Rect, Size};
 use spes_image::{ImageSource, ImageStore};
@@ -1122,6 +1122,30 @@ impl Ui {
         &mut self.document
     }
 
+    pub fn window_title(&self) -> Option<String> {
+        self.document
+            .window()
+            .title()
+            .map(|template| template.resolve_scoped(&self.store, None))
+    }
+
+    pub fn window_metadata_revision(&self) -> (u64, u64, u64) {
+        (
+            self.store.revision(),
+            self.image_revision,
+            self.document.revision(),
+        )
+    }
+
+    pub fn window_icon(&self) -> Option<spes_image::ImageData> {
+        let name = self.document.window().icon()?;
+        let handle = self.resources();
+        let mut resources = handle
+            .lock()
+            .expect("ui resources are not borrowed recursively");
+        resources.images.image_data(name)
+    }
+
     pub fn store(&self) -> &Store {
         &self.store
     }
@@ -1597,6 +1621,30 @@ impl Ui {
                 current = node.parent();
             }
             WindowAction::None
+        })
+    }
+
+    pub fn cursor_at(&mut self, point: Point) -> CursorStyle {
+        self.with_resources(|ui, resources| {
+            ui.update_with(resources);
+            let Some(hit) = ui.hit_node_any(point) else {
+                return CursorStyle::Default;
+            };
+            let mut current = Some(hit);
+            while let Some(candidate) = current {
+                let resolved = ui
+                    .resolved
+                    .get(&candidate)
+                    .unwrap_or_else(|| panic!("cursor hit node {candidate:?} is resolved"));
+                if resolved.style.cursor != CursorStyle::Auto {
+                    return resolved.style.cursor;
+                }
+                if ui.is_editable(candidate) {
+                    return CursorStyle::Text;
+                }
+                current = ui.document.node(candidate).parent();
+            }
+            CursorStyle::Default
         })
     }
 
@@ -5696,6 +5744,10 @@ mod tests {
     #[test]
     fn window_actions_and_drop_targets_route_through_hit_testing() {
         let source = r##"
+            [window]
+            title = "Count {dropped}"
+            icon = "app-icon"
+
             [data]
             dropped = false
 
@@ -5715,6 +5767,7 @@ mod tests {
             width = 200
             height = 24
             window_action = "drag"
+            cursor = "grab"
 
             [[ui.children]]
             name = "close"
@@ -5724,6 +5777,7 @@ mod tests {
             width = 30
             height = 24
             pointer = true
+            cursor = "pointer"
             window_action = "close"
 
             [[ui.children]]
@@ -5738,6 +5792,18 @@ mod tests {
             on_drop = "mark_dropped"
             "##;
         let mut ui = Ui::from_toml(source, Size::new(200.0, 100.0));
+        ui.define_image(
+            "app-icon",
+            ImageSource::Raster(spes_image::ImageData::new(1, 1, vec![255, 0, 0, 255])),
+        );
+        assert_eq!(ui.window_title().as_deref(), Some("Count false"));
+        assert_eq!(
+            ui.window_icon().map(|icon| (icon.width(), icon.height())),
+            Some((1, 1))
+        );
+        assert_eq!(ui.cursor_at(Point::new(10.0, 10.0)), CursorStyle::Grab);
+        assert_eq!(ui.cursor_at(Point::new(180.0, 10.0)), CursorStyle::Pointer);
+        assert_eq!(ui.cursor_at(Point::new(60.0, 60.0)), CursorStyle::Default);
         assert_eq!(
             ui.window_action_at(Point::new(10.0, 10.0)),
             WindowAction::Drag
@@ -5765,6 +5831,7 @@ mod tests {
         let effect = ui.drop_data(Point::new(60.0, 60.0), data, allowed);
         assert_eq!(effect, DropEffect::COPY);
         assert!(ui.store().expect(&Path::parse("dropped")).as_bool());
+        assert_eq!(ui.window_title().as_deref(), Some("Count true"));
         let events = ui.take_events();
         assert!(events.iter().any(|event| matches!(
             event,
