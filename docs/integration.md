@@ -28,7 +28,7 @@ Spes is a pure Rust workspace. Applications depend on the facade crate `spes`, w
 | Application menu | Native menu bar (muda) | Native application menu (muda) | Client menu bar inside the window |
 | Tray icon | Supported | Supported | Supported through StatusNotifierItem where available |
 | Clipboard content | Text, HTML, Markdown, RTF, PNG/DIBV5, file list | Text, HTML, RTF, PNG, file URL list | Text, HTML, RTF, PNG, file URI list (X11 and Wayland data-control) |
-| Clipboard change notification | Native clipboard sequence number | Native pasteboard change count | Polling fallback |
+| Clipboard change notification | Native clipboard sequence number | Native pasteboard change count | Native XFixes / Wayland data-control selection events |
 | Incoming drag and drop | Native OLE target with text, HTML, PNG/DIBV5, file list | Files through the window backend | Files through the window backend |
 | Outgoing drag and drop | Native OLE source with text, HTML, Markdown, PNG/DIBV5, file list | In-app drag events only | In-app drag events only |
 
@@ -72,6 +72,7 @@ The runtime provides:
 - system theme, backdrop materials, custom titlebar controls and window actions;
 - native or client menus, tray icons, shortcuts and declarative action dispatch, including native menu rebuilds on structural menu changes;
 - structured rich text documents bound through the data store (`Value::RichDocument` or TOML `blocks`), rendered and edited with headings, lists, tables, links, paragraph alignment, inline styles, multi-block block conversion, nested list indentation, container-preserving deletion and merging, contextual table row/column commands, cell Tab navigation, header-row toggling, column alignment, table operation undo, rich clipboard round trips and IME preedit composition with caret placement through `RichCommand`; rich documents also expose their heading levels, paragraphs, lists, table rows/cells, links and canonical text selection to the accessibility tree, with focus and next/previous structure navigation actions;
+- accessibility text runs for plain text and rich editors with visual-line bounds, character positions and advance widths, word starts, line links, 255-cluster segmentation, inline typography/color/decoration attributes, canonical selection mapping across runs and document blocks, and equivalent AccessKit text ranges;
 - asynchronous clipboard and drag payloads with format negotiation;
 - AccessKit semantic tree updates on demand.
 

@@ -19,7 +19,8 @@ pub use input::{
 pub use resources::UiResources;
 pub use rich::RichCommand;
 pub use semantics::{
-    RichNavigation, SemanticAction, SemanticId, Semantics, SemanticsNode, SemanticsTextSelection,
+    RichNavigation, SemanticAction, SemanticId, Semantics, SemanticsNode, SemanticsTextRun,
+    SemanticsTextSelection,
 };
 pub use spes_input::KeyChord;
 

@@ -1,3 +1,4 @@
+use crate::accessibility::{TextAccessibilityLayout, rich_leaf_accessibility};
 use crate::editor::EditorMotion;
 use crate::engine::{
     FontFeature, FontStretch, FontStyle, FontVariation, ShapeBrush, ShapedText, TextAlign,
@@ -17,6 +18,12 @@ use std::sync::Arc;
 use unicode_segmentation::UnicodeSegmentation;
 
 const UNDO_LIMIT: usize = 128;
+
+impl RichLeafLayout {
+    pub fn accessibility_layout(&self) -> TextAccessibilityLayout {
+        rich_leaf_accessibility(self)
+    }
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct RichDocumentPos {

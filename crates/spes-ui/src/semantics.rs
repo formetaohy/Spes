@@ -1,15 +1,17 @@
 use crate::scroll::ScrollState;
+use spes_color::Color;
 use spes_document::{
     Display, Document, LiveRegion, NodeId, NodeKind, Overflow, ResolvedNode, Role, SortDirection,
     TextDirection,
 };
-use spes_geometry::{Point, Rect, Size};
+use spes_geometry::{Point, Rect, Size, Transform};
 use spes_layout::LayoutEngine;
 use spes_text::{
-    RichDocumentLayout, RichOutlineKind, RichTextEditor, TextEditor, TextEngine,
-    layout_rich_document, rich_semantic_text,
+    RichDocumentLayout, RichOutlineKind, RichTextEditor, TextEditor, TextEngine, TextFormat,
+    TextRunFragment, layout_rich_document, layout_text_accessibility, rich_semantic_text,
 };
 use std::collections::{HashMap, HashSet};
+use std::ops::Range;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum SemanticId {
@@ -86,6 +88,21 @@ pub enum SemanticAction {
 }
 
 #[derive(Clone, Debug, PartialEq)]
+pub struct SemanticsTextRun {
+    pub value: String,
+    pub bounds: Rect,
+    pub rtl: bool,
+    pub format: TextFormat,
+    pub background: Option<Color>,
+    pub character_lengths: Vec<u8>,
+    pub character_positions: Vec<f32>,
+    pub character_widths: Vec<f32>,
+    pub word_starts: Vec<u8>,
+    pub source: Range<usize>,
+    pub line: usize,
+}
+
+#[derive(Clone, Debug, PartialEq)]
 pub struct SemanticsNode {
     pub id: SemanticId,
     pub parent: Option<SemanticId>,
@@ -96,6 +113,7 @@ pub struct SemanticsNode {
     pub placeholder: Option<String>,
     pub text_selection: Option<SemanticsTextSelection>,
     pub text_direction: TextDirection,
+    pub text_runs: Vec<SemanticsTextRun>,
     pub bounds: Rect,
     pub hidden: bool,
     pub disabled: bool,
@@ -327,6 +345,177 @@ fn annotate(nodes: &mut [SemanticsNode]) {
     }
 }
 
+fn transformed_bounds(transform: Transform, rect: Rect) -> Rect {
+    let corners = [
+        Point::new(rect.origin.x, rect.origin.y),
+        Point::new(rect.right(), rect.origin.y),
+        Point::new(rect.origin.x, rect.bottom()),
+        Point::new(rect.right(), rect.bottom()),
+    ];
+    let mut left = f32::INFINITY;
+    let mut top = f32::INFINITY;
+    let mut right = f32::NEG_INFINITY;
+    let mut bottom = f32::NEG_INFINITY;
+    for corner in corners {
+        let point = transform.apply(corner);
+        left = left.min(point.x);
+        top = top.min(point.y);
+        right = right.max(point.x);
+        bottom = bottom.max(point.y);
+    }
+    Rect::new(left, top, right - left, bottom - top)
+}
+
+fn convert_fragments(
+    fragments: Vec<TextRunFragment>,
+    source_offset: usize,
+    line_offset: usize,
+    origin: Point,
+    transform: Transform,
+) -> Vec<SemanticsTextRun> {
+    fragments
+        .into_iter()
+        .map(|fragment| {
+            let world = Rect::new(
+                origin.x + fragment.bounds.origin.x,
+                origin.y + fragment.bounds.origin.y,
+                fragment.bounds.size.width,
+                fragment.bounds.size.height,
+            );
+            SemanticsTextRun {
+                value: fragment.value,
+                bounds: transformed_bounds(transform, world),
+                rtl: fragment.rtl,
+                format: fragment.format,
+                background: fragment.background,
+                character_lengths: fragment.character_lengths,
+                character_positions: fragment.character_positions,
+                character_widths: fragment.character_widths,
+                word_starts: fragment.word_starts,
+                source: (source_offset + fragment.source.start)
+                    ..(source_offset + fragment.source.end),
+                line: line_offset + fragment.line,
+            }
+        })
+        .collect()
+}
+
+#[derive(Clone, Copy)]
+struct TextFrame {
+    origin: Point,
+    width: f32,
+    transform: Transform,
+}
+
+fn plain_text_runs(
+    engine: &mut TextEngine,
+    content: &str,
+    editor: Option<&TextEditor>,
+    value: &ResolvedNode,
+    base: &TextFormat,
+    frame: TextFrame,
+) -> Vec<SemanticsTextRun> {
+    let TextFrame {
+        origin,
+        width,
+        transform,
+    } = frame;
+    let spans: Vec<(String, TextFormat)> = if let Some(editor) = editor {
+        let spans = editor.formatted_spans();
+        if spans.is_empty() {
+            vec![(content.to_string(), base.clone())]
+        } else {
+            spans
+        }
+    } else if !value.spans.is_empty() {
+        value
+            .spans
+            .iter()
+            .map(|span| {
+                (
+                    span.text.clone(),
+                    spes_layout::text_format_with_patch(&value.style.text, &span.style),
+                )
+            })
+            .collect()
+    } else {
+        vec![(content.to_string(), base.clone())]
+    };
+    let borrowed: Vec<(&str, &TextFormat)> = spans
+        .iter()
+        .map(|(text, format)| (text.as_str(), format))
+        .collect();
+    let layout = layout_text_accessibility(engine, &borrowed, Some(width));
+    convert_fragments(layout.runs, 0, 0, origin, transform)
+}
+
+fn rich_text_runs(
+    layout: &RichDocumentLayout,
+    canonical: &str,
+    base: &TextFormat,
+    origin: Point,
+    transform: Transform,
+) -> Vec<SemanticsTextRun> {
+    let leaf_count = layout.leaves.len();
+    if leaf_count == 0 {
+        assert!(
+            canonical.is_empty(),
+            "an empty rich layout represents an empty document"
+        );
+        return vec![SemanticsTextRun {
+            value: String::new(),
+            bounds: transformed_bounds(
+                transform,
+                Rect::new(origin.x, origin.y, 0.0, layout.size.height.max(1.0)),
+            ),
+            rtl: false,
+            format: base.clone(),
+            background: None,
+            character_lengths: Vec::new(),
+            character_positions: Vec::new(),
+            character_widths: Vec::new(),
+            word_starts: Vec::new(),
+            source: 0..0,
+            line: 0,
+        }];
+    }
+    let mut runs = Vec::new();
+    let mut cursor = 0usize;
+    let mut line_base = 0usize;
+    let mut reconstructed = String::new();
+    for (index, leaf) in layout.leaves.iter().enumerate() {
+        let accessibility = leaf.accessibility_layout();
+        let mut fragments = accessibility.runs;
+        for fragment in &mut fragments {
+            fragment.source = (cursor + fragment.source.start)..(cursor + fragment.source.end);
+        }
+        let has_separator = index + 1 < leaf_count;
+        if has_separator {
+            let last = fragments
+                .last_mut()
+                .expect("a laid out rich leaf produces a text run");
+            last.value.push('\n');
+            last.character_lengths.push(1);
+            last.character_positions.push(last.bounds.size.width);
+            last.character_widths.push(0.0);
+            last.source.end += 1;
+        }
+        let leaf_origin = Point::new(origin.x + leaf.origin.x, origin.y + leaf.origin.y);
+        let leaf_runs = convert_fragments(fragments, 0, line_base, leaf_origin, transform);
+        for run in &leaf_runs {
+            reconstructed.push_str(&run.value);
+        }
+        runs.extend(leaf_runs);
+        cursor += leaf.text.len() + usize::from(has_separator);
+        line_base += accessibility.lines;
+    }
+    assert_eq!(
+        reconstructed, canonical,
+        "rich text runs reproduce the semantic document text"
+    );
+    runs
+}
+
 impl Builder<'_> {
     fn visit(
         &mut self,
@@ -441,25 +630,26 @@ impl Builder<'_> {
                 || (role == Role::TreeItem && value.expanded.is_some()));
         let rich_node = rich_document.is_some();
         let node_focusable = node.focusable() || editable;
-        if let Some(document) = rich_document
+        let base = spes_layout::text_format(&value.style.text);
+        let rect = *self
+            .layout
+            .rect(id)
+            .unwrap_or_else(|| panic!("rich semantic node {id:?} has a layout rect"));
+        let origin = Point::new(
+            rect.origin.x + value.style.border_width.left + value.style.padding.left,
+            rect.origin.y + value.style.border_width.top + value.style.padding.top,
+        );
+        let width = (rect.size.width
+            - value.style.border_width.horizontal()
+            - value.style.padding.horizontal())
+        .max(1.0);
+        let transform = self.layout.transform(id);
+        let rich_layout =
+            rich_document.map(|document| layout_rich_document(self.text, document, &base, width));
+        if let Some(layout) = &rich_layout
             && !hidden
             && !collapsed
         {
-            let base = spes_layout::text_format(&value.style.text);
-            let rect = *self
-                .layout
-                .rect(id)
-                .unwrap_or_else(|| panic!("rich semantic node {id:?} has a layout rect"));
-            let origin = Point::new(
-                rect.origin.x + value.style.border_width.left + value.style.padding.left,
-                rect.origin.y + value.style.border_width.top + value.style.padding.top,
-            );
-            let width = (rect.size.width
-                - value.style.border_width.horizontal()
-                - value.style.padding.horizontal())
-            .max(1.0);
-            let layout = layout_rich_document(self.text, document, &base, width);
-            let transform = self.layout.transform(id);
             let mut ids: Vec<SemanticId> = Vec::with_capacity(layout.outline.len());
             let mut positions: Vec<usize> = Vec::with_capacity(layout.outline.len());
             let mut keys = HashSet::new();
@@ -482,7 +672,7 @@ impl Builder<'_> {
                         ((!text.is_empty()).then_some(text), Some(target.clone()))
                     }
                     _ => {
-                        let text = outline_text(&layout, outline.leaves.clone());
+                        let text = outline_text(layout, outline.leaves.clone());
                         ((!text.is_empty()).then_some(text), None)
                     }
                 };
@@ -492,7 +682,7 @@ impl Builder<'_> {
                     outline.rect.size.width,
                     outline.rect.size.height,
                 );
-                let bounds = transform.bounds(world);
+                let bounds = transformed_bounds(transform, world);
                 let parent_id = outline.parent.map_or(self_id, |index| ids[index]);
                 let rich_id = SemanticId::Rich {
                     editor: id,
@@ -514,6 +704,7 @@ impl Builder<'_> {
                     placeholder: None,
                     text_selection: None,
                     text_direction: value.style.text.direction,
+                    text_runs: Vec::new(),
                     bounds,
                     hidden: false,
                     disabled: value.disabled,
@@ -562,6 +753,32 @@ impl Builder<'_> {
                 }
             }
         }
+        let text_runs = if editable {
+            if let Some(layout) = &rich_layout {
+                rich_text_runs(
+                    layout,
+                    node_value.as_deref().unwrap_or(""),
+                    &base,
+                    origin,
+                    transform,
+                )
+            } else {
+                plain_text_runs(
+                    self.text,
+                    node_value.as_deref().unwrap_or(""),
+                    editor,
+                    value,
+                    &base,
+                    TextFrame {
+                        origin,
+                        width,
+                        transform,
+                    },
+                )
+            }
+        } else {
+            Vec::new()
+        };
         self.nodes.push(SemanticsNode {
             id: self_id,
             parent,
@@ -572,6 +789,7 @@ impl Builder<'_> {
             placeholder: value.placeholder.clone(),
             text_selection,
             text_direction: value.style.text.direction,
+            text_runs,
             bounds,
             hidden,
             disabled: value.disabled,

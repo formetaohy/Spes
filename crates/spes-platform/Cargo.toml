@@ -22,6 +22,7 @@ spes-geometry = { workspace = true }
 spes-gpu = { workspace = true }
 spes-image = { workspace = true }
 spes-render = { workspace = true }
+spes-text = { workspace = true }
 spes-transfer = { workspace = true }
 spes-ui = { workspace = true }
 toml = { workspace = true }
@@ -35,6 +36,8 @@ tray-icon = { workspace = true }
 [target.'cfg(target_os = "linux")'.dependencies]
 clipboard-rs = { version = "0.3", default-features = false, features = ["wayland"] }
 tray-icon = { workspace = true, features = ["ksni"] }
+wl-clipboard-rs = "0.9"
+x11rb = { version = "0.13", features = ["xfixes"] }
 
 [target.'cfg(target_os = "windows")'.dependencies]
 windows-sys = { version = "0.52", features = [
@@ -53,3 +56,6 @@ windows-sys = { version = "0.52", features = [
 objc2 = "0.6"
 objc2-app-kit = { version = "0.3", default-features = false, features = ["std", "NSAccessibility", "NSPasteboard", "NSPasteboardItem", "NSWorkspace"] }
 objc2-foundation = { version = "0.3", default-features = false, features = ["std", "NSArray", "NSData", "NSEnumerator", "NSGeometry", "NSString", "NSURL", "NSValue"] }
+
+[dev-dependencies]
+accesskit_consumer = "0.39"

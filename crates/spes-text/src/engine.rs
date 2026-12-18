@@ -456,6 +456,7 @@ pub struct ShapedText {
     pub size: Size,
     pub glyphs: Vec<ShapedGlyph>,
     pub decorations: Vec<ShapedDecoration>,
+    pub(crate) lines: Vec<crate::accessibility::ShapedLine>,
 }
 
 #[derive(Clone, Debug)]
@@ -667,6 +668,14 @@ impl TextEngine {
     }
 
     pub(crate) fn build_layout(
+        &mut self,
+        spans: &[(&str, &TextFormat)],
+        max_width: Option<f32>,
+    ) -> Layout<ShapeBrush> {
+        build_layout(&mut self.font, &mut self.layout_context, spans, max_width)
+    }
+
+    pub(crate) fn build_parley_layout(
         &mut self,
         spans: &[(&str, &TextFormat)],
         max_width: Option<f32>,
@@ -1024,6 +1033,7 @@ fn shape_with(
             size: Size::ZERO,
             glyphs: Vec::new(),
             decorations: Vec::new(),
+            lines: Vec::new(),
         };
     }
     let layout = build_layout(font, layout_context, spans, max_width);
@@ -1031,6 +1041,7 @@ fn shape_with(
 }
 
 pub(crate) fn convert_layout(layout: &Layout<ShapeBrush>) -> ShapedText {
+    let lines = crate::accessibility::collect_lines(layout);
     let mut glyphs = Vec::new();
     let mut decorations = Vec::new();
     for line in layout.lines() {
@@ -1124,6 +1135,7 @@ pub(crate) fn convert_layout(layout: &Layout<ShapeBrush>) -> ShapedText {
         size: Size::new(layout.width(), layout.height()),
         glyphs,
         decorations,
+        lines,
     }
 }
 

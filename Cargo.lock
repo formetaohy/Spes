@@ -3341,6 +3341,7 @@ name = "spes-platform"
 version = "0.1.0"
 dependencies = [
  "accesskit",
+ "accesskit_consumer",
  "accesskit_winit",
  "arboard",
  "clipboard-rs",
@@ -3356,6 +3357,7 @@ dependencies = [
  "spes-gpu",
  "spes-image",
  "spes-render",
+ "spes-text",
  "spes-transfer",
  "spes-ui",
  "toml",
@@ -3364,6 +3366,8 @@ dependencies = [
  "wgpu",
  "windows-sys 0.52.0",
  "winit",
+ "wl-clipboard-rs",
+ "x11rb",
 ]
 
 [[package]]

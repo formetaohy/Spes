@@ -1001,16 +1001,18 @@ impl<A: Application> Runtime<A> {
                 }
             }
             accesskit_winit::WindowEvent::ActionRequested(request) => {
-                let Some(action) = accessibility::action(request.action, request.data.as_ref())
-                else {
-                    return;
-                };
-                let Some(target) = self
+                let Some(snapshot) = self
                     .views
                     .get(&id)
                     .and_then(|entry| entry.accessibility_snapshot.as_ref())
-                    .and_then(|snapshot| snapshot.semantic_id(request.target_node))
                 else {
+                    return;
+                };
+                let Some((target, action)) = snapshot.action_request(
+                    request.target_node,
+                    request.action,
+                    request.data.as_ref(),
+                ) else {
                     return;
                 };
                 let produced = self.application.ui(id).semantic_action_id(target, action);

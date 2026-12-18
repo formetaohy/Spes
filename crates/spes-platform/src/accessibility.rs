@@ -1,14 +1,21 @@
 use accesskit::{
-    Action, ActionData, CustomAction, HasPopup, Live, Node, NodeId as AccessNodeId,
-    Rect as AccessRect, Role as AccessRole, SortDirection as AccessSortDirection,
+    Action, ActionData, Color as AccessColor, CustomAction, HasPopup, Live, Node,
+    NodeId as AccessNodeId, Rect as AccessRect, Role as AccessRole,
+    SortDirection as AccessSortDirection, TextAlign as AccessTextAlign,
+    TextDecoration as AccessTextDecoration, TextDecorationStyle,
     TextDirection as AccessTextDirection, TextPosition, TextSelection, Toggled, TreeId, TreeInfo,
     TreeUpdate,
 };
-use spes_document::{LiveRegion, NodeId, Role, SortDirection, TextDirection};
-use spes_geometry::Point;
-use spes_ui::{RichNavigation, SemanticAction, SemanticId, Semantics, SemanticsNode};
+use spes_document::{LiveRegion, NodeId, Role, SortDirection};
+use spes_geometry::{Point, Rect};
+use spes_text::{FontStyle, TextAlign, TextFormat, UnderlineStyle};
+use spes_ui::{
+    RichNavigation, SemanticAction, SemanticId, Semantics, SemanticsNode, SemanticsTextRun,
+};
 use std::collections::HashMap;
-use unicode_segmentation::UnicodeSegmentation;
+
+const TEXT_RUN_TAG: u64 = (1u64 << 63) | (1u64 << 62);
+const HASH_MASK: u64 = (1u64 << 62) - 1;
 
 const CUSTOM_ACTION_TOGGLE_SELECTION: i32 = 1;
 const CUSTOM_ACTION_SORT: i32 = 2;
@@ -22,24 +29,59 @@ const CUSTOM_ACTION_NEXT_LINK: i32 = 9;
 const CUSTOM_ACTION_PREVIOUS_LINK: i32 = 10;
 
 #[derive(Clone, Debug)]
+struct RunTarget {
+    grapheme_start: usize,
+    lengths: Vec<u8>,
+}
+
+#[derive(Clone, Debug)]
 pub struct Snapshot {
     semantics: Semantics,
     scale: f32,
     targets: HashMap<AccessNodeId, SemanticId>,
+    runs: HashMap<AccessNodeId, RunTarget>,
 }
 
 impl Snapshot {
     pub fn semantic_id(&self, id: AccessNodeId) -> Option<SemanticId> {
         self.targets.get(&id).copied()
     }
+
+    pub fn action_request(
+        &self,
+        target: AccessNodeId,
+        action: Action,
+        data: Option<&ActionData>,
+    ) -> Option<(SemanticId, SemanticAction)> {
+        let semantic = self.semantic_id(target)?;
+        let mapped = match action {
+            Action::SetTextSelection => match data {
+                Some(ActionData::SetTextSelection(selection)) => SemanticAction::SetTextSelection {
+                    anchor: self.selection_offset(selection.anchor)?,
+                    focus: self.selection_offset(selection.focus)?,
+                },
+                _ => return None,
+            },
+            _ => self::action(action, data)?,
+        };
+        Some((semantic, mapped))
+    }
+
+    fn selection_offset(&self, position: TextPosition) -> Option<usize> {
+        let run = self.runs.get(&position.node)?;
+        if position.character_index > run.lengths.len() {
+            return None;
+        }
+        Some(run.grapheme_start + position.character_index)
+    }
 }
 
 pub fn semantic_access_node_id(id: SemanticId) -> AccessNodeId {
     match id {
         SemanticId::Node(node) => AccessNodeId(node.as_u64() << 1),
-        SemanticId::Rich { editor, key } => AccessNodeId(
-            (1u64 << 63) | (rich_access_hash(editor.as_u64(), key) & ((1u64 << 62) - 1)),
-        ),
+        SemanticId::Rich { editor, key } => {
+            AccessNodeId((1u64 << 63) | (rich_access_hash(editor.as_u64(), key) & HASH_MASK))
+        }
     }
 }
 
@@ -52,8 +94,8 @@ fn rich_access_hash(editor: u64, key: u64) -> u64 {
     hash ^ (hash >> 33)
 }
 
-pub fn text_run_node_id(id: NodeId) -> AccessNodeId {
-    AccessNodeId((id.as_u64() << 1) | 1)
+pub fn text_run_node_id(id: NodeId, index: usize) -> AccessNodeId {
+    AccessNodeId(TEXT_RUN_TAG | (rich_access_hash(id.as_u64(), index as u64) & HASH_MASK))
 }
 
 fn role(role: Role) -> AccessRole {
@@ -109,42 +151,135 @@ fn role(role: Role) -> AccessRole {
     }
 }
 
-fn scaled_rect(node: &SemanticsNode, scale: f32) -> AccessRect {
+fn scaled_rect(bounds: Rect, scale: f32) -> AccessRect {
     let scale = f64::from(scale);
     AccessRect {
-        x0: f64::from(node.bounds.origin.x) * scale,
-        y0: f64::from(node.bounds.origin.y) * scale,
-        x1: f64::from(node.bounds.right()) * scale,
-        y1: f64::from(node.bounds.bottom()) * scale,
+        x0: f64::from(bounds.origin.x) * scale,
+        y0: f64::from(bounds.origin.y) * scale,
+        x1: f64::from(bounds.right()) * scale,
+        y1: f64::from(bounds.bottom()) * scale,
     }
 }
 
-fn cluster_index(text: &str, byte_offset: usize) -> usize {
-    assert!(
-        text.is_char_boundary(byte_offset),
-        "a text selection offset lies on a character boundary"
-    );
-    let mut index = 0;
-    for (start, grapheme) in text.grapheme_indices(true) {
-        if byte_offset <= start {
+fn access_color(color: spes_color::Color) -> AccessColor {
+    let [red, green, blue, alpha] = color.to_rgba8();
+    AccessColor {
+        red,
+        green,
+        blue,
+        alpha,
+    }
+}
+
+fn apply_inline_style(node: &mut Node, format: &TextFormat, background: Option<spes_color::Color>) {
+    if let Some(family) = &format.family {
+        node.set_font_family(family.clone());
+    }
+    node.set_font_size(format.size);
+    node.set_font_weight(f32::from(format.weight));
+    if matches!(format.style, FontStyle::Italic | FontStyle::Oblique) {
+        node.set_italic();
+    }
+    node.set_text_align(match format.align {
+        TextAlign::Left => AccessTextAlign::Left,
+        TextAlign::Center => AccessTextAlign::Center,
+        TextAlign::Right => AccessTextAlign::Right,
+    });
+    if let Some(color) = format.color {
+        node.set_foreground_color(access_color(color));
+    }
+    if let Some(color) = background {
+        node.set_background_color(access_color(color));
+    }
+    let decoration_color = format
+        .decoration_color
+        .or(format.color)
+        .map(access_color)
+        .unwrap_or(AccessColor {
+            red: 0,
+            green: 0,
+            blue: 0,
+            alpha: 255,
+        });
+    match format.decoration.underline {
+        UnderlineStyle::None => {}
+        UnderlineStyle::Single => node.set_underline(AccessTextDecoration {
+            style: TextDecorationStyle::Solid,
+            color: decoration_color,
+        }),
+        UnderlineStyle::Double => node.set_underline(AccessTextDecoration {
+            style: TextDecorationStyle::Double,
+            color: decoration_color,
+        }),
+    }
+    if format.decoration.strikethrough {
+        node.set_strikethrough(AccessTextDecoration {
+            style: TextDecorationStyle::Solid,
+            color: decoration_color,
+        });
+    }
+    if format.decoration.overline {
+        node.set_overline(AccessTextDecoration {
+            style: TextDecorationStyle::Solid,
+            color: decoration_color,
+        });
+    }
+}
+
+fn cluster_index(target: usize, lengths: &[u8]) -> usize {
+    let mut boundary = 0usize;
+    for (index, length) in lengths.iter().enumerate() {
+        if target == boundary {
             return index;
         }
-        if byte_offset < start + grapheme.len() {
-            return index;
-        }
-        index += 1;
+        let next = boundary + usize::from(*length);
+        assert!(
+            target >= next,
+            "a text selection offset lies on a grapheme cluster boundary"
+        );
+        boundary = next;
     }
     assert_eq!(
-        byte_offset,
-        text.len(),
-        "a text selection offset lies within the text"
+        target, boundary,
+        "a text selection offset lies within the text run"
     );
-    index
+    lengths.len()
 }
 
-fn build_node(node: &SemanticsNode, scale: f32) -> (Node, Option<(AccessNodeId, Node)>) {
+fn selection_position(
+    runs: &[SemanticsTextRun],
+    run_ids: &[AccessNodeId],
+    offset: usize,
+) -> TextPosition {
+    for (run, id) in runs.iter().zip(run_ids.iter()) {
+        if offset < run.source.end {
+            assert!(
+                offset >= run.source.start,
+                "a text selection offset lies inside a text run"
+            );
+            return TextPosition {
+                node: *id,
+                character_index: cluster_index(offset - run.source.start, &run.character_lengths),
+            };
+        }
+    }
+    let (run, id) = runs
+        .last()
+        .zip(run_ids.last())
+        .expect("an editable semantic node carries text runs");
+    assert_eq!(
+        offset, run.source.end,
+        "a text selection offset lies within the text"
+    );
+    TextPosition {
+        node: *id,
+        character_index: run.character_lengths.len(),
+    }
+}
+
+fn build_node(node: &SemanticsNode, scale: f32) -> (Node, Vec<(AccessNodeId, Node)>) {
     let mut accessibility = Node::new(role(node.role));
-    accessibility.set_bounds(scaled_rect(node, scale));
+    accessibility.set_bounds(scaled_rect(node.bounds, scale));
     if let Some(label) = &node.label {
         accessibility.set_label(label.clone());
     }
@@ -241,41 +376,46 @@ fn build_node(node: &SemanticsNode, scale: f32) -> (Node, Option<(AccessNodeId, 
         .copied()
         .map(semantic_access_node_id)
         .collect();
-    let mut text_run = None;
+    let mut run_nodes: Vec<(AccessNodeId, Node)> = Vec::new();
     if node.editable {
         let document_id = node
             .id
             .node()
             .expect("an editable semantic node belongs to a document node");
-        let run_id = text_run_node_id(document_id);
-        children.push(run_id);
-        let text = node.value.as_deref().unwrap_or("");
-        let mut lengths = Vec::new();
-        for grapheme in text.graphemes(true) {
-            lengths.push(
-                u8::try_from(grapheme.len())
-                    .expect("a grapheme cluster fits in an AccessKit character length"),
-            );
+        assert!(
+            !node.text_runs.is_empty(),
+            "an editable semantic node carries text runs"
+        );
+        let mut run_ids = Vec::with_capacity(node.text_runs.len());
+        for (index, run_data) in node.text_runs.iter().enumerate() {
+            let run_id = text_run_node_id(document_id, index);
+            let mut run = Node::new(AccessRole::TextRun);
+            run.set_bounds(scaled_rect(run_data.bounds, scale));
+            run.set_value(run_data.value.clone());
+            run.set_character_lengths(run_data.character_lengths.clone());
+            run.set_character_positions(run_data.character_positions.clone());
+            run.set_character_widths(run_data.character_widths.clone());
+            run.set_word_starts(run_data.word_starts.clone());
+            run.set_text_direction(if run_data.rtl {
+                AccessTextDirection::RightToLeft
+            } else {
+                AccessTextDirection::LeftToRight
+            });
+            apply_inline_style(&mut run, &run_data.format, run_data.background);
+            run_nodes.push((run_id, run));
+            run_ids.push(run_id);
+            children.push(run_id);
         }
-        let mut run = Node::new(AccessRole::TextRun);
-        run.set_bounds(scaled_rect(node, scale));
-        run.set_value(text.to_string());
-        run.set_character_lengths(lengths);
-        run.set_text_direction(match node.text_direction {
-            TextDirection::Auto | TextDirection::Ltr => AccessTextDirection::LeftToRight,
-            TextDirection::Rtl => AccessTextDirection::RightToLeft,
-        });
-        text_run = Some((run_id, run));
+        for index in 1..node.text_runs.len() {
+            if node.text_runs[index - 1].line == node.text_runs[index].line {
+                run_nodes[index - 1].1.set_next_on_line(run_ids[index]);
+                run_nodes[index].1.set_previous_on_line(run_ids[index - 1]);
+            }
+        }
         if let Some(selection) = node.text_selection {
             accessibility.set_text_selection(TextSelection {
-                anchor: TextPosition {
-                    node: run_id,
-                    character_index: cluster_index(text, selection.anchor),
-                },
-                focus: TextPosition {
-                    node: run_id,
-                    character_index: cluster_index(text, selection.focus),
-                },
+                anchor: selection_position(&node.text_runs, &run_ids, selection.anchor),
+                focus: selection_position(&node.text_runs, &run_ids, selection.focus),
             });
         }
     }
@@ -346,15 +486,13 @@ fn build_node(node: &SemanticsNode, scale: f32) -> (Node, Option<(AccessNodeId, 
         accessibility.set_scroll_x_max(node.scroll_limit.width as f64);
         accessibility.set_scroll_y_max(node.scroll_limit.height as f64);
     }
-    (accessibility, text_run)
+    (accessibility, run_nodes)
 }
 
 fn push_node(nodes: &mut Vec<(AccessNodeId, Node)>, node: &SemanticsNode, scale: f32) {
-    let (accessibility, text_run) = build_node(node, scale);
+    let (accessibility, runs) = build_node(node, scale);
     nodes.push((semantic_access_node_id(node.id), accessibility));
-    if let Some(run) = text_run {
-        nodes.push(run);
-    }
+    nodes.extend(runs);
 }
 
 pub fn update_tree(
@@ -400,6 +538,7 @@ pub fn update_tree(
         }
     }
     let mut targets = HashMap::new();
+    let mut runs = HashMap::new();
     for node in &semantics.nodes {
         targets.insert(semantic_access_node_id(node.id), node.id);
         if node.editable {
@@ -407,7 +546,19 @@ pub fn update_tree(
                 .id
                 .node()
                 .expect("an editable semantic node belongs to a document node");
-            targets.insert(text_run_node_id(document_id), node.id);
+            let mut grapheme_start = 0usize;
+            for (index, run) in node.text_runs.iter().enumerate() {
+                let run_id = text_run_node_id(document_id, index);
+                targets.insert(run_id, node.id);
+                runs.insert(
+                    run_id,
+                    RunTarget {
+                        grapheme_start,
+                        lengths: run.character_lengths.clone(),
+                    },
+                );
+                grapheme_start += run.character_lengths.len();
+            }
         }
     }
     let update = TreeUpdate {
@@ -420,6 +571,7 @@ pub fn update_tree(
         semantics: semantics.clone(),
         scale,
         targets,
+        runs,
     };
     (update, snapshot)
 }
@@ -484,15 +636,6 @@ pub fn action(action: Action, data: Option<&ActionData>) -> Option<SemanticActio
             }
             _ => None,
         },
-        Action::SetTextSelection => match data {
-            Some(ActionData::SetTextSelection(selection)) => {
-                Some(SemanticAction::SetTextSelection {
-                    anchor: selection.anchor.character_index,
-                    focus: selection.focus.character_index,
-                })
-            }
-            _ => None,
-        },
         _ => None,
     }
 }
@@ -500,8 +643,109 @@ pub fn action(action: Action, data: Option<&ActionData>) -> Option<SemanticActio
 #[cfg(test)]
 mod tests {
     use super::*;
+    use accesskit_consumer::Tree;
     use spes_geometry::Size;
     use spes_ui::Ui;
+    use unicode_segmentation::UnicodeSegmentation;
+
+    fn grapheme_index(text: &str, byte: usize) -> usize {
+        text[..byte].graphemes(true).count()
+    }
+
+    fn text_runs(update: &TreeUpdate, editor: NodeId, count: usize) -> Vec<&Node> {
+        (0..count)
+            .map(|index| {
+                &update
+                    .nodes
+                    .iter()
+                    .find(|(id, _)| *id == text_run_node_id(editor, index))
+                    .unwrap_or_else(|| panic!("text run {index} exists"))
+                    .1
+            })
+            .collect()
+    }
+
+    fn check_text_run_nodes(update: &TreeUpdate, semantics: &Semantics, editor: NodeId) {
+        let editor_node = semantics
+            .nodes
+            .iter()
+            .find(|node| node.id == editor)
+            .expect("the editor semantic node exists");
+        let runs = &editor_node.text_runs;
+        assert!(!runs.is_empty());
+        let joined: String = runs.iter().map(|run| run.value.as_str()).collect();
+        assert_eq!(joined, editor_node.value.as_deref().unwrap_or_default());
+        let mut cursor = 0usize;
+        for run in runs {
+            assert_eq!(run.source.start, cursor);
+            cursor = run.source.end;
+            assert_eq!(
+                run.character_lengths
+                    .iter()
+                    .map(|length| usize::from(*length))
+                    .sum::<usize>(),
+                run.value.len()
+            );
+            assert_eq!(run.character_lengths.len(), run.character_positions.len());
+            assert_eq!(run.character_lengths.len(), run.character_widths.len());
+            assert!(run.character_lengths.len() <= 255);
+            assert!(run.word_starts.windows(2).all(|pair| pair[0] < pair[1]));
+            assert!(
+                run.word_starts
+                    .iter()
+                    .all(|start| usize::from(*start) < run.character_lengths.len())
+            );
+            assert!(run.bounds.size.height > 0.0);
+        }
+        assert_eq!(
+            cursor,
+            editor_node.value.as_deref().unwrap_or_default().len()
+        );
+        let nodes = text_runs(update, editor, runs.len());
+        for (index, node) in nodes.iter().enumerate() {
+            assert_eq!(node.role(), AccessRole::TextRun);
+            assert_eq!(node.value(), Some(runs[index].value.as_str()));
+            assert_eq!(
+                node.character_lengths(),
+                runs[index].character_lengths.as_slice()
+            );
+            assert_eq!(
+                node.character_positions(),
+                Some(runs[index].character_positions.as_slice())
+            );
+            assert_eq!(
+                node.character_widths(),
+                Some(runs[index].character_widths.as_slice())
+            );
+            assert_eq!(node.word_starts(), runs[index].word_starts.as_slice());
+            if index > 0 && runs[index - 1].line == runs[index].line {
+                assert_eq!(
+                    node.previous_on_line(),
+                    Some(text_run_node_id(editor, index - 1))
+                );
+                assert_eq!(
+                    nodes[index - 1].next_on_line(),
+                    Some(text_run_node_id(editor, index))
+                );
+            } else {
+                assert_eq!(node.previous_on_line(), None);
+            }
+            if index + 1 < runs.len() && runs[index + 1].line == runs[index].line {
+                assert_eq!(
+                    node.next_on_line(),
+                    Some(text_run_node_id(editor, index + 1))
+                );
+            } else {
+                assert_eq!(node.next_on_line(), None);
+            }
+        }
+    }
+
+    fn consumer_node(tree: &Tree, id: SemanticId) -> accesskit_consumer::NodeRef<'_> {
+        tree.state()
+            .node_by_tree_local_id(semantic_access_node_id(id), TreeId::ROOT)
+            .expect("the semantic node is part of the accessibility tree")
+    }
 
     fn full_update(ui: &Ui) -> (TreeUpdate, Snapshot) {
         update_tree(None, &ui.semantics(), ui.scale(), true)
@@ -713,18 +957,21 @@ mod tests {
         assert!(accessibility.supports_action(Action::SetTextSelection));
         assert!(accessibility.supports_action(Action::ReplaceSelectedText));
         let selection = accessibility.text_selection().unwrap();
-        assert_eq!(selection.anchor.node, text_run_node_id(field));
+        assert_eq!(selection.anchor.node, text_run_node_id(field, 0));
         assert_eq!(selection.anchor.character_index, 0);
         assert_eq!(selection.focus.character_index, 5);
         let run = &update
             .nodes
             .iter()
-            .find(|(id, _)| *id == text_run_node_id(field))
+            .find(|(id, _)| *id == text_run_node_id(field, 0))
             .unwrap()
             .1;
         assert_eq!(run.role(), AccessRole::TextRun);
         assert_eq!(run.value(), Some("Hello"));
         assert_eq!(run.character_lengths(), &[1, 1, 1, 1, 1]);
+        assert_eq!(run.character_positions().unwrap().len(), 5);
+        assert_eq!(run.character_widths().unwrap().len(), 5);
+        assert_eq!(run.word_starts(), &[0]);
         let replace = action(
             Action::ReplaceSelectedText,
             Some(&ActionData::Value("Hi".into())),
@@ -733,25 +980,30 @@ mod tests {
             replace,
             Some(SemanticAction::ReplaceSelectedText("Hi".to_string()))
         );
-        let selection_action = action(
+        let (_, snapshot) = full_update(&ui);
+        let selection_action = snapshot.action_request(
+            semantic_access_node_id(field.into()),
             Action::SetTextSelection,
             Some(&ActionData::SetTextSelection(TextSelection {
                 anchor: TextPosition {
-                    node: text_run_node_id(field),
+                    node: text_run_node_id(field, 0),
                     character_index: 1,
                 },
                 focus: TextPosition {
-                    node: text_run_node_id(field),
+                    node: text_run_node_id(field, 0),
                     character_index: 3,
                 },
             })),
         );
         assert_eq!(
             selection_action,
-            Some(SemanticAction::SetTextSelection {
-                anchor: 1,
-                focus: 3
-            })
+            Some((
+                field.into(),
+                SemanticAction::SetTextSelection {
+                    anchor: 1,
+                    focus: 3
+                }
+            ))
         );
         assert_eq!(
             ui.semantic_action(
@@ -885,13 +1137,25 @@ mod tests {
             .find(|node| node.id == editor)
             .expect("editor semantics exist");
         assert_eq!(editor_node.value.as_deref(), Some(canonical));
-        let run = &update
-            .nodes
+        let runs: Vec<&Node> = editor_node
+            .text_runs
             .iter()
-            .find(|(id, _)| *id == text_run_node_id(editor))
-            .expect("rich editor text run exists")
-            .1;
-        assert_eq!(run.value(), Some(canonical));
+            .enumerate()
+            .map(|(index, _)| {
+                &update
+                    .nodes
+                    .iter()
+                    .find(|(id, _)| *id == text_run_node_id(editor, index))
+                    .expect("rich editor text run exists")
+                    .1
+            })
+            .collect();
+        let joined: String = runs
+            .iter()
+            .map(|run| run.value().unwrap_or_default())
+            .collect();
+        assert_eq!(joined, canonical);
+        assert!(runs.len() >= canonical.lines().count());
         assert_eq!(
             ui.semantic_action_id(heading.id, SemanticAction::Focus),
             Some(spes_ui::UiEvent::FocusChanged(Some(editor)))
@@ -1313,5 +1577,551 @@ mod tests {
                 .expect(&spes_data::Path::parse("sorted"))
                 .as_bool()
         );
+    }
+
+    #[test]
+    fn text_runs_expose_geometry_words_lines_and_selection_round_trip() {
+        let expected = "alpha beta gamma delta epsilon zeta\nsecond paragraph with enough words to wrap across lines";
+        let mut ui = Ui::from_toml(
+            r##"
+            [data]
+            text = "alpha beta gamma delta epsilon zeta\nsecond paragraph with enough words to wrap across lines"
+
+            [ui]
+            width = 220
+            height = 180
+
+            [[ui.children]]
+            name = "field"
+            role = "multiline_text_input"
+            text = "{text}"
+            width = 160
+            height = 160
+            pointer = true
+            focusable = true
+            "##,
+            Size::new(220.0, 180.0),
+        );
+        let field = ui.document().find("field").unwrap();
+        ui.set_focus(Some(field));
+        let start_byte = expected.find("beta").unwrap();
+        let end_byte = expected.find("across").unwrap();
+        let start_grapheme = grapheme_index(expected, start_byte);
+        let end_grapheme = grapheme_index(expected, end_byte);
+        ui.semantic_action(
+            field,
+            SemanticAction::SetTextSelection {
+                anchor: start_grapheme,
+                focus: end_grapheme,
+            },
+        );
+        let semantics = ui.semantics();
+        let editor_node = semantics
+            .nodes
+            .iter()
+            .find(|node| node.id == field)
+            .unwrap();
+        assert_eq!(
+            editor_node.text_selection,
+            Some(spes_ui::SemanticsTextSelection {
+                anchor: start_byte,
+                focus: end_byte,
+            })
+        );
+        let (update, snapshot) = update_tree(None, &semantics, ui.scale(), true);
+        check_text_run_nodes(&update, &semantics, field);
+        let distinct_lines: std::collections::HashSet<usize> =
+            editor_node.text_runs.iter().map(|run| run.line).collect();
+        assert!(
+            distinct_lines.len() >= 3,
+            "wrapped multiline text spans visual lines: {distinct_lines:?}"
+        );
+        let text_run_count = editor_node.text_runs.len();
+        let run_nodes = text_runs(&update, field, text_run_count);
+        assert!(run_nodes.iter().any(|node| node.word_starts().len() > 1));
+        let selection_node = find(&update, field).text_selection().unwrap();
+        assert_eq!(selection_node.anchor.node, text_run_node_id(field, 0));
+        let tree = Tree::new(update.clone(), true);
+        let node = consumer_node(&tree, field.into());
+        assert!(node.supports_text_ranges());
+        assert_eq!(node.document_range().text(), expected);
+        let selection = node.text_selection().expect("selection is exposed");
+        assert_eq!(selection.text(), &expected[start_byte..end_byte]);
+        assert!(!selection.bounding_boxes().is_empty());
+        let first_line = node.line_range_from_index(0).expect("first line exists");
+        assert!(!first_line.text().is_empty());
+        assert!(!first_line.bounding_boxes().is_empty());
+        let raw = selection.to_text_selection();
+        let (semantic, mapped) = snapshot
+            .action_request(
+                semantic_access_node_id(field.into()),
+                Action::SetTextSelection,
+                Some(&ActionData::SetTextSelection(raw)),
+            )
+            .expect("the selection action resolves across text runs");
+        assert_eq!(semantic, SemanticId::Node(field));
+        assert_eq!(
+            mapped,
+            SemanticAction::SetTextSelection {
+                anchor: start_grapheme,
+                focus: end_grapheme,
+            }
+        );
+        ui.semantic_action(
+            field,
+            SemanticAction::SetTextSelection {
+                anchor: 0,
+                focus: 0,
+            },
+        );
+        ui.semantic_action_id(semantic, mapped);
+        assert_eq!(
+            ui.copy_selection().as_deref(),
+            Some(&expected[start_byte..end_byte])
+        );
+    }
+
+    #[test]
+    fn long_text_splits_into_bounded_runs_and_maps_cross_run_selection() {
+        let text = "abcdefghij".repeat(30);
+        let mut ui = Ui::from_toml(
+            r##"
+            [data]
+            text = ""
+
+            [ui]
+            width = 4000
+            height = 80
+
+            [[ui.children]]
+            name = "field"
+            role = "multiline_text_input"
+            text = "{text}"
+            width = 4000
+            height = 60
+            pointer = true
+            focusable = true
+            "##,
+            Size::new(4000.0, 80.0),
+        );
+        ui.store_mut().set(
+            &spes_data::Path::parse("text"),
+            spes_data::Value::Text(text.clone()),
+        );
+        ui.update();
+        let field = ui.document().find("field").unwrap();
+        ui.set_focus(Some(field));
+        ui.semantic_action(
+            field,
+            SemanticAction::SetTextSelection {
+                anchor: 250,
+                focus: 260,
+            },
+        );
+        let semantics = ui.semantics();
+        let editor_node = semantics
+            .nodes
+            .iter()
+            .find(|node| node.id == field)
+            .unwrap();
+        assert_eq!(editor_node.text_runs.len(), 2);
+        assert_eq!(editor_node.text_runs[0].character_lengths.len(), 255);
+        assert_eq!(editor_node.text_runs[1].character_lengths.len(), 45);
+        assert_eq!(editor_node.text_runs[0].line, 0);
+        assert_eq!(editor_node.text_runs[1].line, 0);
+        let (update, snapshot) = update_tree(None, &semantics, ui.scale(), true);
+        check_text_run_nodes(&update, &semantics, field);
+        let editor_access = find(&update, field);
+        let selection = editor_access.text_selection().unwrap();
+        assert_eq!(selection.anchor.node, text_run_node_id(field, 0));
+        assert_eq!(selection.anchor.character_index, 250);
+        assert_eq!(selection.focus.node, text_run_node_id(field, 1));
+        assert_eq!(selection.focus.character_index, 5);
+        let tree = Tree::new(update, true);
+        let node = consumer_node(&tree, field.into());
+        assert_eq!(node.document_range().text(), text);
+        assert_eq!(node.text_selection().unwrap().text(), &text[250..260]);
+        let raw = node.text_selection().unwrap().to_text_selection();
+        let (semantic, mapped) = snapshot
+            .action_request(
+                semantic_access_node_id(field.into()),
+                Action::SetTextSelection,
+                Some(&ActionData::SetTextSelection(raw)),
+            )
+            .unwrap();
+        assert_eq!(
+            mapped,
+            SemanticAction::SetTextSelection {
+                anchor: 250,
+                focus: 260,
+            }
+        );
+        ui.semantic_action(
+            field,
+            SemanticAction::SetTextSelection {
+                anchor: 0,
+                focus: 0,
+            },
+        );
+        ui.semantic_action_id(semantic, mapped);
+        assert_eq!(ui.copy_selection().as_deref(), Some(&text[250..260]));
+        let mut invalid = raw;
+        invalid.focus.character_index = 46;
+        assert!(
+            snapshot
+                .action_request(
+                    semantic_access_node_id(field.into()),
+                    Action::SetTextSelection,
+                    Some(&ActionData::SetTextSelection(invalid)),
+                )
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn unicode_graphemes_map_between_selection_offsets_and_run_indices() {
+        let text = "a👨‍👩‍👧‍👦e\u{301}b你好";
+        let mut ui = Ui::from_toml(
+            r##"
+            [data]
+            text = "a👨‍👩‍👧‍👦e\u0301b你好"
+
+            [ui]
+            width = 500
+            height = 60
+
+            [[ui.children]]
+            name = "field"
+            role = "text_input"
+            text = "{text}"
+            width = 480
+            height = 40
+            pointer = true
+            focusable = true
+            "##,
+            Size::new(500.0, 60.0),
+        );
+        let field = ui.document().find("field").unwrap();
+        ui.set_focus(Some(field));
+        let graphemes: Vec<&str> = text.graphemes(true).collect();
+        assert_eq!(graphemes.len(), 6);
+        let start_byte: usize = graphemes[..1].iter().map(|g| g.len()).sum();
+        let end_byte: usize = graphemes[..4].iter().map(|g| g.len()).sum();
+        ui.semantic_action(
+            field,
+            SemanticAction::SetTextSelection {
+                anchor: 1,
+                focus: 4,
+            },
+        );
+        let semantics = ui.semantics();
+        let (update, snapshot) = update_tree(None, &semantics, ui.scale(), true);
+        let editor_node = semantics
+            .nodes
+            .iter()
+            .find(|node| node.id == field)
+            .unwrap();
+        assert_eq!(
+            editor_node.text_selection,
+            Some(spes_ui::SemanticsTextSelection {
+                anchor: start_byte,
+                focus: end_byte,
+            })
+        );
+        assert_eq!(
+            editor_node.text_runs[0].character_lengths,
+            graphemes
+                .iter()
+                .map(|g| u8::try_from(g.len()).unwrap())
+                .collect::<Vec<_>>()
+        );
+        let selection = find(&update, field).text_selection().unwrap();
+        assert_eq!(selection.anchor.character_index, 1);
+        assert_eq!(selection.focus.character_index, 4);
+        let tree = Tree::new(update, true);
+        let node = consumer_node(&tree, field.into());
+        assert_eq!(node.document_range().text(), text);
+        let selection = node.text_selection().unwrap();
+        assert_eq!(selection.text(), &text[start_byte..end_byte]);
+        let raw = selection.to_text_selection();
+        let (semantic, mapped) = snapshot
+            .action_request(
+                semantic_access_node_id(field.into()),
+                Action::SetTextSelection,
+                Some(&ActionData::SetTextSelection(raw)),
+            )
+            .unwrap();
+        assert_eq!(
+            mapped,
+            SemanticAction::SetTextSelection {
+                anchor: 1,
+                focus: 4,
+            }
+        );
+        ui.semantic_action(
+            field,
+            SemanticAction::SetTextSelection {
+                anchor: 0,
+                focus: 0,
+            },
+        );
+        ui.semantic_action_id(semantic, mapped);
+        assert_eq!(
+            ui.copy_selection().as_deref(),
+            Some(&text[start_byte..end_byte])
+        );
+    }
+
+    #[test]
+    fn rich_text_runs_expose_styles_line_links_and_keep_link_mapping() {
+        let mut ui = Ui::from_toml(
+            r##"
+            [data.note]
+            blocks = [
+                { kind = "heading", level = 1, runs = [{ text = "Title" }] },
+                { kind = "paragraph", runs = [
+                    { text = "Plain " },
+                    { text = "Bold", font_weight = 700, font_style = "italic", color = "#ff0000", background_color = "#00ff00", text_decoration = "underline" },
+                    { text = " wrapped words fill the narrow column and continue onto another visual line" },
+                ] },
+                { kind = "paragraph", runs = [
+                    { text = "See " },
+                    { text = "site", link = "https://spes.dev" },
+                ] },
+            ]
+
+            [ui]
+            width = 220
+            height = 320
+
+            [[ui.children]]
+            name = "editor"
+            role = "multiline_text_input"
+            text = "{note}"
+            width = 180
+            height = 300
+            pointer = true
+            focusable = true
+            "##,
+            Size::new(220.0, 320.0),
+        );
+        let editor = ui.document().find("editor").unwrap();
+        ui.set_focus(Some(editor));
+        let canonical = "Title\nPlain Bold wrapped words fill the narrow column and continue onto another visual line\nSee site";
+        let start_byte = canonical.find("Bold wrapped").unwrap();
+        let end_byte = canonical.find("site").unwrap();
+        let start_grapheme = grapheme_index(canonical, start_byte);
+        let end_grapheme = grapheme_index(canonical, end_byte);
+        ui.semantic_action(
+            editor,
+            SemanticAction::SetTextSelection {
+                anchor: start_grapheme,
+                focus: end_grapheme,
+            },
+        );
+        let semantics = ui.semantics();
+        let editor_node = semantics
+            .nodes
+            .iter()
+            .find(|node| node.id == editor)
+            .unwrap();
+        assert_eq!(editor_node.value.as_deref(), Some(canonical));
+        let (update, snapshot) = update_tree(None, &semantics, ui.scale(), true);
+        check_text_run_nodes(&update, &semantics, editor);
+        let bold_index = editor_node
+            .text_runs
+            .iter()
+            .position(|run| run.value == "Bold")
+            .expect("the bold styled run exists");
+        let bold = &text_runs(&update, editor, editor_node.text_runs.len())[bold_index];
+        assert_eq!(bold.font_weight(), Some(700.0));
+        assert!(bold.is_italic());
+        assert_eq!(
+            bold.foreground_color(),
+            Some(AccessColor {
+                red: 255,
+                green: 0,
+                blue: 0,
+                alpha: 255,
+            })
+        );
+        assert_eq!(
+            bold.background_color(),
+            Some(AccessColor {
+                red: 0,
+                green: 255,
+                blue: 0,
+                alpha: 255,
+            })
+        );
+        assert_eq!(
+            bold.underline().map(|decoration| decoration.style),
+            Some(TextDecorationStyle::Solid)
+        );
+        assert_eq!(bold.font_size(), Some(16.0));
+        let plain = editor_node
+            .text_runs
+            .iter()
+            .find(|run| run.value == "Plain ")
+            .expect("the plain run exists");
+        assert_eq!(plain.format.weight, 400);
+        let distinct_lines: std::collections::HashSet<usize> =
+            editor_node.text_runs.iter().map(|run| run.line).collect();
+        assert!(
+            distinct_lines.len() >= 4,
+            "rich blocks wrap into visual lines: {distinct_lines:?}"
+        );
+        let newline_runs = editor_node
+            .text_runs
+            .iter()
+            .filter(|run| run.value.ends_with('\n'))
+            .count();
+        assert_eq!(newline_runs, 2);
+        let link = semantics
+            .nodes
+            .iter()
+            .find(|node| node.role == Role::Link)
+            .expect("link semantics exist");
+        assert_eq!(link.description.as_deref(), Some("https://spes.dev"));
+        assert_eq!(
+            snapshot.semantic_id(semantic_access_node_id(link.id)),
+            Some(link.id)
+        );
+        assert_eq!(
+            ui.semantic_action_id(link.id, SemanticAction::Click),
+            Some(spes_ui::UiEvent::LinkActivated {
+                node: editor,
+                target: "https://spes.dev".to_string(),
+            })
+        );
+        let tree = Tree::new(update, true);
+        let node = consumer_node(&tree, editor.into());
+        assert!(node.supports_text_ranges());
+        assert_eq!(node.document_range().text(), canonical);
+        let selection = node.text_selection().expect("rich selection is exposed");
+        assert_eq!(selection.text(), &canonical[start_byte..end_byte]);
+        assert!(!selection.bounding_boxes().is_empty());
+        let raw = selection.to_text_selection();
+        let (semantic, mapped) = snapshot
+            .action_request(
+                semantic_access_node_id(editor.into()),
+                Action::SetTextSelection,
+                Some(&ActionData::SetTextSelection(raw)),
+            )
+            .unwrap();
+        assert_eq!(semantic, SemanticId::Node(editor));
+        assert_eq!(
+            mapped,
+            SemanticAction::SetTextSelection {
+                anchor: start_grapheme,
+                focus: end_grapheme,
+            }
+        );
+        ui.semantic_action(
+            editor,
+            SemanticAction::SetTextSelection {
+                anchor: 0,
+                focus: 0,
+            },
+        );
+        ui.semantic_action_id(semantic, mapped);
+        assert_eq!(
+            ui.copy_selection().as_deref(),
+            Some(&canonical[start_byte..end_byte])
+        );
+    }
+
+    #[test]
+    fn right_to_left_text_runs_keep_direction_and_geometry() {
+        let mut ui = Ui::from_toml(
+            r##"
+            [data]
+            text = "مرحبا بالعالم"
+
+            [ui]
+            width = 360
+            height = 90
+
+            [[ui.children]]
+            name = "field"
+            role = "text_input"
+            text = "{text}"
+            text_direction = "rtl"
+            width = 320
+            height = 48
+            pointer = true
+            focusable = true
+            "##,
+            Size::new(360.0, 90.0),
+        );
+        let field = ui.document().find("field").unwrap();
+        ui.set_focus(Some(field));
+        let (update, _) = full_update(&ui);
+        let semantics = ui.semantics();
+        let editor_node = semantics
+            .nodes
+            .iter()
+            .find(|node| node.id == field)
+            .unwrap();
+        assert!(editor_node.text_runs.iter().all(|run| run.rtl));
+        check_text_run_nodes(&update, &semantics, field);
+        let node = text_runs(&update, field, editor_node.text_runs.len())[0];
+        assert_eq!(
+            node.text_direction(),
+            Some(AccessTextDirection::RightToLeft)
+        );
+        let positions = node.character_positions().unwrap();
+        let widths = node.character_widths().unwrap();
+        assert!(positions.windows(2).all(|pair| pair[0] <= pair[1]));
+        let bounds = node.bounds().unwrap();
+        let bounds_width = (bounds.x1 - bounds.x0) as f32;
+        assert!(positions.iter().zip(widths).all(|(position, width)| {
+            *position >= 0.0 && *position + *width <= bounds_width + 1.0
+        }));
+    }
+
+    #[test]
+    fn empty_documents_and_fields_carry_one_empty_text_run() {
+        let ui = Ui::from_toml(
+            r##"
+            [data]
+            text = ""
+            [data.note]
+            blocks = []
+
+            [ui]
+            width = 240
+            height = 120
+
+            [[ui.children]]
+            name = "plain"
+            role = "text_input"
+            text = "{text}"
+            width = 160
+            height = 30
+
+            [[ui.children]]
+            name = "rich"
+            role = "multiline_text_input"
+            text = "{note}"
+            width = 160
+            height = 60
+            "##,
+            Size::new(240.0, 120.0),
+        );
+        for name in ["plain", "rich"] {
+            let id = ui.document().find(name).unwrap();
+            let (update, _) = full_update(&ui);
+            let semantics = ui.semantics();
+            let editor_node = semantics.nodes.iter().find(|node| node.id == id).unwrap();
+            assert_eq!(editor_node.text_runs.len(), 1);
+            assert!(editor_node.text_runs[0].value.is_empty());
+            assert!(editor_node.text_runs[0].character_lengths.is_empty());
+            assert!(editor_node.text_runs[0].bounds.size.height > 0.0);
+            check_text_run_nodes(&update, &semantics, id);
+            let selection = find(&update, id).text_selection().unwrap();
+            assert_eq!(selection.anchor.node, text_run_node_id(id, 0));
+            assert_eq!(selection.anchor.character_index, 0);
+        }
     }
 }

@@ -5,8 +5,11 @@ use spes_transfer::{
 };
 use std::io::Cursor;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel};
+#[cfg(not(target_os = "linux"))]
+use std::sync::mpsc::RecvTimeoutError;
+use std::sync::mpsc::{Receiver, Sender, channel};
 use std::sync::{Arc, Mutex};
+#[cfg(not(target_os = "linux"))]
 use std::time::Duration;
 use winit::event_loop::EventLoopProxy;
 
@@ -41,6 +44,8 @@ enum ClipboardCommand {
     },
     Formats(ClipboardRequestId),
     Watch,
+    #[cfg(target_os = "linux")]
+    NativeChange,
 }
 
 #[derive(Clone)]
@@ -61,9 +66,10 @@ impl Clipboard {
         let (sender, receiver) = channel();
         let notifier = Arc::new(Mutex::new(None));
         let worker_notifier = Arc::clone(&notifier);
+        let worker_sender = sender.clone();
         std::thread::Builder::new()
             .name("spes-clipboard".to_string())
-            .spawn(move || clipboard_worker(receiver, worker_notifier))
+            .spawn(move || clipboard_worker(receiver, worker_sender, worker_notifier))
             .expect("the clipboard worker starts");
         Self {
             sender,
@@ -121,12 +127,16 @@ impl Clipboard {
 
 fn clipboard_worker(
     receiver: Receiver<ClipboardCommand>,
+    _sender: Sender<ClipboardCommand>,
     notifier: Arc<Mutex<Option<EventLoopProxy<RuntimeEvent>>>>,
 ) {
     let mut clipboard: Option<arboard::Clipboard> = None;
     let mut monitoring = false;
     let mut last_token: Option<u64> = None;
+    #[cfg(target_os = "linux")]
+    let mut watcher_started = false;
     loop {
+        #[cfg(not(target_os = "linux"))]
         let command = if monitoring {
             match receiver.recv_timeout(Duration::from_millis(250)) {
                 Ok(command) => Some(command),
@@ -147,6 +157,11 @@ fn clipboard_worker(
                 Ok(command) => Some(command),
                 Err(_) => break,
             }
+        };
+        #[cfg(target_os = "linux")]
+        let command = match receiver.recv() {
+            Ok(command) => Some(command),
+            Err(_) => break,
         };
         let Some(command) = command else {
             continue;
@@ -172,6 +187,24 @@ fn clipboard_worker(
             ClipboardCommand::Watch => {
                 monitoring = true;
                 last_token = change_token(ensure_clipboard(&mut clipboard));
+                #[cfg(target_os = "linux")]
+                if !watcher_started {
+                    watcher_started = true;
+                    linux::spawn_watcher(_sender.clone());
+                }
+            }
+            #[cfg(target_os = "linux")]
+            ClipboardCommand::NativeChange => {
+                if monitoring {
+                    let clipboard = ensure_clipboard(&mut clipboard);
+                    let token = change_token(clipboard);
+                    if token != last_token {
+                        if last_token.is_some() {
+                            notify(&notifier, ClipboardEvent::Changed);
+                        }
+                        last_token = token;
+                    }
+                }
             }
         }
     }
