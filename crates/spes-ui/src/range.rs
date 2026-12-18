@@ -80,21 +80,6 @@ impl Ui {
         })
     }
 
-    fn invoke_change_action_with(&mut self, resources: &mut UiResources, id: NodeId) {
-        let mut current = Some(id);
-        let mut action = None;
-        while let Some(candidate) = current {
-            if let Some(name) = self.document.node(candidate).on_change() {
-                action = Some(name.to_string());
-                break;
-            }
-            current = self.document.node(candidate).parent();
-        }
-        if let Some(name) = action {
-            self.invoke_action_with(resources, &name, Some(id));
-        }
-    }
-
     pub(crate) fn range_key_with(
         &mut self,
         resources: &mut UiResources,

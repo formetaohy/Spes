@@ -5,6 +5,7 @@ mod layout_animation;
 mod lists;
 mod menu;
 mod pointer;
+mod popover;
 mod range;
 mod resources;
 mod rich;
@@ -25,6 +26,7 @@ pub use semantics::{
     RichNavigation, SemanticAction, SemanticId, Semantics, SemanticsNode, SemanticsTextRun,
     SemanticsTextSelection,
 };
+pub use spes_document::PopupKind;
 pub use spes_input::KeyChord;
 
 use animation::{KeyframeAnimation, LayoutAnimation, MotionClock, NodeAnimation, VisualAnimation};
@@ -108,6 +110,7 @@ pub struct Ui {
     menu_scroll_restore: Vec<(NodeId, Point)>,
     tooltip: Option<tooltip::TooltipState>,
     tooltip_dismissed: Option<NodeId>,
+    popover_focus: Vec<(NodeId, Option<NodeId>)>,
 }
 
 impl Ui {
@@ -189,6 +192,7 @@ impl Ui {
             menu_scroll_restore: Vec::new(),
             tooltip: None,
             tooltip_dismissed: None,
+            popover_focus: Vec::new(),
         };
         ui.initialize_lists();
         let handle = Arc::clone(&ui.resources);
@@ -337,7 +341,9 @@ impl Ui {
         self.menu_overlay = None;
         self.menu_bar = None;
         self.menu_scroll_restore.clear();
+        self.popover_focus.clear();
         self.reconcile_layout(resources, false, false);
+        self.sync_popover_focus(resources);
         self.sync_modal_focus(resources);
         self.scene_painter.invalidate_all();
         self.paint_scene(resources);
@@ -462,6 +468,11 @@ impl Ui {
                 {
                     scene_changed = true;
                 }
+                if self.sync_popover_layout() {
+                    self.layout
+                        .refresh_transforms(&self.document, &self.resolved);
+                    scene_changed = true;
+                }
                 return scene_changed;
             }
         }
@@ -554,8 +565,9 @@ impl Ui {
         }
         scene_changed |= std::mem::take(&mut self.focus_ring_dirty);
         let reconciled = self.reconcile_layout(resources, layout_changed, scene_changed);
+        let popover_focus_changed = self.sync_popover_focus(resources);
         let modal_focus_changed = self.sync_modal_focus(resources);
-        if reconciled || modal_focus_changed {
+        if reconciled || modal_focus_changed || popover_focus_changed {
             self.paint_scene(resources);
             self.generation += 1;
         }
@@ -1595,6 +1607,7 @@ impl Ui {
         resolved.style.pointer
             || self.is_editable(id)
             || role.is_selectable()
+            || role.is_toggle()
             || role.is_header()
             || (role == spes_document::Role::TreeItem && resolved.expanded.is_some())
     }
@@ -1610,7 +1623,10 @@ impl Ui {
             let Some(resolved) = self.resolved.get(&id) else {
                 continue;
             };
-            if !resolved.style.pointer && !self.is_editable(id) {
+            if !resolved.style.pointer
+                && !self.is_editable(id)
+                && !self.document.node(id).role().is_toggle()
+            {
                 continue;
             }
             if !resolved.visible || resolved.disabled {
@@ -1788,6 +1804,9 @@ impl Ui {
             });
         }
         self.update_with(resources);
+        if changed {
+            self.invoke_change_action_with(resources, id);
+        }
         self.refresh_editor_scene(resources);
     }
 
@@ -7165,9 +7184,9 @@ mod tests {
         let first = menu_panel_item(&ui, "First");
         assert_eq!(first.checked, Some(false));
         assert_eq!(first.expanded, None);
-        assert!(!first.has_popup);
+        assert_eq!(first.has_popup, None);
         let sub = menu_panel_item(&ui, "Sub");
-        assert!(sub.has_popup);
+        assert!(sub.has_popup.is_some());
         assert_eq!(sub.expanded, Some(false));
         assert_eq!(sub.keyboard_shortcut, None);
         let file_bar = ui
@@ -7176,7 +7195,7 @@ mod tests {
             .into_iter()
             .find(|node| node.role == Role::MenuItem && node.label.as_deref() == Some("File"))
             .expect("the File bar entry exists");
-        assert!(file_bar.has_popup);
+        assert!(file_bar.has_popup.is_some());
         assert_eq!(file_bar.expanded, Some(true));
         assert_eq!(file_bar.access_key.as_deref(), Some("F"));
         let top_menu = menu_roles(&ui, Role::Menu);
@@ -7196,7 +7215,7 @@ mod tests {
         ));
         assert_eq!(menu_roles(&ui, Role::Menu).len(), 2);
         assert_eq!(menu_panel_item(&ui, "Sub").expanded, Some(true));
-        assert!(menu_panel_item(&ui, "Sub").has_popup);
+        assert!(menu_panel_item(&ui, "Sub").has_popup.is_some());
         let nested_menu = menu_roles(&ui, Role::Menu);
         assert_eq!(nested_menu.len(), 2);
         assert_eq!(nested_menu[1].popup_for, Some(sub.id));
@@ -7330,7 +7349,7 @@ mod tests {
         assert_eq!(run.access_key.as_deref(), Some("R"));
         assert_eq!(run.keyboard_shortcut.as_deref(), Some("ctrl+r"));
         let more = menu_panel_item(&ui, "More");
-        assert!(more.has_popup);
+        assert!(more.has_popup.is_some());
         assert_eq!(more.expanded, Some(false));
         ui.semantic_action(more.id, SemanticAction::Expand);
         assert_eq!(menu_roles(&ui, Role::Menu).len(), 2);

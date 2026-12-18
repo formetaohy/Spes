@@ -2,7 +2,6 @@ use super::{Ui, UiEvent, UiResources};
 use crate::input::{Key, KeyInput, KeyState, NamedKey};
 use spes_data::{Value, resolve_path};
 use spes_document::{Binding, NodeId, Role, SortDirection};
-
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Collection {
     TabList,
@@ -40,6 +39,95 @@ impl Ui {
             return false;
         };
         self.set_path_bool(id, binding, value)
+    }
+
+    fn set_checked_binding(&mut self, id: NodeId, value: bool) -> bool {
+        let Some(binding) = self.document.node(id).checked_binding().cloned() else {
+            return false;
+        };
+        self.set_path_bool(id, binding, value)
+    }
+
+    fn radio_group_members(&self, id: NodeId) -> Vec<NodeId> {
+        let mut current = self.document.node(id).parent();
+        let mut group = None;
+        while let Some(candidate) = current {
+            if self.document.node(candidate).role() == Role::RadioGroup {
+                group = Some(candidate);
+                break;
+            }
+            current = self.document.node(candidate).parent();
+        }
+        match group {
+            Some(group) => self
+                .document
+                .subtree(group)
+                .into_iter()
+                .filter(|candidate| self.document.node(*candidate).role() == Role::Radio)
+                .collect(),
+            None => self
+                .document
+                .node(id)
+                .parent()
+                .map(|parent| {
+                    self.document
+                        .node(parent)
+                        .children()
+                        .iter()
+                        .copied()
+                        .filter(|candidate| self.document.node(*candidate).role() == Role::Radio)
+                        .collect()
+                })
+                .unwrap_or_else(|| vec![id]),
+        }
+    }
+
+    pub(crate) fn toggle_checked_with(&mut self, resources: &mut UiResources, id: NodeId) -> bool {
+        if !self.document.contains(id) || !is_visible_enabled(self, id) {
+            return false;
+        }
+        let role = self.document.node(id).role();
+        if !role.is_toggle() {
+            return false;
+        }
+        let Some(Binding::Path(_)) = self.document.node(id).checked_binding().cloned() else {
+            return false;
+        };
+        let mut changed = false;
+        let checked = if role == Role::Radio {
+            for member in self.radio_group_members(id) {
+                if member == id {
+                    continue;
+                }
+                if self
+                    .resolved
+                    .get(&member)
+                    .and_then(|resolved| resolved.checked)
+                    == Some(true)
+                {
+                    changed |= self.set_checked_binding(member, false);
+                }
+            }
+            changed |= self.set_checked_binding(id, true);
+            true
+        } else {
+            let current = self
+                .resolved
+                .get(&id)
+                .and_then(|resolved| resolved.checked)
+                .unwrap_or(false);
+            let next = !current;
+            changed = self.set_checked_binding(id, next);
+            next
+        };
+        if !changed {
+            return false;
+        }
+        self.update_with(resources);
+        self.events
+            .push(UiEvent::CheckedChanged { node: id, checked });
+        self.invoke_change_action_with(resources, id);
+        true
     }
 
     fn is_multiselectable_parent(&self, id: NodeId) -> bool {
@@ -511,5 +599,165 @@ impl Ui {
             return Some(None);
         }
         Some(self.focus_structural_item(resources, target))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::{Key, KeyInput, KeyState, NamedKey, SemanticAction, Ui, UiEvent};
+    use spes_data::{Path, Value};
+    use spes_geometry::{Point, Size};
+
+    const CONTROLS: &str = r##"
+        [data]
+        flag = false
+        enabled = false
+        choice_a = true
+        choice_b = false
+        changes = 0
+        name = ""
+
+        [actions]
+        bump = { add = { path = "changes", by = 1 } }
+
+        [ui]
+        width = 400
+        height = 300
+
+        [[ui.children]]
+        name = "check"
+        role = "checkbox"
+        checked = "{flag}"
+        on_change = "bump"
+        width = 40
+        height = 40
+
+        [[ui.children]]
+        name = "switch"
+        role = "switch"
+        checked = "{enabled}"
+        on_change = "bump"
+        focusable = true
+        width = 40
+        height = 40
+
+        [[ui.children]]
+        name = "group"
+        role = "radio_group"
+        direction = "column"
+
+        [[ui.children.children]]
+        name = "a"
+        role = "radio"
+        checked = "{choice_a}"
+        on_change = "bump"
+        width = 30
+        height = 30
+
+        [[ui.children.children]]
+        name = "b"
+        role = "radio"
+        checked = "{choice_b}"
+        on_change = "bump"
+        width = 30
+        height = 30
+
+        [[ui.children]]
+        name = "field"
+        role = "text_input"
+        text = "{name}"
+        on_change = "bump"
+        focusable = true
+        width = 120
+        height = 30
+    "##;
+
+    #[test]
+    fn toggles_flip_checked_bindings_and_fire_change_actions() {
+        let mut ui = Ui::from_toml(CONTROLS, Size::new(400.0, 300.0));
+        let check = ui.document().find("check").unwrap();
+        let switch = ui.document().find("switch").unwrap();
+        let a = ui.document().find("a").unwrap();
+        let b = ui.document().find("b").unwrap();
+        let center = Point::new(20.0, 20.0);
+        ui.pointer_down(center);
+        assert_eq!(ui.pointer_up(center), Some(UiEvent::Click(check)));
+        assert!(ui.store().expect(&Path::parse("flag")).as_bool());
+        let events = ui.take_events();
+        assert!(events.iter().any(|event| matches!(
+            event,
+            UiEvent::CheckedChanged { node, checked: true } if *node == check
+        )));
+        assert!(events.iter().any(|event| matches!(
+            event,
+            UiEvent::Action { name, target: Some(target) } if name == "bump" && *target == check
+        )));
+        assert_eq!(ui.store().expect(&Path::parse("changes")).as_int(), 1);
+
+        assert_eq!(
+            ui.semantic_action(check, SemanticAction::Click),
+            Some(UiEvent::Click(check))
+        );
+        assert!(!ui.store().expect(&Path::parse("flag")).as_bool());
+        assert_eq!(ui.store().expect(&Path::parse("changes")).as_int(), 2);
+
+        ui.set_focus(Some(switch));
+        let space = KeyInput::new(Key::Named(NamedKey::Space), KeyState::Pressed);
+        ui.key(space.clone());
+        assert_eq!(
+            ui.key(KeyInput::new(
+                Key::Named(NamedKey::Space),
+                KeyState::Released
+            )),
+            Some(UiEvent::Click(switch))
+        );
+        assert!(ui.store().expect(&Path::parse("enabled")).as_bool());
+
+        let b_rect = *ui.rect(b).unwrap();
+        let b_center = Point::new(
+            b_rect.origin.x + b_rect.size.width * 0.5,
+            b_rect.origin.y + b_rect.size.height * 0.5,
+        );
+        ui.pointer_down(b_center);
+        assert_eq!(ui.pointer_up(b_center), Some(UiEvent::Click(b)));
+        assert!(!ui.store().expect(&Path::parse("choice_a")).as_bool());
+        assert!(ui.store().expect(&Path::parse("choice_b")).as_bool());
+        assert_eq!(ui.store().expect(&Path::parse("changes")).as_int(), 4);
+
+        let a_rect = *ui.rect(a).unwrap();
+        let a_center = Point::new(
+            a_rect.origin.x + a_rect.size.width * 0.5,
+            a_rect.origin.y + a_rect.size.height * 0.5,
+        );
+        ui.pointer_down(a_center);
+        assert_eq!(ui.pointer_up(a_center), Some(UiEvent::Click(a)));
+        assert!(ui.store().expect(&Path::parse("choice_a")).as_bool());
+        assert!(!ui.store().expect(&Path::parse("choice_b")).as_bool());
+        assert_eq!(ui.store().expect(&Path::parse("changes")).as_int(), 5);
+    }
+
+    #[test]
+    fn text_change_invokes_on_change_action() {
+        let mut ui = Ui::from_toml(CONTROLS, Size::new(400.0, 300.0));
+        let field = ui.document().find("field").unwrap();
+        ui.set_focus(Some(field));
+        ui.key(KeyInput::new(
+            Key::Character("A".to_string()),
+            KeyState::Pressed,
+        ));
+        ui.key(KeyInput::new(
+            Key::Character("B".to_string()),
+            KeyState::Pressed,
+        ));
+        assert_eq!(ui.store().expect(&Path::parse("name")).display_text(), "AB");
+        assert_eq!(ui.store().expect(&Path::parse("changes")).as_int(), 2);
+        assert!(ui.take_events().iter().any(|event| matches!(
+            event,
+            UiEvent::Action { name, target: Some(target) } if name == "bump" && *target == field
+        )));
+        ui.store_mut()
+            .set(&Path::parse("name"), Value::Text("CD".to_string()));
+        ui.update();
+        assert_eq!(ui.store().expect(&Path::parse("name")).display_text(), "CD");
     }
 }

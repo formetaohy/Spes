@@ -693,11 +693,8 @@ impl Assembler<'_> {
         if !resolved_node.visible || resolved_node.style.display == Display::None {
             return;
         }
-        let clip = if resolved_node.style.position == Position::Fixed {
-            root_clip
-        } else {
-            incoming_clip
-        };
+        let fixed = resolved_node.style.position == Position::Fixed;
+        let clip = if fixed { root_clip } else { incoming_clip };
         let rect = *self
             .layout
             .rect(id)
@@ -788,7 +785,8 @@ impl Assembler<'_> {
                 fragment
             }
         };
-        let mut active_layer = parent_layer;
+        let layer_base = if fixed { 0 } else { parent_layer };
+        let mut active_layer = layer_base;
         let mut layer_parent = None;
         if fragment.layered {
             let layer_index = self.scene.layers.len() as u32;
@@ -814,7 +812,7 @@ impl Assembler<'_> {
                 content_bounds: Rect::ZERO,
                 bounds: Rect::ZERO,
             });
-            layer_parent = Some(parent_layer);
+            layer_parent = Some(layer_base);
             active_layer = layer_index as usize;
         }
         let mut local_clips: Vec<(u32, Rect)> = Vec::with_capacity(fragment.clips.len());

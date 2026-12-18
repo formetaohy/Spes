@@ -87,6 +87,13 @@ pub enum UiEvent {
         node: NodeId,
         expanded: bool,
     },
+    CheckedChanged {
+        node: NodeId,
+        checked: bool,
+    },
+    PopoverDismissed {
+        node: NodeId,
+    },
 }
 
 impl UiEvent {

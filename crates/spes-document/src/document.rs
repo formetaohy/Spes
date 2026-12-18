@@ -246,6 +246,18 @@ impl Document {
                     "the click handler {name:?} refers to an unknown action"
                 );
             }
+            if let Some(name) = node.on_drop() {
+                assert!(
+                    document.has_action(name),
+                    "the drop handler {name:?} refers to an unknown action"
+                );
+            }
+            if let Some(name) = node.on_change() {
+                assert!(
+                    document.has_action(name),
+                    "the change handler {name:?} refers to an unknown action"
+                );
+            }
             if let Some(animation) = node.animation() {
                 assert!(
                     document.animation(animation).is_some(),
@@ -274,6 +286,31 @@ impl Document {
                     document.has_action(name),
                     "the click handler {name:?} refers to an unknown action"
                 );
+            }
+            if let Some(name) = template.node.on_drop() {
+                assert!(
+                    document.has_action(name),
+                    "the drop handler {name:?} refers to an unknown action"
+                );
+            }
+            if let Some(name) = template.node.on_change() {
+                assert!(
+                    document.has_action(name),
+                    "the change handler {name:?} refers to an unknown action"
+                );
+            }
+            if let Some(popover) = template.node.popover() {
+                assert!(
+                    document.find(popover.anchor()).is_some(),
+                    "the popover anchor {:?} names a document node",
+                    popover.anchor()
+                );
+                if let Some(name) = popover.on_dismiss() {
+                    assert!(
+                        document.has_action(name),
+                        "the popover dismissal handler {name:?} refers to an unknown action"
+                    );
+                }
             }
             if let Some(animation) = template.node.animation() {
                 assert!(
@@ -305,6 +342,36 @@ impl Document {
         }
         for id in self.preorder() {
             check_node(self, self.node(id));
+            let node = self.node(id);
+            if let Some(popover) = node.popover() {
+                let anchor = self.find(popover.anchor()).unwrap_or_else(|| {
+                    panic!(
+                        "the popover anchor {:?} names a document node",
+                        popover.anchor()
+                    )
+                });
+                assert!(anchor != id, "a popover cannot anchor to itself");
+                let mut current = Some(anchor);
+                while let Some(candidate) = current {
+                    assert!(
+                        candidate != id,
+                        "a popover anchor cannot be one of its descendants"
+                    );
+                    current = self.node(candidate).parent();
+                }
+                if let Some(name) = popover.on_dismiss() {
+                    assert!(
+                        self.has_action(name),
+                        "the popover dismissal handler {name:?} refers to an unknown action"
+                    );
+                }
+                if popover.dismissible() {
+                    assert!(
+                        matches!(node.visible(), Binding::Path(_)),
+                        "a dismissible popover binds visible to a data path"
+                    );
+                }
+            }
         }
         for target in self.keymap.values() {
             assert!(

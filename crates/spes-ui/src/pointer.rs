@@ -202,6 +202,9 @@ impl Ui {
             "a pointer event kind matches its pointer id"
         );
         self.update_with(resources);
+        if event.phase == PointerPhase::Started {
+            self.dismiss_popovers_outside_with(resources, event.position);
+        }
         let outcome = match event.phase {
             PointerPhase::Started => self.pointer_started(resources, event),
             PointerPhase::Moved => self.pointer_moved(resources, event),

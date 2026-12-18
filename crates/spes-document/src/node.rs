@@ -1,8 +1,9 @@
 use crate::drag::DragSourceSpec;
+use crate::popover::{POPOVER_Z_INDEX, PopoverSpec};
 use crate::range::NumericValue;
 use crate::style::{
-    LiveRegion, Role, SortDirection, StateFlags, StateStyles, Style, StyleBinding, TextStylePatch,
-    Transition,
+    LiveRegion, Position, Role, SortDirection, StateFlags, StateStyles, Style, StyleBinding,
+    TextStylePatch, Transition,
 };
 use crate::validation::Validation;
 use crate::window::WindowAction;
@@ -195,6 +196,7 @@ pub struct Node {
     drop_target: bool,
     modal: bool,
     drag_source: Option<DragSourceSpec>,
+    popover: Option<PopoverSpec>,
     menu: Option<String>,
     context_menu: Option<String>,
     has_popup: bool,
@@ -244,6 +246,7 @@ impl Node {
             drop_target: false,
             modal: false,
             drag_source: None,
+            popover: None,
             menu: None,
             context_menu: None,
             has_popup: false,
@@ -460,6 +463,11 @@ impl Node {
         self
     }
 
+    pub(crate) fn with_popover(mut self, popover: Option<PopoverSpec>) -> Self {
+        self.popover = popover;
+        self
+    }
+
     pub(crate) fn with_keymap(mut self, keymap: HashMap<KeyChord, String>) -> Self {
         self.keymap = keymap;
         self
@@ -671,6 +679,10 @@ impl Node {
         self.drag_source.as_ref()
     }
 
+    pub fn popover(&self) -> Option<&PopoverSpec> {
+        self.popover.as_ref()
+    }
+
     pub fn keymap(&self) -> &HashMap<KeyChord, String> {
         &self.keymap
     }
@@ -681,6 +693,10 @@ impl Node {
 
     pub fn context_menu(&self) -> Option<&str> {
         self.context_menu.as_deref()
+    }
+
+    pub fn checked_binding(&self) -> Option<&Binding> {
+        self.checked.as_ref()
     }
 
     pub fn value_binding(&self) -> Option<&Binding> {
@@ -852,7 +868,13 @@ impl Node {
         let validation_error = self.validate(text.as_deref().unwrap_or(""));
         flags.disabled = disabled;
         flags.invalid = validation_error.is_some();
-        let style = self.resolve_style(store, scope, flags);
+        let mut style = self.resolve_style(store, scope, flags);
+        if self.popover.is_some() {
+            style.position = Position::Fixed;
+            if style.z_index.is_none() {
+                style.z_index = Some(POPOVER_Z_INDEX);
+            }
+        }
         ResolvedNode {
             text,
             spans,

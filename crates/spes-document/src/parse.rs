@@ -4,6 +4,7 @@ use crate::document::Document;
 use crate::machine::Machine;
 use crate::menu::parse_menu;
 use crate::node::{Binding, Node, NodeId, NodeKind, NodeTemplate, TextSpan};
+use crate::popover::{PopoverPlacement, PopoverSpec};
 use crate::style::{
     Align, AlignContent, AlignSelf, Background, BlendMode, BoxShadow, CursorStyle, Dimension,
     Direction, Display, Easing, FilterMatrix, FlexWrap, FontFeature, FontStretch, FontStyle,
@@ -696,6 +697,7 @@ const NODE_KEYS: &[&str] = &[
     "drop_target",
     "modal",
     "drag_source",
+    "popover",
     "keys",
     "menu",
     "context_menu",
@@ -848,6 +850,9 @@ fn parse_node(table: &Table, scope: Option<&Scope>, name: Option<String>) -> Nod
     let drag_source = table.get("drag_source").map(|value| {
         crate::drag::parse_drag_source(value.as_table().expect("drag_source is a table"))
     });
+    let popover = table
+        .get("popover")
+        .map(|value| parse_popover(value.as_table().expect("popover is a table")));
     let menu = table
         .get("menu")
         .map(|value| value.as_str().expect("menu is a menu name").to_string());
@@ -895,6 +900,7 @@ fn parse_node(table: &Table, scope: Option<&Scope>, name: Option<String>) -> Nod
         .with_drop_target(drop_target)
         .with_modal(modal)
         .with_drag_source(drag_source)
+        .with_popover(popover)
         .with_keymap(keymap)
         .with_menu(menu)
         .with_context_menu(context_menu);
@@ -958,6 +964,65 @@ fn parse_keymap(table: &Table) -> HashMap<KeyChord, String> {
         .collect()
 }
 
+fn parse_popover(table: &Table) -> PopoverSpec {
+    for key in table.keys() {
+        assert!(
+            matches!(
+                key.as_str(),
+                "anchor"
+                    | "placement"
+                    | "offset"
+                    | "margin"
+                    | "flip"
+                    | "shift"
+                    | "dismissible"
+                    | "focus"
+                    | "on_dismiss"
+            ),
+            "unknown popover property {key:?}"
+        );
+    }
+    let anchor = table
+        .get("anchor")
+        .expect("a popover names its anchor node")
+        .as_str()
+        .expect("a popover anchor is a node name")
+        .to_string();
+    let mut spec = PopoverSpec::new(anchor);
+    if let Some(value) = table.get("placement") {
+        spec = spec.with_placement(PopoverPlacement::parse(
+            value.as_str().expect("a popover placement is a string"),
+        ));
+    }
+    if let Some(value) = table.get("offset") {
+        spec = spec.with_offset(parse_number(&Value::from_toml(value.clone())));
+    }
+    if let Some(value) = table.get("margin") {
+        spec = spec.with_margin(parse_number(&Value::from_toml(value.clone())));
+    }
+    if let Some(value) = table.get("flip") {
+        spec = spec.with_flip(value.as_bool().expect("popover flip is a bool"));
+    }
+    if let Some(value) = table.get("shift") {
+        spec = spec.with_shift(value.as_bool().expect("popover shift is a bool"));
+    }
+    if let Some(value) = table.get("dismissible") {
+        spec = spec.with_dismissible(value.as_bool().expect("popover dismissible is a bool"));
+    }
+    if let Some(value) = table.get("focus") {
+        spec = spec.with_focus(value.as_bool().expect("popover focus is a bool"));
+    }
+    if let Some(value) = table.get("on_dismiss") {
+        spec = spec.with_on_dismiss(Some(
+            value
+                .as_str()
+                .expect("a popover dismissal handler names an action")
+                .to_string(),
+        ));
+    }
+    spec
+}
+
 fn parse_states(table: &Table) -> StateStyles {
     let mut states = StateStyles::default();
     for (key, value) in table {
@@ -996,7 +1061,7 @@ fn parse_node_style(table: &Table) -> StyleLayer {
             | "on_change" | "multiselectable" | "sort" | "required" | "read_only" | "live"
             | "animation" | "states" | "transition" | "children" | "for_each" | "item_extent"
             | "item_key" | "on_click" | "on_drop" | "window_action" | "drop_target" | "modal"
-            | "drag_source" | "keys" | "menu" | "context_menu" => {}
+            | "drag_source" | "popover" | "keys" | "menu" | "context_menu" => {}
             _ => parse_style_entry(&mut layer, key, value, is_style_property),
         }
     }

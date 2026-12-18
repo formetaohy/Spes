@@ -27,6 +27,7 @@ impl Ui {
                 .unwrap_or(old);
             let settled = self.reduce_motion
                 || previous == new
+                || self.document.node(id).popover().is_some()
                 || !self.resolved.get(&id).is_some_and(|resolved| {
                     resolved.visible && resolved.style.display != Display::None
                 });
@@ -53,6 +54,7 @@ impl Ui {
             if self.reduce_motion
                 || !self.document.contains(id)
                 || !visible
+                || self.document.node(id).popover().is_some()
                 || !animatable(self.document.node(id).transition())
             {
                 self.layout_animations.remove(&id);

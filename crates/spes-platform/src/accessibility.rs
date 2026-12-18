@@ -10,7 +10,8 @@ use spes_document::{Direction, LiveRegion, NodeId, Role, SortDirection};
 use spes_geometry::{Point, Rect};
 use spes_text::{FontStyle, TextAlign, TextFormat, UnderlineStyle};
 use spes_ui::{
-    RichNavigation, SemanticAction, SemanticId, Semantics, SemanticsNode, SemanticsTextRun,
+    PopupKind, RichNavigation, SemanticAction, SemanticId, Semantics, SemanticsNode,
+    SemanticsTextRun,
 };
 use std::collections::HashMap;
 
@@ -367,8 +368,14 @@ fn build_node(node: &SemanticsNode, scale: f32) -> (Node, Vec<(AccessNodeId, Nod
             SortDirection::Other => AccessSortDirection::Other,
         });
     }
-    if node.has_popup {
-        accessibility.set_has_popup(HasPopup::Menu);
+    if let Some(kind) = node.has_popup {
+        accessibility.set_has_popup(match kind {
+            PopupKind::Menu => HasPopup::Menu,
+            PopupKind::Listbox => HasPopup::Listbox,
+            PopupKind::Tree => HasPopup::Tree,
+            PopupKind::Grid => HasPopup::Grid,
+            PopupKind::Dialog => HasPopup::Dialog,
+        });
     }
     if let Some(owner) = node.popup_for {
         accessibility.set_popup_for(semantic_access_node_id(owner));

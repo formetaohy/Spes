@@ -88,6 +88,9 @@ impl Ui {
             });
         }
         self.update_with(resources);
+        if changed {
+            self.invoke_change_action_with(resources, id);
+        }
         self.refresh_editor_scene(resources);
     }
 

@@ -6,6 +6,7 @@ mod machine;
 mod menu;
 mod node;
 mod parse;
+mod popover;
 mod range;
 mod stacking;
 mod style;
@@ -26,6 +27,10 @@ pub use menu::{
 pub use node::{Binding, Node, NodeId, NodeKind, ResolvedNode, ResolvedSpan, TextSpan};
 pub use parse::{
     DocumentFile, parse_document, text_style_patch_from_properties, text_style_patch_to_properties,
+};
+pub use popover::{
+    POPOVER_Z_INDEX, PopoverAlign, PopoverPlacement, PopoverSide, PopoverSpec, PopupKind,
+    popup_kind,
 };
 pub use range::NumericValue;
 pub use stacking::{PaintStep, forms_stacking_context, paint_order, paint_steps};

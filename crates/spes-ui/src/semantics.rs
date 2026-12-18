@@ -2,7 +2,7 @@ use crate::scroll::ScrollState;
 use spes_color::Color;
 use spes_document::{
     Binding, Direction, Display, Document, LiveRegion, NodeId, NodeKind, NumericValue, Overflow,
-    ResolvedNode, Role, SortDirection, TextDirection,
+    PopupKind, ResolvedNode, Role, SortDirection, TextDirection,
 };
 use spes_geometry::{Point, Rect, Size, Transform};
 use spes_layout::LayoutEngine;
@@ -142,7 +142,7 @@ pub struct SemanticsNode {
     pub row_count: Option<u32>,
     pub column_count: Option<u32>,
     pub sort_direction: Option<SortDirection>,
-    pub has_popup: bool,
+    pub has_popup: Option<PopupKind>,
     pub popup_for: Option<SemanticId>,
     pub access_key: Option<String>,
     pub keyboard_shortcut: Option<String>,
@@ -178,6 +178,7 @@ struct Builder<'a> {
     focused: Option<NodeId>,
     modal: Option<NodeId>,
     overlay: Option<NodeId>,
+    popup_kinds: HashMap<NodeId, PopupKind>,
     nodes: Vec<SemanticsNode>,
 }
 
@@ -248,6 +249,14 @@ pub fn build(input: SemanticsInput<'_>, text: &mut TextEngine) -> Semantics {
         .enumerate()
         .map(|(index, id)| (id, index))
         .collect();
+    let mut popup_kinds = HashMap::new();
+    for id in document.preorder() {
+        if let Some(spec) = document.node(id).popover()
+            && let Some(anchor) = document.find(spec.anchor())
+        {
+            popup_kinds.insert(anchor, spes_document::popup_kind(document.node(id).role()));
+        }
+    }
     let mut builder = Builder {
         document,
         resolved,
@@ -260,6 +269,7 @@ pub fn build(input: SemanticsInput<'_>, text: &mut TextEngine) -> Semantics {
         focused,
         modal,
         overlay,
+        popup_kinds,
         nodes: Vec::new(),
     };
     let root = builder
@@ -708,6 +718,7 @@ impl Builder<'_> {
             && (value.style.pointer
                 || editable
                 || role.is_selectable()
+                || role.is_toggle()
                 || role.is_header()
                 || (role == Role::TreeItem && value.expanded.is_some()));
         let rich_node = rich_document.is_some();
@@ -812,7 +823,7 @@ impl Builder<'_> {
                     row_count: None,
                     column_count: None,
                     sort_direction: None,
-                    has_popup: false,
+                    has_popup: None,
                     popup_for: None,
                     access_key: None,
                     keyboard_shortcut: None,
@@ -902,8 +913,18 @@ impl Builder<'_> {
             row_count: None,
             column_count: None,
             sort_direction: value.sort_direction,
-            has_popup: node.has_popup(),
-            popup_for: node.popup_for().map(SemanticId::Node),
+            has_popup: self
+                .popup_kinds
+                .get(&id)
+                .copied()
+                .or_else(|| node.has_popup().then_some(PopupKind::Menu)),
+            popup_for: node
+                .popup_for()
+                .or_else(|| {
+                    node.popover()
+                        .and_then(|spec| self.document.find(spec.anchor()))
+                })
+                .map(SemanticId::Node),
             access_key: node.access_key().map(str::to_string),
             keyboard_shortcut: node.keyboard_shortcut().map(str::to_string),
             context_menu: node.context_menu().is_some() && !value.disabled,

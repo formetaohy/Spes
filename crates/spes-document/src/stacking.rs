@@ -1,7 +1,7 @@
 use crate::document::Document;
 use crate::node::{NodeId, ResolvedNode};
 use crate::style::{BlendMode, Display, Position, Style};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PaintStep {
@@ -35,11 +35,17 @@ pub fn paint_steps(
         .enumerate()
         .map(|(index, id)| (*id, index))
         .collect();
+    let top_layer: HashSet<NodeId> = preorder
+        .iter()
+        .copied()
+        .filter(|id| *id != document.root() && document.node(*id).popover().is_some())
+        .collect();
     let mut planner = Planner {
         document,
         resolved,
         rank,
         root: document.root(),
+        top_layer,
         steps: Vec::new(),
     };
     planner.plan();
@@ -61,12 +67,13 @@ struct Planner<'a> {
     resolved: &'a HashMap<NodeId, ResolvedNode>,
     rank: HashMap<NodeId, usize>,
     root: NodeId,
+    top_layer: HashSet<NodeId>,
     steps: Vec<PaintStep>,
 }
 
 impl Planner<'_> {
     fn plan(&mut self) {
-        if !self.visible(self.root) {
+        if !self.visible_path(self.root) {
             return;
         }
         self.emit_context(self.root);
@@ -76,6 +83,21 @@ impl Planner<'_> {
         self.resolved
             .get(&id)
             .is_some_and(|resolved| resolved.visible && resolved.style.display != Display::None)
+    }
+
+    fn visible_path(&self, id: NodeId) -> bool {
+        let mut current = Some(id);
+        while let Some(candidate) = current {
+            if !self.visible(candidate) {
+                return false;
+            }
+            current = self.document.node(candidate).parent();
+        }
+        true
+    }
+
+    fn is_top(&self, id: NodeId) -> bool {
+        self.top_layer.contains(&id)
     }
 
     fn is_context(&self, id: NodeId) -> bool {
@@ -95,7 +117,7 @@ impl Planner<'_> {
     }
 
     fn collect_contexts(&mut self, id: NodeId, output: &mut Vec<(i32, usize, NodeId)>) {
-        if !self.visible(id) {
+        if !self.visible(id) || self.is_top(id) {
             return;
         }
         if self.is_context(id) {
@@ -113,6 +135,13 @@ impl Planner<'_> {
         let mut contexts = Vec::new();
         for child in self.document.node(id).children() {
             self.collect_contexts(*child, &mut contexts);
+        }
+        if id == self.root {
+            for top in &self.top_layer {
+                if self.visible_path(*top) {
+                    contexts.push((self.z_index(*top), self.rank[top], *top));
+                }
+            }
         }
         let mut negative: Vec<(i32, usize, NodeId)> = contexts
             .iter()
@@ -136,7 +165,7 @@ impl Planner<'_> {
     fn emit_normal_children(&mut self, id: NodeId) {
         let children: Vec<NodeId> = self.document.node(id).children().to_vec();
         for child in children {
-            if !self.visible(child) {
+            if !self.visible(child) || self.is_top(child) {
                 continue;
             }
             if self.is_context(child) {
