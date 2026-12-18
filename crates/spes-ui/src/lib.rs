@@ -90,7 +90,6 @@ pub struct Ui {
     menu_overlay: Option<menu::MenuOverlay>,
     client_menu_bar_enabled: bool,
     menu_bar: Option<menu::ClientMenuBar>,
-    menu_bar_revision: Option<u64>,
 }
 
 impl Ui {
@@ -164,7 +163,6 @@ impl Ui {
             menu_overlay: None,
             client_menu_bar_enabled: false,
             menu_bar: None,
-            menu_bar_revision: None,
         };
         ui.initialize_lists();
         let handle = Arc::clone(&ui.resources);
@@ -308,7 +306,6 @@ impl Ui {
         self.ime_preedit = None;
         self.menu_overlay = None;
         self.menu_bar = None;
-        self.menu_bar_revision = None;
         self.reconcile_layout(resources, false, false);
         self.scene_painter.invalidate_all();
         self.paint_scene(resources);
@@ -425,6 +422,7 @@ impl Ui {
     fn update_with(&mut self, resources: &mut UiResources) {
         resources.poll_images();
         self.sync_client_menu_bar();
+        self.sync_menu_overlay_with(resources);
         let changes = self.document.take_changes();
         let dirty_paths = self.store.take_dirty();
         let viewport_changed = self.viewport != self.built_viewport;
@@ -700,6 +698,10 @@ impl Ui {
 
     pub fn motion_time(&self) -> f32 {
         (self.clock.elapsed_ms() / 1000.0) as f32
+    }
+
+    pub fn image_revision(&self) -> u64 {
+        self.image_revision
     }
 
     pub fn paused(&self) -> bool {
@@ -1634,7 +1636,7 @@ impl Ui {
                             ),
                         },
                     };
-                    let data = TransferData::from_parts(text, html, markdown, files, None)?;
+                    let data = TransferData::from_parts(text, html, markdown, None, files, None)?;
                     if data.validate().is_err() {
                         return None;
                     }
@@ -2418,6 +2420,24 @@ impl Ui {
                         ui.set_focus_with(resources, Some(id));
                     }
                     Some(ui.trigger_click_with(resources, id))
+                }
+                SemanticAction::Expand => {
+                    if ui.menu_expand_with(resources, id) {
+                        return Some(UiEvent::Click(id));
+                    }
+                    None
+                }
+                SemanticAction::Collapse => {
+                    if ui.menu_collapse_with(resources, id) {
+                        return Some(UiEvent::Click(id));
+                    }
+                    None
+                }
+                SemanticAction::ShowContextMenu => {
+                    if ui.context_menu_for_node_with(resources, id) {
+                        return Some(UiEvent::Click(id));
+                    }
+                    None
                 }
                 SemanticAction::Focus => {
                     if !ui.is_focusable_node(id) {
@@ -5830,6 +5850,245 @@ mod tests {
     }
 
     #[test]
+    fn menus_refresh_live_and_switch_bar_with_keyboard_and_hover() {
+        let source = r##"
+            app_menu = "main"
+
+            [data]
+            title = "First"
+            nested = "Nested"
+            enabled = true
+            checked = false
+            fired = false
+
+            [actions]
+            fire = { set = { path = "fired", value = true } }
+
+            [menus.main]
+            items = [
+              { label = "&File", items = [
+                { label = "{title}", action = "fire", enabled = "{enabled}", checked = "{checked}" },
+                { label = "Sub", items = [
+                  { label = "{nested}", action = "fire", enabled = "{enabled}" },
+                ] },
+              ] },
+              { label = "&Edit", items = [
+                { label = "Reset", action = "fire" },
+              ] },
+            ]
+
+            [ui]
+            width = 320
+            height = 200
+
+            [[ui.children]]
+            name = "area"
+            pointer = true
+            position = "absolute"
+            left = 10
+            top = 60
+            width = 120
+            height = 60
+            context_menu = "main"
+            "##;
+        let mut ui = Ui::from_toml(source, Size::new(320.0, 200.0));
+        ui.set_client_menu_bar(true);
+        assert!(ui.open_menu_bar());
+        let first = menu_panel_item(&ui, "First");
+        assert_eq!(first.checked, Some(false));
+        assert_eq!(first.expanded, None);
+        assert!(!first.has_popup);
+        let sub = menu_panel_item(&ui, "Sub");
+        assert!(sub.has_popup);
+        assert_eq!(sub.expanded, Some(false));
+        assert_eq!(sub.keyboard_shortcut, None);
+        let file_bar = ui
+            .semantics()
+            .nodes
+            .into_iter()
+            .find(|node| node.role == Role::MenuItem && node.label.as_deref() == Some("File"))
+            .expect("the File bar entry exists");
+        assert!(file_bar.has_popup);
+        assert_eq!(file_bar.expanded, Some(true));
+        assert_eq!(file_bar.access_key.as_deref(), Some("F"));
+        let top_menu = menu_roles(&ui, Role::Menu);
+        assert_eq!(top_menu.len(), 1);
+        assert_eq!(top_menu[0].popup_for, Some(file_bar.id));
+        ui.key(KeyInput::new(
+            Key::Named(NamedKey::ArrowDown),
+            KeyState::Pressed,
+        ));
+        assert_eq!(ui.focused(), Some(sub.id));
+        ui.key(KeyInput::new(
+            Key::Named(NamedKey::ArrowRight),
+            KeyState::Pressed,
+        ));
+        assert_eq!(menu_roles(&ui, Role::Menu).len(), 2);
+        assert_eq!(menu_panel_item(&ui, "Sub").expanded, Some(true));
+        assert!(menu_panel_item(&ui, "Sub").has_popup);
+        let nested_menu = menu_roles(&ui, Role::Menu);
+        assert_eq!(nested_menu.len(), 2);
+        assert_eq!(nested_menu[1].popup_for, Some(sub.id));
+        assert_eq!(
+            ui.focused().and_then(|id| semantic_label(&ui, id)),
+            Some("Nested".to_string())
+        );
+        ui.store_mut()
+            .set(&Path::parse("title"), Value::Text("Updated".to_string()));
+        ui.store_mut()
+            .set(&Path::parse("nested"), Value::Text("Deep".to_string()));
+        ui.store_mut()
+            .set(&Path::parse("checked"), Value::Bool(true));
+        ui.update();
+        assert!(ui.menu_open());
+        assert_eq!(menu_roles(&ui, Role::Menu).len(), 2);
+        let updated = menu_panel_item(&ui, "Updated");
+        assert_eq!(updated.checked, Some(true));
+        assert!(
+            ui.semantics()
+                .nodes
+                .iter()
+                .any(|node| node.label.as_deref() == Some("Deep"))
+        );
+        assert_eq!(
+            ui.focused().and_then(|id| semantic_label(&ui, id)),
+            Some("Deep".to_string())
+        );
+        ui.key(KeyInput::new(
+            Key::Named(NamedKey::ArrowLeft),
+            KeyState::Pressed,
+        ));
+        assert_eq!(menu_roles(&ui, Role::Menu).len(), 1);
+        assert_eq!(
+            ui.focused().and_then(|id| semantic_label(&ui, id)),
+            Some("Sub".to_string())
+        );
+        ui.key(KeyInput::new(
+            Key::Named(NamedKey::ArrowLeft),
+            KeyState::Pressed,
+        ));
+        assert_eq!(
+            menu_panel_item(&ui, "Reset").label.as_deref(),
+            Some("Reset")
+        );
+        assert_eq!(
+            ui.focused().and_then(|id| semantic_label(&ui, id)),
+            Some("Reset".to_string())
+        );
+        let edit_bar = ui
+            .semantics()
+            .nodes
+            .into_iter()
+            .find(|node| node.role == Role::MenuItem && node.label.as_deref() == Some("Edit"))
+            .expect("the Edit bar entry exists");
+        assert_eq!(edit_bar.expanded, Some(true));
+        let edit_center = Point::new(
+            edit_bar.bounds.origin.x + edit_bar.bounds.size.width / 2.0,
+            edit_bar.bounds.origin.y + edit_bar.bounds.size.height / 2.0,
+        );
+        ui.key(KeyInput::new(
+            Key::Named(NamedKey::ArrowLeft),
+            KeyState::Pressed,
+        ));
+        assert_eq!(
+            menu_panel_item(&ui, "Updated").label.as_deref(),
+            Some("Updated")
+        );
+        ui.pointer_move(edit_center);
+        assert_eq!(
+            menu_panel_item(&ui, "Reset").label.as_deref(),
+            Some("Reset")
+        );
+        assert_eq!(
+            ui.semantics()
+                .nodes
+                .into_iter()
+                .find(|node| node.role == Role::MenuItem && node.label.as_deref() == Some("Edit"))
+                .and_then(|node| node.expanded),
+            Some(true)
+        );
+    }
+
+    #[test]
+    fn menu_semantic_actions_expand_collapse_click_and_context_menu() {
+        let source = r##"
+            app_menu = "main"
+
+            [data]
+            fired = false
+            can_fire = true
+
+            [actions]
+            fire = { set = { path = "fired", value = true } }
+
+            [menus.main]
+            items = [
+              { label = "File", items = [
+                { label = "&Run", action = "fire", enabled = "{can_fire}", shortcut = "Ctrl+R" },
+                { label = "More", items = [
+                  { label = "Nested", action = "fire", enabled = "{can_fire}" },
+                ] },
+              ] },
+            ]
+
+            [ui]
+            width = 300
+            height = 180
+
+            [[ui.children]]
+            name = "area"
+            pointer = true
+            position = "absolute"
+            left = 10
+            top = 60
+            width = 120
+            height = 60
+            context_menu = "main"
+            "##;
+        let mut ui = Ui::from_toml(source, Size::new(300.0, 180.0));
+        ui.set_client_menu_bar(true);
+        let file_bar = ui
+            .semantics()
+            .nodes
+            .into_iter()
+            .find(|node| node.role == Role::MenuItem && node.label.as_deref() == Some("File"))
+            .expect("the File bar entry exists");
+        ui.semantic_action(file_bar.id, SemanticAction::Expand);
+        assert!(ui.menu_open());
+        let run = menu_panel_item(&ui, "Run");
+        assert_eq!(run.access_key.as_deref(), Some("R"));
+        assert_eq!(run.keyboard_shortcut.as_deref(), Some("ctrl+r"));
+        let more = menu_panel_item(&ui, "More");
+        assert!(more.has_popup);
+        assert_eq!(more.expanded, Some(false));
+        ui.semantic_action(more.id, SemanticAction::Expand);
+        assert_eq!(menu_roles(&ui, Role::Menu).len(), 2);
+        assert_eq!(menu_panel_item(&ui, "More").expanded, Some(true));
+        ui.semantic_action(more.id, SemanticAction::Collapse);
+        assert_eq!(menu_roles(&ui, Role::Menu).len(), 1);
+        assert_eq!(menu_panel_item(&ui, "More").expanded, Some(false));
+        let run = menu_panel_item(&ui, "Run");
+        ui.semantic_action(run.id, SemanticAction::Click);
+        assert!(!ui.menu_open());
+        assert!(ui.store().expect(&Path::parse("fired")).as_bool());
+        let area = ui.document().find("area").expect("area exists");
+        ui.semantic_action(area, SemanticAction::ShowContextMenu);
+        assert!(ui.menu_open());
+        let menu = menu_roles(&ui, Role::Menu);
+        assert_eq!(menu[0].popup_for, Some(area));
+        ui.close_menu();
+        let file_bar = ui
+            .semantics()
+            .nodes
+            .into_iter()
+            .find(|node| node.role == Role::MenuItem && node.label.as_deref() == Some("File"))
+            .expect("the File bar entry exists");
+        assert_eq!(file_bar.expanded, Some(false));
+        ui.semantic_action(file_bar.id, SemanticAction::Collapse);
+        assert!(!ui.menu_open());
+    }
+
+    #[test]
     fn drag_sources_resolve_payloads_and_content_drops_route_media() {
         let source = r##"
             [data]
@@ -5902,6 +6161,7 @@ mod tests {
             Some("caption".to_string()),
             Some("<b>rich</b>".to_string()),
             Some("**markdown**".to_string()),
+            None,
             Vec::new(),
             Some(image),
         )

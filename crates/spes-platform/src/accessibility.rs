@@ -1,7 +1,7 @@
 use accesskit::{
-    Action, ActionData, Live, Node, NodeId as AccessNodeId, Rect as AccessRect, Role as AccessRole,
-    TextDirection as AccessTextDirection, TextPosition, TextSelection, Toggled, TreeId, TreeInfo,
-    TreeUpdate,
+    Action, ActionData, HasPopup, Live, Node, NodeId as AccessNodeId, Rect as AccessRect,
+    Role as AccessRole, TextDirection as AccessTextDirection, TextPosition, TextSelection, Toggled,
+    TreeId, TreeInfo, TreeUpdate,
 };
 use spes_document::{LiveRegion, NodeId, Role, TextDirection};
 use spes_geometry::Point;
@@ -150,6 +150,18 @@ fn build_node(node: &SemanticsNode, scale: f32) -> (Node, Option<(AccessNodeId, 
     if let Some(expanded) = node.expanded {
         accessibility.set_expanded(expanded);
     }
+    if node.has_popup {
+        accessibility.set_has_popup(HasPopup::Menu);
+    }
+    if let Some(owner) = node.popup_for {
+        accessibility.set_popup_for(access_node_id(owner));
+    }
+    if let Some(access_key) = &node.access_key {
+        accessibility.set_access_key(access_key.clone());
+    }
+    if let Some(shortcut) = &node.keyboard_shortcut {
+        accessibility.set_keyboard_shortcut(shortcut.clone());
+    }
     match node.live {
         LiveRegion::Off => {}
         LiveRegion::Polite => {
@@ -203,6 +215,16 @@ fn build_node(node: &SemanticsNode, scale: f32) -> (Node, Option<(AccessNodeId, 
     }
     if node.focusable && !node.disabled {
         accessibility.add_action(Action::Focus);
+    }
+    if node.has_popup {
+        match node.expanded {
+            Some(true) => accessibility.add_action(Action::Collapse),
+            Some(false) => accessibility.add_action(Action::Expand),
+            None => {}
+        }
+    }
+    if node.context_menu {
+        accessibility.add_action(Action::ShowContextMenu);
     }
     if node.editable {
         accessibility.add_action(Action::SetTextSelection);
@@ -294,6 +316,9 @@ pub fn update_tree(
 pub fn action(action: Action, data: Option<&ActionData>) -> Option<SemanticAction> {
     match action {
         Action::Click => Some(SemanticAction::Click),
+        Action::Expand => Some(SemanticAction::Expand),
+        Action::Collapse => Some(SemanticAction::Collapse),
+        Action::ShowContextMenu => Some(SemanticAction::ShowContextMenu),
         Action::Focus => Some(SemanticAction::Focus),
         Action::Blur => Some(SemanticAction::Blur),
         Action::ScrollUp => Some(SemanticAction::ScrollUp),
@@ -347,6 +372,33 @@ mod tests {
             .find(|(node_id, _)| *node_id == access_node_id(id))
             .unwrap()
             .1
+    }
+
+    fn menu_panel_item(ui: &Ui, label: &str) -> SemanticsNode {
+        let semantics = ui.semantics();
+        let by_id: HashMap<NodeId, &SemanticsNode> =
+            semantics.nodes.iter().map(|node| (node.id, node)).collect();
+        semantics
+            .nodes
+            .iter()
+            .find(|node| {
+                if node.role != Role::MenuItem || node.label.as_deref() != Some(label) {
+                    return false;
+                }
+                let mut parent = node.parent;
+                while let Some(id) = parent {
+                    let Some(ancestor) = by_id.get(&id) else {
+                        return false;
+                    };
+                    if ancestor.role == Role::Menu {
+                        return true;
+                    }
+                    parent = ancestor.parent;
+                }
+                false
+            })
+            .cloned()
+            .unwrap_or_else(|| panic!("the menu panel row {label:?} exists"))
     }
 
     #[test]
@@ -587,6 +639,108 @@ mod tests {
                 node: field,
                 text: "Hilo".to_string()
             })
+        );
+    }
+
+    #[test]
+    fn menu_accessibility_exposes_popup_relations_shortcuts_and_actions() {
+        let mut ui = Ui::from_toml(
+            r##"
+            app_menu = "main"
+
+            [data]
+            saved = false
+
+            [actions]
+            save = { set = { path = "saved", value = true } }
+
+            [menus.main]
+            items = [
+              { label = "File", items = [
+                { label = "More", items = [
+                  { label = "&Save", action = "save", shortcut = "Ctrl+S" },
+                ] },
+              ] },
+            ]
+
+            [ui]
+            width = 280
+            height = 180
+
+            [[ui.children]]
+            name = "area"
+            pointer = true
+            position = "absolute"
+            left = 10
+            top = 60
+            width = 120
+            height = 60
+            context_menu = "main"
+            "##,
+            Size::new(280.0, 180.0),
+        );
+        ui.set_client_menu_bar(true);
+        assert!(ui.open_menu_bar());
+        let more = menu_panel_item(&ui, "More");
+        assert_eq!(
+            ui.semantic_action(more.id, SemanticAction::Expand),
+            Some(spes_ui::UiEvent::Click(more.id))
+        );
+        let save = menu_panel_item(&ui, "Save");
+        let file_bar = ui
+            .semantics()
+            .nodes
+            .into_iter()
+            .find(|node| node.role == Role::MenuItem && node.label.as_deref() == Some("File"))
+            .expect("the File bar entry exists");
+        let menu_panel = ui
+            .semantics()
+            .nodes
+            .into_iter()
+            .find(|node| node.role == Role::Menu && node.popup_for == Some(more.id))
+            .expect("the submenu popup exists");
+        let (update, _) = full_update(&ui);
+        let file_access = find(&update, file_bar.id);
+        assert_eq!(file_access.has_popup(), Some(HasPopup::Menu));
+        assert_eq!(file_access.is_expanded(), Some(true));
+        assert!(file_access.supports_action(Action::Collapse));
+        let menu_access = find(&update, menu_panel.id);
+        assert_eq!(menu_access.popup_for(), Some(access_node_id(more.id)));
+        let save_access = find(&update, save.id);
+        assert_eq!(save_access.access_key(), Some("S"));
+        assert_eq!(save_access.keyboard_shortcut(), Some("ctrl+s"));
+        assert!(save_access.supports_action(Action::Click));
+        assert_eq!(action(Action::Expand, None), Some(SemanticAction::Expand));
+        assert_eq!(
+            action(Action::Collapse, None),
+            Some(SemanticAction::Collapse)
+        );
+        assert_eq!(
+            action(Action::ShowContextMenu, None),
+            Some(SemanticAction::ShowContextMenu)
+        );
+        assert_eq!(
+            ui.semantic_action(save.id, SemanticAction::Click),
+            Some(spes_ui::UiEvent::Click(save.id))
+        );
+        assert!(
+            ui.store()
+                .expect(&spes_data::Path::parse("saved"))
+                .as_bool()
+        );
+        let area = ui.document().find("area").unwrap();
+        ui.semantic_action(area, SemanticAction::ShowContextMenu);
+        assert!(ui.menu_open());
+        let (update, _) = full_update(&ui);
+        let context_menu = ui
+            .semantics()
+            .nodes
+            .into_iter()
+            .find(|node| node.role == Role::Menu && node.popup_for == Some(area))
+            .expect("the context menu popup exists");
+        assert_eq!(
+            find(&update, context_menu.id).popup_for(),
+            Some(access_node_id(area))
         );
     }
 

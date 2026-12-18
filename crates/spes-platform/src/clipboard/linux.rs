@@ -1,10 +1,17 @@
 use super::{TransferData, encode_png};
 use clipboard_rs::{Clipboard, ClipboardContent, ClipboardContext};
 
+pub(super) fn read_rtf() -> Option<String> {
+    let context = ClipboardContext::new().ok()?;
+    context.get_rich_text().ok().filter(|text| !text.is_empty())
+}
+
 pub(super) fn write_transfer(data: &TransferData) {
     let plain = data.plain_text();
-    let rich = data.raw_html().is_some() || data.raw_markdown().is_some();
+    let rich =
+        data.raw_html().is_some() || data.raw_markdown().is_some() || data.raw_rtf().is_some();
     let html = if rich { data.html() } else { None };
+    let rtf = if rich { data.rtf() } else { None };
     let image = data.image();
     let files = data.files();
     assert!(
@@ -21,6 +28,9 @@ pub(super) fn write_transfer(data: &TransferData) {
     }
     if let Some(html) = html {
         contents.push(ClipboardContent::Html(html));
+    }
+    if let Some(rtf) = rtf {
+        contents.push(ClipboardContent::Rtf(rtf));
     }
     if let Some(text) = plain {
         contents.push(ClipboardContent::Text(text));

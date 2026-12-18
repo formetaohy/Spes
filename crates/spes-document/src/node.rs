@@ -164,6 +164,10 @@ pub struct Node {
     drag_source: Option<DragSourceSpec>,
     menu: Option<String>,
     context_menu: Option<String>,
+    has_popup: bool,
+    popup_for: Option<NodeId>,
+    access_key: Option<String>,
+    keyboard_shortcut: Option<String>,
 }
 
 impl Node {
@@ -203,6 +207,10 @@ impl Node {
             drag_source: None,
             menu: None,
             context_menu: None,
+            has_popup: false,
+            popup_for: None,
+            access_key: None,
+            keyboard_shortcut: None,
         }
     }
 
@@ -406,6 +414,26 @@ impl Node {
         self
     }
 
+    pub fn with_has_popup(mut self, has_popup: bool) -> Self {
+        self.has_popup = has_popup;
+        self
+    }
+
+    pub fn with_popup_for(mut self, popup_for: Option<NodeId>) -> Self {
+        self.popup_for = popup_for;
+        self
+    }
+
+    pub fn with_access_key(mut self, access_key: Option<String>) -> Self {
+        self.access_key = access_key;
+        self
+    }
+
+    pub fn with_keyboard_shortcut(mut self, keyboard_shortcut: Option<String>) -> Self {
+        self.keyboard_shortcut = keyboard_shortcut;
+        self
+    }
+
     pub(crate) fn attach(&mut self, parent: NodeId) {
         assert!(self.parent.is_none(), "a detached node receives a parent");
         self.parent = Some(parent);
@@ -565,6 +593,22 @@ impl Node {
 
     pub fn context_menu(&self) -> Option<&str> {
         self.context_menu.as_deref()
+    }
+
+    pub fn has_popup(&self) -> bool {
+        self.has_popup
+    }
+
+    pub fn popup_for(&self) -> Option<NodeId> {
+        self.popup_for
+    }
+
+    pub fn access_key(&self) -> Option<&str> {
+        self.access_key.as_deref()
+    }
+
+    pub fn keyboard_shortcut(&self) -> Option<&str> {
+        self.keyboard_shortcut.as_deref()
     }
 
     pub fn resolve_style(&self, store: &Store, scope: Option<&Scope>, flags: StateFlags) -> Style {

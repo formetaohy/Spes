@@ -1,15 +1,19 @@
 use super::{TransferData, encode_png};
+use spes_transfer::rtf_from_bytes;
 use std::mem::size_of;
 use std::os::windows::ffi::OsStrExt;
 use std::path::PathBuf;
 use std::ptr;
 use std::time::Duration;
-use windows_sys::Win32::Foundation::{GetLastError, GlobalFree, HANDLE, POINT};
+use windows_sys::Win32::Foundation::{GetLastError, GlobalFree, HANDLE, HGLOBAL, POINT};
 use windows_sys::Win32::Graphics::Gdi::{BI_BITFIELDS, BITMAPV5HEADER, LCS_GM_IMAGES};
 use windows_sys::Win32::System::DataExchange::{
-    CloseClipboard, EmptyClipboard, OpenClipboard, RegisterClipboardFormatW, SetClipboardData,
+    CloseClipboard, EmptyClipboard, GetClipboardData, OpenClipboard, RegisterClipboardFormatW,
+    SetClipboardData,
 };
-use windows_sys::Win32::System::Memory::{GMEM_MOVEABLE, GlobalAlloc, GlobalLock, GlobalUnlock};
+use windows_sys::Win32::System::Memory::{
+    GMEM_MOVEABLE, GlobalAlloc, GlobalLock, GlobalSize, GlobalUnlock,
+};
 use windows_sys::Win32::System::Ole::{CF_DIBV5, CF_HDROP, CF_UNICODETEXT};
 use windows_sys::Win32::UI::Shell::DROPFILES;
 
@@ -41,6 +45,31 @@ pub(crate) fn register_format(name: &str) -> u32 {
     let format = unsafe { RegisterClipboardFormatW(wide.as_ptr()) };
     assert!(format != 0, "the clipboard format {name:?} registers");
     format
+}
+
+pub(crate) fn read_format(name: &str) -> Option<Vec<u8>> {
+    let format = register_format(name);
+    let _session = ClipboardSession::open();
+    let handle = unsafe { GetClipboardData(format) };
+    if handle == 0 {
+        return None;
+    }
+    let memory = handle as HGLOBAL;
+    let size = unsafe { GlobalSize(memory) };
+    if size == 0 {
+        return None;
+    }
+    let pointer = unsafe { GlobalLock(memory) };
+    assert!(!pointer.is_null(), "the clipboard memory locks");
+    let bytes = unsafe { std::slice::from_raw_parts(pointer.cast::<u8>(), size) }.to_vec();
+    unsafe {
+        let _ = GlobalUnlock(memory);
+    }
+    Some(bytes)
+}
+
+pub(super) fn read_rtf() -> Option<String> {
+    read_format("Rich Text Format").and_then(|bytes| rtf_from_bytes(&bytes))
 }
 
 fn set_clipboard_data(format: u32, bytes: &[u8]) {
@@ -99,7 +128,7 @@ pub(crate) fn wrap_html(content: &str) -> String {
     )
 }
 
-fn dibv5(image: &spes_transfer::TransferImage) -> Vec<u8> {
+pub(crate) fn dibv5(image: &spes_transfer::TransferImage) -> Vec<u8> {
     let width = image.width() as usize;
     let height = image.height() as usize;
     let header_size = size_of::<BITMAPV5HEADER>();
@@ -165,8 +194,10 @@ pub(crate) fn drop_files(files: &[PathBuf]) -> Vec<u8> {
 
 pub(super) fn write_transfer(data: &TransferData) {
     let plain = data.plain_text();
-    let rich = data.raw_html().is_some() || data.raw_markdown().is_some();
+    let rich =
+        data.raw_html().is_some() || data.raw_markdown().is_some() || data.raw_rtf().is_some();
     let html = if rich { data.html() } else { None };
+    let rtf = if rich { data.rtf() } else { None };
     let markdown = data.raw_markdown().map(str::to_string);
     let image = data.image();
     let files = data.files();
@@ -188,6 +219,10 @@ pub(super) fn write_transfer(data: &TransferData) {
         let payload = wrap_html(&html);
         let html_format = register_format("HTML Format");
         set_clipboard_data(html_format, payload.as_bytes());
+    }
+    if let Some(rtf) = rtf {
+        let rtf_format = register_format("Rich Text Format");
+        set_clipboard_data(rtf_format, rtf.as_bytes());
     }
     if let Some(markdown) = markdown {
         let markdown_format = register_format("text/markdown");

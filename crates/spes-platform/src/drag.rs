@@ -523,7 +523,7 @@ mod platform {
             decode_cf_html(&bytes)
         });
         let image = extract_image(data);
-        TransferData::from_parts(text, html, None, files, image)
+        TransferData::from_parts(text, html, None, None, files, image)
     }
 
     fn preferred(allowed: DropEffect) -> DropEffect {

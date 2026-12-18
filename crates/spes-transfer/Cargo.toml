@@ -12,5 +12,6 @@ workspace = true
 [dependencies]
 ego-tree = "0.10"
 pulldown-cmark = { version = "0.13", default-features = false }
+rclip-rtf = { workspace = true }
 scraper = { version = "0.24", default-features = false }
 spes-data = { workspace = true }

@@ -1,0 +1,77 @@
+# Platform integration
+
+Spes is a pure Rust workspace. Applications depend on the facade crate `spes`, which re-exports every layer, or on individual crates from the table below. The workspace toolchain is pinned in `rust-toolchain.toml`.
+
+| Crate | Responsibility |
+| --- | --- |
+| `spes-color` | Color spaces, HDR encoding, wide-gamut conversion |
+| `spes-data` | TOML data model, reactive store, templates, rich text |
+| `spes-document` | Document parsing, style resolution, menus, actions, animation |
+| `spes-geometry` | Geometry primitives and affine transforms |
+| `spes-layout` | Incremental Taffy layout, scroll ranges, bounds |
+| `spes-text` | Parley shaping, glyph atlas, text editor |
+| `spes-image` | Raster and SVG loading, background worker pipeline, image atlas |
+| `spes-paint` | Scene compilation, clipping, layers, effects, hit testing |
+| `spes-gpu` | Backend selection, surfaces, HDR format negotiation |
+| `spes-render` | GPU-driven renderer, composition, diagnostics, frame capture |
+| `spes-input` | Keys, chords, modifiers, gestures |
+| `spes-ui` | UI runtime, focus, scrolling, virtual lists, menus, accessibility semantics |
+| `spes-transfer` | Clipboard and drag payloads, format negotiation, rich text conversion |
+| `spes-platform` | winit runtime, windows, native shell, clipboard, drag and drop, AccessKit |
+| `spes` | Facade re-exporting all crates |
+
+## Platform matrix
+
+| Capability | Windows | macOS | Linux |
+| --- | --- | --- | --- |
+| Graphics backend | DX12 (Vulkan fallback) | Metal | Vulkan |
+| Application menu | Native menu bar (muda) | Native application menu (muda) | Client menu bar inside the window |
+| Tray icon | Supported | Supported | Supported through StatusNotifierItem where available |
+| Clipboard content | Text, HTML, Markdown, RTF, PNG/DIBV5, file list | Text, HTML, RTF, PNG, file URL list | Text, HTML, RTF, PNG, file URI list (X11 and Wayland data-control) |
+| Clipboard change notification | Native clipboard sequence number | Native pasteboard change count | Polling fallback |
+| Incoming drag and drop | Native OLE target with text, HTML, PNG/DIBV5, file list | Files through the window backend | Files through the window backend |
+| Outgoing drag and drop | Native OLE source with text, HTML, Markdown, PNG/DIBV5, file list | In-app drag events only | In-app drag events only |
+
+Wayland clipboard support requires a compositor that exposes the data-control protocol, or a working XWayland X11 clipboard. Without either, clipboard operations cannot be created.
+
+## Requirements
+
+- Rust toolchain from `rust-toolchain.toml`.
+- Windows: a DX12 capable adapter or the WARP software adapter.
+- macOS: Metal support (every supported macOS release).
+- Linux: a Vulkan loader and driver (or Mesa software Vulkan such as `mesa-vulkan-drivers`), plus the system libraries required by winit and fontconfig. `fontique` is built with fontconfig support.
+
+## Building and testing
+
+Run the same checks as continuous integration from the repository root:
+
+```text
+cargo fmt --all --check
+cargo clippy --workspace --all-targets --all-features --locked -- -D warnings
+cargo build --workspace --all-features --release --locked
+cargo nextest run --workspace --all-features --locked
+cargo package --workspace --locked --no-verify
+```
+
+Cross-target compilation checks can be run without a display server:
+
+```text
+cargo check --workspace --all-features --target x86_64-unknown-linux-gnu
+cargo check --workspace --all-features --target x86_64-apple-darwin
+```
+
+## Embedding
+
+Implement `spes::platform::Application` and start the runtime with `spes::platform::run`. The runtime owns the event loop, GPU device, shared renderer, per-view composition and native shell integration. The application supplies one `Ui` per `ViewId`; documents are parsed with `spes::document::parse_document` or created through `Ui::from_toml`.
+
+The runtime provides:
+
+- multiple views with shared glyph, image and renderer resources;
+- device and swapchain recovery on loss, outdated or skipped frames;
+- DPI migration, monitor-based frame pacing and window state persistence;
+- system theme, backdrop materials, custom titlebar controls and window actions;
+- native or client menus, tray icons, shortcuts and declarative action dispatch;
+- asynchronous clipboard and drag payloads with format negotiation;
+- AccessKit semantic tree updates on demand.
+
+Platform capabilities that differ between operating systems are selected automatically by `spes-platform`. No per-machine configuration is required.

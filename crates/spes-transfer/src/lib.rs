@@ -2,7 +2,8 @@ mod convert;
 
 pub use convert::{
     html_to_markdown, html_to_plain, html_to_rich, markdown_to_html, markdown_to_plain,
-    markdown_to_rich, rich_to_html, rich_to_markdown,
+    markdown_to_rich, rich_to_html, rich_to_markdown, rich_to_rtf, rtf_from_bytes, rtf_to_plain,
+    rtf_to_rich,
 };
 
 use spes_data::RichText;
@@ -16,6 +17,7 @@ pub const MAX_TRANSFER_IMAGE_BYTES: usize = 64 * 1024 * 1024;
 pub enum TransferFormat {
     Text,
     Html,
+    Rtf,
     Markdown,
     Files,
     Image,
@@ -26,6 +28,7 @@ impl TransferFormat {
         match self {
             Self::Text => TransferFormats::TEXT,
             Self::Html => TransferFormats::HTML,
+            Self::Rtf => TransferFormats::RTF,
             Self::Markdown => TransferFormats::MARKDOWN,
             Self::Files => TransferFormats::FILES,
             Self::Image => TransferFormats::IMAGE,
@@ -43,7 +46,8 @@ impl TransferFormats {
     pub const MARKDOWN: Self = Self(4);
     pub const FILES: Self = Self(8);
     pub const IMAGE: Self = Self(16);
-    pub const ALL: Self = Self(31);
+    pub const RTF: Self = Self(32);
+    pub const ALL: Self = Self(63);
 
     pub const fn contains(self, other: Self) -> bool {
         self.0 & other.0 == other.0
@@ -250,6 +254,7 @@ pub struct TransferData {
     text: Option<String>,
     html: Option<String>,
     markdown: Option<String>,
+    rtf: Option<String>,
     files: Vec<PathBuf>,
     image: Option<TransferImage>,
 }
@@ -262,6 +267,7 @@ impl TransferData {
             text: Some(text),
             html: None,
             markdown: None,
+            rtf: None,
             files: Vec::new(),
             image: None,
         }
@@ -274,6 +280,7 @@ impl TransferData {
             text: plain,
             html: Some(html),
             markdown: None,
+            rtf: None,
             files: Vec::new(),
             image: None,
         }
@@ -286,6 +293,20 @@ impl TransferData {
             text: plain,
             html: None,
             markdown: Some(markdown),
+            rtf: None,
+            files: Vec::new(),
+            image: None,
+        }
+    }
+
+    pub fn from_rtf(rtf: impl Into<String>, plain: Option<String>) -> Self {
+        let rtf = rtf.into();
+        assert!(!rtf.is_empty(), "transfer RTF is non-empty");
+        Self {
+            text: plain,
+            html: None,
+            markdown: None,
+            rtf: Some(rtf),
             files: Vec::new(),
             image: None,
         }
@@ -300,6 +321,7 @@ impl TransferData {
             text: Some(rich.text().to_string()),
             html: Some(rich_to_html(rich)),
             markdown: Some(rich_to_markdown(rich)),
+            rtf: Some(rich_to_rtf(rich)),
             files: Vec::new(),
             image: None,
         }
@@ -318,6 +340,7 @@ impl TransferData {
             text: None,
             html: None,
             markdown: None,
+            rtf: None,
             files,
             image: None,
         }
@@ -328,6 +351,7 @@ impl TransferData {
             text: None,
             html: None,
             markdown: None,
+            rtf: None,
             files: Vec::new(),
             image: Some(image),
         }
@@ -337,6 +361,7 @@ impl TransferData {
         text: Option<String>,
         html: Option<String>,
         markdown: Option<String>,
+        rtf: Option<String>,
         files: Vec<PathBuf>,
         image: Option<TransferImage>,
     ) -> Option<Self> {
@@ -348,6 +373,7 @@ impl TransferData {
             text: text.filter(|value| !value.is_empty()),
             html: html.filter(|value| !value.is_empty()),
             markdown: markdown.filter(|value| !value.is_empty()),
+            rtf: rtf.filter(|value| !value.is_empty()),
             files,
             image,
         };
@@ -358,6 +384,7 @@ impl TransferData {
         self.text.is_none()
             && self.html.is_none()
             && self.markdown.is_none()
+            && self.rtf.is_none()
             && self.files.is_empty()
             && self.image.is_none()
     }
@@ -372,6 +399,9 @@ impl TransferData {
         }
         if self.markdown.is_some() {
             formats |= TransferFormats::MARKDOWN;
+        }
+        if self.rtf.is_some() {
+            formats |= TransferFormats::RTF;
         }
         if !self.files.is_empty() {
             formats |= TransferFormats::FILES;
@@ -400,6 +430,7 @@ impl TransferData {
         let available = self.formats().intersect(requested);
         [
             TransferFormat::Html,
+            TransferFormat::Rtf,
             TransferFormat::Markdown,
             TransferFormat::Text,
             TransferFormat::Image,
@@ -419,6 +450,10 @@ impl TransferData {
 
     pub fn raw_markdown(&self) -> Option<&str> {
         self.markdown.as_deref()
+    }
+
+    pub fn raw_rtf(&self) -> Option<&str> {
+        self.rtf.as_deref()
     }
 
     pub fn files(&self) -> &[PathBuf] {
@@ -443,6 +478,13 @@ impl TransferData {
         self
     }
 
+    pub fn with_rtf(mut self, rtf: impl Into<String>) -> Self {
+        let rtf = rtf.into();
+        assert!(!rtf.is_empty(), "transfer RTF is non-empty");
+        self.rtf = Some(rtf);
+        self
+    }
+
     pub fn plain_text(&self) -> Option<String> {
         if let Some(text) = &self.text {
             return Some(text.clone());
@@ -453,7 +495,7 @@ impl TransferData {
         if let Some(html) = &self.html {
             return Some(html_to_plain(html));
         }
-        None
+        self.rtf.as_deref().map(rtf_to_plain)
     }
 
     pub fn html(&self) -> Option<String> {
@@ -462,6 +504,9 @@ impl TransferData {
         }
         if let Some(markdown) = &self.markdown {
             return Some(markdown_to_html(markdown));
+        }
+        if let Some(rtf) = &self.rtf {
+            return Some(rich_to_html(&rtf_to_rich(rtf)));
         }
         self.text.as_ref().map(|text| escape_text_html(text))
     }
@@ -473,14 +518,30 @@ impl TransferData {
         if let Some(html) = &self.html {
             return Some(html_to_markdown(html));
         }
+        if let Some(rtf) = &self.rtf {
+            return Some(rich_to_markdown(&rtf_to_rich(rtf)));
+        }
         self.text
             .as_ref()
             .map(|text| convert::escape_markdown(text))
     }
 
+    pub fn rtf(&self) -> Option<String> {
+        if let Some(rtf) = &self.rtf {
+            return Some(rtf.clone());
+        }
+        self.rich_text().map(|rich| rich_to_rtf(&rich))
+    }
+
     pub fn rich_text(&self) -> Option<RichText> {
         if let Some(html) = &self.html {
             return Some(html_to_rich(html));
+        }
+        if let Some(rtf) = &self.rtf {
+            let rich = rtf_to_rich(rtf);
+            if !rich.text().is_empty() {
+                return Some(rich);
+            }
         }
         if let Some(markdown) = &self.markdown {
             return Some(markdown_to_rich(markdown));
@@ -493,7 +554,7 @@ impl TransferData {
             return Err(TransferError::Empty);
         }
         let mut total = 0usize;
-        for value in [&self.text, &self.html, &self.markdown]
+        for value in [&self.text, &self.html, &self.markdown, &self.rtf]
             .into_iter()
             .flatten()
         {
@@ -588,6 +649,29 @@ mod tests {
                 .iter()
                 .any(|span| span.style.get("font_weight") == Some(&Value::Int(700)))
         );
+        let rtf = data.rtf().expect("rich data exposes RTF");
+        assert!(rtf.starts_with("{\\rtf1"), "{rtf}");
+        let from_rtf = rtf_to_rich(&rtf);
+        assert_eq!(from_rtf.text(), "Hello brave world");
+        let bold = from_rtf
+            .spans()
+            .iter()
+            .find(|span| span.style.get("font_weight") == Some(&Value::Int(700)))
+            .expect("RTF preserves bold weight");
+        assert_eq!((bold.start, bold.end), (0, 5));
+        let red = from_rtf
+            .spans()
+            .iter()
+            .find(|span| {
+                matches!(
+                    span.style.get("color"),
+                    Some(Value::Text(color)) if color == "#ff0000"
+                )
+            })
+            .expect("RTF preserves color");
+        assert_eq!((red.start, red.end), (0, 5));
+        assert_eq!(data.plain_text().as_deref(), Some("Hello brave world"));
+        assert_eq!(from_rtf.spans()[0].start, 0);
     }
 
     #[test]
@@ -622,7 +706,7 @@ mod tests {
         let files = TransferData::from_files([PathBuf::from("report.txt")]);
         assert_eq!(files.paste_text(), Err(TransferError::NoText));
         assert_eq!(
-            TransferData::from_parts(None, None, None, Vec::new(), None),
+            TransferData::from_parts(None, None, None, None, Vec::new(), None),
             None
         );
     }
@@ -662,6 +746,7 @@ mod tests {
         );
         let merged = TransferData::from_parts(
             Some("caption".to_string()),
+            None,
             None,
             None,
             Vec::new(),

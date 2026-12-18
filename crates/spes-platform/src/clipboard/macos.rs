@@ -3,19 +3,39 @@ use objc2::rc::{Retained, autoreleasepool};
 use objc2::runtime::ProtocolObject;
 use objc2_app_kit::{
     NSPasteboard, NSPasteboardItem, NSPasteboardTypeFileURL, NSPasteboardTypeHTML,
-    NSPasteboardTypePNG, NSPasteboardTypeString, NSPasteboardWriting,
+    NSPasteboardTypePNG, NSPasteboardTypeRTF, NSPasteboardTypeString, NSPasteboardWriting,
 };
 use objc2_foundation::{NSArray, NSData, NSString, NSURL};
+use spes_transfer::rtf_from_bytes;
 use std::ffi::c_void;
+use std::ptr::NonNull;
 
 fn data_from_bytes(bytes: &[u8]) -> objc2::rc::Retained<NSData> {
     unsafe { NSData::dataWithBytes_length(bytes.as_ptr() as *const c_void, bytes.len()) }
 }
 
+pub(super) fn read_rtf() -> Option<String> {
+    let pasteboard = NSPasteboard::generalPasteboard();
+    let data = pasteboard.dataForType(unsafe { NSPasteboardTypeRTF })?;
+    let length = data.length();
+    if length == 0 {
+        return None;
+    }
+    let mut bytes = vec![0u8; length];
+    let pointer = NonNull::new(bytes.as_mut_ptr().cast::<c_void>())
+        .expect("a non-empty buffer has a pointer");
+    unsafe {
+        data.getBytes_length(pointer, length);
+    }
+    rtf_from_bytes(&bytes)
+}
+
 pub(super) fn write_transfer(data: &TransferData) {
     let plain = data.plain_text();
-    let rich = data.raw_html().is_some() || data.raw_markdown().is_some();
+    let rich =
+        data.raw_html().is_some() || data.raw_markdown().is_some() || data.raw_rtf().is_some();
     let html = if rich { data.html() } else { None };
+    let rtf = if rich { data.rtf() } else { None };
     let image = data.image();
     let files = data.files();
     assert!(
@@ -26,7 +46,7 @@ pub(super) fn write_transfer(data: &TransferData) {
         let pasteboard = NSPasteboard::generalPasteboard();
         pasteboard.clearContents();
         let mut objects: Vec<Retained<ProtocolObject<dyn NSPasteboardWriting>>> = Vec::new();
-        if plain.is_some() || html.is_some() || image.is_some() {
+        if plain.is_some() || html.is_some() || rtf.is_some() || image.is_some() {
             let item = NSPasteboardItem::new();
             if let Some(text) = plain {
                 let string = NSString::from_str(&text);
@@ -40,6 +60,13 @@ pub(super) fn write_transfer(data: &TransferData) {
                 assert!(
                     item.setString_forType(&string, unsafe { NSPasteboardTypeHTML }),
                     "the pasteboard item accepts HTML"
+                );
+            }
+            if let Some(rtf) = rtf {
+                let data = data_from_bytes(rtf.as_bytes());
+                assert!(
+                    item.setData_forType(&data, unsafe { NSPasteboardTypeRTF }),
+                    "the pasteboard item accepts RTF data"
                 );
             }
             if let Some(image) = image {

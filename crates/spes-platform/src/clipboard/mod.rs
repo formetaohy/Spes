@@ -211,6 +211,26 @@ fn read_image(clipboard: &mut arboard::Clipboard) -> Option<TransferImage> {
     }
 }
 
+#[cfg(target_os = "windows")]
+fn read_rtf() -> Option<String> {
+    windows::read_rtf()
+}
+
+#[cfg(target_os = "macos")]
+fn read_rtf() -> Option<String> {
+    macos::read_rtf()
+}
+
+#[cfg(target_os = "linux")]
+fn read_rtf() -> Option<String> {
+    linux::read_rtf()
+}
+
+#[cfg(not(any(target_os = "windows", target_os = "macos", target_os = "linux")))]
+fn read_rtf() -> Option<String> {
+    None
+}
+
 fn probe_formats(clipboard: &mut arboard::Clipboard) -> TransferFormats {
     let mut formats = TransferFormats::NONE;
     match clipboard.get_text() {
@@ -222,6 +242,9 @@ fn probe_formats(clipboard: &mut arboard::Clipboard) -> TransferFormats {
         Ok(_) => formats |= TransferFormats::HTML,
         Err(arboard::Error::ContentNotAvailable) => {}
         Err(error) => panic!("the system clipboard HTML is readable: {error}"),
+    }
+    if read_rtf().is_some() {
+        formats |= TransferFormats::RTF;
     }
     match clipboard.get().file_list() {
         Ok(files) if !files.is_empty() => formats |= TransferFormats::FILES,
@@ -256,11 +279,17 @@ fn read_transfer(
     } else {
         None
     };
+    let rtf = if formats.intersects(TransferFormats::RTF | TransferFormats::MARKDOWN) {
+        read_rtf()
+    } else {
+        None
+    };
     let markdown = if formats.contains(TransferFormats::MARKDOWN) {
-        match (&html, &text) {
-            (Some(html), _) => Some(html_to_markdown(html)),
-            (None, Some(text)) => TransferData::from_text(text.clone()).markdown(),
-            (None, None) => None,
+        match (&html, &rtf, &text) {
+            (Some(html), _, _) => Some(html_to_markdown(html)),
+            (None, Some(rtf), _) => TransferData::from_rtf(rtf.clone(), None).markdown(),
+            (None, None, Some(text)) => TransferData::from_text(text.clone()).markdown(),
+            (None, None, None) => None,
         }
     } else {
         None
@@ -279,10 +308,10 @@ fn read_transfer(
     } else {
         None
     };
-    TransferData::from_parts(text, html, markdown, files, image)
+    TransferData::from_parts(text, html, markdown, rtf, files, image)
 }
 
-fn encode_png(image: &TransferImage) -> Vec<u8> {
+pub(crate) fn encode_png(image: &TransferImage) -> Vec<u8> {
     let pixels = image::RgbaImage::from_raw(image.width(), image.height(), image.pixels().to_vec())
         .expect("the transfer image pixels match its dimensions");
     let mut bytes = Cursor::new(Vec::new());

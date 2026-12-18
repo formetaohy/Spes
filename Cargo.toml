@@ -12,7 +12,7 @@ repository = "https://github.com/formetaohy/Spes"
 [workspace.dependencies]
 accesskit = "0.25"
 accesskit_winit = "0.34"
-arboard = { version = "3.7", default-features = false, features = ["image-data"] }
+arboard = { version = "3.7", default-features = false, features = ["image-data", "wayland-data-control"] }
 bytemuck = { version = "1", features = ["derive"] }
 fontique = { version = "0.14", default-features = false, features = ["std", "system", "fontconfig-dlopen"] }
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp", "gif"] }
@@ -21,6 +21,7 @@ pollster = "0.4"
 parley = { version = "0.14", features = ["complex-scripts"] }
 regex = "1"
 resvg = { version = "0.51", default-features = false }
+rclip-rtf = { version = "0.1", default-features = false, features = ["std"] }
 slotmap = "1"
 swash = "0.2"
 taffy = { version = "0.17", default-features = false, features = ["std", "taffy_tree", "flexbox", "grid", "block_layout", "content_size"] }

@@ -818,3 +818,164 @@ pub fn rich_to_markdown(rich: &RichText) -> String {
     }
     out
 }
+
+fn parse_rtf_color(value: &str) -> Option<rclip_rtf::Color> {
+    let value = value.trim().to_ascii_lowercase();
+    let named = match value.as_str() {
+        "black" => Some((0, 0, 0)),
+        "white" => Some((255, 255, 255)),
+        "red" => Some((255, 0, 0)),
+        "green" => Some((0, 128, 0)),
+        "blue" => Some((0, 0, 255)),
+        "yellow" => Some((255, 255, 0)),
+        "aqua" | "cyan" => Some((0, 255, 255)),
+        "fuchsia" | "magenta" => Some((255, 0, 255)),
+        "gray" | "grey" => Some((128, 128, 128)),
+        "orange" => Some((255, 165, 0)),
+        "purple" => Some((128, 0, 128)),
+        "transparent" => None,
+        _ => None,
+    };
+    if let Some((red, green, blue)) = named {
+        return Some(rclip_rtf::Color::new(red, green, blue));
+    }
+    let hex = value.strip_prefix('#')?;
+    let byte = |digits: &str| u8::from_str_radix(digits, 16).ok();
+    match hex.len() {
+        3 => {
+            let mut chars = hex.chars();
+            let red = chars.next()?.to_digit(16)? as u8 * 17;
+            let green = chars.next()?.to_digit(16)? as u8 * 17;
+            let blue = chars.next()?.to_digit(16)? as u8 * 17;
+            Some(rclip_rtf::Color::new(red, green, blue))
+        }
+        6 => Some(rclip_rtf::Color::new(
+            byte(&hex[0..2])?,
+            byte(&hex[2..4])?,
+            byte(&hex[4..6])?,
+        )),
+        _ => None,
+    }
+}
+
+fn style_rtf_props(style: &Style) -> rclip_rtf::WriteProps<'_> {
+    let bold = matches!(style.get("font_weight"), Some(Value::Int(weight)) if *weight >= 600);
+    let italic = matches!(
+        style.get("font_style"),
+        Some(Value::Text(value)) if value == "italic" || value == "oblique"
+    );
+    let decoration = match style.get("text_decoration") {
+        Some(Value::Text(value)) => value.as_str(),
+        _ => "",
+    };
+    let underline = decoration.contains("underline");
+    let strike = decoration.contains("strikethrough");
+    let size_half_points = match style.get("font_size") {
+        Some(Value::Float(size)) => Some(rclip_rtf::half_points((*size * 0.75) as f32)),
+        Some(Value::Int(size)) => Some(rclip_rtf::half_points((*size as f32) * 0.75)),
+        _ => None,
+    };
+    let font = match style.get("font_family") {
+        Some(Value::Text(family)) if !family.is_empty() => Some(family.as_str()),
+        _ => None,
+    };
+    let foreground = style.get("color").and_then(|value| match value {
+        Value::Text(color) => parse_rtf_color(color),
+        _ => None,
+    });
+    let background = style.get("background_color").and_then(|value| match value {
+        Value::Text(color) => parse_rtf_color(color),
+        _ => None,
+    });
+    rclip_rtf::WriteProps {
+        bold,
+        italic,
+        underline,
+        strike,
+        size_half_points,
+        font,
+        foreground,
+        background,
+    }
+}
+
+pub fn rich_to_rtf(rich: &RichText) -> String {
+    let runs = style_runs(rich);
+    let mut writer = rclip_rtf::Writer::new();
+    for (text, style) in &runs {
+        writer.push(text, &style_rtf_props(style));
+    }
+    String::from_utf8(writer.finish()).expect("the RTF writer emits ASCII")
+}
+
+fn rtf_hex(color: rclip_rtf::Color) -> String {
+    format!("#{:02x}{:02x}{:02x}", color.red, color.green, color.blue)
+}
+
+pub fn rtf_to_rich(rtf: &str) -> RichText {
+    let Ok(document) = rclip_rtf::Document::parse(rtf.as_bytes()) else {
+        return RichText::plain(String::new());
+    };
+    let mut spans = Vec::new();
+    for run in &document.runs {
+        let props = run.props;
+        let mut style = Style::new();
+        if props.bold {
+            style.insert("font_weight".to_string(), Value::Int(700));
+        }
+        if props.italic {
+            style.insert("font_style".to_string(), Value::Text("italic".to_string()));
+        }
+        let mut decorations = Vec::new();
+        if props.underline {
+            decorations.push("underline");
+        }
+        if props.strike {
+            decorations.push("strikethrough");
+        }
+        if !decorations.is_empty() {
+            style.insert(
+                "text_decoration".to_string(),
+                Value::Text(decorations.join(" ")),
+            );
+        }
+        if props.size_half_points != rclip_rtf::CharProps::DEFAULT.size_half_points {
+            let pixels = ((f64::from(props.size_half_points) * 2.0 / 3.0) * 100.0).round() / 100.0;
+            style.insert("font_size".to_string(), Value::Float(pixels));
+        }
+        if let Some(color) = props.foreground.and_then(|index| document.color(index)) {
+            style.insert("color".to_string(), Value::Text(rtf_hex(color)));
+        }
+        if let Some(color) = props.background.and_then(|index| document.color(index)) {
+            style.insert("background_color".to_string(), Value::Text(rtf_hex(color)));
+        }
+        if let Some(font) = props.font.and_then(|id| document.font(id))
+            && !font.name.is_empty()
+        {
+            style.insert("font_family".to_string(), Value::Text(font.name.clone()));
+        }
+        if style.is_empty() || run.range.start >= run.range.end {
+            continue;
+        }
+        let start = document.text[..run.range.start].chars().count();
+        let end = document.text[..run.range.end].chars().count();
+        spans.push(RichTextSpan::new(start, end, style));
+    }
+    RichText::new(document.text, spans)
+}
+
+pub fn rtf_to_plain(rtf: &str) -> String {
+    rtf_to_rich(rtf).text().to_string()
+}
+
+pub fn rtf_from_bytes(bytes: &[u8]) -> Option<String> {
+    if bytes.is_empty() {
+        return None;
+    }
+    if let Ok(document) = rclip_rtf::Document::parse(bytes) {
+        return Some(
+            String::from_utf8(document.to_rtf()).expect("the canonical RTF writer emits ASCII"),
+        );
+    }
+    String::from_utf8(bytes.to_vec()).ok()
+}

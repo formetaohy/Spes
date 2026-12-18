@@ -24,6 +24,7 @@ const BAR_HEIGHT: f32 = 28.0;
 
 struct MenuRow {
     node: NodeId,
+    entry_index: usize,
     action: Option<String>,
     submenu: Option<ResolvedSubmenu>,
     enabled: bool,
@@ -33,6 +34,8 @@ struct MenuRow {
 
 struct MenuPanel {
     panel: NodeId,
+    path: Vec<usize>,
+    origin: Point,
     x: f32,
     rows: Vec<MenuRow>,
     parent_row: Option<NodeId>,
@@ -43,9 +46,22 @@ struct MenuHover {
     since: f32,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum MenuAnchor {
+    Fixed {
+        position: Point,
+        owner: Option<NodeId>,
+    },
+    BarEntry(usize),
+}
+
 pub(crate) struct MenuOverlay {
     root: NodeId,
     backdrop: NodeId,
+    source: String,
+    resolved: ResolvedMenu,
+    anchor: MenuAnchor,
+    color_scheme: spes_document::ColorScheme,
     panels: Vec<MenuPanel>,
     previous_focus: Option<NodeId>,
     pending_submenu: Option<MenuHover>,
@@ -56,13 +72,63 @@ pub(crate) struct MenuOverlay {
 #[derive(Clone)]
 pub(crate) struct ClientMenuEntry {
     node: NodeId,
+    index: usize,
     entry: ResolvedMenuEntry,
 }
 
 #[derive(Clone)]
 pub(crate) struct ClientMenuBar {
+    name: String,
     root: NodeId,
+    resolved: ResolvedMenu,
+    color_scheme: spes_document::ColorScheme,
     entries: Vec<ClientMenuEntry>,
+}
+
+struct OverlaySpec {
+    source: String,
+    resolved: ResolvedMenu,
+    anchor: MenuAnchor,
+    paths: Vec<Vec<usize>>,
+    positions: Vec<Point>,
+    previous_focus: Option<NodeId>,
+    focus_path: Option<Vec<usize>>,
+    hover_path: Option<Vec<usize>>,
+    pending: Option<(Vec<usize>, f32)>,
+}
+
+fn resolve_menu_entries<'a>(
+    resolved: &'a ResolvedMenu,
+    path: &[usize],
+) -> Option<&'a [ResolvedMenuEntry]> {
+    let mut entries = resolved.items.as_slice();
+    for &index in path {
+        let ResolvedMenuEntry::Submenu(submenu) = entries.get(index)? else {
+            return None;
+        };
+        entries = &submenu.items;
+    }
+    Some(entries)
+}
+
+fn row_entry_path(overlay: &MenuOverlay, node: NodeId) -> Option<Vec<usize>> {
+    let panel = overlay
+        .panels
+        .iter()
+        .find(|panel| panel.rows.iter().any(|row| row.node == node))?;
+    let row = panel.rows.iter().find(|row| row.node == node)?;
+    let mut path = panel.path.clone();
+    path.push(row.entry_index);
+    Some(path)
+}
+
+fn find_row_by_path<'a>(overlay: &'a MenuOverlay, path: &[usize]) -> Option<&'a MenuRow> {
+    let (&last, prefix) = path.split_last()?;
+    let panel = overlay
+        .panels
+        .iter()
+        .find(|panel| panel.path.as_slice() == prefix)?;
+    panel.rows.iter().find(|row| row.entry_index == last)
 }
 
 impl MenuOverlay {
@@ -262,9 +328,11 @@ fn add_icon(
 
 struct PanelRequest<'a> {
     entries: &'a [ResolvedMenuEntry],
+    path: Vec<usize>,
     position: Point,
     viewport: Size,
     parent_row: Option<NodeId>,
+    owner: Option<NodeId>,
 }
 
 fn build_panel(
@@ -275,9 +343,11 @@ fn build_panel(
 ) -> MenuPanel {
     let PanelRequest {
         entries,
+        path,
         position,
         viewport,
         parent_row,
+        owner,
     } = request;
     let content_height = panel_height(entries);
     let max_height =
@@ -314,7 +384,8 @@ fn build_panel(
     };
     let panel_node = Node::new_container(None)
         .with_style(panel_style)
-        .with_role(Some(Role::Menu));
+        .with_role(Some(Role::Menu))
+        .with_popup_for(owner);
     let panel_id = document.add_node(parent, panel_node);
     let scroll_style = Style {
         display: Display::Flex,
@@ -333,7 +404,7 @@ fn build_panel(
     };
     let scroll_id = document.add_node(panel_id, Node::new_container(None).with_style(scroll_style));
     let mut rows = Vec::new();
-    for entry in entries {
+    for (entry_index, entry) in entries.iter().enumerate() {
         match entry {
             ResolvedMenuEntry::Separator => {
                 let style = Style {
@@ -377,6 +448,7 @@ fn build_panel(
                     focus_ring_width: 0.0,
                     ..Style::default()
                 };
+                let shortcut_text = item.shortcut.as_ref().map(shortcut_label);
                 let mut node = Node::new_container(None)
                     .with_style(row_style)
                     .with_states(if item.enabled {
@@ -386,7 +458,9 @@ fn build_panel(
                     })
                     .with_focusable(item.enabled)
                     .with_role(Some(Role::MenuItem))
-                    .with_label(Some(Template::literal(plain)));
+                    .with_label(Some(Template::literal(plain)))
+                    .with_access_key(mnemonic.map(|character| character.to_string()))
+                    .with_keyboard_shortcut(shortcut_text);
                 if let Some(checked) = item.checked {
                     node = node.with_checked(Some(Binding::Literal(Value::Bool(checked))));
                 }
@@ -406,6 +480,7 @@ fn build_panel(
                 }
                 rows.push(MenuRow {
                     node: row_id,
+                    entry_index,
                     action: Some(item.action.clone()),
                     submenu: None,
                     enabled: item.enabled,
@@ -446,6 +521,8 @@ fn build_panel(
                     .with_focusable(submenu.enabled)
                     .with_role(Some(Role::MenuItem))
                     .with_label(Some(Template::literal(plain)))
+                    .with_has_popup(true)
+                    .with_access_key(mnemonic.map(|character| character.to_string()))
                     .with_expanded(Some(Binding::Literal(Value::Bool(false))));
                 if !submenu.enabled {
                     node = node.with_disabled(Binding::Literal(Value::Bool(true)));
@@ -460,6 +537,7 @@ fn build_panel(
                 document.add_node(row_id, arrow_node);
                 rows.push(MenuRow {
                     node: row_id,
+                    entry_index,
                     action: None,
                     submenu: Some(submenu.clone()),
                     enabled: submenu.enabled,
@@ -471,6 +549,8 @@ fn build_panel(
     }
     MenuPanel {
         panel: panel_id,
+        path,
+        origin: position,
         x,
         rows,
         parent_row,
@@ -563,37 +643,96 @@ impl Ui {
         name: &str,
         position: Point,
     ) -> bool {
+        self.open_menu_owned_with(resources, name, position, None)
+    }
+
+    fn open_menu_owned_with(
+        &mut self,
+        resources: &mut UiResources,
+        name: &str,
+        position: Point,
+        owner: Option<NodeId>,
+    ) -> bool {
         self.update_with(resources);
-        let Some(menu) = self.document.menu(name) else {
+        self.open_named_menu_with(
+            resources,
+            name,
+            MenuAnchor::Fixed { position, owner },
+            Vec::new(),
+        )
+    }
+
+    fn open_named_menu_with(
+        &mut self,
+        resources: &mut UiResources,
+        name: &str,
+        anchor: MenuAnchor,
+        path: Vec<usize>,
+    ) -> bool {
+        let Some(resolved) = self.menu_state(name) else {
             return false;
         };
-        let resolved = menu.resolve(&self.store);
-        self.open_resolved_menu_with(resources, &resolved, position)
-    }
-
-    pub(crate) fn open_resolved_menu_with(
-        &mut self,
-        resources: &mut UiResources,
-        menu: &ResolvedMenu,
-        position: Point,
-    ) -> bool {
-        self.open_resolved_menu_with_origin(resources, menu, position, None)
-    }
-
-    fn open_resolved_menu_with_origin(
-        &mut self,
-        resources: &mut UiResources,
-        menu: &ResolvedMenu,
-        position: Point,
-        bar_entry: Option<NodeId>,
-    ) -> bool {
-        if menu.items.is_empty() {
-            return false;
-        }
         if self.menu_overlay.is_some() {
             self.close_menu_with(resources);
         }
         let previous_focus = self.focused;
+        let spec = OverlaySpec {
+            source: name.to_string(),
+            resolved,
+            anchor,
+            paths: vec![path],
+            positions: Vec::new(),
+            previous_focus,
+            focus_path: None,
+            hover_path: None,
+            pending: None,
+        };
+        if !self.install_overlay_with(spec) {
+            return false;
+        }
+        self.update_with(resources);
+        true
+    }
+
+    fn install_overlay_with(&mut self, spec: OverlaySpec) -> bool {
+        let Some(first_path) = spec.paths.first() else {
+            return false;
+        };
+        if resolve_menu_entries(&spec.resolved, first_path).is_none_or(|entries| entries.is_empty())
+        {
+            return false;
+        }
+        let bar_entry_node = match spec.anchor {
+            MenuAnchor::BarEntry(index) => self.menu_bar.as_ref().and_then(|bar| {
+                bar.entries
+                    .iter()
+                    .find(|entry| entry.index == index)
+                    .map(|entry| entry.node)
+            }),
+            MenuAnchor::Fixed { .. } => None,
+        };
+        if matches!(spec.anchor, MenuAnchor::BarEntry(_)) && bar_entry_node.is_none() {
+            return false;
+        }
+        let anchor_owner = match spec.anchor {
+            MenuAnchor::Fixed { owner, .. } => owner,
+            MenuAnchor::BarEntry(_) => None,
+        };
+        let top_position = match spec.anchor {
+            MenuAnchor::Fixed { position, .. } => position,
+            MenuAnchor::BarEntry(_) => {
+                if let Some(position) = spec.positions.first() {
+                    *position
+                } else {
+                    let node = bar_entry_node.expect("the client menu bar entry exists");
+                    let bounds = *self
+                        .layout
+                        .visual_bounds(node)
+                        .expect("the client menu bar entry has layout bounds");
+                    Point::new(bounds.origin.x, bounds.bottom() + 2.0)
+                }
+            }
+        };
         let palette = MenuPalette::new(self.color_scheme == spes_document::ColorScheme::Dark);
         let root = self.document.root();
         let overlay_root = self.document.add_node(root, overlay_root_node());
@@ -603,44 +742,194 @@ impl Ui {
             0.0
         };
         let backdrop = self.document.add_node(overlay_root, backdrop_node(top));
-        let panel = build_panel(
-            &mut self.document,
-            overlay_root,
-            &palette,
-            PanelRequest {
-                entries: &menu.items,
-                position,
-                viewport: self.viewport,
-                parent_row: None,
-            },
-        );
-        let first_row = panel
-            .rows
-            .iter()
-            .find(|row| row.enabled)
-            .map(|row| row.node);
-        if let Some(entry) = bar_entry {
+        if let Some(entry) = bar_entry_node {
             assert!(
                 self.document.contains(entry),
                 "the client menu bar entry exists before its menu opens"
             );
-            self.document
-                .set_expanded(entry, Some(Binding::Literal(Value::Bool(true))));
+            self.set_expanded_binding(entry, true);
         }
-        self.menu_overlay = Some(MenuOverlay {
+        let mut panels: Vec<MenuPanel> = Vec::new();
+        for (depth, path) in spec.paths.iter().enumerate() {
+            let Some(entries) = resolve_menu_entries(&spec.resolved, path) else {
+                break;
+            };
+            if entries.is_empty() {
+                break;
+            }
+            let parent_row = if depth == 0 {
+                None
+            } else {
+                let parent_path = &path[..path.len() - 1];
+                let entry_index = *path.last().expect("a nested menu path names its row");
+                let Some(parent_panel) = panels.iter().find(|panel| panel.path == parent_path)
+                else {
+                    break;
+                };
+                let Some(row) = parent_panel
+                    .rows
+                    .iter()
+                    .find(|row| row.entry_index == entry_index)
+                else {
+                    break;
+                };
+                if !row.enabled || row.submenu.is_none() {
+                    break;
+                }
+                Some(row.node)
+            };
+            let position = if depth == 0 {
+                top_position
+            } else {
+                spec.positions.get(depth).copied().unwrap_or_else(|| {
+                    Point::new(
+                        panels[depth - 1].x + PANEL_WIDTH - 4.0,
+                        panels[depth - 1].origin.y,
+                    )
+                })
+            };
+            let owner = if depth == 0 {
+                bar_entry_node.or(anchor_owner)
+            } else {
+                parent_row
+            };
+            let panel = build_panel(
+                &mut self.document,
+                overlay_root,
+                &palette,
+                PanelRequest {
+                    entries,
+                    path: path.clone(),
+                    position,
+                    viewport: self.viewport,
+                    parent_row,
+                    owner,
+                },
+            );
+            if let Some(row) = parent_row {
+                self.set_expanded_binding(row, true);
+            }
+            panels.push(panel);
+        }
+        if panels.is_empty() {
+            self.document.remove_node(overlay_root);
+            return false;
+        }
+        let mut overlay = MenuOverlay {
             root: overlay_root,
             backdrop,
-            panels: vec![panel],
-            previous_focus,
+            source: spec.source,
+            resolved: spec.resolved,
+            anchor: spec.anchor,
+            color_scheme: self.color_scheme,
+            panels,
+            previous_focus: spec.previous_focus,
             pending_submenu: None,
             hover_row: None,
-            bar_entry,
+            bar_entry: bar_entry_node,
+        };
+        let focus_node = spec
+            .focus_path
+            .as_deref()
+            .and_then(|path| find_row_by_path(&overlay, path))
+            .filter(|row| row.enabled)
+            .map(|row| row.node)
+            .or_else(|| {
+                overlay
+                    .panels
+                    .last()
+                    .and_then(|panel| panel.rows.iter().find(|row| row.enabled))
+                    .map(|row| row.node)
+            });
+        overlay.hover_row = spec
+            .hover_path
+            .as_deref()
+            .and_then(|path| find_row_by_path(&overlay, path))
+            .map(|row| row.node);
+        overlay.pending_submenu = spec.pending.and_then(|(path, since)| {
+            find_row_by_path(&overlay, &path).map(|row| MenuHover {
+                row: row.node,
+                since,
+            })
         });
-        self.update_with(resources);
-        if let Some(row) = first_row {
-            self.focus_menu_row(resources, row);
-        }
+        self.menu_overlay = Some(overlay);
+        self.focused = focus_node;
+        self.focus_visible = false;
+        self.focus_ring_dirty = true;
         true
+    }
+
+    pub(crate) fn sync_menu_overlay_with(&mut self, resources: &mut UiResources) {
+        let Some(overlay) = self.menu_overlay.as_ref() else {
+            return;
+        };
+        let Some(resolved) = self.menu_state(&overlay.source) else {
+            self.close_menu_with(resources);
+            return;
+        };
+        let bar_entry = match overlay.anchor {
+            MenuAnchor::BarEntry(index) => self.menu_bar.as_ref().and_then(|bar| {
+                bar.entries
+                    .iter()
+                    .find(|entry| entry.index == index)
+                    .map(|entry| entry.node)
+            }),
+            MenuAnchor::Fixed { .. } => None,
+        };
+        if matches!(overlay.anchor, MenuAnchor::BarEntry(_)) && bar_entry.is_none() {
+            self.close_menu_with(resources);
+            return;
+        }
+        if resolved == overlay.resolved && overlay.color_scheme == self.color_scheme {
+            if let MenuAnchor::BarEntry(_) = overlay.anchor {
+                let node = bar_entry.expect("the bar entry exists");
+                let previous = overlay.bar_entry;
+                if previous != Some(node) {
+                    if let Some(old) = previous
+                        && self.document.contains(old)
+                    {
+                        self.set_expanded_binding(old, false);
+                    }
+                    if let Some(overlay) = self.menu_overlay.as_mut() {
+                        overlay.bar_entry = Some(node);
+                    }
+                    self.set_expanded_binding(node, true);
+                }
+            }
+            return;
+        }
+        let overlay = self.menu_overlay.take().expect("the overlay is open");
+        let focus_path = self.focused.and_then(|id| row_entry_path(&overlay, id));
+        let hover_path = overlay
+            .hover_row
+            .and_then(|id| row_entry_path(&overlay, id));
+        let pending = overlay
+            .pending_submenu
+            .as_ref()
+            .and_then(|hover| row_entry_path(&overlay, hover.row).map(|path| (path, hover.since)));
+        let paths = overlay
+            .panels
+            .iter()
+            .map(|panel| panel.path.clone())
+            .collect();
+        let positions = overlay.panels.iter().map(|panel| panel.origin).collect();
+        let previous_focus = overlay.previous_focus;
+        let source = overlay.source;
+        let anchor = overlay.anchor;
+        if self.document.contains(overlay.root) {
+            self.document.remove_node(overlay.root);
+        }
+        self.install_overlay_with(OverlaySpec {
+            source,
+            resolved,
+            anchor,
+            paths,
+            positions,
+            previous_focus,
+            focus_path,
+            hover_path,
+            pending,
+        });
     }
 
     pub fn open_context_menu(&mut self, point: Point) -> bool {
@@ -654,7 +943,7 @@ impl Ui {
                 let node = ui.document.node(id);
                 if let Some(name) = node.context_menu() {
                     let name = name.to_string();
-                    return ui.open_menu_with(resources, &name, point);
+                    return ui.open_menu_owned_with(resources, &name, point, Some(id));
                 }
                 current = node.parent();
             }
@@ -724,7 +1013,7 @@ impl Ui {
         else {
             return false;
         };
-        let (submenu, panel_x, panel_count) = {
+        let (submenu, panel_x, parent_path, entry_index, panel_count) = {
             let overlay = self.menu_overlay.as_ref().expect("the overlay is open");
             let panel = &overlay.panels[panel_index];
             let row = &panel.rows[row_index];
@@ -734,7 +1023,13 @@ impl Ui {
             let Some(submenu) = row.submenu.clone() else {
                 return false;
             };
-            (submenu, panel.x, overlay.panels.len())
+            (
+                submenu,
+                panel.x,
+                panel.path.clone(),
+                row.entry_index,
+                overlay.panels.len(),
+            )
         };
         if panel_count >= 8 {
             return false;
@@ -749,10 +1044,14 @@ impl Ui {
             .expect("the menu row has layout bounds");
         let right = panel_x + PANEL_WIDTH - 4.0;
         let left = panel_x - PANEL_WIDTH + 4.0;
-        let x = if right + PANEL_WIDTH <= self.viewport.width - MENU_MARGIN || left < MENU_MARGIN {
+        let right_fits = right + PANEL_WIDTH <= self.viewport.width - MENU_MARGIN;
+        let left_fits = left >= MENU_MARGIN;
+        let x = if right_fits {
             right
-        } else {
+        } else if left_fits {
             left
+        } else {
+            (self.viewport.width - PANEL_WIDTH - MENU_MARGIN).max(MENU_MARGIN)
         };
         let position = Point::new(x, row_bounds.origin.y);
         let overlay_root = self
@@ -760,15 +1059,19 @@ impl Ui {
             .as_ref()
             .expect("the overlay is open")
             .root;
+        let mut child_path = parent_path;
+        child_path.push(entry_index);
         let panel = build_panel(
             &mut self.document,
             overlay_root,
             &palette,
             PanelRequest {
                 entries: &submenu.items,
+                path: child_path,
                 position,
                 viewport: self.viewport,
                 parent_row: Some(row_node),
+                owner: Some(row_node),
             },
         );
         let first_row = panel
@@ -889,6 +1192,7 @@ impl Ui {
             .iter()
             .map(|row| MenuRow {
                 node: row.node,
+                entry_index: row.entry_index,
                 action: row.action.clone(),
                 submenu: row.submenu.clone(),
                 enabled: row.enabled,
@@ -982,13 +1286,30 @@ impl Ui {
                 None
             }
             Key::Named(NamedKey::ArrowRight) => {
-                if let Some(row) = self.active_menu_row() {
-                    self.open_submenu_with(resources, row);
+                let active = self.active_menu_row();
+                let has_submenu = active
+                    .and_then(|row| {
+                        self.menu_overlay
+                            .as_ref()
+                            .and_then(|overlay| overlay.top_row(row))
+                    })
+                    .is_some_and(|row| row.submenu.is_some());
+                if has_submenu {
+                    if let Some(row) = active {
+                        self.open_submenu_with(resources, row);
+                    }
+                } else if self
+                    .menu_overlay
+                    .as_ref()
+                    .is_some_and(|overlay| overlay.panels.len() == 1)
+                {
+                    self.switch_bar_menu_with(resources, 1);
                 }
                 None
             }
             Key::Named(NamedKey::ArrowLeft) => {
-                if !self.close_submenu_with(resources) {
+                if !self.close_submenu_with(resources) && !self.switch_bar_menu_with(resources, -1)
+                {
                     self.close_menu_with(resources);
                 }
                 None
@@ -1021,6 +1342,126 @@ impl Ui {
             .top_row(focused)
             .filter(|row| row.enabled)
             .map(|row| row.node)
+    }
+
+    fn switch_bar_menu_with(&mut self, resources: &mut UiResources, delta: isize) -> bool {
+        let Some(overlay) = self.menu_overlay.as_ref() else {
+            return false;
+        };
+        let MenuAnchor::BarEntry(current) = overlay.anchor else {
+            return false;
+        };
+        let Some(bar) = self.menu_bar.as_ref() else {
+            return false;
+        };
+        let candidates: Vec<usize> = bar
+            .entries
+            .iter()
+            .filter_map(|entry| match &entry.entry {
+                ResolvedMenuEntry::Submenu(submenu) if submenu.enabled => Some(entry.index),
+                _ => None,
+            })
+            .collect();
+        if candidates.is_empty() {
+            return true;
+        }
+        let position = candidates
+            .iter()
+            .position(|index| *index == current)
+            .unwrap_or(0);
+        let next = (position as isize + delta).rem_euclid(candidates.len() as isize) as usize;
+        let index = candidates[next];
+        if index == current {
+            return true;
+        }
+        let name = bar.name.clone();
+        let _ =
+            self.open_named_menu_with(resources, &name, MenuAnchor::BarEntry(index), vec![index]);
+        true
+    }
+
+    pub(crate) fn menu_expand_with(&mut self, resources: &mut UiResources, id: NodeId) -> bool {
+        if self
+            .menu_bar
+            .as_ref()
+            .is_some_and(|bar| bar.entries.iter().any(|entry| entry.node == id))
+        {
+            if self
+                .menu_overlay
+                .as_ref()
+                .is_some_and(|overlay| overlay.bar_entry == Some(id))
+            {
+                return true;
+            }
+            return self.handle_bar_click_with(resources, id);
+        }
+        let Some(overlay) = self.menu_overlay.as_ref() else {
+            return false;
+        };
+        let Some(row) = overlay.top_row(id) else {
+            return false;
+        };
+        if !row.enabled || row.submenu.is_none() {
+            return false;
+        }
+        let child_open = overlay
+            .panels
+            .iter()
+            .any(|panel| panel.parent_row == Some(id));
+        if child_open {
+            return true;
+        }
+        self.open_submenu_with(resources, id)
+    }
+
+    pub(crate) fn menu_collapse_with(&mut self, resources: &mut UiResources, id: NodeId) -> bool {
+        if self
+            .menu_overlay
+            .as_ref()
+            .is_some_and(|overlay| overlay.bar_entry == Some(id))
+        {
+            self.close_menu_with(resources);
+            return true;
+        }
+        let child_panel = self.menu_overlay.as_ref().and_then(|overlay| {
+            overlay
+                .panels
+                .iter()
+                .position(|panel| panel.parent_row == Some(id))
+        });
+        let Some(panel_index) = child_panel else {
+            return false;
+        };
+        self.truncate_panels_with(resources, panel_index);
+        if self.document.contains(id)
+            && self
+                .menu_overlay
+                .as_ref()
+                .is_some_and(|overlay| overlay.top_row(id).is_some())
+        {
+            self.focus_menu_row(resources, id);
+        }
+        true
+    }
+
+    pub(crate) fn context_menu_for_node_with(
+        &mut self,
+        resources: &mut UiResources,
+        id: NodeId,
+    ) -> bool {
+        if !self.document.contains(id) {
+            return false;
+        }
+        let Some(name) = self.document.node(id).context_menu().map(str::to_string) else {
+            return false;
+        };
+        let position = self
+            .layout
+            .visual_bounds(id)
+            .map_or(Point::new(MENU_MARGIN, BAR_HEIGHT + MENU_MARGIN), |rect| {
+                Point::new(rect.origin.x, rect.bottom())
+            });
+        self.open_menu_owned_with(resources, &name, position, Some(id))
     }
 
     fn move_menu_focus(&mut self, resources: &mut UiResources, reverse: bool) {
@@ -1196,6 +1637,47 @@ impl Ui {
         event: PointerEvent,
         mut outcome: PointerOutcome,
     ) -> PointerOutcome {
+        if event.phase == PointerPhase::Moved
+            && !self
+                .pointers
+                .get(&event.pointer)
+                .is_some_and(|state| state.active)
+            && let Some(target) = outcome.target
+            && let Some(bar) = self.menu_bar.as_ref()
+            && let Some(entry) = bar.entries.iter().find(|entry| entry.node == target)
+        {
+            let current = self
+                .menu_overlay
+                .as_ref()
+                .and_then(|overlay| match overlay.anchor {
+                    MenuAnchor::BarEntry(index) => Some(index),
+                    MenuAnchor::Fixed { .. } => None,
+                });
+            if current == Some(entry.index) {
+                return PointerOutcome {
+                    target: None,
+                    events: outcome.events,
+                };
+            }
+            let switchable = matches!(
+                &entry.entry,
+                ResolvedMenuEntry::Submenu(submenu) if submenu.enabled
+            );
+            if switchable {
+                let name = bar.name.clone();
+                let index = entry.index;
+                self.open_named_menu_with(
+                    resources,
+                    &name,
+                    MenuAnchor::BarEntry(index),
+                    vec![index],
+                );
+                return PointerOutcome {
+                    target: None,
+                    events: outcome.events,
+                };
+            }
+        }
         let backdrop = self
             .menu_overlay
             .as_ref()
@@ -1256,21 +1738,13 @@ impl Ui {
     }
 
     fn handle_bar_click_with(&mut self, resources: &mut UiResources, node: NodeId) -> bool {
-        let Some(index) = self
-            .menu_bar
-            .as_ref()
-            .and_then(|bar| bar.entries.iter().position(|entry| entry.node == node))
-        else {
+        let Some(bar) = self.menu_bar.clone() else {
             return false;
         };
-        let entry = self
-            .menu_bar
-            .as_ref()
-            .expect("the client menu bar exists")
-            .entries[index]
-            .entry
-            .clone();
-        match entry {
+        let Some(entry) = bar.entries.iter().find(|entry| entry.node == node).cloned() else {
+            return false;
+        };
+        match entry.entry {
             ResolvedMenuEntry::Separator => false,
             ResolvedMenuEntry::Item(item) => {
                 if !item.enabled {
@@ -1294,15 +1768,12 @@ impl Ui {
                     self.close_menu_with(resources);
                     return true;
                 }
-                let bounds = self
-                    .layout
-                    .visual_bounds(node)
-                    .expect("the client menu bar entry has layout bounds");
-                let position = Point::new(bounds.origin.x, bounds.bottom() + 2.0);
-                let menu = ResolvedMenu {
-                    items: submenu.items,
-                };
-                self.open_resolved_menu_with_origin(resources, &menu, position, Some(node))
+                self.open_named_menu_with(
+                    resources,
+                    &bar.name,
+                    MenuAnchor::BarEntry(entry.index),
+                    vec![entry.index],
+                )
             }
         }
     }
@@ -1339,7 +1810,7 @@ impl Ui {
                     .map_or(Point::new(8.0, 8.0), |rect| {
                         Point::new(rect.origin.x, rect.bottom() + 2.0)
                     });
-                self.open_menu_with(resources, &name, position);
+                self.open_menu_owned_with(resources, &name, position, Some(id));
             } else {
                 self.handle_bar_click_with(resources, id);
             }
@@ -1377,7 +1848,6 @@ impl Ui {
             && !self.document.contains(bar.root)
         {
             self.menu_bar = None;
-            self.menu_bar_revision = None;
         }
         if !self.client_menu_bar_enabled {
             if let Some(bar) = self.menu_bar.take()
@@ -1385,20 +1855,25 @@ impl Ui {
             {
                 self.document.remove_node(bar.root);
             }
-            self.menu_bar_revision = None;
             return;
         }
-        let revision = self.store.revision();
         let Some(name) = self.document.app_menu().map(str::to_string) else {
             if let Some(bar) = self.menu_bar.take()
                 && self.document.contains(bar.root)
             {
                 self.document.remove_node(bar.root);
             }
-            self.menu_bar_revision = None;
             return;
         };
-        if self.menu_bar_revision == Some(revision) && self.menu_bar.is_some() {
+        let resolved = self
+            .menu_state(&name)
+            .unwrap_or_else(|| panic!("the application menu {name:?} resolves"));
+        if let Some(bar) = self.menu_bar.as_ref()
+            && bar.name == name
+            && bar.resolved == resolved
+            && bar.color_scheme == self.color_scheme
+            && self.document.contains(bar.root)
+        {
             return;
         }
         if let Some(bar) = self.menu_bar.take()
@@ -1406,9 +1881,6 @@ impl Ui {
         {
             self.document.remove_node(bar.root);
         }
-        let resolved = self
-            .menu_state(&name)
-            .unwrap_or_else(|| panic!("the application menu {name:?} resolves"));
         let palette = MenuPalette::new(self.color_scheme == spes_document::ColorScheme::Dark);
         let bar_style = Style {
             display: Display::Flex,
@@ -1454,13 +1926,14 @@ impl Ui {
             Node::new_container(None).with_style(separator_style),
         );
         let mut entries = Vec::new();
-        for entry in resolved.items {
-            let (label, enabled) = match &entry {
+        for (index, entry) in resolved.items.iter().enumerate() {
+            let (label, enabled) = match entry {
                 ResolvedMenuEntry::Separator => continue,
                 ResolvedMenuEntry::Item(item) => (item.label.as_str(), item.enabled),
                 ResolvedMenuEntry::Submenu(submenu) => (submenu.label.as_str(), submenu.enabled),
             };
             let plain = menu_label_plain(label);
+            let mnemonic = menu_mnemonic(label);
             let label_color = if enabled {
                 palette.text
             } else {
@@ -1487,9 +1960,17 @@ impl Ui {
                 })
                 .with_focusable(enabled)
                 .with_role(Some(Role::MenuItem))
-                .with_label(Some(Template::literal(plain)));
+                .with_label(Some(Template::literal(plain)))
+                .with_access_key(mnemonic.map(|character| character.to_string()));
             if matches!(entry, ResolvedMenuEntry::Submenu(_)) {
-                node = node.with_expanded(Some(Binding::Literal(Value::Bool(false))));
+                node = node
+                    .with_has_popup(true)
+                    .with_expanded(Some(Binding::Literal(Value::Bool(false))));
+            }
+            if let ResolvedMenuEntry::Item(item) = entry
+                && let Some(shortcut) = &item.shortcut
+            {
+                node = node.with_keyboard_shortcut(Some(shortcut_label(shortcut)));
             }
             if !enabled {
                 node = node.with_disabled(Binding::Literal(Value::Bool(true)));
@@ -1498,20 +1979,22 @@ impl Ui {
             add_label(&mut self.document, node_id, label, label_color, 13.0, None);
             entries.push(ClientMenuEntry {
                 node: node_id,
-                entry,
+                index,
+                entry: entry.clone(),
             });
         }
         self.menu_bar = Some(ClientMenuBar {
+            name,
             root: bar_root,
+            resolved,
+            color_scheme: self.color_scheme,
             entries,
         });
-        self.menu_bar_revision = Some(revision);
     }
 
     pub fn set_client_menu_bar(&mut self, enabled: bool) {
         self.with_resources(|ui, resources| {
             ui.client_menu_bar_enabled = enabled;
-            ui.menu_bar_revision = None;
             ui.sync_client_menu_bar();
             ui.update_with(resources);
         });
@@ -1536,16 +2019,22 @@ impl Ui {
                 _ => false,
             });
             if let Some(entry) = first_submenu {
-                let node = entry.node;
-                return ui.handle_bar_click_with(resources, node);
+                return ui.open_named_menu_with(
+                    resources,
+                    &bar.name,
+                    MenuAnchor::BarEntry(entry.index),
+                    vec![entry.index],
+                );
             }
-            let Some(name) = ui.document.app_menu().map(str::to_string) else {
-                return false;
-            };
-            let Some(menu) = ui.menu_state(&name) else {
-                return false;
-            };
-            ui.open_resolved_menu_with(resources, &menu, Point::new(MENU_MARGIN, BAR_HEIGHT + 2.0))
+            ui.open_named_menu_with(
+                resources,
+                &bar.name,
+                MenuAnchor::Fixed {
+                    position: Point::new(MENU_MARGIN, BAR_HEIGHT + 2.0),
+                    owner: None,
+                },
+                Vec::new(),
+            )
         })
     }
 

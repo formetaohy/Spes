@@ -3,7 +3,8 @@ use spes_transfer::{DropEffect, TransferData};
 #[cfg(target_os = "windows")]
 mod windows {
     use super::TransferData;
-    use crate::clipboard::windows::{drop_files, register_format, utf16_bytes, wrap_html};
+    use crate::clipboard::encode_png;
+    use crate::clipboard::windows::{dibv5, drop_files, register_format, utf16_bytes, wrap_html};
     use spes_transfer::DropEffect;
     use std::ffi::c_void;
     use std::ptr;
@@ -528,6 +529,24 @@ mod windows {
                 wrap_html(&html).into_bytes(),
             ));
         }
+        if let Some(markdown) = data.raw_markdown() {
+            let format = register_format("text/markdown");
+            formats.push(stored_format(
+                u16::try_from(format).expect("the Markdown clipboard format fits in u16"),
+                markdown.as_bytes().to_vec(),
+            ));
+        }
+        if let Some(image) = data.image() {
+            let png_format = register_format("PNG");
+            formats.push(stored_format(
+                u16::try_from(png_format).expect("the PNG clipboard format fits in u16"),
+                encode_png(image),
+            ));
+            formats.push(stored_format(
+                windows_sys::Win32::System::Ole::CF_DIBV5,
+                dibv5(image),
+            ));
+        }
         if let Some(text) = data.plain_text() {
             formats.push(stored_format(
                 windows_sys::Win32::System::Ole::CF_UNICODETEXT,
@@ -594,6 +613,7 @@ mod windows {
             let data = TransferData::from_parts(
                 Some("hello".to_string()),
                 Some("<b>hello</b>".to_string()),
+                None,
                 None,
                 vec![std::path::PathBuf::from("a.txt")],
                 None,

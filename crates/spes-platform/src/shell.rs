@@ -207,14 +207,9 @@ fn build_item(
         }
         tables.items.insert(id, NativeItem::Check(entry.clone()));
         Box::new(entry)
-    } else if let Some(icon) = item.icon.as_deref().and_then(icons) {
-        let entry = IconMenuItem::with_id(
-            MenuId::new(id.clone()),
-            label,
-            item.enabled,
-            Some(icon),
-            None,
-        );
+    } else if item.icon.is_some() {
+        let icon = item.icon.as_deref().and_then(icons);
+        let entry = IconMenuItem::with_id(MenuId::new(id.clone()), label, item.enabled, icon, None);
         if let Some(shortcut) = &item.shortcut {
             entry
                 .set_key_accelerator(Some(native_accelerator(shortcut)))
@@ -293,6 +288,7 @@ fn sync_entry(
     path: &[usize],
     entry: &ResolvedMenuEntry,
     icons: &dyn Fn(&str) -> Option<muda::Icon>,
+    icons_dirty: bool,
     tables: &mut MenuTables,
 ) {
     match entry {
@@ -310,7 +306,7 @@ fn sync_entry(
                 .snapshots
                 .get(&id)
                 .unwrap_or_else(|| panic!("the native menu item {id:?} exists"));
-            if *previous == next {
+            if *previous == next && !(icons_dirty && next.icon.is_some()) {
                 return;
             }
             let handle = tables
@@ -320,7 +316,7 @@ fn sync_entry(
             let label_changed = previous.label != next.label;
             let enabled_changed = previous.enabled != next.enabled;
             let checked_changed = previous.checked != next.checked;
-            let icon_changed = previous.icon != next.icon;
+            let icon_changed = previous.icon != next.icon || (icons_dirty && next.icon.is_some());
             match handle {
                 NativeItem::Item(entry) => {
                     if label_changed {
@@ -369,7 +365,7 @@ fn sync_entry(
                 .snapshots
                 .get(&id)
                 .unwrap_or_else(|| panic!("the native submenu {id:?} exists"));
-            if *previous != next {
+            if *previous != next || (icons_dirty && next.icon.is_some()) {
                 let handle = tables
                     .items
                     .get(&id)
@@ -383,7 +379,7 @@ fn sync_entry(
                 if previous.enabled != next.enabled {
                     handle.set_enabled(submenu.enabled);
                 }
-                if previous.icon != next.icon {
+                if previous.icon != next.icon || (icons_dirty && next.icon.is_some()) {
                     let icon = submenu.icon.as_deref().and_then(icons);
                     handle.set_icon(icon);
                 }
@@ -392,7 +388,7 @@ fn sync_entry(
             for (index, entry) in submenu.items.iter().enumerate() {
                 let mut child_path = path.to_vec();
                 child_path.push(index);
-                sync_entry(prefix, &child_path, entry, icons, tables);
+                sync_entry(prefix, &child_path, entry, icons, icons_dirty, tables);
             }
         }
     }
@@ -421,10 +417,18 @@ impl NativeMenu {
         prefix: &str,
         resolved: &ResolvedMenu,
         icons: &dyn Fn(&str) -> Option<muda::Icon>,
+        icons_dirty: bool,
     ) {
         self.tables.actions.clear();
         for (index, entry) in resolved.items.iter().enumerate() {
-            sync_entry(prefix, &[index], entry, icons, &mut self.tables);
+            sync_entry(
+                prefix,
+                &[index],
+                entry,
+                icons,
+                icons_dirty,
+                &mut self.tables,
+            );
         }
     }
 }
@@ -444,9 +448,11 @@ pub(crate) struct Shell {
     app_menu: Option<AppMenu>,
     app_state: Option<ResolvedMenu>,
     app_revision: Option<u64>,
+    app_icon_revision: Option<u64>,
     tray: Option<Tray>,
     tray_state: Option<ResolvedMenu>,
     tray_revision: Option<u64>,
+    tray_icon_revision: Option<u64>,
 }
 
 impl Shell {
@@ -455,15 +461,19 @@ impl Shell {
             app_menu: None,
             app_state: None,
             app_revision: None,
+            app_icon_revision: None,
             tray: None,
             tray_state: None,
             tray_revision: None,
+            tray_icon_revision: None,
         }
     }
 
     pub fn invalidate(&mut self) {
         self.app_revision = None;
+        self.app_icon_revision = None;
         self.tray_revision = None;
+        self.tray_icon_revision = None;
     }
 
     pub fn native_app_menu_supported() -> bool {
@@ -492,6 +502,7 @@ impl Shell {
             });
             self.app_state = Some(resolved);
             self.app_revision = Some(ui.store().revision());
+            self.app_icon_revision = Some(ui.image_revision());
         }
         #[cfg(target_os = "windows")]
         {
@@ -519,6 +530,7 @@ impl Shell {
         self.tray = None;
         self.tray_state = None;
         self.tray_revision = None;
+        self.tray_icon_revision = Some(ui.image_revision());
         let icons = |name: &str| ui.menu_icon(name).and_then(icon_from_data);
         let menu = options.menu.as_ref().map(|name| {
             let resolved = resolved.unwrap_or_else(|| {
@@ -554,41 +566,51 @@ impl Shell {
 
     pub fn sync(&mut self, ui: &Ui) {
         let revision = ui.store().revision();
+        let icon_revision = ui.image_revision();
         if let Some(app) = self.app_menu.as_ref()
-            && self.app_revision != Some(revision)
+            && (self.app_revision != Some(revision)
+                || self.app_icon_revision != Some(icon_revision))
             && let Some(resolved) = ui.menu_state(&app.name)
         {
-            if self.app_state.as_ref() != Some(&resolved) {
+            let icons_dirty = self.app_icon_revision != Some(icon_revision);
+            if self.app_state.as_ref() != Some(&resolved) || icons_dirty {
                 let prefix = format!("app:{}", app.name);
                 let icons = |name: &str| ui.menu_icon(name).and_then(icon_from_data);
                 self.app_menu
                     .as_mut()
                     .expect("the application menu exists")
                     .menu
-                    .sync(&prefix, &resolved, &icons);
+                    .sync(&prefix, &resolved, &icons, icons_dirty);
                 self.app_state = Some(resolved);
             }
             self.app_revision = Some(revision);
+            self.app_icon_revision = Some(icon_revision);
         }
-        if self.tray.is_some() && self.tray_revision != Some(revision) {
+        if self.tray.is_some()
+            && (self.tray_revision != Some(revision)
+                || self.tray_icon_revision != Some(icon_revision))
+        {
             let name = self
                 .tray
                 .as_ref()
                 .and_then(|tray| tray.options.menu.clone());
             if let Some(name) = name
                 && let Some(resolved) = ui.menu_state(&name)
-                && self.tray_state.as_ref() != Some(&resolved)
             {
-                let prefix = format!("tray:{name}");
-                let icons = |name: &str| ui.menu_icon(name).and_then(icon_from_data);
-                if let Some(tray) = self.tray.as_mut()
-                    && let Some(menu) = tray.menu.as_mut()
-                {
-                    menu.sync(&prefix, &resolved, &icons);
+                let icons_dirty = self.tray_icon_revision != Some(icon_revision);
+                if self.tray_state.as_ref() != Some(&resolved) || icons_dirty {
+                    let prefix = format!("tray:{name}");
+                    let icons = |name: &str| ui.menu_icon(name).and_then(icon_from_data);
+                    if let Some(tray) = self.tray.as_mut()
+                        && let Some(menu) = tray.menu.as_mut()
+                    {
+                        menu.sync(&prefix, &resolved, &icons, icons_dirty);
+                    }
+                    self.tray_state = Some(resolved);
                 }
-                self.tray_state = Some(resolved);
             }
             self.tray_revision = Some(revision);
+            self.tray_icon_revision = Some(icon_revision);
         }
     }
 
@@ -708,7 +730,7 @@ mod tests {
                 }),
             ],
         };
-        menu.sync("test", &updated, &|_| None);
+        menu.sync("test", &updated, &|_| None, false);
         let NativeItem::Item(run) = menu.tables.items.get("test/0").expect("run exists") else {
             panic!("run is an item");
         };
@@ -731,6 +753,48 @@ mod tests {
             panic!("nested is an item");
         };
         assert!(!nested.is_enabled());
+    }
+
+    #[test]
+    #[cfg(not(target_os = "macos"))]
+    fn native_menu_and_tray_resolve_the_same_icons_and_refresh_async_data() {
+        use spes_document::ResolvedMenuItem;
+        let initial = ResolvedMenu {
+            items: vec![ResolvedMenuEntry::Item(ResolvedMenuItem {
+                label: "Action".to_string(),
+                icon: Some("icon".to_string()),
+                action: "go".to_string(),
+                shortcut: None,
+                enabled: true,
+                checked: None,
+            })],
+        };
+        let mut menu = NativeMenu::build("app:test", &initial, &|_| None);
+        assert!(matches!(
+            menu.tables.items.get("app:test/0"),
+            Some(NativeItem::Icon(_))
+        ));
+        let loaded = |name: &str| {
+            (name == "icon").then(|| muda::Icon::from_rgba(vec![255, 0, 0, 255], 1, 1).unwrap())
+        };
+        menu.sync("app:test", &initial, &loaded, true);
+        assert!(matches!(
+            menu.tables.items.get("app:test/0"),
+            Some(NativeItem::Icon(_))
+        ));
+        let tray = NativeMenu::build("tray:test", &initial, &loaded);
+        assert!(matches!(
+            tray.tables.items.get("tray:test/0"),
+            Some(NativeItem::Icon(_))
+        ));
+        assert_eq!(
+            menu.tables.actions.get("app:test/0").map(String::as_str),
+            Some("go")
+        );
+        assert_eq!(
+            tray.tables.actions.get("tray:test/0").map(String::as_str),
+            Some("go")
+        );
     }
 
     #[test]

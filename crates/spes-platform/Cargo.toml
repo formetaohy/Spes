@@ -33,7 +33,7 @@ winit = { workspace = true }
 tray-icon = { workspace = true }
 
 [target.'cfg(target_os = "linux")'.dependencies]
-clipboard-rs = { version = "0.3", default-features = false }
+clipboard-rs = { version = "0.3", default-features = false, features = ["wayland"] }
 tray-icon = { workspace = true, features = ["ksni"] }
 
 [target.'cfg(target_os = "windows")'.dependencies]
