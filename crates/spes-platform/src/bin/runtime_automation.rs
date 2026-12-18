@@ -11,7 +11,10 @@ use spes_platform::{
 };
 use spes_render::{CapturedFrame, FrameStats};
 use spes_transfer::{DropEffect, TransferData, TransferFormats, TransferImage};
-use spes_ui::{ImeEvent, RichCommand, SemanticAction, SemanticId, Ui, UiEvent};
+use spes_ui::{
+    ImeEvent, Key, KeyInput, KeyState, Modifiers, NamedKey, RichCommand, SemanticAction,
+    SemanticId, Ui, UiEvent,
+};
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -33,6 +36,7 @@ icon = "app-icon"
 [data]
 count = 0
 dropped = false
+draft = "Hello world"
 
 [data.note]
 blocks = [
@@ -57,6 +61,29 @@ blocks = [
 increment = { add = { path = "count", by = 1 } }
 add_five = { add = { path = "count", by = 5 } }
 drop_mark = { set = { path = "dropped", value = true } }
+
+[animations.scrub]
+timeline = { kind = "scroll", container = "timeline_scroll", axis = "vertical" }
+easing = "linear"
+keyframes = [
+    { at = 0.0, opacity = 0.0 },
+    { at = 1.0, opacity = 1.0 },
+]
+
+[animations.reveal]
+timeline = { kind = "view", container = "timeline_scroll", axis = "vertical" }
+easing = "linear"
+keyframes = [
+    { at = 0.0, translate_x = 0.0 },
+    { at = 1.0, translate_x = 40.0 },
+]
+
+[queries.compact_viewport]
+max_width = 680
+
+[queries.compact_card]
+container = "query_card"
+max_width = 400
 
 [menus.main]
 items = [
@@ -113,6 +140,83 @@ cursor = "grab"
 width = "100%"
 height = 40
 background = "#304050"
+
+[[ui.children]]
+name = "draft"
+role = "text_input"
+text = "{draft}"
+position = "absolute"
+left = 10
+top = 64
+width = 180
+height = 28
+color = "#ffffff"
+font_size = 16
+background = "#182838"
+pointer = true
+focusable = true
+
+[[ui.children]]
+name = "query_card"
+width = "60%"
+height = 24
+background = "#101010"
+
+[[ui.children.children]]
+name = "query_child"
+width = 20
+height = 20
+background = "#ff0000"
+
+[ui.children.children.variants.compact_card]
+background = "#00ff00"
+
+[[ui.children]]
+name = "responsive_box"
+width = "100%"
+height = 20
+background = "#ff0000"
+
+[ui.children.variants.compact_viewport]
+background = "#00ff00"
+
+[[ui.children]]
+name = "timeline_scroll"
+width = "100%"
+height = 60
+direction = "column"
+overflow = "scroll"
+background = "#0a1420"
+
+[[ui.children.children]]
+name = "timeline_spacer"
+width = "100%"
+height = 60
+flex_shrink = 0
+
+[[ui.children.children]]
+name = "timeline_target"
+width = "100%"
+height = 40
+flex_shrink = 0
+animation = "reveal"
+background = "#203040"
+
+[[ui.children.children]]
+name = "timeline_tail"
+width = "100%"
+height = 80
+flex_shrink = 0
+
+[[ui.children]]
+name = "timeline_indicator"
+position = "fixed"
+right = 16
+top = 40
+width = 12
+height = 12
+animation = "scrub"
+background = "#ffffff"
 
 [[ui.children]]
 name = "overlay_badge"
@@ -538,6 +642,7 @@ impl Automation {
                     if self.resize_offset.is_none() {
                         self.resize_offset = Some(viewport.height - target.1 as f32);
                     }
+                    self.check_query_variants(view);
                     self.resize_index += 1;
                     self.requested_resize = None;
                     if self.resize_index == RESIZE_SEQUENCE.len() {
@@ -1150,6 +1255,8 @@ impl Automation {
             badge_hit == Some(badge),
             "the fixed z-index overlay badge sits above the real window viewport",
         );
+        self.check_query_variants(view);
+        self.run_evolution_checks(view);
         self.run_accessibility_checks(view);
         self.run_rich_checks(view);
         self.run_drag_checks(view, context);
@@ -1172,6 +1279,184 @@ impl Automation {
         self.system_sent.push(context.inject_open_url(view, Ok(())));
         self.system_sent
             .push(context.inject_reveal_path(view, Ok(())));
+    }
+
+    fn check_query_variants(&mut self, view: ViewId) {
+        let (viewport, viewport_background, card_width, child_background) = {
+            let slot = self.views.get(&view).expect("the main view exists");
+            let viewport = slot.ui.viewport();
+            let viewport_box = slot
+                .ui
+                .document()
+                .find("responsive_box")
+                .expect("the viewport query node exists");
+            let query_card = slot
+                .ui
+                .document()
+                .find("query_card")
+                .expect("the query container exists");
+            let query_child = slot
+                .ui
+                .document()
+                .find("query_child")
+                .expect("the query child exists");
+            (
+                viewport,
+                slot.ui
+                    .resolved(viewport_box)
+                    .unwrap()
+                    .style
+                    .background
+                    .clone(),
+                slot.ui.rect(query_card).unwrap().size.width,
+                slot.ui
+                    .resolved(query_child)
+                    .unwrap()
+                    .style
+                    .background
+                    .clone(),
+            )
+        };
+        let is_green = |background: &spes_document::Background| matches!(background, spes_document::Background::Solid(color) if *color == Color::from_hex("#00ff00"));
+        self.check(
+            is_green(&viewport_background) == (viewport.width <= 680.0),
+            "the viewport size query matches the live window width",
+        );
+        self.check(
+            is_green(&child_background) == (card_width <= 400.0),
+            "the container size query matches the live container width",
+        );
+    }
+
+    fn run_evolution_checks(&mut self, view: ViewId) {
+        let (limit_ok, initial_ok, middle_ok, end_ok, idle_ok, paste_ok, enter_ok, deletion_ok) = {
+            let slot = self.views.get_mut(&view).expect("the main view exists");
+            let scroll = slot
+                .ui
+                .document()
+                .find("timeline_scroll")
+                .expect("the timeline scroll container exists");
+            let indicator = slot
+                .ui
+                .document()
+                .find("timeline_indicator")
+                .expect("the scroll timeline indicator exists");
+            let target = slot
+                .ui
+                .document()
+                .find("timeline_target")
+                .expect("the view timeline target exists");
+            let limit = slot
+                .ui
+                .scroll_limit(scroll)
+                .expect("the timeline scroll range exists");
+            let limit_ok = (limit.height - 120.0).abs() <= 1.0;
+            let initial_ok = slot.ui.resolved(indicator).unwrap().style.opacity == 0.0
+                && slot.ui.resolved(target).unwrap().style.translate_x == 0.0;
+            let generation = slot.ui.generation();
+            let moved_mid = slot
+                .ui
+                .scroll_to(scroll, Point::new(0.0, limit.height * 0.5));
+            let middle_opacity = slot.ui.resolved(indicator).unwrap().style.opacity;
+            let middle_translate = slot.ui.resolved(target).unwrap().style.translate_x;
+            let middle_ok = moved_mid
+                && slot.ui.generation() > generation
+                && (middle_opacity - 0.5).abs() < 1e-3
+                && (middle_translate - 24.0).abs() < 0.1;
+            let moved_end = slot.ui.scroll_to(scroll, Point::new(0.0, limit.height));
+            let end_opacity = slot.ui.resolved(indicator).unwrap().style.opacity;
+            let end_translate = slot.ui.resolved(target).unwrap().style.translate_x;
+            let end_ok = moved_end && end_opacity == 1.0 && (end_translate - 40.0).abs() < 1e-3;
+            let idle_ok = !slot.ui.is_animating();
+            slot.ui.scroll_to(scroll, Point::new(0.0, 0.0));
+            let draft = slot
+                .ui
+                .document()
+                .find("draft")
+                .expect("the draft field exists");
+            slot.ui.set_focus(Some(draft));
+            let _ = slot.ui.select_all();
+            let pasted = slot.ui.paste_text("A\r\nB");
+            let pasted_text = slot
+                .ui
+                .store()
+                .expect(&Path::parse("draft"))
+                .as_text()
+                .to_string();
+            let paste_ok = pasted && pasted_text == "A B";
+            slot.ui.key(KeyInput::new(
+                Key::Named(NamedKey::Enter),
+                KeyState::Pressed,
+            ));
+            slot.ui.key(KeyInput::new(
+                Key::Named(NamedKey::Enter),
+                KeyState::Released,
+            ));
+            let after_enter = slot
+                .ui
+                .store()
+                .expect(&Path::parse("draft"))
+                .as_text()
+                .to_string();
+            let enter_ok = after_enter == "A B";
+            let command_backspace =
+                KeyInput::new(Key::Named(NamedKey::Backspace), KeyState::Pressed).with_modifiers(
+                    Modifiers {
+                        super_key: true,
+                        ..Modifiers::default()
+                    },
+                );
+            slot.ui.key(command_backspace);
+            let after_delete = slot
+                .ui
+                .store()
+                .expect(&Path::parse("draft"))
+                .as_text()
+                .to_string();
+            let deletion_ok = after_delete == "A ";
+            let editor = slot
+                .ui
+                .document()
+                .find("editor")
+                .expect("the editor exists");
+            slot.ui.set_focus(Some(editor));
+            (
+                limit_ok,
+                initial_ok,
+                middle_ok,
+                end_ok,
+                idle_ok,
+                paste_ok,
+                enter_ok,
+                deletion_ok,
+            )
+        };
+        self.check(
+            limit_ok,
+            "the timeline scroll container has its expected range",
+        );
+        self.check(
+            initial_ok,
+            "the scroll and view timeline animations start at zero progress",
+        );
+        self.check(
+            middle_ok,
+            "scrolling updates scroll-driven and view-driven animations",
+        );
+        self.check(
+            end_ok,
+            "the scroll and view timelines reach their end values at the scroll limit",
+        );
+        self.check(
+            idle_ok,
+            "timeline-driven animations do not schedule continuous frames",
+        );
+        self.check(paste_ok, "a single-line input sanitizes pasted line breaks");
+        self.check(enter_ok, "a single-line input ignores the enter key");
+        self.check(
+            deletion_ok,
+            "the command backspace removes the previous word",
+        );
     }
 
     fn run_accessibility_checks(&mut self, view: ViewId) {

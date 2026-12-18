@@ -502,11 +502,16 @@ impl Ui {
             events.push(UiEvent::FocusChanged(next_focus));
         }
         let mut editor_used = false;
+        let click_count = if is_touch {
+            1
+        } else {
+            self.next_click_count(hit, event.position)
+        };
         if let Some(hit) = hit
             && self.is_editable(hit)
             && next_focus == Some(hit)
         {
-            self.editor_click(resources, hit, event.position);
+            self.editor_click(resources, hit, event.position, click_count);
             editor_used = true;
         }
         if !is_touch

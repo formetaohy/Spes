@@ -130,6 +130,12 @@ pub struct Modifiers {
     pub super_key: bool,
 }
 
+impl Modifiers {
+    pub fn command(self) -> bool {
+        self.control || self.super_key
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum NamedKey {
     Tab,

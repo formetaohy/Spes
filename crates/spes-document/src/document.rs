@@ -3,6 +3,7 @@ use crate::animation::Animation;
 use crate::machine::Machine;
 use crate::menu::{Menu, MenuEntry};
 use crate::node::{Binding, Node, NodeId, NodeKind, NodeTemplate};
+use crate::query::SizeQuery;
 use crate::style::{Align, Dimension, Direction, Insets, Justify, Position, StateStyles, Style};
 use crate::theme::ThemeSet;
 use crate::window::WindowSpec;
@@ -10,7 +11,7 @@ use slotmap::SlotMap;
 use spes_data::{Scope, Template, resolve_path};
 use spes_geometry::Edges;
 use spes_input::KeyChord;
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum DocumentChange {
@@ -36,6 +37,7 @@ pub struct Document {
     keymap: HashMap<KeyChord, String>,
     machines: HashMap<String, Machine>,
     animations: HashMap<String, Animation>,
+    queries: BTreeMap<String, SizeQuery>,
     list_contents: HashMap<NodeId, NodeId>,
     theme: ThemeSet,
     menus: HashMap<String, Menu>,
@@ -58,6 +60,7 @@ impl Document {
             keymap: HashMap::new(),
             machines: HashMap::new(),
             animations: HashMap::new(),
+            queries: BTreeMap::new(),
             list_contents: HashMap::new(),
             theme: ThemeSet::default(),
             menus: HashMap::new(),
@@ -187,6 +190,14 @@ impl Document {
         self.animations = animations;
     }
 
+    pub fn set_queries(&mut self, queries: BTreeMap<String, SizeQuery>) {
+        self.queries = queries;
+    }
+
+    pub fn queries(&self) -> &BTreeMap<String, SizeQuery> {
+        &self.queries
+    }
+
     pub fn set_menus(&mut self, menus: HashMap<String, Menu>) {
         self.menus = menus;
         self.menu_revision += 1;
@@ -239,6 +250,61 @@ impl Document {
     }
 
     pub fn validate_interactions(&self) {
+        fn check_variants(document: &Document, node: &Node, node_id: Option<NodeId>) {
+            for name in node.variants().keys() {
+                let query = document.queries().get(name).unwrap_or_else(|| {
+                    panic!("the style variant {name:?} refers to an unknown query")
+                });
+                if let Some(container) = query.container()
+                    && let Some(id) = node_id
+                {
+                    let container_id = document.find(container).unwrap_or_else(|| {
+                        panic!("the query {name:?} container node {container:?} is defined")
+                    });
+                    let mut current = Some(id);
+                    let mut contains = false;
+                    while let Some(candidate) = current {
+                        if candidate == container_id {
+                            contains = true;
+                            break;
+                        }
+                        current = document.node(candidate).parent();
+                    }
+                    assert!(
+                        contains,
+                        "the query {name:?} container {container:?} contains the node using its variant"
+                    );
+                }
+            }
+        }
+        fn check_animation(document: &Document, animation: &Animation) {
+            match animation {
+                Animation::Track(track) => {
+                    if let Some(container) = track.timeline.container() {
+                        assert!(
+                            document.find(container).is_some(),
+                            "the animation timeline container {container:?} names a document node"
+                        );
+                    }
+                }
+                Animation::Group(group) => {
+                    for child in &group.children {
+                        check_animation(document, child);
+                    }
+                }
+            }
+        }
+        for (name, query) in &self.queries {
+            if let Some(container) = query.container() {
+                assert!(
+                    self.find(container).is_some(),
+                    "the query {name:?} container {container:?} names a document node"
+                );
+            }
+        }
+        for animation in self.animations.values() {
+            check_animation(self, animation);
+        }
         fn check_node(document: &Document, node: &Node) {
             if let Some(name) = node.on_click() {
                 assert!(
@@ -281,6 +347,7 @@ impl Document {
             }
         }
         fn check_template(document: &Document, template: &NodeTemplate) {
+            check_variants(document, &template.node, None);
             if let Some(name) = template.node.on_click() {
                 assert!(
                     document.has_action(name),
@@ -342,6 +409,7 @@ impl Document {
         }
         for id in self.preorder() {
             check_node(self, self.node(id));
+            check_variants(self, self.node(id), Some(id));
             let node = self.node(id);
             if let Some(popover) = node.popover() {
                 let anchor = self.find(popover.anchor()).unwrap_or_else(|| {

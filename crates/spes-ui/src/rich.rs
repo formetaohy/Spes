@@ -115,6 +115,7 @@ impl Ui {
         resources: &mut UiResources,
         id: NodeId,
         point: Point,
+        click_count: u8,
     ) {
         if self.cancel_preedit_for(Some(id)) {
             self.refresh_editor_scene(resources);
@@ -122,7 +123,6 @@ impl Ui {
         let Some((origin, _)) = self.text_input_geometry(id) else {
             return;
         };
-        let local = self.layout.transform(id).inverse().apply(point);
         let Some(resolved) = self.resolved.get(&id) else {
             return;
         };
@@ -138,22 +138,25 @@ impl Ui {
         })() else {
             return;
         };
+        let local = self.layout.transform(id).inverse().apply(point);
         let previous = self
             .rich_editors
             .get(&id)
             .expect("the rich editor exists")
             .document()
             .clone();
-        let changed = self
-            .rich_editors
-            .get_mut(&id)
-            .expect("the rich editor exists")
-            .click(
-                &mut resources.text,
-                &layout,
-                local.x - origin.x,
-                local.y - origin.y,
-            );
+        let changed = {
+            let editor = self
+                .rich_editors
+                .get_mut(&id)
+                .expect("the rich editor exists");
+            let (x, y) = (local.x - origin.x, local.y - origin.y);
+            match click_count {
+                2 => editor.select_word_at(&mut resources.text, &layout, x, y),
+                3 => editor.select_line_at(&mut resources.text, &layout, x, y),
+                _ => editor.click(&mut resources.text, &layout, x, y),
+            }
+        };
         let document_changed = self
             .rich_editors
             .get(&id)
@@ -1680,5 +1683,57 @@ mod tests {
                 target: "https://spes.dev".to_string(),
             })
         );
+    }
+
+    #[test]
+    fn rich_editor_word_and_line_selection_and_word_deletion() {
+        let mut ui = Ui::from_toml(
+            r##"
+            [data.note]
+            blocks = [{ kind = "paragraph", runs = [{ text = "Hello brave world" }] }]
+
+            [ui]
+            width = 300
+            height = 120
+
+            [[ui.children]]
+            name = "editor"
+            role = "multiline_text_input"
+            text = "{note}"
+            width = 280
+            height = 80
+            color = "#ffffff"
+            font_size = 18
+            background = "#000000"
+            pointer = true
+            focusable = true
+            "##,
+            Size::new(300.0, 120.0),
+        );
+        let editor = ui.document().find("editor").unwrap();
+        let point = Point::new(5.0, 10.0);
+        assert_eq!(ui.pointer_down(point), Some(editor));
+        ui.pointer_up(point);
+        assert_eq!(ui.pointer_down(point), Some(editor));
+        ui.pointer_up(point);
+        assert_eq!(ui.copy_selection().as_deref(), Some("Hello"));
+        assert_eq!(ui.pointer_down(point), Some(editor));
+        ui.pointer_up(point);
+        assert_eq!(ui.copy_selection().as_deref(), Some("Hello brave world"));
+        let escape = KeyInput::new(Key::Named(NamedKey::Escape), KeyState::Pressed);
+        ui.key(escape);
+        let end =
+            KeyInput::new(Key::Named(NamedKey::End), KeyState::Pressed).with_modifiers(Modifiers {
+                super_key: true,
+                ..Modifiers::default()
+            });
+        ui.key(end);
+        let word_backspace = KeyInput::new(Key::Named(NamedKey::Backspace), KeyState::Pressed)
+            .with_modifiers(Modifiers {
+                super_key: true,
+                ..Modifiers::default()
+            });
+        ui.key(word_backspace);
+        assert_eq!(rich_data(&ui).plain_text(), "Hello brave");
     }
 }

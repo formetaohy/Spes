@@ -1024,7 +1024,7 @@ impl<A: Application> Runtime<A> {
             .get(&id)
             .map_or_else(ModifiersState::empty, |entry| entry.modifiers);
         if event.state == ElementState::Pressed
-            && modifiers.control_key()
+            && (modifiers.control_key() || modifiers.super_key())
             && !modifiers.alt_key()
             && self.application.ui(id).is_editing()
             && let WinitKey::Character(character) = &event.logical_key

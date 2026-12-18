@@ -36,9 +36,9 @@ use pointer::{PointerState, TouchGesture};
 use scroll::ScrollState;
 use spes_data::{Path, RichText, RichTextSpan, Store, Template, Value, resolve_path};
 use spes_document::{
-    ColorScheme, CursorStyle, Display, Document, DocumentChange, NodeId, Overflow, ResolvedNode,
-    ScrollSnapAlign, ScrollSnapAxis, ScrollSnapStrictness, SnapAlign, StateFlags, Transition,
-    VisualStyle, WindowAction,
+    AnimationTimeline, ColorScheme, CursorStyle, Display, Document, DocumentChange, NodeId,
+    Overflow, ResolvedNode, Role, ScrollSnapAlign, ScrollSnapAxis, ScrollSnapStrictness, SnapAlign,
+    StateFlags, TimelineAxis, Transition, VisualStyle, WindowAction,
 };
 use spes_geometry::{Corners, Edges, Point, Rect, Size};
 use spes_image::{ImageSource, ImageStore};
@@ -49,6 +49,7 @@ use spes_transfer::{DropEffect, TransferData};
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, MutexGuard};
+use std::time::{Duration, Instant};
 use unicode_segmentation::UnicodeSegmentation;
 
 struct ChangeOutcome {
@@ -56,10 +57,19 @@ struct ChangeOutcome {
     scene_changed: bool,
 }
 
+#[derive(Clone, Copy, Debug)]
+struct ClickRecord {
+    node: NodeId,
+    position: Point,
+    time: Instant,
+    count: u8,
+}
+
 pub struct Ui {
     document: Document,
     store: Store,
     resolved: HashMap<NodeId, ResolvedNode>,
+    query_states: HashMap<NodeId, Vec<String>>,
     dependencies: DependencyIndex,
     editable_nodes: HashSet<NodeId>,
     scroll_nodes: HashSet<NodeId>,
@@ -111,6 +121,7 @@ pub struct Ui {
     tooltip: Option<tooltip::TooltipState>,
     tooltip_dismissed: Option<NodeId>,
     popover_focus: Vec<(NodeId, Option<NodeId>)>,
+    last_click: Option<ClickRecord>,
 }
 
 impl Ui {
@@ -142,6 +153,7 @@ impl Ui {
             document,
             store: Store::new(data),
             resolved: HashMap::new(),
+            query_states: HashMap::new(),
             dependencies: DependencyIndex::default(),
             editable_nodes: HashSet::new(),
             scroll_nodes: HashSet::new(),
@@ -193,6 +205,7 @@ impl Ui {
             tooltip: None,
             tooltip_dismissed: None,
             popover_focus: Vec::new(),
+            last_click: None,
         };
         ui.initialize_lists();
         let handle = Arc::clone(&ui.resources);
@@ -271,6 +284,7 @@ impl Ui {
 
     fn rebuild(&mut self, resources: &mut UiResources) {
         self.resolved.clear();
+        self.query_states.clear();
         self.dependencies.clear();
         self.editable_nodes.clear();
         self.scroll_nodes.clear();
@@ -281,8 +295,14 @@ impl Ui {
         self.animations.clear();
         self.layout_animations.clear();
         for id in self.document.preorder() {
+            let active = self.active_queries_for(id);
+            let has_variants = self.document.node(id).has_variants();
+            if has_variants {
+                self.query_states.insert(id, active.clone());
+            }
             let node = self.document.node(id);
-            let mut resolved = node.resolve(&self.store);
+            let mut resolved =
+                node.resolve_with_flags_and_variants(&self.store, StateFlags::default(), &active);
             if let Some(name) = node.animation() {
                 let specification = self
                     .document
@@ -295,7 +315,7 @@ impl Ui {
                     animation.finish();
                 }
                 animation.current().apply(&mut resolved.style);
-                if !self.reduce_motion && !animation.is_done() {
+                if animation.is_driven() || (!self.reduce_motion && !animation.is_done()) {
                     self.animations
                         .insert(id, NodeAnimation::Keyframes(animation));
                 }
@@ -356,6 +376,230 @@ impl Ui {
         self.generation = 1;
     }
 
+    fn active_queries_for(&self, id: NodeId) -> Vec<String> {
+        let node = self.document.node(id);
+        let mut active = Vec::new();
+        for name in node.variants().keys() {
+            let query = self
+                .document
+                .queries()
+                .get(name)
+                .unwrap_or_else(|| panic!("the variant query {name:?} is defined"));
+            let size = match query.container() {
+                None => Some(self.viewport),
+                Some(container) => self.query_container_size(container),
+            };
+            if let Some(size) = size
+                && query.matches(size.width, size.height)
+            {
+                active.push(name.clone());
+            }
+        }
+        active
+    }
+
+    fn query_container_size(&self, name: &str) -> Option<Size> {
+        let id = self.document.find(name)?;
+        let rect = *self.layout.rect(id)?;
+        let resolved = self.resolved.get(&id)?;
+        let style = &resolved.style;
+        Some(Size::new(
+            (rect.size.width - style.border_width.horizontal() - style.padding.horizontal())
+                .max(0.0),
+            (rect.size.height - style.border_width.vertical() - style.padding.vertical()).max(0.0),
+        ))
+    }
+
+    fn sync_timeline_animations(&mut self) -> bool {
+        let ids: Vec<NodeId> = self
+            .animations
+            .iter()
+            .filter_map(|(id, animation)| animation.is_driven().then_some(*id))
+            .collect();
+        if ids.is_empty() {
+            return false;
+        }
+        let mut changed = false;
+        for id in ids {
+            if !self.document.contains(id) || !self.resolved.contains_key(&id) {
+                continue;
+            }
+            let Some(timeline) = self
+                .animations
+                .get(&id)
+                .and_then(NodeAnimation::driven_timeline)
+                .cloned()
+            else {
+                continue;
+            };
+            let desired = if self.reduce_motion {
+                1.0
+            } else {
+                self.timeline_progress(id, &timeline)
+            };
+            let (before, after) = {
+                let animation = self
+                    .animations
+                    .get_mut(&id)
+                    .expect("the timeline animation exists");
+                let before = animation.current();
+                if !animation.set_progress(desired) {
+                    continue;
+                }
+                let after = animation.current();
+                (before, after)
+            };
+            if before == after {
+                continue;
+            }
+            if let Some(resolved) = self.resolved.get_mut(&id) {
+                after.apply(&mut resolved.style);
+            }
+            self.scene_painter.invalidate(id);
+            self.layout.update_node(&self.resolved, id, false);
+            self.mark_containing_list(id);
+            changed = true;
+        }
+        changed
+    }
+
+    fn sync_queries(&mut self, resources: &mut UiResources) -> bool {
+        let ids: Vec<NodeId> = self
+            .document
+            .preorder()
+            .into_iter()
+            .filter(|id| self.document.node(*id).has_variants() && self.resolved.contains_key(id))
+            .collect();
+        let mut changed = false;
+        for id in ids {
+            let next = self.active_queries_for(id);
+            if self.query_states.get(&id) == Some(&next) {
+                continue;
+            }
+            self.query_states.insert(id, next);
+            let outcome = self.recompute_node(resources, id);
+            changed |= outcome.layout_changed || outcome.scene_changed;
+        }
+        changed
+    }
+
+    fn timeline_progress(&self, id: NodeId, timeline: &AnimationTimeline) -> f32 {
+        match timeline {
+            AnimationTimeline::Time => 0.0,
+            AnimationTimeline::Scroll {
+                container,
+                axis,
+                range,
+            } => {
+                let target =
+                    match container {
+                        Some(name) => {
+                            let container_id = self.document.find(name).unwrap_or_else(|| {
+                                panic!("the timeline container {name:?} exists")
+                            });
+                            let resolved = self.resolved.get(&container_id).unwrap_or_else(|| {
+                                panic!("the timeline container {name:?} resolves")
+                            });
+                            assert!(
+                                resolved.style.overflow == Overflow::Scroll,
+                                "the scroll timeline container {name:?} is a scroll container"
+                            );
+                            container_id
+                        }
+                        None => self.nearest_scroll_ancestor(id).unwrap_or(id),
+                    };
+                let Some(state) = self.scrolls.get(&target) else {
+                    return range.apply(0.0);
+                };
+                let (offset, limit) = match axis {
+                    TimelineAxis::Vertical => (state.offset.y, state.limit.height),
+                    TimelineAxis::Horizontal => (state.offset.x, state.limit.width),
+                };
+                let raw = if limit <= 0.0 {
+                    0.0
+                } else {
+                    (offset / limit).clamp(0.0, 1.0)
+                };
+                range.apply(raw)
+            }
+            AnimationTimeline::View {
+                container,
+                axis,
+                range,
+            } => {
+                let viewport_rect =
+                    match container {
+                        Some(name) => {
+                            let container_id = self.document.find(name).unwrap_or_else(|| {
+                                panic!("the timeline container {name:?} exists")
+                            });
+                            let resolved = self.resolved.get(&container_id).unwrap_or_else(|| {
+                                panic!("the timeline container {name:?} resolves")
+                            });
+                            assert!(
+                                resolved.style.overflow == Overflow::Scroll,
+                                "the view timeline container {name:?} is a scroll container"
+                            );
+                            let rect = *self
+                                .layout
+                                .rect(container_id)
+                                .expect("the timeline container has a layout rect");
+                            rect.inset(resolved.style.border_width)
+                        }
+                        None => match self.nearest_scroll_ancestor(id) {
+                            Some(ancestor) => {
+                                let rect = *self
+                                    .layout
+                                    .rect(ancestor)
+                                    .expect("the scroll container has a layout rect");
+                                let resolved = self
+                                    .resolved
+                                    .get(&ancestor)
+                                    .expect("the scroll container is resolved");
+                                rect.inset(resolved.style.border_width)
+                            }
+                            None => Rect::new(0.0, 0.0, self.viewport.width, self.viewport.height),
+                        },
+                    };
+                let Some(node_rect) = self.layout.rect(id).copied() else {
+                    return range.apply(0.0);
+                };
+                let (node_start, node_extent, view_start, view_extent) = match axis {
+                    TimelineAxis::Vertical => (
+                        node_rect.origin.y,
+                        node_rect.size.height,
+                        viewport_rect.origin.y,
+                        viewport_rect.size.height,
+                    ),
+                    TimelineAxis::Horizontal => (
+                        node_rect.origin.x,
+                        node_rect.size.width,
+                        viewport_rect.origin.x,
+                        viewport_rect.size.width,
+                    ),
+                };
+                let span = (node_extent + view_extent).max(1.0);
+                let raw = ((view_start + view_extent - node_start) / span).clamp(0.0, 1.0);
+                range.apply(raw)
+            }
+        }
+    }
+
+    fn nearest_scroll_ancestor(&self, id: NodeId) -> Option<NodeId> {
+        let mut current = self.document.node(id).parent();
+        while let Some(candidate) = current {
+            if self
+                .resolved
+                .get(&candidate)
+                .is_some_and(|resolved| resolved.style.overflow == Overflow::Scroll)
+            {
+                return Some(candidate);
+            }
+            current = self.document.node(candidate).parent();
+        }
+        None
+    }
+
     fn sync_fonts(&mut self, resources: &UiResources) -> bool {
         if resources.font_revision == self.font_revision {
             return false;
@@ -393,7 +637,11 @@ impl Ui {
 
     fn forget_node(&mut self, id: NodeId) {
         self.resolved.remove(&id);
+        self.query_states.remove(&id);
         self.dependencies.remove(id);
+        if self.last_click.is_some_and(|record| record.node == id) {
+            self.last_click = None;
+        }
         self.editable_nodes.remove(&id);
         self.scroll_nodes.remove(&id);
         self.list_nodes.remove(&id);
@@ -449,6 +697,10 @@ impl Ui {
                 }
                 self.mark_lists_for_rects();
             }
+            if self.sync_queries(resources) {
+                layout_changed = true;
+                scene_changed = true;
+            }
             if self.sync_layout_animations() {
                 scene_changed = true;
             }
@@ -461,6 +713,9 @@ impl Ui {
             layout_changed |= outcome.layout_changed;
             scene_changed |= outcome.scene_changed;
             self.mark_lists_for_rects();
+            if self.sync_timeline_animations() {
+                scene_changed = true;
+            }
             if !layout_changed && self.dirty_lists.is_empty() {
                 if self
                     .layout
@@ -727,6 +982,9 @@ impl Ui {
         }
         for id in ids {
             let animation = self.animations.get_mut(&id).expect("the animation exists");
+            if animation.is_driven() {
+                continue;
+            }
             let before = animation.current();
             animation.step(delta);
             let done = animation.is_done();
@@ -824,7 +1082,9 @@ impl Ui {
         if self.paused {
             return false;
         }
-        !self.animations.is_empty()
+        self.animations
+            .values()
+            .any(|animation| !animation.is_driven())
             || !self.layout_animations.is_empty()
             || self.scrolls.values().any(ScrollState::is_active)
             || self.menu_pending()
@@ -861,6 +1121,11 @@ impl Ui {
         }
         self.reduce_motion = reduce;
         if !reduce {
+            if self.sync_timeline_animations() {
+                self.reconcile_layout(resources, false, true);
+                self.paint_scene(resources);
+                self.generation += 1;
+            }
             return;
         }
         self.update_with(resources);
@@ -875,6 +1140,15 @@ impl Ui {
                 self.scene_painter.invalidate(id);
                 self.layout.update_node(&self.resolved, id, false);
                 changed = true;
+            }
+            if animation.is_driven() {
+                self.animations.insert(
+                    id,
+                    NodeAnimation::Keyframes(match animation {
+                        NodeAnimation::Keyframes(keyframes) => keyframes,
+                        NodeAnimation::Transition(_) => unreachable!("the animation is driven"),
+                    }),
+                );
             }
         }
         if self.clear_layout_animations() {
@@ -922,6 +1196,10 @@ impl Ui {
             .animation(name)
             .unwrap_or_else(|| panic!("the animation {name:?} is defined"))
             .clone();
+        assert!(
+            specification.is_time_based(),
+            "a timeline-driven animation is controlled by its timeline"
+        );
         let Some(resolved) = self.resolved.get(&node) else {
             return false;
         };
@@ -960,11 +1238,17 @@ impl Ui {
     }
 
     fn resolve_fresh(&mut self, id: NodeId) {
+        let active = self.active_queries_for(id);
+        if self.document.node(id).has_variants() {
+            self.query_states.insert(id, active.clone());
+        } else {
+            self.query_states.remove(&id);
+        }
         let flags = self.state_flags(id);
         let (mut resolved, dependencies, is_text_input, has_list, animation_name) = {
             let node = self.document.node(id);
             (
-                node.resolve_with_flags(&self.store, flags),
+                node.resolve_with_flags_and_variants(&self.store, flags, &active),
                 node_dependencies(node),
                 node.role().is_text_input(),
                 node.list_source().is_some(),
@@ -984,7 +1268,7 @@ impl Ui {
                 animation.finish();
             }
             animation.current().apply(&mut resolved.style);
-            if !self.reduce_motion && !animation.is_done() {
+            if animation.is_driven() || (!self.reduce_motion && !animation.is_done()) {
                 self.animations
                     .insert(id, NodeAnimation::Keyframes(animation));
             }
@@ -1018,10 +1302,11 @@ impl Ui {
             .unwrap_or_else(|| panic!("node {id:?} is resolved"))
             .clone();
         let flags = self.state_flags(id);
+        let active = self.query_states.get(&id).cloned().unwrap_or_default();
         let (mut resolved, dependencies, transition, is_text_input, is_list) = {
             let node = self.document.node(id);
             (
-                node.resolve_with_flags(&self.store, flags),
+                node.resolve_with_flags_and_variants(&self.store, flags, &active),
                 node_dependencies(node),
                 node.transition(),
                 node.role().is_text_input(),
@@ -1459,6 +1744,10 @@ impl Ui {
         self.document.contains(id) && self.document.node(id).role().is_text_input()
     }
 
+    fn is_multiline_node(&self, id: NodeId) -> bool {
+        self.document.node(id).role() == Role::MultilineTextInput
+    }
+
     fn is_editable_enabled(&self, id: NodeId) -> bool {
         if !self.is_editable(id) {
             return false;
@@ -1703,9 +1992,15 @@ impl Ui {
         Some((origin, width))
     }
 
-    fn editor_click(&mut self, resources: &mut UiResources, id: NodeId, point: Point) {
+    fn editor_click(
+        &mut self,
+        resources: &mut UiResources,
+        id: NodeId,
+        point: Point,
+        click_count: u8,
+    ) {
         if self.is_rich_node(id) {
-            self.rich_editor_click(resources, id, point);
+            self.rich_editor_click(resources, id, point, click_count);
             return;
         }
         let Some((origin, width)) = self.text_input_geometry(id) else {
@@ -1714,14 +2009,51 @@ impl Ui {
         let local = self.layout.transform(id).inverse().apply(point);
         self.cancel_preedit_for(Some(id));
         if let Some(editor) = self.editors.get_mut(&id) {
-            editor.click(
-                &mut resources.text,
-                local.x - origin.x,
-                local.y - origin.y,
-                width,
-            );
+            let (x, y) = (local.x - origin.x, local.y - origin.y);
+            match click_count {
+                2 => editor.select_word_at(&mut resources.text, x, y, width),
+                3 => editor.select_line_at(&mut resources.text, x, y, width),
+                _ => editor.click(&mut resources.text, x, y, width),
+            }
         }
         self.refresh_editor_scene(resources);
+    }
+
+    fn next_click_count(&mut self, hit: Option<NodeId>, position: Point) -> u8 {
+        let Some(node) = hit else {
+            self.last_click = None;
+            return 1;
+        };
+        if !self.is_editable(node) {
+            self.last_click = None;
+            return 1;
+        }
+        let now = Instant::now();
+        let count = match self.last_click {
+            Some(record)
+                if record.node == node
+                    && now.duration_since(record.time) <= Duration::from_millis(500)
+                    && {
+                        let dx = record.position.x - position.x;
+                        let dy = record.position.y - position.y;
+                        dx * dx + dy * dy <= 16.0
+                    } =>
+            {
+                if record.count >= 3 {
+                    1
+                } else {
+                    record.count + 1
+                }
+            }
+            _ => 1,
+        };
+        self.last_click = Some(ClickRecord {
+            node,
+            position,
+            time: now,
+            count,
+        });
+        count
     }
 
     fn editor_drag(&mut self, resources: &mut UiResources, id: NodeId, point: Point) {
@@ -2348,12 +2680,17 @@ impl Ui {
             if ui.is_rich_node(id) {
                 return ui.rich_paste_text(resources, id, text);
             }
+            let text = if ui.is_multiline_node(id) {
+                text.to_string()
+            } else {
+                sanitize_single_line(text)
+            };
             let changed = if let Some(editor) = ui.editors.get_mut(&id) {
                 if editor.has_preedit() {
                     editor.cancel_preedit();
                     ui.ime_preedit = None;
                 }
-                editor.insert(text)
+                editor.insert(&text)
             } else {
                 false
             };
@@ -2378,11 +2715,24 @@ impl Ui {
                 let changed = ui.rich_paste_transfer(resources, id, &plain, data);
                 return Ok(changed);
             }
+            let multiline = ui.is_multiline_node(id);
+            let plain = if multiline {
+                plain
+            } else {
+                sanitize_single_line(&plain)
+            };
             let rich = if data.raw_html().is_some()
                 || data.raw_rtf().is_some()
                 || data.raw_markdown().is_some()
             {
-                data.rich_text().map(|rich| normalize_rich_text(&rich))
+                data.rich_text().map(|rich| {
+                    let rich = normalize_rich_text(&rich);
+                    if multiline {
+                        rich
+                    } else {
+                        sanitize_rich_text(&rich)
+                    }
+                })
             } else {
                 None
             };
@@ -2954,9 +3304,14 @@ impl Ui {
                 ImeEvent::Commit(text) => {
                     ui.ime_preedit = None;
                     if let Some(id) = focused {
+                        let text = if ui.is_multiline_node(id) {
+                            text.clone()
+                        } else {
+                            sanitize_single_line(text)
+                        };
                         let changed = ui.editors.get_mut(&id).is_some_and(|editor| {
                             editor.cancel_preedit();
-                            editor.insert(text)
+                            editor.insert(&text)
                         });
                         ui.finish_edit(resources, id, changed);
                     }
@@ -3403,6 +3758,70 @@ fn normalize_rich_text(rich: &RichText) -> RichText {
         }
     }
     RichText::new(text, spans)
+}
+
+fn sanitize_rich_text(rich: &RichText) -> RichText {
+    let chars: Vec<char> = rich.text().chars().collect();
+    let mut mapping = vec![0usize; chars.len() + 1];
+    let mut text = String::with_capacity(rich.text().len());
+    let mut new_index = 0usize;
+    let mut index = 0usize;
+    while index < chars.len() {
+        mapping[index] = new_index;
+        let character = chars[index];
+        if character == '\r' {
+            if chars.get(index + 1) == Some(&'\n') {
+                mapping[index + 1] = new_index;
+                index += 2;
+            } else {
+                index += 1;
+            }
+            text.push(' ');
+            new_index += 1;
+            if index < chars.len() {
+                mapping[index] = new_index;
+            }
+            continue;
+        }
+        if character == '\n' {
+            text.push(' ');
+        } else {
+            text.push(character);
+        }
+        index += 1;
+        new_index += 1;
+    }
+    mapping[chars.len()] = new_index;
+    let mut spans = Vec::new();
+    for span in rich.spans() {
+        let start = mapping[span.start.min(chars.len())];
+        let end = mapping[span.end.min(chars.len())];
+        if start < end {
+            spans.push(RichTextSpan::new(start, end, span.style.clone()));
+        }
+    }
+    RichText::new(text, spans)
+}
+
+fn sanitize_single_line(text: &str) -> String {
+    if !text.contains(['\r', '\n']) {
+        return text.to_string();
+    }
+    let mut output = String::with_capacity(text.len());
+    let mut characters = text.chars().peekable();
+    while let Some(character) = characters.next() {
+        match character {
+            '\r' => {
+                if characters.peek() == Some(&'\n') {
+                    characters.next();
+                }
+                output.push(' ');
+            }
+            '\n' => output.push(' '),
+            other => output.push(other),
+        }
+    }
+    output
 }
 
 fn grapheme_byte_offset(text: &str, index: usize) -> usize {
@@ -6309,6 +6728,286 @@ mod tests {
     }
 
     #[test]
+    fn style_variants_follow_viewport_and_container_queries() {
+        let source = r##"
+            [queries.compact]
+            container = "card"
+            max_width = 150
+
+            [queries.narrow]
+            max_width = 180
+
+            [ui]
+            name = "root"
+            width = "100%"
+            height = "100%"
+            background = "#000000"
+
+            [[ui.children]]
+            name = "card"
+            width = "100%"
+            height = "100%"
+            padding = 10
+            background = "#111111"
+
+            [[ui.children.children]]
+            name = "child"
+            width = 50
+            height = 20
+            background = "#ff0000"
+            pointer = true
+
+            [ui.children.children.variants.compact]
+            width = 10
+            background = "#00ff00"
+
+            [[ui.children]]
+            name = "hint"
+            position = "absolute"
+            left = 0
+            top = 0
+            width = 20
+            height = 20
+            background = "#ff0000"
+            pointer = true
+
+            [ui.children.variants.narrow]
+            background = "#00ff00"
+            "##;
+        let mut ui = Ui::from_toml(source, Size::new(200.0, 100.0));
+        let child = ui.document().find("child").unwrap();
+        let hint = ui.document().find("hint").unwrap();
+        assert_eq!(ui.rect(child).unwrap().size.width, 50.0);
+        assert_eq!(
+            ui.resolved(child).unwrap().style.background,
+            spes_document::Background::Solid(spes_color::Color::from_hex("#ff0000"))
+        );
+        assert_eq!(
+            ui.resolved(hint).unwrap().style.background,
+            spes_document::Background::Solid(spes_color::Color::from_hex("#ff0000"))
+        );
+        ui.set_viewport(Size::new(171.0, 100.0));
+        ui.update();
+        assert_eq!(ui.rect(child).unwrap().size.width, 50.0);
+        ui.set_viewport(Size::new(170.0, 100.0));
+        ui.update();
+        assert_eq!(ui.rect(child).unwrap().size.width, 10.0);
+        assert_eq!(
+            ui.resolved(child).unwrap().style.background,
+            spes_document::Background::Solid(spes_color::Color::from_hex("#00ff00"))
+        );
+        assert_eq!(
+            ui.resolved(hint).unwrap().style.background,
+            spes_document::Background::Solid(spes_color::Color::from_hex("#00ff00"))
+        );
+        ui.set_viewport(Size::new(200.0, 100.0));
+        ui.update();
+        assert_eq!(ui.rect(child).unwrap().size.width, 50.0);
+        assert_eq!(
+            ui.resolved(hint).unwrap().style.background,
+            spes_document::Background::Solid(spes_color::Color::from_hex("#ff0000"))
+        );
+    }
+
+    #[test]
+    fn scroll_and_view_timelines_drive_animations_without_continuous_frames() {
+        let source = r##"
+            [animations.scrub]
+            timeline = { kind = "scroll", container = "scroller", axis = "vertical" }
+            easing = "linear"
+            keyframes = [
+                { at = 0.0, opacity = 0.0 },
+                { at = 1.0, opacity = 1.0 },
+            ]
+
+            [animations.reveal]
+            timeline = "view"
+            easing = "linear"
+            keyframes = [
+                { at = 0.0, translate_x = 0.0 },
+                { at = 1.0, translate_x = 100.0 },
+            ]
+
+            [ui]
+            width = 100
+            height = 100
+
+            [[ui.children]]
+            name = "scroller"
+            position = "absolute"
+            left = 0
+            top = 0
+            width = 100
+            height = 100
+            direction = "column"
+            overflow = "scroll"
+
+            [[ui.children.children]]
+            name = "spacer"
+            width = 100
+            height = 100
+            flex_shrink = 0
+
+            [[ui.children.children]]
+            name = "target"
+            width = 100
+            height = 50
+            flex_shrink = 0
+            animation = "reveal"
+            background = "#222222"
+
+            [[ui.children.children]]
+            name = "tail"
+            width = 100
+            height = 150
+            flex_shrink = 0
+
+            [[ui.children]]
+            name = "indicator"
+            position = "absolute"
+            left = 0
+            top = 0
+            width = 10
+            height = 10
+            animation = "scrub"
+            background = "#ffffff"
+            "##;
+        let mut ui = Ui::from_toml(source, Size::new(100.0, 100.0));
+        let scroller = ui.document().find("scroller").unwrap();
+        let target = ui.document().find("target").unwrap();
+        let indicator = ui.document().find("indicator").unwrap();
+        assert_eq!(ui.scroll_limit(scroller).unwrap().height, 200.0);
+        assert_eq!(ui.resolved(indicator).unwrap().style.opacity, 0.0);
+        assert_eq!(ui.resolved(target).unwrap().style.translate_x, 0.0);
+        assert!(!ui.is_animating());
+        let generation = ui.generation();
+        assert!(ui.scroll_to(scroller, Point::new(0.0, 50.0)));
+        assert!(ui.generation() > generation);
+        let opacity = ui.resolved(indicator).unwrap().style.opacity;
+        assert!((opacity - 0.25).abs() < 1e-4);
+        let translate = ui.resolved(target).unwrap().style.translate_x;
+        assert!((translate - 100.0 / 3.0).abs() < 1e-2);
+        assert!(ui.scroll_to(scroller, Point::new(0.0, 200.0)));
+        assert_eq!(ui.resolved(indicator).unwrap().style.opacity, 1.0);
+        assert_eq!(ui.resolved(target).unwrap().style.translate_x, 100.0);
+        assert!(!ui.is_animating());
+        ui.set_reduce_motion(true);
+        assert_eq!(ui.resolved(indicator).unwrap().style.opacity, 1.0);
+        assert!(ui.scroll_to(scroller, Point::new(0.0, 0.0)));
+        assert_eq!(ui.resolved(indicator).unwrap().style.opacity, 1.0);
+        ui.set_reduce_motion(false);
+        assert_eq!(ui.resolved(indicator).unwrap().style.opacity, 0.0);
+        assert_eq!(ui.resolved(target).unwrap().style.translate_x, 0.0);
+    }
+
+    #[test]
+    fn text_input_double_click_word_deletion_and_single_line_rules() {
+        let source = r##"
+            [data]
+            name = "Hello brave world"
+            note = "a"
+
+            [ui]
+            width = 360
+            height = 120
+
+            [[ui.children]]
+            name = "field"
+            role = "text_input"
+            text = "{name}"
+            width = 300
+            height = 30
+            position = "absolute"
+            left = 10
+            top = 10
+            color = "#ffffff"
+            font_size = 18
+            background = "#000000"
+            pointer = true
+            focusable = true
+
+            [[ui.children]]
+            name = "note"
+            role = "multiline_text_input"
+            text = "{note}"
+            width = 300
+            height = 60
+            position = "absolute"
+            left = 10
+            top = 50
+            color = "#ffffff"
+            font_size = 18
+            background = "#000000"
+            pointer = true
+            focusable = true
+            "##;
+        let mut ui = Ui::from_toml(source, Size::new(360.0, 120.0));
+        let field = ui.document().find("field").unwrap();
+        let note = ui.document().find("note").unwrap();
+        let point = Point::new(15.0, 20.0);
+        assert_eq!(ui.pointer_down(point), Some(field));
+        ui.pointer_up(point);
+        assert_eq!(ui.pointer_down(point), Some(field));
+        ui.pointer_up(point);
+        assert_eq!(ui.copy_selection().as_deref(), Some("Hello"));
+        assert_eq!(ui.pointer_down(point), Some(field));
+        ui.pointer_up(point);
+        assert_eq!(ui.copy_selection().as_deref(), Some("Hello brave world"));
+        ui.set_focus(Some(field));
+        let select_all = KeyInput::new(Key::Character("a".into()), KeyState::Pressed)
+            .with_modifiers(Modifiers {
+                super_key: true,
+                ..Modifiers::default()
+            });
+        assert_eq!(ui.key(select_all), None);
+        assert_eq!(ui.copy_selection().as_deref(), Some("Hello brave world"));
+        ui.set_focus(Some(field));
+        assert!(ui.select_all());
+        let backspace = KeyInput::new(Key::Named(NamedKey::Backspace), KeyState::Pressed);
+        ui.key(backspace);
+        assert_eq!(ui.store().expect(&Path::parse("name")).as_text(), "");
+        assert!(ui.paste_text("Hello world"));
+        assert_eq!(
+            ui.store().expect(&Path::parse("name")).as_text(),
+            "Hello world"
+        );
+        let word_backspace = KeyInput::new(Key::Named(NamedKey::Backspace), KeyState::Pressed)
+            .with_modifiers(Modifiers {
+                super_key: true,
+                ..Modifiers::default()
+            });
+        ui.key(word_backspace);
+        assert_eq!(ui.store().expect(&Path::parse("name")).as_text(), "Hello ");
+        ui.key(KeyInput::new(
+            Key::Named(NamedKey::Enter),
+            KeyState::Pressed,
+        ));
+        ui.key(KeyInput::new(
+            Key::Named(NamedKey::Enter),
+            KeyState::Released,
+        ));
+        assert_eq!(ui.store().expect(&Path::parse("name")).as_text(), "Hello ");
+        assert!(ui.paste_text("A\r\nB"));
+        assert_eq!(
+            ui.store().expect(&Path::parse("name")).as_text(),
+            "Hello A B"
+        );
+        ui.ime(ImeEvent::Commit("C\r\nD".into()));
+        assert_eq!(
+            ui.store().expect(&Path::parse("name")).as_text(),
+            "Hello A BC D"
+        );
+        ui.set_focus(Some(note));
+        assert!(ui.paste_text("A\nB"));
+        assert_eq!(ui.store().expect(&Path::parse("note")).as_text(), "aA\nB");
+        ui.key(KeyInput::new(
+            Key::Named(NamedKey::Enter),
+            KeyState::Pressed,
+        ));
+        assert_eq!(ui.store().expect(&Path::parse("note")).as_text(), "aA\nB\n");
+    }
+
+    #[test]
     fn keyframe_timeline_group_pause_and_declarative_start() {
         let source = r##"
             [animations.slide]
@@ -6749,7 +7448,7 @@ mod tests {
         );
         assert_eq!(
             ui.resolved(field).unwrap().text.as_deref(),
-            Some("HelloA\nB")
+            Some("HelloA B")
         );
         assert_eq!(
             ui.paste_transfer(&TransferData::from_text("bad\0content")),
@@ -6757,7 +7456,7 @@ mod tests {
         );
         assert_eq!(
             ui.resolved(field).unwrap().text.as_deref(),
-            Some("HelloA\nB")
+            Some("HelloA B")
         );
         assert!(ui.select_all());
         assert!(ui.style_selection(spes_document::TextStylePatch {
@@ -6770,7 +7469,7 @@ mod tests {
         let html = transfer.html().expect("rich transfer has HTML");
         assert!(html.contains("font-weight:700"), "{html}");
         let markdown = transfer.markdown().expect("rich transfer has Markdown");
-        assert!(markdown.contains("**HelloA"), "{markdown}");
+        assert!(markdown.contains("**HelloA B"), "{markdown}");
     }
 
     #[test]

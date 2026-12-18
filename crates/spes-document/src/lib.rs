@@ -7,6 +7,7 @@ mod menu;
 mod node;
 mod parse;
 mod popover;
+mod query;
 mod range;
 mod stacking;
 mod style;
@@ -15,7 +16,10 @@ mod validation;
 mod window;
 
 pub use action::{Action, ActionOp, ValueExpr};
-pub use animation::{Animation, AnimationGroup, Keyframe, KeyframeTrack};
+pub use animation::{
+    Animation, AnimationGroup, AnimationTimeline, Keyframe, KeyframeTrack, TimelineAxis,
+    TimelineRange,
+};
 pub use document::{Document, DocumentChange};
 pub use drag::DragSourceSpec;
 pub use machine::Machine;
@@ -32,6 +36,7 @@ pub use popover::{
     POPOVER_Z_INDEX, PopoverAlign, PopoverPlacement, PopoverSide, PopoverSpec, PopupKind,
     popup_kind,
 };
+pub use query::SizeQuery;
 pub use range::NumericValue;
 pub use stacking::{PaintStep, forms_stacking_context, paint_order, paint_steps};
 pub use style::{

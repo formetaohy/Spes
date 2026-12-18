@@ -236,31 +236,60 @@ pub(crate) struct KeyframeAnimation {
     specification: Animation,
     base: VisualStyle,
     elapsed_ms: f32,
+    progress: f32,
+    driven: bool,
     done: bool,
 }
 
 impl KeyframeAnimation {
     pub fn new(specification: Animation, base: VisualStyle) -> Self {
-        let done = specification.end_ms() <= 0.0;
+        let driven = !specification.is_time_based();
+        let done = !driven && specification.end_ms() <= 0.0;
         Self {
             specification,
             base,
             elapsed_ms: 0.0,
+            progress: 0.0,
+            driven,
             done,
         }
     }
 
+    pub fn is_driven(&self) -> bool {
+        self.driven
+    }
+
+    pub fn progress(&self) -> f32 {
+        self.progress
+    }
+
+    pub fn set_progress(&mut self, progress: f32) {
+        assert!(
+            self.driven,
+            "only a timeline-driven animation sweeps progress"
+        );
+        self.progress = progress.clamp(0.0, 1.0);
+    }
+
     pub fn current(&self) -> VisualStyle {
+        if self.driven {
+            return self
+                .specification
+                .sample_style_progress(&self.base, self.progress);
+        }
         self.specification.sample_style(&self.base, self.elapsed_ms)
     }
 
     pub fn end_style(&self) -> VisualStyle {
+        if self.driven {
+            return self.specification.sample_style_progress(&self.base, 1.0);
+        }
         self.specification
             .sample_style(&self.base, self.specification.end_ms())
     }
 
     pub fn step(&mut self, delta: ClockDelta) {
-        if self.done {
+        if self.done || self.driven {
             return;
         }
         self.elapsed_ms += delta.elapsed_ms;
@@ -272,7 +301,11 @@ impl KeyframeAnimation {
     }
 
     pub fn finish(&mut self) {
-        self.elapsed_ms = self.specification.end_ms();
+        if self.driven {
+            self.progress = 1.0;
+        } else {
+            self.elapsed_ms = self.specification.end_ms();
+        }
         self.done = true;
     }
 
@@ -329,6 +362,36 @@ impl NodeAnimation {
     pub fn transition_target(&self) -> Option<&VisualStyle> {
         match self {
             Self::Transition(animation) => Some(&animation.to),
+            Self::Keyframes(_) => None,
+        }
+    }
+
+    pub fn is_driven(&self) -> bool {
+        match self {
+            Self::Transition(_) => false,
+            Self::Keyframes(animation) => animation.is_driven(),
+        }
+    }
+
+    pub fn set_progress(&mut self, progress: f32) -> bool {
+        match self {
+            Self::Transition(_) => false,
+            Self::Keyframes(animation) => {
+                if !animation.is_driven() || animation.progress() == progress {
+                    return false;
+                }
+                animation.set_progress(progress);
+                true
+            }
+        }
+    }
+
+    pub fn driven_timeline(&self) -> Option<&spes_document::AnimationTimeline> {
+        match self {
+            Self::Transition(_) => None,
+            Self::Keyframes(animation) if animation.is_driven() => {
+                animation.specification.timeline()
+            }
             Self::Keyframes(_) => None,
         }
     }

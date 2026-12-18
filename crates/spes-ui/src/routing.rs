@@ -1,4 +1,4 @@
-use super::{Ui, UiEvent, UiResources};
+use super::{Ui, UiEvent, UiResources, sanitize_single_line};
 use crate::input::{Key, KeyInput, KeyState, Modifiers, NamedKey};
 use spes_data::{Path, Value};
 use spes_document::{ActionOp, NodeId};
@@ -333,6 +333,9 @@ impl Ui {
                 EditableOutcome::Unhandled
             }
             Key::Named(NamedKey::Enter) => {
+                if !self.is_multiline_node(id) {
+                    return EditableOutcome::Consumed(None);
+                }
                 self.cancel_preedit_for(Some(id));
                 let changed = self
                     .editors
@@ -351,26 +354,34 @@ impl Ui {
                 EditableOutcome::Consumed(None)
             }
             Key::Named(NamedKey::Backspace) => {
-                if input.modifiers.alt || input.modifiers.super_key {
+                if input.modifiers.alt {
                     return EditableOutcome::Unhandled;
                 }
                 self.cancel_preedit_for(Some(id));
-                let changed = self
-                    .editors
-                    .get_mut(&id)
-                    .is_some_and(|editor| editor.backspace(&mut resources.text));
+                let word = input.modifiers.command();
+                let changed = self.editors.get_mut(&id).is_some_and(|editor| {
+                    if word {
+                        editor.delete_word_backward(&mut resources.text)
+                    } else {
+                        editor.backspace(&mut resources.text)
+                    }
+                });
                 self.finish_edit(resources, id, changed);
                 EditableOutcome::Consumed(None)
             }
             Key::Named(NamedKey::Delete) => {
-                if input.modifiers.alt || input.modifiers.super_key {
+                if input.modifiers.alt {
                     return EditableOutcome::Unhandled;
                 }
                 self.cancel_preedit_for(Some(id));
-                let changed = self
-                    .editors
-                    .get_mut(&id)
-                    .is_some_and(|editor| editor.delete(&mut resources.text));
+                let word = input.modifiers.command();
+                let changed = self.editors.get_mut(&id).is_some_and(|editor| {
+                    if word {
+                        editor.delete_word_forward(&mut resources.text)
+                    } else {
+                        editor.delete(&mut resources.text)
+                    }
+                });
                 self.finish_edit(resources, id, changed);
                 EditableOutcome::Consumed(None)
             }
@@ -382,19 +393,18 @@ impl Ui {
                 | NamedKey::ArrowUp
                 | NamedKey::ArrowDown,
             ) => {
-                if input.modifiers.alt || input.modifiers.super_key {
+                if input.modifiers.alt {
                     return EditableOutcome::Unhandled;
                 }
                 self.cancel_preedit_for(Some(id));
+                let command = input.modifiers.command();
                 let motion = match input.key {
+                    Key::Named(NamedKey::Home) if command => EditorMotion::BufferStart,
+                    Key::Named(NamedKey::End) if command => EditorMotion::BufferEnd,
                     Key::Named(NamedKey::Home) => EditorMotion::Home,
                     Key::Named(NamedKey::End) => EditorMotion::End,
-                    Key::Named(NamedKey::ArrowLeft) if input.modifiers.control => {
-                        EditorMotion::WordLeft
-                    }
-                    Key::Named(NamedKey::ArrowRight) if input.modifiers.control => {
-                        EditorMotion::WordRight
-                    }
+                    Key::Named(NamedKey::ArrowLeft) if command => EditorMotion::WordLeft,
+                    Key::Named(NamedKey::ArrowRight) if command => EditorMotion::WordRight,
                     Key::Named(NamedKey::ArrowLeft) => EditorMotion::Left,
                     Key::Named(NamedKey::ArrowRight) => EditorMotion::Right,
                     Key::Named(NamedKey::ArrowUp) => EditorMotion::Up,
@@ -408,12 +418,11 @@ impl Ui {
                 EditableOutcome::Consumed(None)
             }
             Key::Character(text) => {
-                if input.modifiers.control || input.modifiers.alt || input.modifiers.super_key {
-                    if input.modifiers.control
-                        && !input.modifiers.alt
-                        && !input.modifiers.super_key
-                        && text.chars().count() == 1
-                    {
+                if input.modifiers.alt {
+                    return EditableOutcome::Unhandled;
+                }
+                if input.modifiers.command() {
+                    if text.chars().count() == 1 {
                         let shortcut = text
                             .chars()
                             .next()
@@ -455,14 +464,53 @@ impl Ui {
                 {
                     self.cancel_preedit_for(Some(id));
                 }
+                let text = if self.is_multiline_node(id) {
+                    text.clone()
+                } else {
+                    sanitize_single_line(text)
+                };
                 let changed = self
                     .editors
                     .get_mut(&id)
-                    .is_some_and(|editor| editor.insert(text));
+                    .is_some_and(|editor| editor.insert(&text));
                 self.finish_edit(resources, id, changed);
                 EditableOutcome::Consumed(None)
             }
             _ => EditableOutcome::Unhandled,
+        }
+    }
+
+    fn rich_delete_word(&mut self, resources: &mut UiResources, id: NodeId, forward: bool) {
+        let had_selection = self
+            .rich_editors
+            .get(&id)
+            .is_some_and(RichTextEditor::has_selection);
+        let moved = if had_selection {
+            false
+        } else {
+            self.rich_move_cursor(
+                resources,
+                id,
+                if forward {
+                    EditorMotion::WordRight
+                } else {
+                    EditorMotion::WordLeft
+                },
+                true,
+            )
+        };
+        if !had_selection && !moved {
+            return;
+        }
+        let changed = self.rich_editors.get_mut(&id).is_some_and(|editor| {
+            if forward {
+                editor.delete()
+            } else {
+                editor.backspace()
+            }
+        });
+        if changed {
+            self.rich_edit_finished(resources, id, true);
         }
     }
 
@@ -546,8 +594,12 @@ impl Ui {
                 EditableOutcome::Consumed(None)
             }
             Key::Named(NamedKey::Backspace) => {
-                if input.modifiers.alt || input.modifiers.super_key {
+                if input.modifiers.alt {
                     return EditableOutcome::Unhandled;
+                }
+                if input.modifiers.command() {
+                    self.rich_delete_word(resources, id, false);
+                    return EditableOutcome::Consumed(None);
                 }
                 self.cancel_preedit_for(Some(id));
                 let changed = self
@@ -558,8 +610,12 @@ impl Ui {
                 EditableOutcome::Consumed(None)
             }
             Key::Named(NamedKey::Delete) => {
-                if input.modifiers.alt || input.modifiers.super_key {
+                if input.modifiers.alt {
                     return EditableOutcome::Unhandled;
+                }
+                if input.modifiers.command() {
+                    self.rich_delete_word(resources, id, true);
+                    return EditableOutcome::Consumed(None);
                 }
                 self.cancel_preedit_for(Some(id));
                 let changed = self
@@ -577,22 +633,17 @@ impl Ui {
                 | NamedKey::ArrowUp
                 | NamedKey::ArrowDown,
             ) => {
-                if input.modifiers.alt || input.modifiers.super_key {
+                if input.modifiers.alt {
                     return EditableOutcome::Unhandled;
                 }
+                let command = input.modifiers.command();
                 let motion = match input.key {
-                    Key::Named(NamedKey::Home) if input.modifiers.control => {
-                        EditorMotion::BufferStart
-                    }
-                    Key::Named(NamedKey::End) if input.modifiers.control => EditorMotion::BufferEnd,
+                    Key::Named(NamedKey::Home) if command => EditorMotion::BufferStart,
+                    Key::Named(NamedKey::End) if command => EditorMotion::BufferEnd,
                     Key::Named(NamedKey::Home) => EditorMotion::Home,
                     Key::Named(NamedKey::End) => EditorMotion::End,
-                    Key::Named(NamedKey::ArrowLeft) if input.modifiers.control => {
-                        EditorMotion::WordLeft
-                    }
-                    Key::Named(NamedKey::ArrowRight) if input.modifiers.control => {
-                        EditorMotion::WordRight
-                    }
+                    Key::Named(NamedKey::ArrowLeft) if command => EditorMotion::WordLeft,
+                    Key::Named(NamedKey::ArrowRight) if command => EditorMotion::WordRight,
                     Key::Named(NamedKey::ArrowLeft) => EditorMotion::Left,
                     Key::Named(NamedKey::ArrowRight) => EditorMotion::Right,
                     Key::Named(NamedKey::ArrowUp) => EditorMotion::Up,
@@ -603,12 +654,11 @@ impl Ui {
                 EditableOutcome::Consumed(None)
             }
             Key::Character(text) => {
-                if input.modifiers.control || input.modifiers.alt || input.modifiers.super_key {
-                    if input.modifiers.control
-                        && !input.modifiers.alt
-                        && !input.modifiers.super_key
-                        && text.chars().count() == 1
-                    {
+                if input.modifiers.alt {
+                    return EditableOutcome::Unhandled;
+                }
+                if input.modifiers.command() {
+                    if text.chars().count() == 1 {
                         let shortcut = text
                             .chars()
                             .next()

@@ -1155,6 +1155,52 @@ fn hit_leaf_byte(engine: &mut TextEngine, leaf: &RichLeafLayout, x: f32, y: f32)
     clamp_byte(&leaf.text, cursor.index())
 }
 
+fn hit_leaf_index(layout: &RichDocumentLayout, x: f32, y: f32) -> usize {
+    layout
+        .leaves
+        .iter()
+        .enumerate()
+        .filter(|(_, leaf)| {
+            y >= leaf.origin.y && y <= leaf.origin.y + leaf.size.height.max(leaf.format.size)
+        })
+        .min_by(|(_, left), (_, right)| {
+            let left_distance = if x < left.origin.x {
+                left.origin.x - x
+            } else if x > left.origin.x + left.width {
+                x - (left.origin.x + left.width)
+            } else {
+                0.0
+            };
+            let right_distance = if x < right.origin.x {
+                right.origin.x - x
+            } else if x > right.origin.x + right.width {
+                x - (right.origin.x + right.width)
+            } else {
+                0.0
+            };
+            left_distance
+                .partial_cmp(&right_distance)
+                .unwrap_or(Ordering::Equal)
+        })
+        .map(|(index, _)| index)
+        .or_else(|| {
+            layout
+                .leaves
+                .iter()
+                .enumerate()
+                .min_by(|(_, left), (_, right)| {
+                    let left_center = left.origin.y + left.size.height * 0.5;
+                    let right_center = right.origin.y + right.size.height * 0.5;
+                    (left_center - y)
+                        .abs()
+                        .partial_cmp(&(right_center - y).abs())
+                        .unwrap_or(Ordering::Equal)
+                })
+                .map(|(index, _)| index)
+        })
+        .unwrap_or(0)
+}
+
 fn caret_in_leaf(engine: &mut TextEngine, leaf: &RichLeafLayout, byte: usize) -> Rect {
     let layout = build_leaf_parley(engine, leaf);
     let cursor =
@@ -3207,50 +3253,7 @@ impl RichTextEditor {
             self.revision += 1;
             return true;
         }
-        let leaf_index = layout
-            .leaves
-            .iter()
-            .enumerate()
-            .filter(|(_, leaf)| {
-                y >= leaf.origin.y && y <= leaf.origin.y + leaf.size.height.max(leaf.format.size)
-            })
-            .min_by(|(_, left), (_, right)| {
-                let left_distance = if x < left.origin.x {
-                    left.origin.x - x
-                } else if x > left.origin.x + left.width {
-                    x - (left.origin.x + left.width)
-                } else {
-                    0.0
-                };
-                let right_distance = if x < right.origin.x {
-                    right.origin.x - x
-                } else if x > right.origin.x + right.width {
-                    x - (right.origin.x + right.width)
-                } else {
-                    0.0
-                };
-                left_distance
-                    .partial_cmp(&right_distance)
-                    .unwrap_or(Ordering::Equal)
-            })
-            .map(|(index, _)| index)
-            .or_else(|| {
-                layout
-                    .leaves
-                    .iter()
-                    .enumerate()
-                    .min_by(|(_, left), (_, right)| {
-                        let left_center = left.origin.y + left.size.height * 0.5;
-                        let right_center = right.origin.y + right.size.height * 0.5;
-                        (left_center - y)
-                            .abs()
-                            .partial_cmp(&(right_center - y).abs())
-                            .unwrap_or(Ordering::Equal)
-                    })
-                    .map(|(index, _)| index)
-            })
-            .unwrap_or(0)
-            .min(self.leaves().len().saturating_sub(1));
+        let leaf_index = hit_leaf_index(layout, x, y).min(self.leaves().len().saturating_sub(1));
         let leaf = &layout.leaves[leaf_index];
         let local_x = x - leaf.origin.x;
         let local_y = y - leaf.origin.y;
@@ -3263,6 +3266,96 @@ impl RichTextEditor {
             RichDocumentPos {
                 leaf: leaf_index,
                 byte,
+            },
+        )
+    }
+
+    pub fn select_word_at(
+        &mut self,
+        engine: &mut TextEngine,
+        layout: &RichDocumentLayout,
+        x: f32,
+        y: f32,
+    ) -> bool {
+        self.leave_preedit();
+        let leaves = self.leaves();
+        if layout.leaves.is_empty() || leaves.is_empty() {
+            return self.select_range_at(engine, layout, x, y, true);
+        }
+        let leaf_index = hit_leaf_index(layout, x, y).min(leaves.len() - 1);
+        let leaf = &layout.leaves[leaf_index];
+        let parley_layout = build_leaf_parley(engine, leaf);
+        let selection =
+            Selection::word_from_point(&parley_layout, x - leaf.origin.x, y - leaf.origin.y);
+        let anchor = RichDocumentPos {
+            leaf: leaf_index,
+            byte: clamp_byte(&leaf.text, selection.anchor().index()),
+        };
+        let focus = RichDocumentPos {
+            leaf: leaf_index,
+            byte: clamp_byte(&leaf.text, selection.focus().index()),
+        };
+        self.set_selection(anchor, focus)
+    }
+
+    pub fn select_line_at(
+        &mut self,
+        engine: &mut TextEngine,
+        layout: &RichDocumentLayout,
+        x: f32,
+        y: f32,
+    ) -> bool {
+        self.leave_preedit();
+        let leaves = self.leaves();
+        if layout.leaves.is_empty() || leaves.is_empty() {
+            return self.select_range_at(engine, layout, x, y, false);
+        }
+        let leaf_index = hit_leaf_index(layout, x, y).min(leaves.len() - 1);
+        let leaf = &layout.leaves[leaf_index];
+        let parley_layout = build_leaf_parley(engine, leaf);
+        let selection =
+            Selection::hard_line_from_point(&parley_layout, x - leaf.origin.x, y - leaf.origin.y);
+        let anchor = RichDocumentPos {
+            leaf: leaf_index,
+            byte: clamp_byte(&leaf.text, selection.anchor().index()),
+        };
+        let focus = RichDocumentPos {
+            leaf: leaf_index,
+            byte: clamp_byte(&leaf.text, selection.focus().index()),
+        };
+        self.set_selection(anchor, focus)
+    }
+
+    fn select_range_at(
+        &mut self,
+        engine: &mut TextEngine,
+        layout: &RichDocumentLayout,
+        x: f32,
+        y: f32,
+        word: bool,
+    ) -> bool {
+        self.ensure_paragraph();
+        let leaf = layout.leaves.first();
+        let Some(leaf) = leaf else {
+            return self.set_selection(
+                RichDocumentPos { leaf: 0, byte: 0 },
+                RichDocumentPos { leaf: 0, byte: 0 },
+            );
+        };
+        let parley_layout = build_leaf_parley(engine, leaf);
+        let selection = if word {
+            Selection::word_from_point(&parley_layout, x, y)
+        } else {
+            Selection::hard_line_from_point(&parley_layout, x, y)
+        };
+        self.set_selection(
+            RichDocumentPos {
+                leaf: 0,
+                byte: clamp_byte(&leaf.text, selection.anchor().index()),
+            },
+            RichDocumentPos {
+                leaf: 0,
+                byte: clamp_byte(&leaf.text, selection.focus().index()),
             },
         )
     }

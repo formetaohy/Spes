@@ -87,12 +87,15 @@ pub fn semantic_access_node_id(id: SemanticId) -> AccessNodeId {
 }
 
 fn rich_access_hash(editor: u64, key: u64) -> u64 {
-    let mut hash = editor ^ 0xcbf29ce484222325;
-    hash ^= key;
-    hash = hash.wrapping_mul(0x100000001b3);
-    hash ^= hash >> 33;
-    hash = hash.wrapping_mul(0xff51afd7ed558ccd);
-    hash ^ (hash >> 33)
+    let mut hash = mix_hash(editor ^ 0x517cc1b727220a95);
+    hash ^= mix_hash(key.wrapping_add(0x9e3779b97f4a7c15));
+    mix_hash(hash)
+}
+
+fn mix_hash(mut value: u64) -> u64 {
+    value = (value ^ (value >> 30)).wrapping_mul(0xbf58476d1ce4e5b9);
+    value = (value ^ (value >> 27)).wrapping_mul(0x94d049bb133111eb);
+    value ^ (value >> 31)
 }
 
 pub fn text_run_node_id(id: NodeId, index: usize) -> AccessNodeId {
@@ -821,6 +824,28 @@ mod tests {
             })
             .cloned()
             .unwrap_or_else(|| panic!("the menu panel row {label:?} exists"))
+    }
+
+    #[test]
+    fn accessible_node_ids_stay_distinct_across_editors_and_runs() {
+        let mut ids = std::collections::HashSet::new();
+        for editor in 1..=64u64 {
+            for index in 0..=32usize {
+                assert!(
+                    ids.insert(text_run_node_id(NodeId::from_u64(editor), index)),
+                    "text run ids are unique"
+                );
+            }
+            for key in 1..=32u64 {
+                assert!(
+                    ids.insert(semantic_access_node_id(SemanticId::Rich {
+                        editor: NodeId::from_u64(editor),
+                        key,
+                    })),
+                    "rich node ids are unique"
+                );
+            }
+        }
     }
 
     #[test]

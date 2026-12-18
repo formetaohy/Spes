@@ -524,6 +524,75 @@ impl TextEditor {
         true
     }
 
+    pub fn delete_word_backward(&mut self, engine: &mut TextEngine) -> bool {
+        if let Some(range) = self.selection_range() {
+            self.preedit = None;
+            self.record();
+            self.replace(range.start, range.end, "");
+            self.anchor = range.start;
+            self.anchor_affinity = Affinity::Downstream;
+            self.focus = range.start;
+            self.focus_affinity = Affinity::Downstream;
+            self.touch();
+            return true;
+        }
+        if self.focus == 0 {
+            return false;
+        }
+        self.ensure_layout(engine);
+        let previous = {
+            let layout = self.layout.as_ref().expect("the editor layout exists");
+            Cursor::from_byte_index(layout, self.focus, self.focus_affinity)
+                .previous_visual_word(layout)
+        };
+        if previous.index() == self.focus || previous.index() > self.focus {
+            return false;
+        }
+        self.preedit = None;
+        self.record();
+        self.replace(previous.index(), self.focus, "");
+        self.anchor = previous.index();
+        self.anchor_affinity = Affinity::Downstream;
+        self.focus = previous.index();
+        self.focus_affinity = Affinity::Downstream;
+        self.touch();
+        true
+    }
+
+    pub fn delete_word_forward(&mut self, engine: &mut TextEngine) -> bool {
+        if let Some(range) = self.selection_range() {
+            self.preedit = None;
+            self.record();
+            self.replace(range.start, range.end, "");
+            self.anchor = range.start;
+            self.anchor_affinity = Affinity::Downstream;
+            self.focus = range.start;
+            self.focus_affinity = Affinity::Downstream;
+            self.touch();
+            return true;
+        }
+        if self.focus >= self.content.len() {
+            return false;
+        }
+        self.ensure_layout(engine);
+        let next = {
+            let layout = self.layout.as_ref().expect("the editor layout exists");
+            Cursor::from_byte_index(layout, self.focus, self.focus_affinity)
+                .next_visual_word(layout)
+        };
+        if next.index() == self.focus || next.index() < self.focus {
+            return false;
+        }
+        self.preedit = None;
+        self.record();
+        self.replace(self.focus, next.index(), "");
+        self.anchor = self.focus;
+        self.anchor_affinity = Affinity::Downstream;
+        self.focus_affinity = Affinity::Downstream;
+        self.touch();
+        true
+    }
+
     pub fn enter(&mut self, _engine: &mut TextEngine) -> bool {
         self.insert("\n")
     }
@@ -613,6 +682,46 @@ impl TextEditor {
         if self.focus != index || self.focus_affinity != affinity {
             self.focus = index;
             self.focus_affinity = affinity;
+            self.touch();
+        }
+    }
+
+    pub fn select_word_at(&mut self, engine: &mut TextEngine, x: f32, y: f32, width: f32) {
+        self.set_width(width);
+        self.ensure_layout(engine);
+        let (anchor, focus) = {
+            let layout = self.layout.as_ref().expect("the editor layout exists");
+            let selection = Selection::word_from_point(layout, x, y);
+            (selection.anchor(), selection.focus())
+        };
+        self.set_selection_cursors(anchor, focus);
+    }
+
+    pub fn select_line_at(&mut self, engine: &mut TextEngine, x: f32, y: f32, width: f32) {
+        self.set_width(width);
+        self.ensure_layout(engine);
+        let (anchor, focus) = {
+            let layout = self.layout.as_ref().expect("the editor layout exists");
+            let selection = Selection::hard_line_from_point(layout, x, y);
+            (selection.anchor(), selection.focus())
+        };
+        self.set_selection_cursors(anchor, focus);
+    }
+
+    fn set_selection_cursors(&mut self, anchor: Cursor, focus: Cursor) {
+        let anchor_index = anchor.index();
+        let anchor_affinity = anchor.affinity();
+        let focus_index = focus.index();
+        let focus_affinity = focus.affinity();
+        if self.anchor != anchor_index
+            || self.focus != focus_index
+            || self.anchor_affinity != anchor_affinity
+            || self.focus_affinity != focus_affinity
+        {
+            self.anchor = anchor_index;
+            self.anchor_affinity = anchor_affinity;
+            self.focus = focus_index;
+            self.focus_affinity = focus_affinity;
             self.touch();
         }
     }

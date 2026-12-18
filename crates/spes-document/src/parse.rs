@@ -1,10 +1,14 @@
 use crate::action::{Action, parse_action};
-use crate::animation::{Animation, AnimationGroup, Keyframe, KeyframeTrack};
+use crate::animation::{
+    Animation, AnimationGroup, AnimationTimeline, Keyframe, KeyframeTrack, TimelineAxis,
+    TimelineRange,
+};
 use crate::document::Document;
 use crate::machine::Machine;
 use crate::menu::parse_menu;
 use crate::node::{Binding, Node, NodeId, NodeKind, NodeTemplate, TextSpan};
 use crate::popover::{PopoverPlacement, PopoverSpec};
+use crate::query::SizeQuery;
 use crate::style::{
     Align, AlignContent, AlignSelf, Background, BlendMode, BoxShadow, CursorStyle, Dimension,
     Direction, Display, Easing, FilterMatrix, FlexWrap, FontFeature, FontStretch, FontStyle,
@@ -51,6 +55,7 @@ pub fn parse_document(text: &str) -> DocumentFile {
                     | "components"
                     | "machines"
                     | "animations"
+                    | "queries"
                     | "menus"
                     | "app_menu"
                     | "window"
@@ -157,6 +162,20 @@ pub fn parse_document(text: &str) -> DocumentFile {
         Some(other) => panic!("animations must be a table, found {other:?}"),
         None => HashMap::new(),
     };
+    let queries = match root.get("queries") {
+        Some(Toml::Table(table)) => table
+            .iter()
+            .map(|(name, value)| {
+                assert!(!name.is_empty(), "a query name is non-empty");
+                let table = value
+                    .as_table()
+                    .unwrap_or_else(|| panic!("query {name:?} is a table"));
+                (name.clone(), SizeQuery::parse(table))
+            })
+            .collect(),
+        Some(other) => panic!("queries must be a table, found {other:?}"),
+        None => BTreeMap::new(),
+    };
     let menus = match root.get("menus") {
         Some(Toml::Table(table)) => table
             .iter()
@@ -206,6 +225,7 @@ pub fn parse_document(text: &str) -> DocumentFile {
             keymap,
             machines,
             animations,
+            queries,
             theme,
             menus,
             app_menu,
@@ -253,6 +273,7 @@ struct DocumentSections {
     keymap: HashMap<KeyChord, String>,
     machines: HashMap<String, Machine>,
     animations: HashMap<String, Animation>,
+    queries: BTreeMap<String, SizeQuery>,
     theme: ThemeSet,
     menus: HashMap<String, crate::menu::Menu>,
     app_menu: Option<String>,
@@ -266,6 +287,7 @@ fn build_document(ui: &Table, sections: DocumentSections) -> Document {
         keymap,
         machines,
         animations,
+        queries,
         theme,
         menus,
         app_menu,
@@ -284,6 +306,7 @@ fn build_document(ui: &Table, sections: DocumentSections) -> Document {
     document.set_interactions(actions, keymap);
     document.set_machines(machines);
     document.set_animations(animations);
+    document.set_queries(queries);
     document.set_theme(theme);
     document.set_menus(menus);
     document.set_app_menu(app_menu);
@@ -604,6 +627,7 @@ const NODE_KEYS: &[&str] = &[
     "live",
     "animation",
     "states",
+    "variants",
     "transition",
     "children",
     "display",
@@ -769,6 +793,14 @@ fn parse_node(table: &Table, scope: Option<&Scope>, name: Option<String>) -> Nod
         Some(value) => parse_states(value.as_table().expect("states is a table of state tables")),
         None => StateStyles::default(),
     };
+    let variants = match table.get("variants") {
+        Some(value) => parse_variants(
+            value
+                .as_table()
+                .expect("variants is a table of style tables"),
+        ),
+        None => BTreeMap::new(),
+    };
     let transition = match table.get("transition") {
         Some(value) => parse_transition(value.as_table().expect("transition is a table")),
         None => Transition::Instant,
@@ -873,6 +905,7 @@ fn parse_node(table: &Table, scope: Option<&Scope>, name: Option<String>) -> Nod
         .with_style(style)
         .with_style_bindings(layer.bindings)
         .with_states(states)
+        .with_variants(variants)
         .with_transition(transition)
         .with_visible(visible)
         .with_disabled(disabled)
@@ -1043,6 +1076,21 @@ fn parse_states(table: &Table) -> StateStyles {
     states
 }
 
+fn parse_variants(table: &Table) -> BTreeMap<String, StyleLayer> {
+    table
+        .iter()
+        .map(|(query, value)| {
+            assert!(!query.is_empty(), "a variant names a query");
+            let layer = parse_style_layer(
+                value
+                    .as_table()
+                    .unwrap_or_else(|| panic!("variant {query:?} must be a table")),
+            );
+            (query.clone(), layer)
+        })
+        .collect()
+}
+
 fn parse_style_layer(table: &Table) -> StyleLayer {
     let mut layer = StyleLayer::default();
     for (key, value) in table {
@@ -1059,9 +1107,10 @@ fn parse_node_style(table: &Table) -> StyleLayer {
             | "focusable" | "role" | "label" | "description" | "placeholder" | "tooltip"
             | "checked" | "selected" | "expanded" | "value" | "min" | "max" | "step" | "jump"
             | "on_change" | "multiselectable" | "sort" | "required" | "read_only" | "live"
-            | "animation" | "states" | "transition" | "children" | "for_each" | "item_extent"
-            | "item_key" | "on_click" | "on_drop" | "window_action" | "drop_target" | "modal"
-            | "drag_source" | "popover" | "keys" | "menu" | "context_menu" => {}
+            | "animation" | "states" | "variants" | "transition" | "children" | "for_each"
+            | "item_extent" | "item_key" | "on_click" | "on_drop" | "window_action"
+            | "drop_target" | "modal" | "drag_source" | "popover" | "keys" | "menu"
+            | "context_menu" => {}
             _ => parse_style_entry(&mut layer, key, value, is_style_property),
         }
     }
@@ -1898,8 +1947,14 @@ fn parse_animation(name: &str, table: &Table, stack: &mut Vec<String>) -> Animat
                     .expect("an animation child is an animation name");
                 parse_animation(child, table, stack)
             })
-            .collect();
+            .collect::<Vec<_>>();
         stack.pop();
+        for child in &children {
+            assert!(
+                child.is_time_based(),
+                "animation group children are time-based animations"
+            );
+        }
         return Animation::Group(AnimationGroup {
             delay_ms,
             stagger_ms,
@@ -1910,21 +1965,42 @@ fn parse_animation(name: &str, table: &Table, stack: &mut Vec<String>) -> Animat
         assert!(
             matches!(
                 key.as_str(),
-                "duration_ms" | "delay_ms" | "easing" | "keyframes"
+                "duration_ms" | "delay_ms" | "easing" | "keyframes" | "timeline"
             ),
             "unknown animation property {key:?}"
         );
     }
-    let duration_ms = parse_optional_number(raw, "duration_ms", 0.0);
-    assert!(
-        duration_ms.is_finite() && duration_ms > 0.0,
-        "animation duration is positive and finite"
-    );
-    let delay_ms = parse_optional_number(raw, "delay_ms", 0.0);
-    assert!(
-        delay_ms.is_finite() && delay_ms >= 0.0,
-        "animation delay is non-negative and finite"
-    );
+    let timeline = match raw.get("timeline") {
+        Some(value) => parse_timeline(value),
+        None => AnimationTimeline::Time,
+    };
+    let driven = !timeline.is_time();
+    if driven {
+        assert!(
+            !raw.contains_key("duration_ms") && !raw.contains_key("delay_ms"),
+            "a timeline-driven animation does not declare duration_ms or delay_ms"
+        );
+    }
+    let duration_ms = if driven {
+        1.0
+    } else {
+        let duration_ms = parse_optional_number(raw, "duration_ms", 0.0);
+        assert!(
+            duration_ms.is_finite() && duration_ms > 0.0,
+            "animation duration is positive and finite"
+        );
+        duration_ms
+    };
+    let delay_ms = if driven {
+        0.0
+    } else {
+        let delay_ms = parse_optional_number(raw, "delay_ms", 0.0);
+        assert!(
+            delay_ms.is_finite() && delay_ms >= 0.0,
+            "animation delay is non-negative and finite"
+        );
+        delay_ms
+    };
     let easing = match raw.get("easing") {
         Some(value) => parse_easing(value.as_str().expect("easing is a string")),
         None => Easing::Linear,
@@ -2004,7 +2080,93 @@ fn parse_animation(name: &str, table: &Table, stack: &mut Vec<String>) -> Animat
         delay_ms,
         easing,
         keyframes,
+        timeline,
     })
+}
+
+fn parse_timeline(value: &Toml) -> AnimationTimeline {
+    let name = match value {
+        Toml::String(name) => name.as_str(),
+        Toml::Table(table) => {
+            for key in table.keys() {
+                assert!(
+                    matches!(key.as_str(), "kind" | "container" | "axis" | "range"),
+                    "unknown timeline property {key:?}"
+                );
+            }
+            let kind = table
+                .get("kind")
+                .expect("a timeline table declares its kind")
+                .as_str()
+                .expect("a timeline kind is a string");
+            if kind == "time" {
+                assert!(table.len() == 1, "a time timeline declares only its kind");
+                return AnimationTimeline::Time;
+            }
+            let container = table.get("container").map(|value| {
+                let name = value
+                    .as_str()
+                    .expect("a timeline container names a node")
+                    .to_string();
+                assert!(!name.is_empty(), "a timeline container name is non-empty");
+                name
+            });
+            let axis = match table.get("axis") {
+                Some(value) => {
+                    TimelineAxis::parse(value.as_str().expect("a timeline axis is a string"))
+                }
+                None => TimelineAxis::Vertical,
+            };
+            let range = match table.get("range") {
+                Some(value) => {
+                    let Toml::Array(items) = value else {
+                        panic!("a timeline range is an [start, end] pair");
+                    };
+                    assert_eq!(items.len(), 2, "a timeline range declares two numbers");
+                    let start = timeline_number(&items[0]);
+                    let end = timeline_number(&items[1]);
+                    TimelineRange::new(start, end)
+                }
+                None => TimelineRange::default(),
+            };
+            return match kind {
+                "scroll" => AnimationTimeline::Scroll {
+                    container,
+                    axis,
+                    range,
+                },
+                "view" => AnimationTimeline::View {
+                    container,
+                    axis,
+                    range,
+                },
+                other => panic!("unknown timeline kind {other:?}"),
+            };
+        }
+        other => panic!("a timeline is a kind name or a table, found {other:?}"),
+    };
+    match name {
+        "time" => AnimationTimeline::Time,
+        "scroll" => AnimationTimeline::Scroll {
+            container: None,
+            axis: TimelineAxis::Vertical,
+            range: TimelineRange::default(),
+        },
+        "view" => AnimationTimeline::View {
+            container: None,
+            axis: TimelineAxis::Vertical,
+            range: TimelineRange::default(),
+        },
+        other => panic!("unknown timeline {other:?}"),
+    }
+}
+
+fn timeline_number(value: &Toml) -> f32 {
+    match value {
+        Toml::Integer(number) => *number as f32,
+        Toml::Float(number) => *number as f32,
+        other => panic!("a timeline number is numeric, found {other:?}"),
+    }
 }
 
 fn parse_filter_matrix(value: &Value) -> FilterMatrix {

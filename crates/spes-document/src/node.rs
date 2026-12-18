@@ -3,7 +3,7 @@ use crate::popover::{POPOVER_Z_INDEX, PopoverSpec};
 use crate::range::NumericValue;
 use crate::style::{
     LiveRegion, Position, Role, SortDirection, StateFlags, StateStyles, Style, StyleBinding,
-    TextStylePatch, Transition,
+    StyleLayer, TextStylePatch, Transition,
 };
 use crate::validation::Validation;
 use crate::window::WindowAction;
@@ -12,7 +12,7 @@ use spes_data::{
 };
 use spes_input::KeyChord;
 use std::borrow::Cow;
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 
 slotmap::new_key_type! {
     pub struct NodeId;
@@ -185,6 +185,7 @@ pub struct Node {
     style: Style,
     style_bindings: Vec<StyleBinding>,
     states: StateStyles,
+    variants: BTreeMap<String, StyleLayer>,
     transition: Transition,
     animation: Option<String>,
     scope: Option<Scope>,
@@ -235,6 +236,7 @@ impl Node {
             style: Style::default(),
             style_bindings: Vec::new(),
             states: StateStyles::default(),
+            variants: BTreeMap::new(),
             transition: Transition::Instant,
             animation: None,
             scope: None,
@@ -278,6 +280,11 @@ impl Node {
 
     pub fn with_states(mut self, states: StateStyles) -> Self {
         self.states = states;
+        self
+    }
+
+    pub fn with_variants(mut self, variants: BTreeMap<String, StyleLayer>) -> Self {
+        self.variants = variants;
         self
     }
 
@@ -616,6 +623,14 @@ impl Node {
         &self.states
     }
 
+    pub fn variants(&self) -> &BTreeMap<String, StyleLayer> {
+        &self.variants
+    }
+
+    pub fn has_variants(&self) -> bool {
+        !self.variants.is_empty()
+    }
+
     pub fn transition(&self) -> Transition {
         self.transition
     }
@@ -740,11 +755,29 @@ impl Node {
     }
 
     pub fn resolve_style(&self, store: &Store, scope: Option<&Scope>, flags: StateFlags) -> Style {
+        self.resolve_style_with(store, scope, flags, &[])
+    }
+
+    pub fn resolve_style_with(
+        &self,
+        store: &Store,
+        scope: Option<&Scope>,
+        flags: StateFlags,
+        active_variants: &[String],
+    ) -> Style {
         let mut style = self.style.clone();
         crate::parse::apply_style_bindings(&mut style, &self.style_bindings, store, scope);
         let apply = |style: &mut Style, layer: &crate::style::StyleLayer| {
             crate::parse::apply_style_layer(style, layer, store, scope);
         };
+        for (name, layer) in &self.variants {
+            if active_variants
+                .binary_search_by(|candidate| candidate.as_str().cmp(name.as_str()))
+                .is_ok()
+            {
+                apply(&mut style, layer);
+            }
+        }
         if flags.disabled {
             if let Some(layer) = &self.states.disabled {
                 apply(&mut style, layer);
@@ -778,7 +811,16 @@ impl Node {
         self.resolve_with_flags(store, StateFlags::default())
     }
 
-    pub fn resolve_with_flags(&self, store: &Store, mut flags: StateFlags) -> ResolvedNode {
+    pub fn resolve_with_flags(&self, store: &Store, flags: StateFlags) -> ResolvedNode {
+        self.resolve_with_flags_and_variants(store, flags, &[])
+    }
+
+    pub fn resolve_with_flags_and_variants(
+        &self,
+        store: &Store,
+        mut flags: StateFlags,
+        active_variants: &[String],
+    ) -> ResolvedNode {
         let scope = self.scope.as_ref();
         let visible = self.visible.resolve_scoped(store, scope).as_bool();
         let disabled = self.disabled.resolve_scoped(store, scope).as_bool();
@@ -868,7 +910,7 @@ impl Node {
         let validation_error = self.validate(text.as_deref().unwrap_or(""));
         flags.disabled = disabled;
         flags.invalid = validation_error.is_some();
-        let mut style = self.resolve_style(store, scope, flags);
+        let mut style = self.resolve_style_with(store, scope, flags, active_variants);
         if self.popover.is_some() {
             style.position = Position::Fixed;
             if style.z_index.is_none() {
@@ -970,6 +1012,9 @@ impl Node {
         .into_iter()
         .flatten()
         {
+            paths.extend(layer.dependencies(scope));
+        }
+        for layer in self.variants.values() {
             paths.extend(layer.dependencies(scope));
         }
         paths
