@@ -37,6 +37,18 @@ impl Store {
 
     pub fn set(&mut self, path: &Path, value: Value) -> bool {
         let slot = slot_mut(&mut self.root, path);
+        let next = merge_value(slot, value);
+        if *slot == next {
+            return false;
+        }
+        *slot = next;
+        self.revision += 1;
+        self.dirty.push(path.clone());
+        true
+    }
+
+    pub fn set_exact(&mut self, path: &Path, value: Value) -> bool {
+        let slot = slot_mut(&mut self.root, path);
         if *slot == value {
             return false;
         }
@@ -50,6 +62,9 @@ impl Store {
         let slot = slot_mut(&mut self.root, path);
         let before = slot.clone();
         change(slot);
+        if matches!(before, Value::RichText(_)) && matches!(slot, Value::Text(_)) {
+            *slot = merge_value(&before, slot.clone());
+        }
         if *slot == before {
             return false;
         }
@@ -60,6 +75,14 @@ impl Store {
 
     pub fn take_dirty(&mut self) -> Vec<Path> {
         std::mem::take(&mut self.dirty)
+    }
+}
+
+fn merge_value(existing: &Value, incoming: Value) -> Value {
+    match (existing, incoming) {
+        (Value::RichText(old), Value::Text(text)) => Value::RichText(old.with_text(&text)),
+        (Value::RichText(old), Value::RichText(new)) => Value::RichText(old.merged_with(&new)),
+        (_, incoming) => incoming,
     }
 }
 
@@ -103,6 +126,53 @@ mod tests {
     fn list_indexes_resolve() {
         let store = store();
         assert_eq!(store.expect(&Path::parse("user.tags.1")).as_text(), "b");
+    }
+
+    #[test]
+    fn rich_text_data_round_trips_and_merges_store_updates() {
+        let value = Value::parse_toml(
+            r##"
+            [note]
+            text = "Hello world"
+            spans = [
+                { start = 0, end = 5, color = "#ff0000" },
+            ]
+            "##,
+        );
+        let note = value
+            .as_table()
+            .get("note")
+            .expect("note exists")
+            .as_rich_text();
+        assert_eq!(note.text(), "Hello world");
+        assert_eq!(note.spans().len(), 1);
+        let mut store = Store::new(value);
+        let path = Path::parse("note");
+        assert!(store.set(&path, Value::Text("Hello brave world".into())));
+        let merged = store.expect(&path).as_rich_text();
+        assert_eq!(merged.text(), "Hello brave world");
+        assert_eq!(merged.spans().len(), 1);
+        assert_eq!((merged.spans()[0].start, merged.spans()[0].end), (0, 5));
+        assert!(store.modify(&path, |value| {
+            *value = Value::Text("Hello brave wide world".into());
+        }));
+        let merged = store.expect(&path).as_rich_text();
+        assert_eq!(merged.text(), "Hello brave wide world");
+        assert_eq!((merged.spans()[0].start, merged.spans()[0].end), (0, 5));
+        let update = Value::RichText(crate::RichText::new(
+            "Hello brave wide world",
+            vec![crate::RichTextSpan::new(
+                6,
+                11,
+                [("font_weight".to_string(), Value::Int(700))]
+                    .into_iter()
+                    .collect(),
+            )],
+        ));
+        assert!(store.set(&path, update));
+        let merged = store.expect(&path).as_rich_text();
+        assert_eq!(merged.spans().len(), 2);
+        assert_eq!((merged.spans()[1].start, merged.spans()[1].end), (6, 11));
     }
 
     #[test]

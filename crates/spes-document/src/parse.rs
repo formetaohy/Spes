@@ -6,8 +6,9 @@ use crate::style::{
     Align, Background, BlendMode, BoxShadow, Dimension, Direction, Display, Easing, FontFeature,
     FontStretch, FontStyle, FontVariation, Gradient, GradientDirection, GradientStop,
     ImageBackground, ImageFit, Justify, Overflow, Position, Role, STYLE_PROPERTIES, Spring,
-    StateStyles, Style, StyleBinding, StyleLayer, StylePatch, TextAlign, TextDecoration, TextWrap,
-    Transition, UnderlineStyle, is_style_property, is_text_style_property,
+    StateStyles, Style, StyleBinding, StyleLayer, StylePatch, TextAlign, TextDecoration,
+    TextStylePatch, TextWrap, Transition, UnderlineStyle, is_style_property,
+    is_text_style_property,
 };
 use crate::validation::Validation;
 use spes_color::Color;
@@ -776,6 +777,103 @@ pub(crate) fn apply_text_style_property(patch: &mut StylePatch, key: &str, value
         "the style property {key:?} is not a text style property"
     );
     apply_style_property(patch, key, value);
+}
+
+pub fn text_style_patch_from_properties(properties: &BTreeMap<String, Value>) -> TextStylePatch {
+    let mut patch = StylePatch::default();
+    for (key, value) in properties {
+        apply_text_style_property(&mut patch, key, value);
+    }
+    patch.text_patch()
+}
+
+pub fn text_style_patch_to_properties(patch: &TextStylePatch) -> BTreeMap<String, Value> {
+    let mut properties = BTreeMap::new();
+    if let Some(color) = patch.color {
+        properties.insert("color".to_string(), color_to_value(color));
+    }
+    if let Some(size) = patch.size {
+        properties.insert("font_size".to_string(), Value::Float(f64::from(size)));
+    }
+    if let Some(line_height) = patch.line_height {
+        properties.insert(
+            "line_height".to_string(),
+            Value::Float(f64::from(line_height)),
+        );
+    }
+    if let Some(family) = &patch.family {
+        properties.insert("font_family".to_string(), Value::Text(family.clone()));
+    }
+    if let Some(weight) = patch.weight {
+        properties.insert("font_weight".to_string(), Value::Int(i64::from(weight)));
+    }
+    if let Some(style) = patch.style {
+        let name = match style {
+            FontStyle::Normal => "normal",
+            FontStyle::Italic => "italic",
+            FontStyle::Oblique => "oblique",
+        };
+        properties.insert("font_style".to_string(), Value::Text(name.to_string()));
+    }
+    if let Some(stretch) = patch.stretch {
+        let name = match stretch {
+            FontStretch::UltraCondensed => "ultra_condensed",
+            FontStretch::ExtraCondensed => "extra_condensed",
+            FontStretch::Condensed => "condensed",
+            FontStretch::SemiCondensed => "semi_condensed",
+            FontStretch::Normal => "normal",
+            FontStretch::SemiExpanded => "semi_expanded",
+            FontStretch::Expanded => "expanded",
+            FontStretch::ExtraExpanded => "extra_expanded",
+            FontStretch::UltraExpanded => "ultra_expanded",
+        };
+        properties.insert("font_stretch".to_string(), Value::Text(name.to_string()));
+    }
+    if let Some(features) = &patch.features {
+        let mut table = BTreeMap::new();
+        for feature in features {
+            let tag = std::str::from_utf8(&feature.tag).expect("font feature tags are ASCII");
+            table.insert(tag.to_string(), Value::Int(i64::from(feature.value)));
+        }
+        properties.insert("font_features".to_string(), Value::Table(table));
+    }
+    if let Some(variations) = &patch.variations {
+        let mut table = BTreeMap::new();
+        for variation in variations {
+            let tag = std::str::from_utf8(&variation.tag).expect("font variation tags are ASCII");
+            table.insert(tag.to_string(), Value::Float(f64::from(variation.value)));
+        }
+        properties.insert("font_variations".to_string(), Value::Table(table));
+    }
+    if let Some(decoration) = patch.decoration {
+        let mut tokens = Vec::new();
+        match decoration.underline {
+            UnderlineStyle::None => {}
+            UnderlineStyle::Single => tokens.push("underline"),
+            UnderlineStyle::Double => tokens.push("double_underline"),
+        }
+        if decoration.strikethrough {
+            tokens.push("strikethrough");
+        }
+        if decoration.overline {
+            tokens.push("overline");
+        }
+        let value = if tokens.is_empty() {
+            "none".to_string()
+        } else {
+            tokens.join(" ")
+        };
+        properties.insert("text_decoration".to_string(), Value::Text(value));
+    }
+    if let Some(color) = patch.decoration_color {
+        properties.insert("text_decoration_color".to_string(), color_to_value(color));
+    }
+    properties
+}
+
+fn color_to_value(color: Color) -> Value {
+    let [red, green, blue, alpha] = color.to_rgba8();
+    Value::Text(format!("#{red:02x}{green:02x}{blue:02x}{alpha:02x}"))
 }
 
 pub(crate) fn apply_style_property(patch: &mut StylePatch, key: &str, value: &Value) {

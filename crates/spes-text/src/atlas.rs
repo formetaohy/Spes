@@ -104,6 +104,7 @@ pub struct GlyphAtlas {
     pages: Vec<Page>,
     entries: HashMap<GlyphKey, Entry>,
     revision: u64,
+    placement: u64,
     frame: u64,
 }
 
@@ -123,6 +124,7 @@ impl GlyphAtlas {
             pages: vec![Page::new(size)],
             entries: HashMap::new(),
             revision: 1,
+            placement: 0,
             frame: 0,
         }
     }
@@ -165,6 +167,20 @@ impl GlyphAtlas {
 
     pub fn revision(&self) -> u64 {
         self.revision
+    }
+
+    pub fn placement(&self) -> u64 {
+        self.placement
+    }
+
+    pub fn touch(&mut self, key: &GlyphKey) -> bool {
+        match self.entries.get_mut(key) {
+            Some(entry) => {
+                entry.last_used = self.frame;
+                true
+            }
+            None => false,
+        }
     }
 
     pub fn glyph(&mut self, engine: &mut TextEngine, key: GlyphKey) -> AtlasGlyph {
@@ -267,10 +283,12 @@ impl GlyphAtlas {
         };
         let entry = self.entries.remove(&key).expect("the evicted entry exists");
         self.pages[entry.glyph.page as usize].free.push(entry.alloc);
+        self.placement += 1;
         true
     }
 
     fn compact(&mut self, index: usize) {
+        self.placement += 1;
         let old_pixels = std::mem::take(&mut self.pages[index].pixels);
         let stride = self.size as usize * 4;
         let mut keys: Vec<(GlyphKey, u32, u32)> = self

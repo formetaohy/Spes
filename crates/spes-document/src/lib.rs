@@ -10,7 +10,9 @@ pub use action::{Action, ActionOp, ValueExpr};
 pub use document::{Document, DocumentChange};
 pub use machine::Machine;
 pub use node::{Binding, Node, NodeId, NodeKind, ResolvedNode, ResolvedSpan, TextSpan};
-pub use parse::{DocumentFile, parse_document};
+pub use parse::{
+    DocumentFile, parse_document, text_style_patch_from_properties, text_style_patch_to_properties,
+};
 pub use style::{
     Align, Background, BlendMode, BoxShadow, Dimension, Direction, Display, Easing, FontFeature,
     FontStretch, FontStyle, FontVariation, Gradient, GradientDirection, GradientStop,

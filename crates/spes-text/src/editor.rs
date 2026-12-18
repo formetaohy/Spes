@@ -35,6 +35,16 @@ struct StyledRange {
     patch: TextFormatPatch,
 }
 
+#[derive(Clone, Debug, PartialEq)]
+struct EditorSnapshot {
+    content: String,
+    runs: Vec<StyledRange>,
+    anchor: usize,
+    focus: usize,
+}
+
+const UNDO_LIMIT: usize = 256;
+
 pub struct TextEditor {
     format: TextFormat,
     content: String,
@@ -45,6 +55,9 @@ pub struct TextEditor {
     anchor: usize,
     focus: usize,
     preedit: Option<Range<usize>>,
+    revision: u64,
+    undo: Vec<EditorSnapshot>,
+    redo: Vec<EditorSnapshot>,
 }
 
 impl TextEditor {
@@ -67,6 +80,9 @@ impl TextEditor {
             anchor: end,
             focus: end,
             preedit: None,
+            revision: 1,
+            undo: Vec::new(),
+            redo: Vec::new(),
         }
     }
 
@@ -87,11 +103,82 @@ impl TextEditor {
             anchor: 0,
             focus: 0,
             preedit: None,
+            revision: 1,
+            undo: Vec::new(),
+            redo: Vec::new(),
         };
         editor.set_rich_text(spans, format);
         editor.anchor = editor.content.len();
         editor.focus = editor.content.len();
         editor
+    }
+
+    pub fn revision(&self) -> u64 {
+        self.revision
+    }
+
+    pub fn can_undo(&self) -> bool {
+        !self.undo.is_empty()
+    }
+
+    pub fn can_redo(&self) -> bool {
+        !self.redo.is_empty()
+    }
+
+    fn touch(&mut self) {
+        self.revision += 1;
+    }
+
+    fn snapshot(&self) -> EditorSnapshot {
+        EditorSnapshot {
+            content: self.content.clone(),
+            runs: self.runs.clone(),
+            anchor: self.anchor,
+            focus: self.focus,
+        }
+    }
+
+    fn record(&mut self) {
+        self.undo.push(self.snapshot());
+        if self.undo.len() > UNDO_LIMIT {
+            self.undo.remove(0);
+        }
+        self.redo.clear();
+    }
+
+    fn restore(&mut self, snapshot: EditorSnapshot) {
+        self.content = snapshot.content;
+        self.runs = snapshot.runs;
+        self.anchor = snapshot.anchor;
+        self.focus = snapshot.focus;
+        self.preedit = None;
+        self.layout_dirty = true;
+        self.touch();
+    }
+
+    pub fn undo(&mut self) -> bool {
+        let Some(snapshot) = self.undo.pop() else {
+            return false;
+        };
+        self.redo.push(self.snapshot());
+        self.restore(snapshot);
+        true
+    }
+
+    pub fn redo(&mut self) -> bool {
+        let Some(snapshot) = self.redo.pop() else {
+            return false;
+        };
+        self.undo.push(self.snapshot());
+        self.restore(snapshot);
+        true
+    }
+
+    pub fn run_patches(&self) -> Vec<(Range<usize>, TextFormatPatch)> {
+        self.runs
+            .iter()
+            .map(|run| (run.start..run.end, run.patch.clone()))
+            .collect()
     }
 
     pub fn format(&self) -> &TextFormat {
@@ -142,6 +229,9 @@ impl TextEditor {
         self.anchor = self.content.len();
         self.focus = self.content.len();
         self.layout_dirty = true;
+        self.undo.clear();
+        self.redo.clear();
+        self.touch();
         true
     }
 
@@ -170,11 +260,16 @@ impl TextEditor {
         if content_changed {
             self.anchor = self.content.len();
             self.focus = self.content.len();
+            self.undo.clear();
+            self.redo.clear();
         } else {
             self.anchor = self.anchor.min(self.content.len());
             self.focus = self.focus.min(self.content.len());
         }
         self.layout_dirty = true;
+        if changed {
+            self.touch();
+        }
         changed
     }
 
@@ -184,6 +279,7 @@ impl TextEditor {
         }
         self.format = format.clone();
         self.layout_dirty = true;
+        self.touch();
     }
 
     pub fn apply_patch(&mut self, patch: &TextFormatPatch) -> bool {
@@ -191,9 +287,9 @@ impl TextEditor {
             return false;
         };
         let mut next = Vec::new();
-        for run in self.runs.drain(..) {
+        for run in &self.runs {
             if run.end <= range.start || run.start >= range.end {
-                next.push(run);
+                next.push(run.clone());
                 continue;
             }
             if run.start < range.start {
@@ -214,13 +310,18 @@ impl TextEditor {
                 next.push(StyledRange {
                     start: range.end,
                     end: run.end,
-                    patch: run.patch,
+                    patch: run.patch.clone(),
                 });
             }
         }
         next.sort_by_key(|run| run.start);
-        self.runs = normalize_runs(next, self.content.len());
-        self.layout_dirty = true;
+        let next = normalize_runs(next, self.content.len());
+        if next != self.runs {
+            self.record();
+            self.runs = next;
+            self.layout_dirty = true;
+            self.touch();
+        }
         true
     }
 
@@ -230,19 +331,23 @@ impl TextEditor {
         }
         let range = self.selection_range().unwrap_or(self.focus..self.focus);
         self.preedit = None;
+        self.record();
         let start = range.start;
         self.replace(start, range.end, text);
         self.anchor = start + text.len();
         self.focus = self.anchor;
+        self.touch();
         true
     }
 
     pub fn backspace(&mut self, engine: &mut TextEngine) -> bool {
         if let Some(range) = self.selection_range() {
             self.preedit = None;
+            self.record();
             self.replace(range.start, range.end, "");
             self.anchor = range.start;
             self.focus = range.start;
+            self.touch();
             return true;
         }
         if self.focus == 0 {
@@ -259,18 +364,22 @@ impl TextEditor {
             return false;
         }
         self.preedit = None;
+        self.record();
         self.replace(previous, self.focus, "");
         self.anchor = previous;
         self.focus = previous;
+        self.touch();
         true
     }
 
     pub fn delete(&mut self, engine: &mut TextEngine) -> bool {
         if let Some(range) = self.selection_range() {
             self.preedit = None;
+            self.record();
             self.replace(range.start, range.end, "");
             self.anchor = range.start;
             self.focus = range.start;
+            self.touch();
             return true;
         }
         if self.focus >= self.content.len() {
@@ -287,7 +396,9 @@ impl TextEditor {
             return false;
         }
         self.preedit = None;
+        self.record();
         self.replace(self.focus, next, "");
+        self.touch();
         true
     }
 
@@ -329,8 +440,13 @@ impl TextEditor {
                 }
             }
         };
-        self.anchor = next.anchor().index();
-        self.focus = next.focus().index();
+        let anchor = next.anchor().index();
+        let focus = next.focus().index();
+        if anchor != self.anchor || focus != self.focus {
+            self.anchor = anchor;
+            self.focus = focus;
+            self.touch();
+        }
     }
 
     pub fn click(&mut self, engine: &mut TextEngine, x: f32, y: f32, width: f32) {
@@ -340,8 +456,11 @@ impl TextEditor {
             let layout = self.layout.as_ref().expect("the editor layout exists");
             Cursor::from_point(layout, x, y).index()
         };
-        self.anchor = index;
-        self.focus = index;
+        if self.anchor != index || self.focus != index {
+            self.anchor = index;
+            self.focus = index;
+            self.touch();
+        }
     }
 
     pub fn drag(&mut self, engine: &mut TextEngine, x: f32, y: f32, width: f32) {
@@ -351,16 +470,25 @@ impl TextEditor {
             let layout = self.layout.as_ref().expect("the editor layout exists");
             Cursor::from_point(layout, x, y).index()
         };
-        self.focus = index;
+        if self.focus != index {
+            self.focus = index;
+            self.touch();
+        }
     }
 
     pub fn clear_selection(&mut self, _engine: &mut TextEngine) {
-        self.focus = self.anchor;
+        if self.focus != self.anchor {
+            self.focus = self.anchor;
+            self.touch();
+        }
     }
 
     pub fn select_all(&mut self) {
-        self.anchor = 0;
-        self.focus = self.content.len();
+        if self.anchor != 0 || self.focus != self.content.len() {
+            self.anchor = 0;
+            self.focus = self.content.len();
+            self.touch();
+        }
     }
 
     pub fn select(&mut self, range: Range<usize>) {
@@ -371,8 +499,11 @@ impl TextEditor {
                 && self.content.is_char_boundary(range.end),
             "the selection range lies on text boundaries"
         );
-        self.anchor = range.start;
-        self.focus = range.end;
+        if self.anchor != range.start || self.focus != range.end {
+            self.anchor = range.start;
+            self.focus = range.end;
+            self.touch();
+        }
     }
 
     pub fn copy_selection(&self) -> Option<String> {
@@ -387,9 +518,11 @@ impl TextEditor {
         let selected = self.copy_selection()?;
         let range = self.selection_range().expect("the selection is non-empty");
         self.preedit = None;
+        self.record();
         self.replace(range.start, range.end, "");
         self.anchor = range.start;
         self.focus = range.start;
+        self.touch();
         Some(selected)
     }
 
@@ -405,12 +538,14 @@ impl TextEditor {
         }
         let start = self.focus;
         if text.is_empty() {
+            self.touch();
             return;
         }
         self.replace(start, start, text);
         self.focus = start + text.len();
         self.anchor = self.focus;
         self.preedit = Some(start..self.focus);
+        self.touch();
     }
 
     pub fn cancel_preedit(&mut self) -> bool {
@@ -420,11 +555,16 @@ impl TextEditor {
         self.replace(range.start, range.end, "");
         self.anchor = range.start;
         self.focus = range.start;
+        self.touch();
         true
     }
 
     pub fn finish_preedit(&mut self) -> bool {
-        self.preedit.take().is_some()
+        let finished = self.preedit.take().is_some();
+        if finished {
+            self.touch();
+        }
+        finished
     }
 
     pub fn layout(

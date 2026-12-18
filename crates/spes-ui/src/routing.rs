@@ -333,6 +333,18 @@ impl Ui {
                                 self.toggle_selection_style(id, shortcut);
                                 return EditableOutcome::Consumed(None);
                             }
+                            'z' => {
+                                if input.modifiers.shift {
+                                    self.redo();
+                                } else {
+                                    self.undo();
+                                }
+                                return EditableOutcome::Consumed(None);
+                            }
+                            'y' => {
+                                self.redo();
+                                return EditableOutcome::Consumed(None);
+                            }
                             _ => {}
                         }
                     }

@@ -1,4 +1,5 @@
 use crate::path::Segment;
+use crate::rich::{RichText, RichTextSpan};
 use std::collections::BTreeMap;
 
 #[derive(Clone, Debug, PartialEq)]
@@ -8,6 +9,7 @@ pub enum Value {
     Int(i64),
     Float(f64),
     Text(String),
+    RichText(RichText),
     List(Vec<Value>),
     Table(BTreeMap<String, Value>),
 }
@@ -25,12 +27,17 @@ impl Value {
             toml::Value::Array(items) => {
                 Self::List(items.into_iter().map(Self::from_toml).collect())
             }
-            toml::Value::Table(table) => Self::Table(
-                table
-                    .into_iter()
-                    .map(|(key, value)| (key, Self::from_toml(value)))
-                    .collect(),
-            ),
+            toml::Value::Table(table) => {
+                if let Some(rich) = parse_rich_text(&table) {
+                    return Self::RichText(rich);
+                }
+                Self::Table(
+                    table
+                        .into_iter()
+                        .map(|(key, value)| (key, Self::from_toml(value)))
+                        .collect(),
+                )
+            }
         }
     }
 
@@ -64,7 +71,15 @@ impl Value {
     pub fn as_text(&self) -> &str {
         match self {
             Self::Text(text) => text,
+            Self::RichText(rich) => rich.text(),
             other => panic!("expected a text value, found {other:?}"),
+        }
+    }
+
+    pub fn as_rich_text(&self) -> &RichText {
+        match self {
+            Self::RichText(rich) => rich,
+            other => panic!("expected a rich text value, found {other:?}"),
         }
     }
 
@@ -96,6 +111,7 @@ impl Value {
             Self::Int(number) => number.to_string(),
             Self::Float(number) => number.to_string(),
             Self::Text(text) => text.clone(),
+            Self::RichText(rich) => rich.text().to_string(),
             Self::List(_) | Self::Table(_) => {
                 panic!("a composite value has no display text: {self:?}")
             }
@@ -117,4 +133,44 @@ impl Value {
             _ => None,
         }
     }
+}
+
+fn parse_rich_text(table: &toml::map::Map<String, toml::Value>) -> Option<RichText> {
+    if table.len() != 2 || !table.contains_key("text") || !table.contains_key("spans") {
+        return None;
+    }
+    let text = table
+        .get("text")
+        .and_then(toml::Value::as_str)
+        .expect("rich text data has a text string")
+        .to_string();
+    let items = table
+        .get("spans")
+        .and_then(toml::Value::as_array)
+        .expect("rich text data has a spans array");
+    let mut spans = Vec::with_capacity(items.len());
+    for item in items {
+        let span = item.as_table().expect("a rich text span is a table");
+        let start = usize::try_from(
+            span.get("start")
+                .and_then(toml::Value::as_integer)
+                .expect("a rich text span has a start character index"),
+        )
+        .expect("a rich text span start is non-negative");
+        let end = usize::try_from(
+            span.get("end")
+                .and_then(toml::Value::as_integer)
+                .expect("a rich text span has an end character index"),
+        )
+        .expect("a rich text span end is non-negative");
+        let mut style = BTreeMap::new();
+        for (key, value) in span {
+            if key == "start" || key == "end" {
+                continue;
+            }
+            style.insert(key.clone(), Value::from_toml(value.clone()));
+        }
+        spans.push(RichTextSpan::new(start, end, style));
+    }
+    Some(RichText::new(text, spans))
 }

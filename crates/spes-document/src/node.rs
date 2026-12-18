@@ -466,7 +466,14 @@ impl Node {
         let mut text = String::new();
         let mut spans = Vec::new();
         for span in &self.text {
-            let content = span.text.resolve_scoped(store, scope);
+            let resolved_value = span
+                .text
+                .single_binding()
+                .map(|path| resolve_value(store, path, scope));
+            let rich = resolved_value.as_ref().and_then(|value| match &**value {
+                Value::RichText(rich) => Some(rich),
+                _ => None,
+            });
             let mut style = span.style.clone();
             for binding in &span.bindings {
                 let value = binding.resolve(store, scope);
@@ -474,6 +481,12 @@ impl Node {
                 crate::parse::apply_text_style_property(&mut patch, binding.property, &value);
                 style.merge(patch.text_patch());
             }
+            if let Some(rich) = rich {
+                text.push_str(rich.text());
+                spans.extend(Self::rich_resolved_spans(rich, &style));
+                continue;
+            }
+            let content = span.text.resolve_scoped(store, scope);
             text.push_str(&content);
             spans.push(ResolvedSpan {
                 text: content,
@@ -574,6 +587,44 @@ impl Node {
         self.scope = scope;
     }
 
+    fn rich_resolved_spans(rich: &spes_data::RichText, base: &TextStylePatch) -> Vec<ResolvedSpan> {
+        let text = rich.text();
+        let total_chars = text.chars().count();
+        let mut resolved = Vec::new();
+        let mut cursor = 0;
+        for span in rich.spans() {
+            assert!(
+                span.start >= cursor,
+                "rich text spans are normalized and non-overlapping"
+            );
+            if span.start > cursor {
+                let start = byte_offset(text, cursor);
+                let end = byte_offset(text, span.start);
+                resolved.push(ResolvedSpan {
+                    text: text[start..end].to_string(),
+                    style: base.clone(),
+                });
+            }
+            let start = byte_offset(text, span.start);
+            let end = byte_offset(text, span.end);
+            let mut style = base.clone();
+            style.merge(crate::parse::text_style_patch_from_properties(&span.style));
+            resolved.push(ResolvedSpan {
+                text: text[start..end].to_string(),
+                style,
+            });
+            cursor = span.end;
+        }
+        if cursor < total_chars || resolved.is_empty() {
+            let start = byte_offset(text, cursor.min(total_chars));
+            resolved.push(ResolvedSpan {
+                text: text[start..].to_string(),
+                style: base.clone(),
+            });
+        }
+        resolved
+    }
+
     pub(crate) fn anonymous(mut self, base: Option<&Scope>) -> Self {
         self.name = None;
         self.parent = None;
@@ -586,4 +637,13 @@ impl Node {
         };
         self
     }
+}
+
+fn byte_offset(text: &str, char_index: usize) -> usize {
+    if char_index == 0 {
+        return 0;
+    }
+    text.char_indices()
+        .nth(char_index)
+        .map_or(text.len(), |(offset, _)| offset)
 }

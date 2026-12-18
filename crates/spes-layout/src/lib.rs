@@ -26,6 +26,8 @@ pub struct LayoutEngine {
     scroll_dirty: HashSet<NodeId>,
     dirty_roots: HashSet<NodeId>,
     measure_widths: HashMap<NodeId, Option<f32>>,
+    changed_rects: HashSet<NodeId>,
+    scroll_range_changed: HashSet<NodeId>,
     viewport: Size,
     built: bool,
 }
@@ -50,9 +52,23 @@ impl LayoutEngine {
             scroll_dirty: HashSet::new(),
             dirty_roots: HashSet::new(),
             measure_widths: HashMap::new(),
+            changed_rects: HashSet::new(),
+            scroll_range_changed: HashSet::new(),
             viewport: Size::ZERO,
             built: false,
         }
+    }
+
+    pub fn take_changed_rects(&mut self) -> Vec<NodeId> {
+        std::mem::take(&mut self.changed_rects)
+            .into_iter()
+            .collect()
+    }
+
+    pub fn take_scroll_range_changed(&mut self) -> Vec<NodeId> {
+        std::mem::take(&mut self.scroll_range_changed)
+            .into_iter()
+            .collect()
     }
 
     pub fn rebuild(
@@ -73,6 +89,8 @@ impl LayoutEngine {
         self.scroll_dirty.clear();
         self.dirty_roots.clear();
         self.measure_widths.clear();
+        self.changed_rects.clear();
+        self.scroll_range_changed.clear();
         build_tree(
             &mut self.tree,
             document,
@@ -114,6 +132,7 @@ impl LayoutEngine {
             self.scroll_nodes.insert(id);
         }
         self.dirty_roots.insert(id);
+        self.changed_rects.insert(id);
         self.sync_children(document, parent);
     }
 
@@ -137,6 +156,8 @@ impl LayoutEngine {
             self.scroll_dirty.remove(id);
             self.dirty_roots.remove(id);
             self.measure_widths.remove(id);
+            self.changed_rects.remove(id);
+            self.scroll_range_changed.remove(id);
         }
         self.sync_children(document, parent);
     }
@@ -316,15 +337,27 @@ impl LayoutEngine {
             )
             .expect("the document tree is valid for taffy");
         self.measure_widths.extend(measured_widths);
-        let scroll_nodes: Vec<NodeId> = self.scroll_nodes.iter().copied().collect();
-        for id in scroll_nodes {
+        let scroll_candidates: Vec<NodeId> = if full {
+            self.scroll_nodes.iter().copied().collect()
+        } else {
+            roots
+                .iter()
+                .copied()
+                .chain(ancestors.iter().copied())
+                .filter(|id| self.scroll_nodes.contains(id))
+                .collect()
+        };
+        for id in scroll_candidates {
             if let Some(taffy_id) = self.nodes.get(&id) {
                 let layout = self
                     .tree
                     .layout(*taffy_id)
                     .expect("every document node has a taffy layout");
-                self.scroll_ranges
-                    .insert(id, Size::new(layout.scroll_width(), layout.scroll_height()));
+                let range = Size::new(layout.scroll_width(), layout.scroll_height());
+                if self.scroll_ranges.get(&id) != Some(&range) {
+                    self.scroll_ranges.insert(id, range);
+                    self.scroll_range_changed.insert(id);
+                }
             }
         }
         if full {
@@ -447,6 +480,9 @@ impl LayoutEngine {
             local.size.width,
             local.size.height,
         );
+        if self.rects.get(&id) != Some(&rect) {
+            self.changed_rects.insert(id);
+        }
         self.rects.insert(id, rect);
         covered.insert(id);
         let offset = self.scroll_offsets.get(&id).copied().unwrap_or(Point::ZERO);

@@ -169,27 +169,15 @@ impl Ui {
     }
 
     pub(crate) fn sync_lists(&mut self) -> ChangeOutcome {
-        let list_ids: Vec<NodeId> = self
-            .document
-            .preorder()
+        let mut list_ids: Vec<NodeId> = std::mem::take(&mut self.dirty_lists)
             .into_iter()
-            .filter(|id| self.document.node(*id).list_source().is_some())
+            .filter(|id| {
+                self.document.contains(*id)
+                    && self.list_nodes.contains(id)
+                    && self.document.node(*id).list_source().is_some()
+            })
             .collect();
-        let stale_lists: Vec<NodeId> = self
-            .lists
-            .keys()
-            .copied()
-            .filter(|id| !list_ids.contains(id))
-            .collect();
-        for id in stale_lists {
-            if let Some(mut view) = self.lists.remove(&id) {
-                for root in view.take_recycled() {
-                    if self.document.contains(root) {
-                        self.document.discard_list_item(root);
-                    }
-                }
-            }
-        }
+        list_ids.sort_by_key(|id| id.as_u64());
         let mut layout_changed = false;
         let mut scene_changed = false;
         for list_id in list_ids {
@@ -233,10 +221,12 @@ impl Ui {
             );
             let Some(rect) = self.layout.rect(list_id).copied() else {
                 self.lists.insert(list_id, view);
+                self.dirty_lists.remove(&list_id);
                 continue;
             };
             let Some(resolved) = self.resolved.get(&list_id) else {
                 self.lists.insert(list_id, view);
+                self.dirty_lists.remove(&list_id);
                 continue;
             };
             let direction = resolved.style.direction;
@@ -367,18 +357,14 @@ impl Ui {
                 if view.recycled.len() < RECYCLE_LIMIT {
                     let nodes = self.document.detach_list_item(root);
                     for id in &nodes {
-                        self.resolved.remove(id);
-                        self.dependencies.remove(*id);
-                        self.list_sources.remove(id);
+                        self.forget_node(*id);
                     }
                     self.layout.remove_subtree(&self.document, content, &nodes);
                     view.recycled.push(root);
                 } else {
                     let nodes = self.document.remove_list_item(root);
                     for id in &nodes {
-                        self.resolved.remove(id);
-                        self.dependencies.remove(*id);
-                        self.list_sources.remove(id);
+                        self.forget_node(*id);
                     }
                     self.layout.remove_subtree(&self.document, content, &nodes);
                 }
@@ -407,14 +393,12 @@ impl Ui {
                     }
                 }
             }
-            if !layout_changed
-                && extent.is_none()
-                && self.measure_items(list_id, geometry, &mut view, content)
-            {
+            if extent.is_none() && self.measure_items(list_id, geometry, &mut view, content) {
                 layout_changed = true;
                 scene_changed = true;
             }
             self.lists.insert(list_id, view);
+            self.dirty_lists.remove(&list_id);
         }
         ChangeOutcome {
             layout_changed,

@@ -40,6 +40,7 @@ pub struct ImageAtlas {
     free: Vec<[u32; 4]>,
     entries: HashMap<ImageKey, Entry>,
     revision: u64,
+    placement: u64,
     frame: u64,
     max_size: u32,
     max_alloc_height: u32,
@@ -64,6 +65,7 @@ impl ImageAtlas {
             free: Vec::new(),
             entries: HashMap::new(),
             revision: 1,
+            placement: 0,
             frame: 0,
             max_size: MAX_IMAGE_ATLAS_SIZE,
             max_alloc_height: 0,
@@ -96,6 +98,46 @@ impl ImageAtlas {
 
     pub fn revision(&self) -> u64 {
         self.revision
+    }
+
+    pub fn placement(&self) -> u64 {
+        self.placement
+    }
+
+    pub fn touch(&mut self, store: &ImageStore, name: &str, target: Option<Size>) -> bool {
+        let Some(asset) = store.asset(name) else {
+            return false;
+        };
+        let key = match &asset.source {
+            ImageSource::Raster(_) => ImageKey {
+                asset: asset.id,
+                width: 0,
+                height: 0,
+            },
+            ImageSource::Vector(_) => {
+                let target = target.unwrap_or(asset.size);
+                let mut width = target.width.max(1.0).round() as u32;
+                let mut height = target.height.max(1.0).round() as u32;
+                let limit = self.max_size;
+                if width > limit || height > limit {
+                    let scale = (limit as f32 / width as f32).min(limit as f32 / height as f32);
+                    width = ((width as f32 * scale).floor() as u32).max(1);
+                    height = ((height as f32 * scale).floor() as u32).max(1);
+                }
+                ImageKey {
+                    asset: asset.id,
+                    width,
+                    height,
+                }
+            }
+        };
+        match self.entries.get_mut(&key) {
+            Some(entry) => {
+                entry.last_used = self.frame;
+                true
+            }
+            None => false,
+        }
     }
 
     pub fn image(&mut self, store: &ImageStore, name: &str, target: Option<Size>) -> AtlasImage {
@@ -249,6 +291,7 @@ impl ImageAtlas {
     }
 
     fn compact(&mut self) -> bool {
+        self.placement += 1;
         let old_pixels = std::mem::take(&mut self.pixels);
         let size = self.size as usize;
         let stride = size * 4;
@@ -298,6 +341,7 @@ impl ImageAtlas {
     }
 
     fn clear(&mut self) {
+        self.placement += 1;
         self.entries.clear();
         self.cursor_x = 0;
         self.cursor_y = 0;
@@ -337,6 +381,7 @@ impl ImageAtlas {
             self.free.push(entry.alloc);
         }
         self.revision += 1;
+        self.placement += 1;
         true
     }
 

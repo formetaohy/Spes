@@ -14,7 +14,7 @@ use animation::VisualAnimation;
 use dependencies::DependencyIndex;
 use lists::ListView;
 use scroll::ScrollState;
-use spes_data::{Path, Store, Template, Value, resolve_path};
+use spes_data::{Path, RichText, RichTextSpan, Store, Template, Value, resolve_path};
 use spes_document::{
     Display, Document, DocumentChange, NodeId, Overflow, ResolvedNode, Role, StateFlags,
     Transition, VisualStyle,
@@ -22,7 +22,7 @@ use spes_document::{
 use spes_geometry::{Corners, Edges, Point, Rect, Size};
 use spes_image::{ImageAtlas, ImageSource, ImageStore};
 use spes_layout::{LayoutEngine, text_format, text_format_with_patch};
-use spes_paint::{PaintInput, Painter, Scene};
+use spes_paint::{PaintInput, Scene, ScenePainter};
 use spes_text::{GlyphAtlas, TextEditor, TextEngine};
 use std::collections::{HashMap, HashSet};
 
@@ -48,13 +48,19 @@ pub struct Ui {
     store: Store,
     resolved: HashMap<NodeId, ResolvedNode>,
     dependencies: DependencyIndex,
-    list_sources: HashMap<NodeId, Path>,
+    editable_nodes: HashSet<NodeId>,
+    scroll_nodes: HashSet<NodeId>,
+    list_nodes: HashSet<NodeId>,
+    pending_editable: HashSet<NodeId>,
+    pending_scrolls: HashSet<NodeId>,
+    dirty_lists: HashSet<NodeId>,
     layout: LayoutEngine,
     text: TextEngine,
     atlas: GlyphAtlas,
     images: ImageStore,
     image_atlas: ImageAtlas,
     scene: Scene,
+    scene_painter: ScenePainter,
     viewport: Size,
     scale: f32,
     built_viewport: Size,
@@ -93,13 +99,19 @@ impl Ui {
             store: Store::new(data),
             resolved: HashMap::new(),
             dependencies: DependencyIndex::default(),
-            list_sources: HashMap::new(),
+            editable_nodes: HashSet::new(),
+            scroll_nodes: HashSet::new(),
+            list_nodes: HashSet::new(),
+            pending_editable: HashSet::new(),
+            pending_scrolls: HashSet::new(),
+            dirty_lists: HashSet::new(),
             layout: LayoutEngine::new(),
             text: TextEngine::new(),
             atlas: GlyphAtlas::default(),
             images,
             image_atlas: ImageAtlas::default(),
             scene: Scene::new(),
+            scene_painter: ScenePainter::new(),
             viewport,
             scale: 1.0,
             built_viewport: Size::ZERO,
@@ -135,25 +147,38 @@ impl Ui {
     fn rebuild(&mut self) {
         self.resolved.clear();
         self.dependencies.clear();
+        self.editable_nodes.clear();
+        self.scroll_nodes.clear();
+        self.list_nodes.clear();
+        self.pending_editable.clear();
+        self.pending_scrolls.clear();
+        self.dirty_lists.clear();
         for id in self.document.preorder() {
             let node = self.document.node(id);
-            self.resolved.insert(id, node.resolve(&self.store));
-            self.dependencies.replace(id, node.dependencies());
-            if let Some(source) = node.list_source() {
-                self.list_sources
-                    .insert(id, resolve_path(source, node.scope()));
-            } else {
-                self.list_sources.remove(&id);
+            let resolved = node.resolve(&self.store);
+            if node.role() == Role::TextInput {
+                self.editable_nodes.insert(id);
+                self.pending_editable.insert(id);
             }
+            if resolved.style.overflow == Overflow::Scroll {
+                self.scroll_nodes.insert(id);
+                self.pending_scrolls.insert(id);
+            }
+            if node.list_source().is_some() {
+                self.list_nodes.insert(id);
+                self.dirty_lists.insert(id);
+            }
+            self.resolved.insert(id, resolved);
+            self.dependencies.replace(id, node_dependencies(node));
         }
-        self.list_sources
-            .retain(|id, _| self.document.contains(*id));
         self.layout.rebuild(
             &self.document,
             &self.resolved,
             &mut self.text,
             self.viewport,
         );
+        self.layout.take_changed_rects();
+        self.layout.take_scroll_range_changed();
         self.animations.clear();
         self.hovered = None;
         self.pressed = None;
@@ -165,7 +190,8 @@ impl Ui {
         self.events.clear();
         self.ime_preedit = None;
         self.reconcile_layout(false, false);
-        self.rebuild_scene();
+        self.scene_painter.invalidate_all();
+        self.paint_scene();
         self.document.take_changes();
         self.store.take_dirty();
         self.built_viewport = self.viewport;
@@ -173,7 +199,63 @@ impl Ui {
         self.generation = 1;
     }
 
+    fn mark_containing_list(&mut self, id: NodeId) {
+        let mut current = Some(id);
+        while let Some(node_id) = current {
+            if !self.document.contains(node_id) {
+                break;
+            }
+            let node = self.document.node(node_id);
+            if node.list_source().is_some() {
+                self.dirty_lists.insert(node_id);
+                break;
+            }
+            current = node.parent();
+        }
+    }
+
+    fn mark_lists_for_rects(&mut self) {
+        for id in self.layout.take_changed_rects() {
+            self.mark_containing_list(id);
+        }
+    }
+
+    fn forget_node(&mut self, id: NodeId) {
+        self.resolved.remove(&id);
+        self.dependencies.remove(id);
+        self.editable_nodes.remove(&id);
+        self.scroll_nodes.remove(&id);
+        self.list_nodes.remove(&id);
+        self.pending_editable.remove(&id);
+        self.pending_scrolls.remove(&id);
+        self.dirty_lists.remove(&id);
+        self.animations.remove(&id);
+        self.editors.remove(&id);
+        self.scrolls.remove(&id);
+        self.scene_painter.forget(id);
+        if let Some(mut view) = self.lists.remove(&id) {
+            for root in view.take_recycled() {
+                if self.document.contains(root) {
+                    self.document.discard_list_item(root);
+                }
+            }
+        }
+        if self.hovered == Some(id) {
+            self.hovered = None;
+        }
+        if self.pressed == Some(id) {
+            self.pressed = None;
+        }
+        if self.key_pressed == Some(id) {
+            self.key_pressed = None;
+        }
+        if self.focused == Some(id) {
+            self.focused = None;
+        }
+    }
+
     fn reconcile_layout(&mut self, mut layout_changed: bool, mut scene_changed: bool) -> bool {
+        self.mark_lists_for_rects();
         for _ in 0..8 {
             if layout_changed {
                 self.layout.compute(
@@ -184,15 +266,23 @@ impl Ui {
                 );
                 layout_changed = false;
                 scene_changed = true;
+                for id in self.layout.take_scroll_range_changed() {
+                    if self.scroll_nodes.contains(&id) {
+                        self.pending_scrolls.insert(id);
+                    }
+                }
+                self.mark_lists_for_rects();
             }
             if self.sync_auxiliary() {
                 self.layout.refresh_scrolled(&self.document);
                 scene_changed = true;
+                self.mark_lists_for_rects();
             }
             let outcome = self.sync_lists();
             layout_changed |= outcome.layout_changed;
             scene_changed |= outcome.scene_changed;
-            if !layout_changed {
+            self.mark_lists_for_rects();
+            if !layout_changed && self.dirty_lists.is_empty() {
                 return scene_changed;
             }
         }
@@ -204,6 +294,12 @@ impl Ui {
         let dirty_paths = self.store.take_dirty();
         let viewport_changed = self.viewport != self.built_viewport;
         let scale_changed = self.scale != self.built_scale;
+        if viewport_changed || scale_changed {
+            self.scene_painter.invalidate_all();
+        }
+        if viewport_changed {
+            self.dirty_lists.extend(self.list_nodes.iter().copied());
+        }
         let mut layout_changed = viewport_changed;
         let mut scene_changed = viewport_changed || scale_changed;
         for change in changes {
@@ -214,40 +310,18 @@ impl Ui {
                         .insert_node(&self.document, &self.resolved, id, parent);
                     layout_changed = true;
                     scene_changed = true;
+                    self.mark_containing_list(parent);
                 }
                 DocumentChange::Removed {
                     parent, subtree, ..
                 } => {
                     for id in &subtree {
-                        self.resolved.remove(id);
-                        self.dependencies.remove(*id);
-                        self.list_sources.remove(id);
-                        self.animations.remove(id);
-                        self.editors.remove(id);
-                        self.scrolls.remove(id);
-                        if let Some(mut view) = self.lists.remove(id) {
-                            for root in view.take_recycled() {
-                                if self.document.contains(root) {
-                                    self.document.discard_list_item(root);
-                                }
-                            }
-                        }
-                        if self.hovered == Some(*id) {
-                            self.hovered = None;
-                        }
-                        if self.pressed == Some(*id) {
-                            self.pressed = None;
-                        }
-                        if self.key_pressed == Some(*id) {
-                            self.key_pressed = None;
-                        }
-                        if self.focused == Some(*id) {
-                            self.focused = None;
-                        }
+                        self.forget_node(*id);
                     }
                     self.layout.remove_subtree(&self.document, parent, &subtree);
                     layout_changed = true;
                     scene_changed = true;
+                    self.mark_containing_list(parent);
                 }
                 DocumentChange::NodeChanged(id) => {
                     let outcome = self.recompute_node(id);
@@ -257,18 +331,31 @@ impl Ui {
             }
         }
         if !dirty_paths.is_empty() {
-            let list_source_changed = self
-                .list_sources
-                .values()
-                .any(|source| dirty_paths.iter().any(|dirty| source.overlaps(dirty)));
-            if list_source_changed {
-                scene_changed |= self.reconcile_layout(false, false);
-            }
             let affected = self.dependencies.affected(&dirty_paths);
             let mut affected: Vec<NodeId> = affected.into_iter().collect();
             affected.sort_by_key(|id| id.as_u64());
+            let lists: Vec<NodeId> = affected
+                .iter()
+                .copied()
+                .filter(|id| self.document.contains(*id) && self.list_nodes.contains(id))
+                .collect();
+            for id in &lists {
+                if !self.resolved.contains_key(id) {
+                    continue;
+                }
+                let outcome = self.recompute_node(*id);
+                layout_changed |= outcome.layout_changed;
+                scene_changed |= outcome.scene_changed;
+            }
+            if !lists.is_empty() {
+                scene_changed |= self.reconcile_layout(layout_changed, scene_changed);
+                layout_changed = false;
+            }
             for id in affected {
-                if !self.document.contains(id) {
+                if self.list_nodes.contains(&id)
+                    || !self.document.contains(id)
+                    || !self.resolved.contains_key(&id)
+                {
                     continue;
                 }
                 let outcome = self.recompute_node(id);
@@ -277,7 +364,7 @@ impl Ui {
             }
         }
         if self.reconcile_layout(layout_changed, scene_changed) {
-            self.rebuild_scene();
+            self.paint_scene();
             self.generation += 1;
         }
         self.built_viewport = self.viewport;
@@ -285,68 +372,61 @@ impl Ui {
     }
 
     fn sync_auxiliary(&mut self) -> bool {
-        let ids = self.document.preorder();
-        let mut scroll_updated = false;
-        for id in &ids {
-            let Some((editable, text, rich, format, scroll)) =
-                self.resolved.get(id).map(|resolved| {
-                    let base = &resolved.style.text;
-                    let rich = resolved
-                        .spans
-                        .iter()
-                        .map(|span| (span.text.clone(), text_format_with_patch(base, &span.style)))
-                        .collect::<Vec<_>>();
-                    (
-                        self.document.node(*id).role() == Role::TextInput,
-                        resolved.text.clone().unwrap_or_default(),
-                        rich,
-                        text_format(base),
-                        resolved.style.overflow == Overflow::Scroll,
-                    )
-                })
-            else {
+        let editable: Vec<NodeId> = self.pending_editable.drain().collect();
+        for id in editable {
+            if !self.document.contains(id) || !self.editable_nodes.contains(&id) {
+                continue;
+            }
+            let Some((text, rich, format)) = self.resolved.get(&id).map(|resolved| {
+                let base = &resolved.style.text;
+                let rich = resolved
+                    .spans
+                    .iter()
+                    .map(|span| (span.text.clone(), text_format_with_patch(base, &span.style)))
+                    .collect::<Vec<_>>();
+                (
+                    resolved.text.clone().unwrap_or_default(),
+                    rich,
+                    text_format(base),
+                )
+            }) else {
                 continue;
             };
-            if editable {
-                if !self.editors.contains_key(id) {
-                    let editor = if rich.is_empty() {
-                        TextEditor::new(&mut self.text, &text, &format, None)
-                    } else {
-                        TextEditor::new_rich(&mut self.text, &rich, &format, None)
-                    };
-                    self.editors.insert(*id, editor);
+            if self.editors.contains_key(&id) {
+                self.sync_editor(id, &text, &rich, &format, false);
+            } else {
+                let editor = if rich.is_empty() {
+                    TextEditor::new(&mut self.text, &text, &format, None)
                 } else {
-                    self.sync_editor(*id, &text, &rich, &format, false);
-                }
-            }
-            if scroll {
-                let range = self.layout.scroll_range(*id);
-                let offset = {
-                    let state = self
-                        .scrolls
-                        .entry(*id)
-                        .or_insert_with(|| ScrollState::new(range));
-                    if state.sync_limit(range) {
-                        Some(state.offset)
-                    } else {
-                        None
-                    }
+                    TextEditor::new_rich(&mut self.text, &rich, &format, None)
                 };
-                if let Some(offset) = offset
-                    && self.layout.set_scroll_offset(*id, offset)
-                {
-                    scroll_updated = true;
-                }
+                self.editors.insert(id, editor);
             }
         }
-        self.editors.retain(|id, _| {
-            self.document.contains(*id) && self.document.node(*id).role() == Role::TextInput
-        });
-        self.scrolls.retain(|id, _| {
-            self.resolved
-                .get(id)
-                .is_some_and(|resolved| resolved.style.overflow == Overflow::Scroll)
-        });
+        let scrolls: Vec<NodeId> = self.pending_scrolls.drain().collect();
+        let mut scroll_updated = false;
+        for id in scrolls {
+            if !self.document.contains(id) || !self.scroll_nodes.contains(&id) {
+                continue;
+            }
+            let range = self.layout.scroll_range(id);
+            let offset = {
+                let state = self
+                    .scrolls
+                    .entry(id)
+                    .or_insert_with(|| ScrollState::new(range));
+                if state.sync_limit(range) {
+                    Some(state.offset)
+                } else {
+                    None
+                }
+            };
+            if let Some(offset) = offset
+                && self.layout.set_scroll_offset(id, offset)
+            {
+                scroll_updated = true;
+            }
+        }
         scroll_updated
     }
 
@@ -413,6 +493,7 @@ impl Ui {
                 && let Some(resolved) = self.resolved.get_mut(&id)
             {
                 after.apply(&mut resolved.style);
+                self.scene_painter.invalidate(id);
                 scene_changed = true;
             }
             if done {
@@ -440,7 +521,7 @@ impl Ui {
             scene_changed |= self.reconcile_layout(false, true);
         }
         if scene_changed {
-            self.rebuild_scene();
+            self.paint_scene();
             self.generation += 1;
         }
         self.is_animating()
@@ -462,14 +543,30 @@ impl Ui {
 
     fn resolve_fresh(&mut self, id: NodeId) {
         let flags = self.state_flags(id);
-        let resolved = self
-            .document
-            .node(id)
-            .resolve_with_flags(&self.store, flags);
-        let dependencies = self.document.node(id).dependencies();
+        let node = self.document.node(id);
+        let resolved = node.resolve_with_flags(&self.store, flags);
+        let dependencies = node_dependencies(node);
+        if node.role() == Role::TextInput {
+            self.editable_nodes.insert(id);
+            self.pending_editable.insert(id);
+        }
+        if resolved.style.overflow == Overflow::Scroll {
+            self.scroll_nodes.insert(id);
+            self.pending_scrolls.insert(id);
+        } else {
+            self.scroll_nodes.remove(&id);
+            self.pending_scrolls.remove(&id);
+            self.scrolls.remove(&id);
+        }
+        if node.list_source().is_some() {
+            self.list_nodes.insert(id);
+            self.dirty_lists.insert(id);
+        }
         self.dependencies.replace(id, dependencies);
         self.resolved.insert(id, resolved);
         self.animations.remove(&id);
+        self.scene_painter.invalidate(id);
+        self.mark_containing_list(id);
     }
 
     fn recompute_node(&mut self, id: NodeId) -> ChangeOutcome {
@@ -481,9 +578,10 @@ impl Ui {
         let flags = self.state_flags(id);
         let node = self.document.node(id);
         let mut resolved = node.resolve_with_flags(&self.store, flags);
-        let dependencies = node.dependencies();
+        let dependencies = node_dependencies(node);
         let transition = node.transition();
         let is_text_input = node.role() == Role::TextInput;
+        let is_list = node.list_source().is_some();
         let target_visual = VisualStyle::of(&resolved.style);
         let current_visual = VisualStyle::of(&old.style);
         let animatable = match transition {
@@ -543,14 +641,37 @@ impl Ui {
             valid: resolved.validation_error.is_none(),
             message: resolved.validation_error.clone(),
         });
+        let overflow_changed = old.style.overflow != resolved.style.overflow;
+        let is_scroll = resolved.style.overflow == Overflow::Scroll;
         self.resolved.insert(id, resolved);
         self.dependencies.replace(id, dependencies);
+        if is_scroll {
+            self.scroll_nodes.insert(id);
+            if overflow_changed {
+                self.pending_scrolls.insert(id);
+            }
+        } else {
+            self.scroll_nodes.remove(&id);
+            self.pending_scrolls.remove(&id);
+            self.scrolls.remove(&id);
+        }
+        if is_text_input {
+            self.editable_nodes.insert(id);
+        }
+        if is_list {
+            self.list_nodes.insert(id);
+            self.dirty_lists.insert(id);
+        }
+        if scene_changed {
+            self.scene_painter.invalidate(id);
+        }
         if is_text_input {
             self.sync_editor(id, &text_value, &rich, &format, text_changed);
         }
         if let Some(event) = validation_event {
             self.events.push(event);
         }
+        self.mark_containing_list(id);
         let layout_changed = self.layout.update_node(&self.resolved, id, text_changed);
         ChangeOutcome {
             layout_changed,
@@ -574,12 +695,12 @@ impl Ui {
             scene_changed |= outcome.scene_changed;
         }
         if self.reconcile_layout(layout_changed, scene_changed) {
-            self.rebuild_scene();
+            self.paint_scene();
             self.generation += 1;
         }
     }
 
-    fn rebuild_scene(&mut self) {
+    fn paint_scene(&mut self) {
         let Self {
             document,
             resolved,
@@ -591,11 +712,12 @@ impl Ui {
             images,
             image_atlas,
             scene,
+            scene_painter,
             scale,
             viewport,
             ..
         } = self;
-        *scene = Painter::new(PaintInput {
+        *scene = scene_painter.paint(PaintInput {
             document,
             resolved,
             layout,
@@ -607,8 +729,7 @@ impl Ui {
             image_atlas,
             scale: *scale,
             viewport: *viewport,
-        })
-        .paint();
+        });
     }
 
     pub fn document(&self) -> &Document {
@@ -645,7 +766,8 @@ impl Ui {
 
     pub fn define_image(&mut self, name: impl Into<String>, source: ImageSource) {
         self.images.insert(name, source);
-        self.rebuild_scene();
+        self.scene_painter.invalidate_images();
+        self.paint_scene();
         self.generation += 1;
     }
 
@@ -653,7 +775,8 @@ impl Ui {
         if !self.images.remove(name) {
             return false;
         }
-        self.rebuild_scene();
+        self.scene_painter.invalidate_images();
+        self.paint_scene();
         self.generation += 1;
         true
     }
@@ -864,7 +987,7 @@ impl Ui {
     }
 
     fn refresh_editor_scene(&mut self) {
-        self.rebuild_scene();
+        self.paint_scene();
         self.generation += 1;
     }
 
@@ -883,20 +1006,35 @@ impl Ui {
     }
 
     fn commit_editor(&mut self, id: NodeId) {
-        let Some(content) = self
+        let Some((content, runs)) = self
             .editors
             .get(&id)
-            .map(|editor| editor.content().to_string())
+            .map(|editor| (editor.content().to_string(), editor.run_patches()))
         else {
             return;
         };
+        let mut spans = Vec::new();
+        for (range, patch) in runs {
+            if range.start >= range.end {
+                continue;
+            }
+            let document_patch = text_style_patch_from_text(&patch);
+            let properties = spes_document::text_style_patch_to_properties(&document_patch);
+            if properties.is_empty() {
+                continue;
+            }
+            let start = content[..range.start].chars().count();
+            let end = content[..range.end].chars().count();
+            spans.push(RichTextSpan::new(start, end, properties));
+        }
+        let rich = RichText::new(content.clone(), spans);
         let node = self.document.node(id);
         let binding = node
             .text()
             .and_then(|template| template.single_binding())
             .expect("a text input binds a single data path");
         let path = resolve_path(binding, node.scope());
-        let changed = self.store.set(&path, Value::Text(content.clone()));
+        let changed = self.store.set_exact(&path, Value::RichText(rich));
         if changed {
             self.events.push(UiEvent::TextChanged {
                 node: id,
@@ -1149,6 +1287,42 @@ impl Ui {
         Some(text)
     }
 
+    pub fn undo(&mut self) -> bool {
+        self.update();
+        let Some(id) = self.focused.filter(|id| self.is_editable_enabled(*id)) else {
+            return false;
+        };
+        let cancelled = self.cancel_preedit_for(Some(id));
+        let changed = self
+            .editors
+            .get_mut(&id)
+            .is_some_and(|editor| editor.undo());
+        if changed {
+            self.commit_editor(id);
+        } else if cancelled {
+            self.refresh_editor_scene();
+        }
+        changed
+    }
+
+    pub fn redo(&mut self) -> bool {
+        self.update();
+        let Some(id) = self.focused.filter(|id| self.is_editable_enabled(*id)) else {
+            return false;
+        };
+        let cancelled = self.cancel_preedit_for(Some(id));
+        let changed = self
+            .editors
+            .get_mut(&id)
+            .is_some_and(|editor| editor.redo());
+        if changed {
+            self.commit_editor(id);
+        } else if cancelled {
+            self.refresh_editor_scene();
+        }
+        changed
+    }
+
     pub fn paste_text(&mut self, text: &str) -> bool {
         self.update();
         let Some(id) = self.focused.filter(|id| self.is_editable_enabled(*id)) else {
@@ -1207,7 +1381,7 @@ impl Ui {
         if !editor.apply_patch(&converted) {
             return false;
         }
-        self.refresh_editor_scene();
+        self.commit_editor(id);
         true
     }
 
@@ -1569,6 +1743,70 @@ impl Ui {
             }
         }
     }
+}
+
+fn text_style_patch_from_text(patch: &spes_text::TextFormatPatch) -> spes_document::TextStylePatch {
+    spes_document::TextStylePatch {
+        color: patch.color,
+        size: patch.size,
+        line_height: patch.line_height,
+        family: patch.family.clone(),
+        weight: patch.weight,
+        style: patch.style.map(|style| match style {
+            spes_text::FontStyle::Normal => spes_document::FontStyle::Normal,
+            spes_text::FontStyle::Italic => spes_document::FontStyle::Italic,
+            spes_text::FontStyle::Oblique => spes_document::FontStyle::Oblique,
+        }),
+        stretch: patch.stretch.map(|stretch| match stretch {
+            spes_text::FontStretch::UltraCondensed => spes_document::FontStretch::UltraCondensed,
+            spes_text::FontStretch::ExtraCondensed => spes_document::FontStretch::ExtraCondensed,
+            spes_text::FontStretch::Condensed => spes_document::FontStretch::Condensed,
+            spes_text::FontStretch::SemiCondensed => spes_document::FontStretch::SemiCondensed,
+            spes_text::FontStretch::Normal => spes_document::FontStretch::Normal,
+            spes_text::FontStretch::SemiExpanded => spes_document::FontStretch::SemiExpanded,
+            spes_text::FontStretch::Expanded => spes_document::FontStretch::Expanded,
+            spes_text::FontStretch::ExtraExpanded => spes_document::FontStretch::ExtraExpanded,
+            spes_text::FontStretch::UltraExpanded => spes_document::FontStretch::UltraExpanded,
+        }),
+        features: patch.features.as_ref().map(|features| {
+            features
+                .iter()
+                .map(|feature| spes_document::FontFeature {
+                    tag: feature.tag,
+                    value: feature.value,
+                })
+                .collect()
+        }),
+        variations: patch.variations.as_ref().map(|variations| {
+            variations
+                .iter()
+                .map(|variation| spes_document::FontVariation {
+                    tag: variation.tag(),
+                    value: variation.value(),
+                })
+                .collect()
+        }),
+        decoration: patch
+            .decoration
+            .map(|decoration| spes_document::TextDecoration {
+                underline: match decoration.underline {
+                    spes_text::UnderlineStyle::None => spes_document::UnderlineStyle::None,
+                    spes_text::UnderlineStyle::Single => spes_document::UnderlineStyle::Single,
+                    spes_text::UnderlineStyle::Double => spes_document::UnderlineStyle::Double,
+                },
+                strikethrough: decoration.strikethrough,
+                overline: decoration.overline,
+            }),
+        decoration_color: patch.decoration_color,
+    }
+}
+
+fn node_dependencies(node: &spes_document::Node) -> Vec<Path> {
+    let mut dependencies = node.dependencies();
+    if let Some(source) = node.list_source() {
+        dependencies.push(resolve_path(source, node.scope()));
+    }
+    dependencies
 }
 
 fn text_format_patch(patch: &spes_document::TextStylePatch) -> spes_text::TextFormatPatch {
@@ -3224,6 +3462,185 @@ mod tests {
         assert!(ui.resolved(done).unwrap().visible);
         assert!(ui.invoke_action("reset", None));
         assert_eq!(ui.machine_state("checkout"), "idle");
+    }
+
+    #[test]
+    fn rich_text_data_binds_resolves_and_external_updates_merge_ranges() {
+        use std::collections::BTreeMap;
+        let source = r##"
+            [data.note]
+            text = "Hello world"
+            spans = [
+                { start = 0, end = 5, color = "#ff0000", font_weight = 700 },
+            ]
+
+            [ui]
+            width = 240
+            height = 100
+
+            [[ui.children]]
+            name = "label"
+            text = "{note}"
+
+            [[ui.children]]
+            name = "field"
+            role = "text_input"
+            text = "{note}"
+            width = 180
+            height = 30
+            position = "absolute"
+            left = 10
+            top = 40
+            pointer = true
+            focusable = true
+            "##;
+        let mut ui = Ui::from_toml(source, Size::new(240.0, 100.0));
+        let label = ui.document().find("label").unwrap();
+        let field = ui.document().find("field").unwrap();
+        let stored = ui.store().expect(&Path::parse("note")).as_rich_text();
+        assert_eq!(stored.text(), "Hello world");
+        assert_eq!(stored.spans().len(), 1);
+        assert_eq!(stored.spans()[0].start, 0);
+        assert_eq!(stored.spans()[0].end, 5);
+        let red = spes_color::Color::from_hex("#ff0000");
+        let resolved = ui.resolved(label).unwrap();
+        assert_eq!(resolved.text.as_deref(), Some("Hello world"));
+        assert_eq!(resolved.spans.len(), 2);
+        assert_eq!(resolved.spans[0].text, "Hello");
+        assert_eq!(resolved.spans[0].style.color, Some(red));
+        assert_eq!(resolved.spans[0].style.weight, Some(700));
+        assert_eq!(resolved.spans[1].text, " world");
+        assert_eq!(resolved.spans[1].style.color, None);
+        ui.set_focus(Some(field));
+        let spans = ui.selected_spans().unwrap();
+        assert_eq!(spans[0].1.color, Some(red));
+        assert_eq!(spans[0].1.weight, 700);
+        ui.store_mut().set(
+            &Path::parse("note"),
+            Value::Text("Hello brave world".into()),
+        );
+        ui.update();
+        let merged = ui.store().expect(&Path::parse("note"));
+        let rich = merged.as_rich_text();
+        assert_eq!(rich.text(), "Hello brave world");
+        assert_eq!(rich.spans().len(), 1);
+        assert_eq!((rich.spans()[0].start, rich.spans()[0].end), (0, 5));
+        assert_eq!(
+            rich.spans()[0].style.get("font_weight"),
+            Some(&Value::Int(700))
+        );
+        let updates = RichText::new(
+            "Hello brave world",
+            vec![RichTextSpan::new(
+                6,
+                11,
+                BTreeMap::from([
+                    ("color".to_string(), Value::Text("#0000ff".into())),
+                    ("font_style".to_string(), Value::Text("italic".into())),
+                ]),
+            )],
+        );
+        ui.store_mut()
+            .set(&Path::parse("note"), Value::RichText(updates));
+        ui.update();
+        let merged = ui.store().expect(&Path::parse("note"));
+        let rich = merged.as_rich_text();
+        assert_eq!(rich.spans().len(), 2);
+        assert_eq!((rich.spans()[0].start, rich.spans()[0].end), (0, 5));
+        assert_eq!((rich.spans()[1].start, rich.spans()[1].end), (6, 11));
+        assert_eq!(
+            rich.spans()[1].style.get("color"),
+            Some(&Value::Text("#0000ff".into()))
+        );
+        let resolved = ui.resolved(label).unwrap();
+        assert!(resolved.spans.iter().any(|span| span.text == "brave"
+            && span.style.style == Some(spes_document::FontStyle::Italic)));
+    }
+
+    #[test]
+    fn text_input_undo_redo_persists_text_and_styles() {
+        let source = r##"
+            [data]
+            note = "abc"
+
+            [ui]
+            width = 240
+            height = 100
+
+            [[ui.children]]
+            name = "field"
+            role = "text_input"
+            text = "{note}"
+            width = 180
+            height = 30
+            pointer = true
+            focusable = true
+            "##;
+        let mut ui = Ui::from_toml(source, Size::new(240.0, 100.0));
+        let field = ui.document().find("field").unwrap();
+        ui.set_focus(Some(field));
+        let end = KeyInput::new(Key::Named(NamedKey::End), KeyState::Pressed);
+        ui.key(end);
+        let typed = KeyInput::new(Key::Character("d".into()), KeyState::Pressed);
+        ui.key(typed);
+        assert_eq!(ui.store().expect(&Path::parse("note")).as_text(), "abcd");
+        assert!(ui.undo());
+        assert_eq!(ui.store().expect(&Path::parse("note")).as_text(), "abc");
+        assert!(ui.redo());
+        assert_eq!(ui.store().expect(&Path::parse("note")).as_text(), "abcd");
+        assert!(ui.select_all());
+        let accent = spes_color::Color::from_hex("#ff0000");
+        assert!(ui.style_selection(spes_document::TextStylePatch {
+            color: Some(accent),
+            weight: Some(700),
+            ..spes_document::TextStylePatch::default()
+        }));
+        let stored = ui.store().expect(&Path::parse("note"));
+        assert_eq!(stored.as_rich_text().spans().len(), 1);
+        assert!(
+            ui.resolved(field)
+                .unwrap()
+                .spans
+                .iter()
+                .all(|span| span.style.color == Some(accent) && span.style.weight == Some(700))
+        );
+        assert!(ui.undo());
+        let undone = ui.store().expect(&Path::parse("note"));
+        assert_eq!(undone.as_text(), "abcd");
+        assert!(undone.as_rich_text().spans().is_empty());
+        assert!(ui.redo());
+        let redone = ui.store().expect(&Path::parse("note"));
+        assert_eq!(redone.as_rich_text().spans().len(), 1);
+        let ctrl_z = KeyInput::new(Key::Character("z".into()), KeyState::Pressed).with_modifiers(
+            Modifiers {
+                control: true,
+                ..Modifiers::default()
+            },
+        );
+        ui.key(ctrl_z);
+        assert!(
+            ui.store()
+                .expect(&Path::parse("note"))
+                .as_rich_text()
+                .spans()
+                .is_empty()
+        );
+        let ctrl_y = KeyInput::new(Key::Character("y".into()), KeyState::Pressed).with_modifiers(
+            Modifiers {
+                control: true,
+                ..Modifiers::default()
+            },
+        );
+        ui.key(ctrl_y);
+        assert_eq!(
+            ui.store()
+                .expect(&Path::parse("note"))
+                .as_rich_text()
+                .spans()
+                .len(),
+            1
+        );
+        assert!(!ui.scene().is_empty());
     }
 
     #[test]
