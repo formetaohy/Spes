@@ -117,8 +117,8 @@ impl Builder<'_> {
         });
         let bounds = *self
             .layout
-            .rect(id)
-            .unwrap_or_else(|| panic!("semantic node {id:?} has a layout rect"));
+            .visual_bounds(id)
+            .unwrap_or_else(|| panic!("semantic node {id:?} has layout bounds"));
         let scroll_state = self.scrolls.get(&id);
         let scrollable = value.style.overflow == Overflow::Scroll
             && scroll_state

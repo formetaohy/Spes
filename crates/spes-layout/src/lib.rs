@@ -4,7 +4,7 @@ use spes_document::{
     NodeId, NodeKind, Overflow as DocumentOverflow, Position as DocumentPosition, ResolvedNode,
     Style, TextAlign, TextStyle, TextStylePatch, TextWrap, UnderlineStyle,
 };
-use spes_geometry::{Point, Rect, Size};
+use spes_geometry::{Point, Rect, Size, Transform};
 use spes_text::{TextEngine, TextFormat};
 use std::collections::{HashMap, HashSet};
 use taffy::TaffyTree;
@@ -20,6 +20,12 @@ pub struct LayoutEngine {
     styles: HashMap<NodeId, TaffyStyle>,
     local_rects: HashMap<NodeId, Rect>,
     rects: HashMap<NodeId, Rect>,
+    transforms: HashMap<NodeId, Transform>,
+    visual_bounds: HashMap<NodeId, Rect>,
+    effect_bounds: HashMap<NodeId, Rect>,
+    subtree_bounds: HashMap<NodeId, Rect>,
+    transform_specs: HashMap<NodeId, StyleTransform>,
+    transform_dirty: HashSet<NodeId>,
     scroll_offsets: HashMap<NodeId, Point>,
     scroll_ranges: HashMap<NodeId, Size>,
     scroll_nodes: HashSet<NodeId>,
@@ -30,6 +36,87 @@ pub struct LayoutEngine {
     scroll_range_changed: HashSet<NodeId>,
     viewport: Size,
     built: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct StyleTransform {
+    translate_x: f32,
+    translate_y: f32,
+    rotate: f32,
+    scale_x: f32,
+    scale_y: f32,
+}
+
+impl StyleTransform {
+    fn of(style: &Style) -> Self {
+        Self {
+            translate_x: style.translate_x,
+            translate_y: style.translate_y,
+            rotate: style.rotate,
+            scale_x: style.scale_x,
+            scale_y: style.scale_y,
+        }
+    }
+
+    fn local(self, rect: Rect) -> Transform {
+        assert!(
+            self.translate_x.is_finite()
+                && self.translate_y.is_finite()
+                && self.rotate.is_finite()
+                && self.scale_x.is_finite()
+                && self.scale_y.is_finite()
+                && self.scale_x > 0.0
+                && self.scale_y > 0.0,
+            "a transform has finite values and positive scale"
+        );
+        let center_x = rect.origin.x + rect.size.width * 0.5;
+        let center_y = rect.origin.y + rect.size.height * 0.5;
+        Transform::translation(self.translate_x, self.translate_y)
+            * Transform::translation(center_x, center_y)
+            * Transform::rotation(self.rotate)
+            * Transform::scale(self.scale_x, self.scale_y)
+            * Transform::translation(-center_x, -center_y)
+    }
+}
+
+fn effect_rect(rect: Rect, style: &Style) -> Rect {
+    if rect.is_empty() {
+        return rect;
+    }
+    let mut bounds = rect;
+    for shadow in &style.shadows {
+        let spread = shadow.spread;
+        let shape = Rect::new(
+            rect.origin.x + shadow.x - spread,
+            rect.origin.y + shadow.y - spread,
+            rect.size.width + spread * 2.0,
+            rect.size.height + spread * 2.0,
+        );
+        if shape.is_empty() {
+            continue;
+        }
+        let padding = shadow.blur * 1.5 + 1.0;
+        bounds = bounds.union(Rect::new(
+            shape.origin.x - padding,
+            shape.origin.y - padding,
+            shape.size.width + padding * 2.0,
+            shape.size.height + padding * 2.0,
+        ));
+    }
+    bounds
+}
+
+fn expand_for_blur(rect: Rect, blur: f32) -> Rect {
+    if blur <= 0.0 || rect.is_empty() {
+        return rect;
+    }
+    let padding = blur * 3.0;
+    Rect::new(
+        rect.origin.x - padding,
+        rect.origin.y - padding,
+        rect.size.width + padding * 2.0,
+        rect.size.height + padding * 2.0,
+    )
 }
 
 impl Default for LayoutEngine {
@@ -46,6 +133,12 @@ impl LayoutEngine {
             styles: HashMap::new(),
             local_rects: HashMap::new(),
             rects: HashMap::new(),
+            transforms: HashMap::new(),
+            visual_bounds: HashMap::new(),
+            effect_bounds: HashMap::new(),
+            subtree_bounds: HashMap::new(),
+            transform_specs: HashMap::new(),
+            transform_dirty: HashSet::new(),
             scroll_offsets: HashMap::new(),
             scroll_ranges: HashMap::new(),
             scroll_nodes: HashSet::new(),
@@ -83,6 +176,12 @@ impl LayoutEngine {
         self.styles.clear();
         self.local_rects.clear();
         self.rects.clear();
+        self.transforms.clear();
+        self.visual_bounds.clear();
+        self.effect_bounds.clear();
+        self.subtree_bounds.clear();
+        self.transform_specs.clear();
+        self.transform_dirty.clear();
         self.scroll_offsets.clear();
         self.scroll_ranges.clear();
         self.scroll_nodes.clear();
@@ -100,6 +199,13 @@ impl LayoutEngine {
             &mut self.styles,
             &mut self.scroll_nodes,
         );
+        for id in document.preorder() {
+            let style = &resolved
+                .get(&id)
+                .unwrap_or_else(|| panic!("node {id:?} is resolved"))
+                .style;
+            self.transform_specs.insert(id, StyleTransform::of(style));
+        }
         self.built = true;
         self.viewport = Size::ZERO;
         self.rects.clear();
@@ -128,6 +234,9 @@ impl LayoutEngine {
             .expect("taffy accepts a leaf node");
         self.nodes.insert(id, taffy_id);
         self.styles.insert(id, style);
+        self.transform_specs
+            .insert(id, StyleTransform::of(&resolved_node.style));
+        self.transform_dirty.insert(id);
         if resolved_node.style.overflow == DocumentOverflow::Scroll {
             self.scroll_nodes.insert(id);
         }
@@ -150,6 +259,12 @@ impl LayoutEngine {
             self.styles.remove(id);
             self.local_rects.remove(id);
             self.rects.remove(id);
+            self.transforms.remove(id);
+            self.visual_bounds.remove(id);
+            self.effect_bounds.remove(id);
+            self.subtree_bounds.remove(id);
+            self.transform_specs.remove(id);
+            self.transform_dirty.remove(id);
             self.scroll_offsets.remove(id);
             self.scroll_ranges.remove(id);
             self.scroll_nodes.remove(id);
@@ -159,6 +274,7 @@ impl LayoutEngine {
             self.changed_rects.remove(id);
             self.scroll_range_changed.remove(id);
         }
+        self.transform_dirty.insert(parent);
         self.sync_children(document, parent);
     }
 
@@ -211,6 +327,11 @@ impl LayoutEngine {
                 .expect("taffy marks a known node dirty");
             changed = true;
         }
+        let transform = StyleTransform::of(&resolved_node.style);
+        if self.transform_specs.get(&id) != Some(&transform) {
+            self.transform_specs.insert(id, transform);
+            self.transform_dirty.insert(id);
+        }
         if changed {
             self.dirty_roots.insert(id);
         }
@@ -232,6 +353,7 @@ impl LayoutEngine {
         let root = document.root();
         let mut roots: Vec<NodeId> = self.dirty_roots.drain().collect();
         if roots.is_empty() {
+            self.refresh_transforms(document, resolved);
             return &self.rects;
         }
         let full = roots.contains(&root) || self.local_rects.is_empty();
@@ -376,6 +498,8 @@ impl LayoutEngine {
                 Point::ZERO,
                 &mut maps,
             );
+            self.transform_dirty.insert(root);
+            self.refresh_transforms(document, resolved);
             return &self.rects;
         }
         let mut refresh: HashSet<NodeId> = roots.iter().copied().collect();
@@ -425,7 +549,127 @@ impl LayoutEngine {
             }
             self.refresh_world_subtree(document, id, &mut covered);
         }
+        self.refresh_transforms(document, resolved);
         &self.rects
+    }
+
+    pub fn refresh_transforms(
+        &mut self,
+        document: &Document,
+        resolved: &HashMap<NodeId, ResolvedNode>,
+    ) -> bool {
+        if self.transform_dirty.is_empty() {
+            return false;
+        }
+        let mut roots: Vec<NodeId> = self.transform_dirty.drain().collect();
+        roots.sort_by_key(|id| depth_of(document, *id));
+        let mut covered = HashSet::new();
+        let mut changed = false;
+        for id in roots {
+            if covered.contains(&id) || !document.contains(id) || !self.nodes.contains_key(&id) {
+                continue;
+            }
+            let parent_transform = match document.node(id).parent() {
+                Some(parent) => *self
+                    .transforms
+                    .get(&parent)
+                    .expect("the parent transform is computed"),
+                None => Transform::IDENTITY,
+            };
+            changed |= self.refresh_transform_subtree(
+                document,
+                resolved,
+                id,
+                parent_transform,
+                &mut covered,
+            );
+            let mut ancestor = document.node(id).parent();
+            while let Some(current) = ancestor {
+                let bounds = self.compute_subtree_bounds(document, resolved, current);
+                if self.subtree_bounds.get(&current) != Some(&bounds) {
+                    self.subtree_bounds.insert(current, bounds);
+                    changed = true;
+                }
+                ancestor = document.node(current).parent();
+            }
+        }
+        changed
+    }
+
+    fn refresh_transform_subtree(
+        &mut self,
+        document: &Document,
+        resolved: &HashMap<NodeId, ResolvedNode>,
+        id: NodeId,
+        parent_transform: Transform,
+        covered: &mut HashSet<NodeId>,
+    ) -> bool {
+        let rect = *self
+            .rects
+            .get(&id)
+            .unwrap_or_else(|| panic!("node {id:?} has a layout rect"));
+        let style = &resolved
+            .get(&id)
+            .unwrap_or_else(|| panic!("node {id:?} is resolved"))
+            .style;
+        let spec = StyleTransform::of(style);
+        self.transform_specs.insert(id, spec);
+        let transform = parent_transform * spec.local(rect);
+        let visual = transform.bounds(rect);
+        let effect = transform.bounds(effect_rect(rect, style));
+        let mut changed = false;
+        if self.transforms.get(&id) != Some(&transform) {
+            self.transforms.insert(id, transform);
+            changed = true;
+        }
+        if self.visual_bounds.get(&id) != Some(&visual) {
+            self.visual_bounds.insert(id, visual);
+            changed = true;
+        }
+        if self.effect_bounds.get(&id) != Some(&effect) {
+            self.effect_bounds.insert(id, effect);
+            changed = true;
+        }
+        covered.insert(id);
+        let mut subtree = effect;
+        let children = document.node(id).children().to_vec();
+        for child in children {
+            if !self.nodes.contains_key(&child) {
+                continue;
+            }
+            changed |=
+                self.refresh_transform_subtree(document, resolved, child, transform, covered);
+            subtree = subtree.union(
+                *self
+                    .subtree_bounds
+                    .get(&child)
+                    .expect("a refreshed child has subtree bounds"),
+            );
+        }
+        subtree = expand_for_blur(subtree, style.blur);
+        if self.subtree_bounds.get(&id) != Some(&subtree) {
+            self.subtree_bounds.insert(id, subtree);
+            changed = true;
+        }
+        changed
+    }
+
+    fn compute_subtree_bounds(
+        &self,
+        document: &Document,
+        resolved: &HashMap<NodeId, ResolvedNode>,
+        id: NodeId,
+    ) -> Rect {
+        let mut bounds = *self.effect_bounds.get(&id).unwrap_or(&Rect::ZERO);
+        for child in document.node(id).children() {
+            let child_bounds = *self.subtree_bounds.get(child).unwrap_or(&Rect::ZERO);
+            bounds = bounds.union(child_bounds);
+        }
+        let style = &resolved
+            .get(&id)
+            .unwrap_or_else(|| panic!("node {id:?} is resolved"))
+            .style;
+        expand_for_blur(bounds, style.blur)
     }
 
     fn refresh_world_subtree(
@@ -434,6 +678,7 @@ impl LayoutEngine {
         root: NodeId,
         covered: &mut HashSet<NodeId>,
     ) {
+        self.transform_dirty.insert(root);
         let origin = match document.node(root).parent() {
             Some(parent) => {
                 let parent_rect = *self
@@ -493,28 +738,6 @@ impl LayoutEngine {
         }
     }
 
-    pub fn refresh_rects(&mut self, document: &Document) {
-        assert!(
-            self.built,
-            "the layout tree is built before collecting rects"
-        );
-        self.local_rects.clear();
-        self.rects.clear();
-        let mut maps = RectMaps {
-            local: &mut self.local_rects,
-            world: &mut self.rects,
-            scroll_offsets: &self.scroll_offsets,
-        };
-        collect_rects(
-            &self.tree,
-            &self.nodes,
-            document,
-            document.root(),
-            Point::ZERO,
-            &mut maps,
-        );
-    }
-
     pub fn refresh_scrolled(&mut self, document: &Document) {
         assert!(
             self.built,
@@ -565,6 +788,18 @@ impl LayoutEngine {
 
     pub fn rect(&self, id: NodeId) -> Option<&Rect> {
         self.rects.get(&id)
+    }
+
+    pub fn transform(&self, id: NodeId) -> Transform {
+        *self.transforms.get(&id).unwrap_or(&Transform::IDENTITY)
+    }
+
+    pub fn visual_bounds(&self, id: NodeId) -> Option<&Rect> {
+        self.visual_bounds.get(&id)
+    }
+
+    pub fn subtree_bounds(&self, id: NodeId) -> Option<&Rect> {
+        self.subtree_bounds.get(&id)
     }
 
     pub fn node_dirty(&self, id: NodeId) -> bool {

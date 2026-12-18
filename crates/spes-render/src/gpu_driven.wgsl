@@ -25,6 +25,11 @@ struct Instance {
     page: u32,
     pad0: u32,
     pad1: u32,
+    bounds: vec4<f32>,
+    transform: vec4<f32>,
+    translate: vec4<f32>,
+    inverse: vec4<f32>,
+    inverse_translate: vec4<f32>,
 };
 
 struct Batch {
@@ -58,7 +63,7 @@ fn is_visible(index: u32) -> bool {
         return false;
     }
     let instance = instances[index];
-    if (instance.rect.z <= 0.0 || instance.rect.w <= 0.0) {
+    if (instance.bounds.z <= 0.0 || instance.bounds.w <= 0.0) {
         return false;
     }
     if (instance.kind == 0u) {
@@ -72,10 +77,10 @@ fn is_visible(index: u32) -> bool {
     } else if (instance.color.a <= 0.0 && instance.border_color.a <= 0.0) {
         return false;
     }
-    let left = max(instance.rect.x, instance.clip.x);
-    let top = max(instance.rect.y, instance.clip.y);
-    let right = min(instance.rect.x + instance.rect.z, instance.clip.x + instance.clip.z);
-    let bottom = min(instance.rect.y + instance.rect.w, instance.clip.y + instance.clip.w);
+    let left = max(instance.bounds.x, instance.clip.x);
+    let top = max(instance.bounds.y, instance.clip.y);
+    let right = min(instance.bounds.x + instance.bounds.z, instance.clip.x + instance.clip.z);
+    let bottom = min(instance.bounds.y + instance.bounds.w, instance.clip.y + instance.clip.w);
     return right > left && bottom > top;
 }
 

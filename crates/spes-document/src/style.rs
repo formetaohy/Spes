@@ -463,6 +463,11 @@ pub struct Style {
     pub flex_shrink: f32,
     pub position: Position,
     pub inset: Insets,
+    pub translate_x: f32,
+    pub translate_y: f32,
+    pub rotate: f32,
+    pub scale_x: f32,
+    pub scale_y: f32,
     pub overflow: Overflow,
     pub background: Background,
     pub shadows: Vec<BoxShadow>,
@@ -510,6 +515,11 @@ impl Default for Style {
             flex_shrink: 1.0,
             position: Position::Relative,
             inset: Insets::default(),
+            translate_x: 0.0,
+            translate_y: 0.0,
+            rotate: 0.0,
+            scale_x: 1.0,
+            scale_y: 1.0,
             overflow: Overflow::Visible,
             background: Background::None,
             shadows: Vec::new(),
@@ -551,6 +561,11 @@ pub struct StylePatch {
     pub inset_right: Option<Dimension>,
     pub inset_bottom: Option<Dimension>,
     pub inset_left: Option<Dimension>,
+    pub translate_x: Option<f32>,
+    pub translate_y: Option<f32>,
+    pub rotate: Option<f32>,
+    pub scale_x: Option<f32>,
+    pub scale_y: Option<f32>,
     pub overflow: Option<Overflow>,
     pub background: Option<Background>,
     pub shadows: Option<Vec<BoxShadow>>,
@@ -645,6 +660,21 @@ impl StylePatch {
         }
         if let Some(value) = self.inset_left {
             style.inset.left = value;
+        }
+        if let Some(value) = self.translate_x {
+            style.translate_x = value;
+        }
+        if let Some(value) = self.translate_y {
+            style.translate_y = value;
+        }
+        if let Some(value) = self.rotate {
+            style.rotate = value;
+        }
+        if let Some(value) = self.scale_x {
+            style.scale_x = value;
+        }
+        if let Some(value) = self.scale_y {
+            style.scale_y = value;
         }
         if let Some(value) = self.overflow {
             style.overflow = value;
@@ -795,6 +825,11 @@ pub const STYLE_PROPERTIES: &[&str] = &[
     "right",
     "bottom",
     "left",
+    "translate_x",
+    "translate_y",
+    "rotate",
+    "scale_x",
+    "scale_y",
     "overflow",
     "background",
     "box_shadow",
@@ -867,6 +902,11 @@ pub struct VisualStyle {
     pub text_color: Color,
     pub opacity: f32,
     pub blur: f32,
+    pub translate_x: f32,
+    pub translate_y: f32,
+    pub rotate: f32,
+    pub scale_x: f32,
+    pub scale_y: f32,
 }
 
 impl VisualStyle {
@@ -878,6 +918,11 @@ impl VisualStyle {
             text_color: style.text.color,
             opacity: style.opacity,
             blur: style.blur,
+            translate_x: style.translate_x,
+            translate_y: style.translate_y,
+            rotate: style.rotate,
+            scale_x: style.scale_x,
+            scale_y: style.scale_y,
         }
     }
 
@@ -888,6 +933,11 @@ impl VisualStyle {
         style.text.color = self.text_color;
         style.opacity = self.opacity;
         style.blur = self.blur;
+        style.translate_x = self.translate_x;
+        style.translate_y = self.translate_y;
+        style.rotate = self.rotate;
+        style.scale_x = self.scale_x;
+        style.scale_y = self.scale_y;
     }
 
     pub fn lerp(&self, other: &Self, t: f32) -> Self {
@@ -900,6 +950,11 @@ impl VisualStyle {
             text_color: self.text_color.lerp(other.text_color, t.clamp(0.0, 1.0)),
             opacity: self.opacity + (other.opacity - self.opacity) * t,
             blur: (self.blur + (other.blur - self.blur) * t).max(0.0),
+            translate_x: self.translate_x + (other.translate_x - self.translate_x) * t,
+            translate_y: self.translate_y + (other.translate_y - self.translate_y) * t,
+            rotate: self.rotate + (other.rotate - self.rotate) * t,
+            scale_x: self.scale_x + (other.scale_x - self.scale_x) * t,
+            scale_y: self.scale_y + (other.scale_y - self.scale_y) * t,
         }
     }
 }

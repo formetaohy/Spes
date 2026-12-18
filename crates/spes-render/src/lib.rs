@@ -100,6 +100,8 @@ struct CompositeUniforms {
     backdrop_size: [f32; 2],
     blur_origin: [f32; 2],
     blur_size: [f32; 2],
+    backdrop_inverse: [f32; 4],
+    backdrop_inverse_translate: [f32; 4],
 }
 
 #[repr(C)]
@@ -1585,7 +1587,7 @@ impl Renderer {
                     };
                     let blurred_backdrop = if let Some(filter) = backdrop {
                         let shape =
-                            PixelRect::from_logical(filter.shape, state.scale, state.viewport_px);
+                            PixelRect::from_logical(filter.bounds, state.scale, state.viewport_px);
                         let padding = (filter.blur * state.scale * 3.0).ceil() as u32;
                         let target_area = shape
                             .and_then(|shape| shape.expand(padding).intersection(accumulator_area));
@@ -1614,7 +1616,7 @@ impl Renderer {
                         let mut region = child_areas.effect;
                         if let Some(filter) = backdrop
                             && let Some(shape) = PixelRect::from_logical(
-                                filter.shape,
+                                filter.bounds,
                                 state.scale,
                                 state.viewport_px,
                             )
@@ -1800,6 +1802,15 @@ impl Renderer {
         composite_data: &mut Vec<CompositeUniforms>,
     ) {
         let slot = composite_data.len();
+        let (backdrop_inverse, backdrop_inverse_translate) =
+            spec.backdrop
+                .map_or(([1.0, 0.0, 0.0, 1.0], [0.0; 4]), |backdrop| {
+                    let inverse = backdrop.transform.inverse();
+                    (
+                        [inverse.m11, inverse.m12, inverse.m21, inverse.m22],
+                        [inverse.tx, inverse.ty, 0.0, 0.0],
+                    )
+                });
         composite_data.push(CompositeUniforms {
             viewport: [spec.viewport.width, spec.viewport.height],
             scale: spec.scale,
@@ -1822,6 +1833,8 @@ impl Renderer {
             backdrop_size: spec.backdrop_area.size_f(),
             blur_origin: spec.blur_area.origin_f(),
             blur_size: spec.blur_area.size_f(),
+            backdrop_inverse,
+            backdrop_inverse_translate,
         });
         let group = device.create_bind_group(&BindGroupDescriptor {
             label: Some("spes.composite.group"),
@@ -2619,6 +2632,71 @@ mod tests {
             assert!(
                 text_pixels > 10,
                 "text coverage on {backend:?}: {text_pixels}"
+            );
+        }
+    }
+
+    #[test]
+    fn renders_transformed_nodes_and_rotated_clipping() {
+        let source = r##"
+            [ui]
+            width = 180
+            height = 100
+            background = "#000000"
+
+            [[ui.children]]
+            name = "rotated"
+            position = "absolute"
+            left = 40
+            top = 40
+            width = 80
+            height = 20
+            background = "#ff0000"
+            rotate = 90
+
+            [[ui.children]]
+            name = "clipped"
+            position = "absolute"
+            left = 120
+            top = 30
+            width = 40
+            height = 40
+            overflow = "hidden"
+            rotate = 45
+
+            [[ui.children.children]]
+            position = "absolute"
+            left = 0
+            top = 0
+            width = 40
+            height = 60
+            background = "#00ff00"
+            "##;
+        for backend in Backend::ALL {
+            let Some(gpu) = open_backend(backend) else {
+                continue;
+            };
+            let mut ui = Ui::from_toml(source, Size::new(180.0, 100.0));
+            let rendered = render_ui(&mut ui, &gpu, 180, 100);
+            let rotated = pixel(&rendered, 180, 80, 20);
+            assert!(
+                rotated[0] > 200 && rotated[1] < 60 && rotated[2] < 60,
+                "rotated fill on {backend:?}: {rotated:?}"
+            );
+            let outside = pixel(&rendered, 180, 50, 50);
+            assert!(
+                outside[0] < 30 && outside[1] < 30 && outside[2] < 30,
+                "rotated outside on {backend:?}: {outside:?}"
+            );
+            let center = pixel(&rendered, 180, 140, 50);
+            assert!(
+                center[1] > 200 && center[0] < 60,
+                "rotated clip center on {backend:?}: {center:?}"
+            );
+            let clipped = pixel(&rendered, 180, 158, 68);
+            assert!(
+                clipped[1] < 30 && clipped[0] < 30 && clipped[2] < 30,
+                "rotated clip edge on {backend:?}: {clipped:?}"
             );
         }
     }

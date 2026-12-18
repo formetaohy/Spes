@@ -283,6 +283,12 @@ impl Ui {
             scene_changed |= outcome.scene_changed;
             self.mark_lists_for_rects();
             if !layout_changed && self.dirty_lists.is_empty() {
+                if self
+                    .layout
+                    .refresh_transforms(&self.document, &self.resolved)
+                {
+                    scene_changed = true;
+                }
                 return scene_changed;
             }
         }
@@ -479,6 +485,7 @@ impl Ui {
         );
         let ids: Vec<NodeId> = self.animations.keys().copied().collect();
         let mut scene_changed = false;
+        let mut transform_changed = false;
         for id in ids {
             let animation = self.animations.get_mut(&id).expect("the animation exists");
             let before = animation.current();
@@ -489,12 +496,18 @@ impl Ui {
             } else {
                 animation.current()
             };
+            let mut updated = false;
             if before != after
                 && let Some(resolved) = self.resolved.get_mut(&id)
             {
                 after.apply(&mut resolved.style);
                 self.scene_painter.invalidate(id);
                 scene_changed = true;
+                updated = true;
+            }
+            if updated {
+                self.layout.update_node(&self.resolved, id, false);
+                transform_changed = true;
             }
             if done {
                 self.animations.remove(&id);
@@ -518,7 +531,9 @@ impl Ui {
         }
         if scroll_moved {
             self.layout.refresh_scrolled(&self.document);
-            scene_changed |= self.reconcile_layout(false, true);
+        }
+        if scroll_moved || transform_changed {
+            scene_changed = self.reconcile_layout(false, scene_changed);
         }
         if scene_changed {
             self.paint_scene();
@@ -843,6 +858,10 @@ impl Ui {
         self.layout.rect(id)
     }
 
+    pub fn bounds(&self, id: NodeId) -> Option<&Rect> {
+        self.layout.visual_bounds(id)
+    }
+
     pub fn hit_test(&mut self, point: Point) -> Option<NodeId> {
         self.update();
         self.hit_test_current(point)
@@ -901,7 +920,8 @@ impl Ui {
             let Some(rect) = self.layout.rect(id) else {
                 continue;
             };
-            if !rect.rounded_contains(point, resolved.style.radius) {
+            let local = self.layout.transform(id).inverse().apply(point);
+            if !rect.rounded_contains(local, resolved.style.radius) {
                 continue;
             }
             if self.clipped_by_ancestor(id, point) {
@@ -928,9 +948,10 @@ impl Ui {
                     .layout
                     .rect(ancestor)
                     .expect("every document node has a layout rect");
+                let local = self.layout.transform(ancestor).inverse().apply(point);
                 if !rect
                     .inset(resolved.style.border_width)
-                    .rounded_contains(point, resolved.style.clip_radius())
+                    .rounded_contains(local, resolved.style.clip_radius())
                 {
                     return true;
                 }
@@ -958,12 +979,13 @@ impl Ui {
         let Some((origin, width)) = self.text_input_geometry(id) else {
             return;
         };
+        let local = self.layout.transform(id).inverse().apply(point);
         self.cancel_preedit_for(Some(id));
         if let Some(editor) = self.editors.get_mut(&id) {
             editor.click(
                 &mut self.text,
-                point.x - origin.x,
-                point.y - origin.y,
+                local.x - origin.x,
+                local.y - origin.y,
                 width,
             );
         }
@@ -974,12 +996,13 @@ impl Ui {
         let Some((origin, width)) = self.text_input_geometry(id) else {
             return;
         };
+        let local = self.layout.transform(id).inverse().apply(point);
         self.cancel_preedit_for(Some(id));
         if let Some(editor) = self.editors.get_mut(&id) {
             editor.drag(
                 &mut self.text,
-                point.x - origin.x,
-                point.y - origin.y,
+                local.x - origin.x,
+                local.y - origin.y,
                 width,
             );
         }
@@ -1209,7 +1232,7 @@ impl Ui {
 
     fn move_focus_direction(&mut self, key: NamedKey) -> Option<NodeId> {
         let current = self.focused?;
-        let current_rect = *self.layout.rect(current)?;
+        let current_rect = *self.layout.visual_bounds(current)?;
         let current_center = Point::new(
             current_rect.origin.x + current_rect.size.width * 0.5,
             current_rect.origin.y + current_rect.size.height * 0.5,
@@ -1219,7 +1242,7 @@ impl Ui {
             if candidate == current {
                 continue;
             }
-            let Some(rect) = self.layout.rect(candidate) else {
+            let Some(rect) = self.layout.visual_bounds(candidate) else {
                 continue;
             };
             let center = Point::new(
@@ -1438,7 +1461,8 @@ impl Ui {
             let Some(rect) = self.layout.rect(id) else {
                 continue;
             };
-            if !rect.contains(point) || self.clipped_by_ancestor(id, point) {
+            let local = self.layout.transform(id).inverse().apply(point);
+            if !rect.contains(local) || self.clipped_by_ancestor(id, point) {
                 continue;
             }
             if self
@@ -2090,6 +2114,103 @@ mod tests {
         assert_eq!(ui.hit_test(Point::new(61.0, 2.0)), None);
         assert_eq!(ui.hit_test(Point::new(80.0, 20.0)), Some(inner));
         assert_ne!(ui.hit_test(Point::new(61.0, 20.0)), Some(clip));
+    }
+
+    #[test]
+    fn transforms_apply_to_inheritance_hit_testing_culling_and_states() {
+        let source = r##"
+            [data]
+            pull = 0
+
+            [ui]
+            width = "100%"
+            height = "100%"
+            background = "#000000"
+
+            [[ui.children]]
+            name = "parent"
+            position = "absolute"
+            left = 20
+            top = 20
+            width = 100
+            height = 80
+            translate_x = 30
+            scale_x = 2
+            scale_y = 2
+            background = "#111111"
+
+            [[ui.children.children]]
+            name = "child"
+            position = "absolute"
+            left = 30
+            top = 20
+            width = 40
+            height = 20
+            background = "#00ff00"
+            pointer = true
+
+            [ui.children.children.states.hover]
+            translate_y = 10
+
+            [[ui.children]]
+            name = "rotated"
+            position = "absolute"
+            left = 150
+            top = 100
+            width = 40
+            height = 20
+            background = "#0000ff"
+            pointer = true
+            rotate = 90
+
+            [[ui.children]]
+            name = "offscreen"
+            position = "absolute"
+            left = 300
+            top = 0
+            width = 40
+            height = 40
+            background = "#ff0000"
+            translate_x = "{pull}"
+            "##;
+        let mut ui = Ui::from_toml(source, Size::new(200.0, 160.0));
+        let parent = ui.document().find("parent").unwrap();
+        let child = ui.document().find("child").unwrap();
+        let rotated = ui.document().find("rotated").unwrap();
+        let offscreen = ui.document().find("offscreen").unwrap();
+        assert_eq!(
+            ui.rect(child).copied(),
+            Some(Rect::new(50.0, 40.0, 40.0, 20.0))
+        );
+        assert_eq!(
+            ui.bounds(parent).copied(),
+            Some(Rect::new(0.0, -20.0, 200.0, 160.0))
+        );
+        assert_eq!(
+            ui.bounds(child).copied(),
+            Some(Rect::new(60.0, 20.0, 80.0, 40.0))
+        );
+        assert_eq!(
+            ui.bounds(rotated).copied(),
+            Some(Rect::new(160.0, 90.0, 20.0, 40.0))
+        );
+        assert_eq!(ui.scene().instances().len(), 4);
+        assert_eq!(ui.hit_test(Point::new(130.0, 50.0)), Some(child));
+        assert_eq!(ui.hit_test(Point::new(50.0, 50.0)), None);
+        assert_eq!(ui.hit_test(Point::new(170.0, 95.0)), Some(rotated));
+        assert_eq!(ui.hit_test(Point::new(150.0, 110.0)), None);
+        ui.pointer_move(Point::new(130.0, 50.0));
+        assert_eq!(
+            ui.bounds(child).copied(),
+            Some(Rect::new(60.0, 40.0, 80.0, 40.0))
+        );
+        ui.store_mut().set(&Path::parse("pull"), Value::Int(-200));
+        ui.update();
+        assert_eq!(
+            ui.bounds(offscreen).copied(),
+            Some(Rect::new(100.0, 0.0, 40.0, 40.0))
+        );
+        assert_eq!(ui.scene().instances().len(), 5);
     }
 
     #[test]

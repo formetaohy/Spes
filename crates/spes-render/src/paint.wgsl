@@ -25,11 +25,18 @@ struct Instance {
     page: u32,
     pad0: u32,
     pad1: u32,
+    bounds: vec4<f32>,
+    transform: vec4<f32>,
+    translate: vec4<f32>,
+    inverse: vec4<f32>,
+    inverse_translate: vec4<f32>,
 };
 
 struct ClipData {
     rect: vec4<f32>,
     radii: vec4<f32>,
+    inverse: vec4<f32>,
+    inverse_translate: vec4<f32>,
     parent: u32,
     pad0: u32,
     pad1: u32,
@@ -76,6 +83,11 @@ struct VertexOut {
     @location(2) texture_uv: vec2<f32>,
 };
 
+struct ShapeField {
+    distance: f32,
+    gradient: vec2<f32>,
+};
+
 var<private> CORNERS: array<vec2<f32>, 6> = array<vec2<f32>, 6>(
     vec2<f32>(0.0, 0.0),
     vec2<f32>(1.0, 0.0),
@@ -85,12 +97,27 @@ var<private> CORNERS: array<vec2<f32>, 6> = array<vec2<f32>, 6>(
     vec2<f32>(0.0, 1.0),
 );
 
+fn apply_forward(transform: vec4<f32>, translate: vec4<f32>, point: vec2<f32>) -> vec2<f32> {
+    return vec2<f32>(
+        transform.x * point.x + transform.y * point.y + translate.x,
+        transform.z * point.x + transform.w * point.y + translate.y,
+    );
+}
+
+fn apply_inverse(inverse: vec4<f32>, translate: vec4<f32>, point: vec2<f32>) -> vec2<f32> {
+    return vec2<f32>(
+        inverse.x * point.x + inverse.y * point.y + translate.x,
+        inverse.z * point.x + inverse.w * point.y + translate.y,
+    );
+}
+
 @vertex
 fn vs_main(@builtin(vertex_index) vertex: u32, @builtin(instance_index) instance_index: u32) -> VertexOut {
     let index = visible_indices[instance_index];
     let instance = instances[index];
     let corner = CORNERS[vertex];
-    let logical = instance.rect.xy + corner * instance.rect.zw;
+    let local = instance.rect.xy + corner * instance.rect.zw;
+    let logical = apply_forward(instance.transform, instance.translate, local);
     let physical = logical * uniforms.scale - layer.origin;
     var out: VertexOut;
     out.position = vec4<f32>(
@@ -105,7 +132,12 @@ fn vs_main(@builtin(vertex_index) vertex: u32, @builtin(instance_index) instance
     return out;
 }
 
-fn rounded_box_distance(point: vec2<f32>, half_size: vec2<f32>, radii: vec4<f32>) -> f32 {
+fn shape_field(local: vec2<f32>, shape: vec4<f32>, radii_input: vec4<f32>) -> ShapeField {
+    let center = shape.xy + shape.zw * 0.5;
+    let half_size = shape.zw * 0.5;
+    let limit = min(half_size.x, half_size.y);
+    let radii = min(radii_input, vec4<f32>(limit, limit, limit, limit));
+    let point = local - center;
     var radius = radii.x;
     if (point.x > 0.0 && point.y < 0.0) {
         radius = radii.y;
@@ -115,15 +147,35 @@ fn rounded_box_distance(point: vec2<f32>, half_size: vec2<f32>, radii: vec4<f32>
         radius = radii.w;
     }
     let q = abs(point) - half_size + vec2<f32>(radius, radius);
-    return min(max(q.x, q.y), 0.0) + length(max(q, vec2<f32>(0.0, 0.0))) - radius;
+    var distance = 0.0;
+    var gradient = vec2<f32>(0.0, 1.0);
+    if (q.x > 0.0 && q.y > 0.0) {
+        distance = length(q) - radius;
+        gradient = normalize(vec2<f32>(
+            select(-1.0, 1.0, point.x >= 0.0) * q.x,
+            select(-1.0, 1.0, point.y >= 0.0) * q.y,
+        ));
+    } else if (q.x > q.y) {
+        distance = q.x - radius;
+        gradient = vec2<f32>(select(-1.0, 1.0, point.x >= 0.0), 0.0);
+    } else {
+        distance = q.y - radius;
+        gradient = vec2<f32>(0.0, select(-1.0, 1.0, point.y >= 0.0));
+    }
+    return ShapeField(distance, gradient);
 }
 
-fn shape_distance(logical: vec2<f32>, shape: vec4<f32>, radii_input: vec4<f32>) -> f32 {
-    let center = shape.xy + shape.zw * 0.5;
-    let half_size = shape.zw * 0.5;
-    let limit = min(half_size.x, half_size.y);
-    let radii = min(radii_input, vec4<f32>(limit, limit, limit, limit));
-    return rounded_box_distance(logical - center, half_size, radii);
+fn world_gradient(gradient: vec2<f32>, inverse: vec4<f32>) -> vec2<f32> {
+    return vec2<f32>(
+        inverse.x * gradient.x + inverse.z * gradient.y,
+        inverse.y * gradient.x + inverse.w * gradient.y,
+    );
+}
+
+fn field_coverage(field: ShapeField, inverse: vec4<f32>, offset: f32) -> f32 {
+    let magnitude = length(world_gradient(field.gradient, inverse));
+    let world_distance = (field.distance + offset) / max(magnitude, 0.000001);
+    return clamp(0.5 - world_distance * uniforms.scale, 0.0, 1.0);
 }
 
 fn clip_coverage(clip_index: u32, logical: vec2<f32>) -> f32 {
@@ -134,8 +186,9 @@ fn clip_coverage(clip_index: u32, logical: vec2<f32>) -> f32 {
             break;
         }
         let clip = clips[current];
-        let distance = shape_distance(logical, clip.rect, clip.radii);
-        coverage = min(coverage, clamp(0.5 - distance * uniforms.scale, 0.0, 1.0));
+        let local = apply_inverse(clip.inverse, clip.inverse_translate, logical);
+        let field = shape_field(local, clip.rect, clip.radii);
+        coverage = min(coverage, field_coverage(field, clip.inverse, 0.0));
         current = clip.parent;
     }
     return coverage;
@@ -153,12 +206,12 @@ fn erf_approx(value: f32) -> f32 {
     return sign * y;
 }
 
-fn gradient_color(index: u32, logical: vec2<f32>, shape: vec4<f32>) -> vec4<f32> {
+fn gradient_color(index: u32, local: vec2<f32>, shape: vec4<f32>) -> vec4<f32> {
     let info = gradients[index];
     let direction = vec2<f32>(sin(info.angle), -cos(info.angle));
     let center = shape.xy + shape.zw * 0.5;
     let span = abs(direction.x) * shape.z + abs(direction.y) * shape.w;
-    let t = clamp(dot(logical - center, direction) / max(span, 0.0001) + 0.5, 0.0, 1.0);
+    let t = clamp(dot(local - center, direction) / max(span, 0.0001) + 0.5, 0.0, 1.0);
     let first = gradient_stops[info.first_stop];
     if (info.stop_count <= 1u) {
         return first.color;
@@ -175,8 +228,8 @@ fn gradient_color(index: u32, logical: vec2<f32>, shape: vec4<f32>) -> vec4<f32>
             if (delta <= 0.000001) {
                 return current.color;
             }
-            let local = clamp((t - previous.position) / delta, 0.0, 1.0);
-            return mix(previous.color, current.color, local);
+            let local_t = clamp((t - previous.position) / delta, 0.0, 1.0);
+            return mix(previous.color, current.color, local_t);
         }
         previous = current;
         step = step + 1u;
@@ -199,6 +252,7 @@ fn fs_main(input: VertexOut) -> @location(0) vec4<f32> {
     if (clip_cov <= 0.0) {
         discard;
     }
+    let local = apply_inverse(instance.inverse, instance.inverse_translate, input.logical);
     if (instance.kind == 1u) {
         let sample = textureSampleLevel(
             atlas_texture,
@@ -215,8 +269,8 @@ fn fs_main(input: VertexOut) -> @location(0) vec4<f32> {
         return vec4<f32>(instance.color.rgb * alpha, alpha) * clip_cov;
     }
     if (instance.kind == 2u) {
-        let distance = shape_distance(input.logical, instance.shape, instance.radii);
-        let outer = clamp(0.5 - distance * uniforms.scale, 0.0, 1.0);
+        let field = shape_field(local, instance.shape, instance.radii);
+        let outer = field_coverage(field, instance.inverse, 0.0);
         if (outer <= 0.0) {
             discard;
         }
@@ -231,14 +285,14 @@ fn fs_main(input: VertexOut) -> @location(0) vec4<f32> {
         return surface * outer * clip_cov;
     }
     if (instance.kind == 3u) {
-        let distance = shape_distance(input.logical, instance.shape, instance.radii);
+        let field = shape_field(local, instance.shape, instance.radii);
         let sigma = instance.params.x * 0.5;
         var coverage = 0.0;
         if (sigma > 0.01) {
             coverage = 0.5
-                * (1.0 - erf_approx(distance / (sigma * 1.41421356)));
+                * (1.0 - erf_approx(field.distance / (sigma * 1.41421356)));
         } else {
-            coverage = clamp(0.5 - distance * uniforms.scale, 0.0, 1.0);
+            coverage = field_coverage(field, instance.inverse, 0.0);
         }
         if (coverage <= 0.0) {
             discard;
@@ -246,19 +300,19 @@ fn fs_main(input: VertexOut) -> @location(0) vec4<f32> {
         let color = instance.color;
         return vec4<f32>(color.rgb * color.a, color.a) * coverage * clip_cov;
     }
-    let distance = shape_distance(input.logical, instance.shape, instance.radii);
-    let outer = clamp(0.5 - distance * uniforms.scale, 0.0, 1.0);
+    let field = shape_field(local, instance.shape, instance.radii);
+    let outer = field_coverage(field, instance.inverse, 0.0);
     if (outer <= 0.0) {
         discard;
     }
     var fill = instance.color;
     if (instance.gradient != 0u) {
-        fill = gradient_color(instance.gradient - 1u, input.logical, instance.shape);
+        fill = gradient_color(instance.gradient - 1u, local, instance.shape);
     }
     let fill_premultiplied = vec4<f32>(fill.rgb * fill.a, fill.a);
     var surface = fill_premultiplied;
     if (instance.border_width > 0.0) {
-        let inner = clamp(0.5 - (distance + instance.border_width) * uniforms.scale, 0.0, 1.0);
+        let inner = field_coverage(field, instance.inverse, instance.border_width);
         let border_premultiplied = vec4<f32>(
             instance.border_color.rgb * instance.border_color.a,
             instance.border_color.a,

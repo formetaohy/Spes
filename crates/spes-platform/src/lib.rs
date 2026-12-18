@@ -192,7 +192,7 @@ impl<A: Application> Runtime<A> {
             let wants = ui.wants_ime();
             let area = if wants {
                 ui.focused()
-                    .and_then(|id| ui.rect(id).map(|rect| (*rect, ui.scale())))
+                    .and_then(|id| ui.bounds(id).map(|rect| (*rect, ui.scale())))
             } else {
                 None
             };

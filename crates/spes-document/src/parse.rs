@@ -483,6 +483,11 @@ const NODE_KEYS: &[&str] = &[
     "right",
     "bottom",
     "left",
+    "translate_x",
+    "translate_y",
+    "rotate",
+    "scale_x",
+    "scale_y",
     "overflow",
     "background",
     "box_shadow",
@@ -939,6 +944,37 @@ pub(crate) fn apply_style_property(patch: &mut StylePatch, key: &str, value: &Va
         "right" => patch.inset_right = Some(parse_dimension(value)),
         "bottom" => patch.inset_bottom = Some(parse_dimension(value)),
         "left" => patch.inset_left = Some(parse_dimension(value)),
+        "translate_x" => {
+            let number = parse_number(value);
+            assert!(number.is_finite(), "translate_x is finite");
+            patch.translate_x = Some(number);
+        }
+        "translate_y" => {
+            let number = parse_number(value);
+            assert!(number.is_finite(), "translate_y is finite");
+            patch.translate_y = Some(number);
+        }
+        "rotate" => {
+            let degrees = parse_number(value);
+            assert!(degrees.is_finite(), "rotate is finite");
+            patch.rotate = Some(degrees);
+        }
+        "scale_x" => {
+            let scale = parse_number(value);
+            assert!(
+                scale.is_finite() && scale > 0.0,
+                "scale_x is finite and positive"
+            );
+            patch.scale_x = Some(scale);
+        }
+        "scale_y" => {
+            let scale = parse_number(value);
+            assert!(
+                scale.is_finite() && scale > 0.0,
+                "scale_y is finite and positive"
+            );
+            patch.scale_y = Some(scale);
+        }
         "overflow" => {
             patch.overflow = Some(match parse_name_value(value) {
                 "visible" => Overflow::Visible,

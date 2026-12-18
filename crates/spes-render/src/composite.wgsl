@@ -16,11 +16,15 @@ struct Uniforms {
     backdrop_size: vec2<f32>,
     blur_origin: vec2<f32>,
     blur_size: vec2<f32>,
+    backdrop_inverse: vec4<f32>,
+    backdrop_inverse_translate: vec4<f32>,
 };
 
 struct ClipData {
     rect: vec4<f32>,
     radii: vec4<f32>,
+    inverse: vec4<f32>,
+    inverse_translate: vec4<f32>,
     parent: u32,
     pad0: u32,
     pad1: u32,
@@ -39,6 +43,11 @@ struct VertexOut {
     @location(0) uv: vec2<f32>,
 };
 
+struct ShapeField {
+    distance: f32,
+    gradient: vec2<f32>,
+};
+
 @vertex
 fn vs_main(@builtin(vertex_index) vertex: u32) -> VertexOut {
     var positions = array<vec2<f32>, 3>(
@@ -53,7 +62,19 @@ fn vs_main(@builtin(vertex_index) vertex: u32) -> VertexOut {
     return out;
 }
 
-fn rounded_box_distance(point: vec2<f32>, half_size: vec2<f32>, radii: vec4<f32>) -> f32 {
+fn apply_inverse(inverse: vec4<f32>, translate: vec4<f32>, point: vec2<f32>) -> vec2<f32> {
+    return vec2<f32>(
+        inverse.x * point.x + inverse.y * point.y + translate.x,
+        inverse.z * point.x + inverse.w * point.y + translate.y,
+    );
+}
+
+fn shape_field(local: vec2<f32>, shape: vec4<f32>, radii_input: vec4<f32>) -> ShapeField {
+    let center = shape.xy + shape.zw * 0.5;
+    let half_size = shape.zw * 0.5;
+    let limit = min(half_size.x, half_size.y);
+    let radii = min(radii_input, vec4<f32>(limit, limit, limit, limit));
+    let point = local - center;
     var radius = radii.x;
     if (point.x > 0.0 && point.y < 0.0) {
         radius = radii.y;
@@ -63,15 +84,32 @@ fn rounded_box_distance(point: vec2<f32>, half_size: vec2<f32>, radii: vec4<f32>
         radius = radii.w;
     }
     let q = abs(point) - half_size + vec2<f32>(radius, radius);
-    return min(max(q.x, q.y), 0.0) + length(max(q, vec2<f32>(0.0, 0.0))) - radius;
+    var distance = 0.0;
+    var gradient = vec2<f32>(0.0, 1.0);
+    if (q.x > 0.0 && q.y > 0.0) {
+        distance = length(q) - radius;
+        gradient = normalize(vec2<f32>(
+            select(-1.0, 1.0, point.x >= 0.0) * q.x,
+            select(-1.0, 1.0, point.y >= 0.0) * q.y,
+        ));
+    } else if (q.x > q.y) {
+        distance = q.x - radius;
+        gradient = vec2<f32>(select(-1.0, 1.0, point.x >= 0.0), 0.0);
+    } else {
+        distance = q.y - radius;
+        gradient = vec2<f32>(0.0, select(-1.0, 1.0, point.y >= 0.0));
+    }
+    return ShapeField(distance, gradient);
 }
 
-fn shape_distance(logical: vec2<f32>, shape: vec4<f32>, radii_input: vec4<f32>) -> f32 {
-    let center = shape.xy + shape.zw * 0.5;
-    let half_size = shape.zw * 0.5;
-    let limit = min(half_size.x, half_size.y);
-    let radii = min(radii_input, vec4<f32>(limit, limit, limit, limit));
-    return rounded_box_distance(logical - center, half_size, radii);
+fn field_coverage(field: ShapeField, inverse: vec4<f32>) -> f32 {
+    let world = vec2<f32>(
+        inverse.x * field.gradient.x + inverse.z * field.gradient.y,
+        inverse.y * field.gradient.x + inverse.w * field.gradient.y,
+    );
+    let magnitude = length(world);
+    let world_distance = field.distance / max(magnitude, 0.000001);
+    return clamp(0.5 - world_distance * params.scale, 0.0, 1.0);
 }
 
 fn clip_coverage(clip_index: u32, logical: vec2<f32>) -> f32 {
@@ -82,8 +120,9 @@ fn clip_coverage(clip_index: u32, logical: vec2<f32>) -> f32 {
             break;
         }
         let clip = clips[current];
-        let distance = shape_distance(logical, clip.rect, clip.radii);
-        coverage = min(coverage, clamp(0.5 - distance * params.scale, 0.0, 1.0));
+        let local = apply_inverse(clip.inverse, clip.inverse_translate, logical);
+        let field = shape_field(local, clip.rect, clip.radii);
+        coverage = min(coverage, field_coverage(field, clip.inverse));
         current = clip.parent;
     }
     return coverage;
@@ -274,8 +313,13 @@ fn fs_main(input: VertexOut) -> @location(0) vec4<f32> {
             params.blur_size,
             global_physical,
         );
-        let distance = shape_distance(logical, params.backdrop_shape, params.backdrop_radii);
-        let shape_cov = clamp(0.5 - distance * params.scale, 0.0, 1.0);
+        let local = apply_inverse(
+            params.backdrop_inverse,
+            params.backdrop_inverse_translate,
+            logical,
+        );
+        let field = shape_field(local, params.backdrop_shape, params.backdrop_radii);
+        let shape_cov = field_coverage(field, params.backdrop_inverse);
         base = mix(backdrop, blurred, shape_cov * clip_cov);
     }
     let layer = sample_bounded(

@@ -4,7 +4,7 @@ use spes_document::{
     Background, BlendMode, BoxShadow, Document, Gradient, GradientDirection, ImageBackground,
     ImageFit, NodeId, NodeKind, Overflow, ResolvedNode, ResolvedSpan, Role, Style,
 };
-use spes_geometry::{Corners, Edges, Point, Rect, Size};
+use spes_geometry::{Corners, Edges, Point, Rect, Size, Transform};
 use spes_image::{AtlasImage, ImageAtlas, ImageIntrinsic, ImageStore};
 use spes_layout::{LayoutEngine, text_format, text_format_with_patch};
 use spes_text::{GlyphAtlas, GlyphKey, ShapedGlyph, TextEditor, TextEngine, TextFormat};
@@ -35,6 +35,11 @@ pub struct Instance {
     pub clip_index: u32,
     pub page: u32,
     pub pad: [u32; 2],
+    pub bounds: [f32; 4],
+    pub transform: [f32; 4],
+    pub translate: [f32; 4],
+    pub inverse: [f32; 4],
+    pub inverse_translate: [f32; 4],
 }
 
 #[repr(C)]
@@ -56,6 +61,8 @@ pub struct Backdrop {
     pub blur: f32,
     pub shape: Rect,
     pub radii: Corners,
+    pub transform: Transform,
+    pub bounds: Rect,
 }
 
 #[derive(Clone, Debug)]
@@ -76,6 +83,8 @@ pub struct SceneLayer {
 pub struct ClipData {
     pub rect: [f32; 4],
     pub radii: [f32; 4],
+    pub inverse: [f32; 4],
+    pub inverse_translate: [f32; 4],
     pub parent: u32,
     pub pad: [u32; 3],
 }
@@ -166,10 +175,10 @@ impl Scene {
                         let end = start + batch.count as usize;
                         for instance in &self.instances[start..end] {
                             let rect = Rect::new(
-                                instance.rect[0],
-                                instance.rect[1],
-                                instance.rect[2],
-                                instance.rect[3],
+                                instance.bounds[0],
+                                instance.bounds[1],
+                                instance.bounds[2],
+                                instance.bounds[3],
                             );
                             let clip_rect = Rect::new(
                                 instance.clip[0],
@@ -200,7 +209,7 @@ impl Scene {
                 effect = expanded.intersection(clip).unwrap_or(Rect::ZERO);
             }
             if let Some(backdrop) = layer.backdrop {
-                let shape = backdrop.shape.intersection(clip).unwrap_or(Rect::ZERO);
+                let shape = backdrop.bounds.intersection(clip).unwrap_or(Rect::ZERO);
                 if !shape.is_empty() {
                     effect = union_rect(effect, shape);
                 }
@@ -304,6 +313,7 @@ struct LocalClip {
     radii: Corners,
     parent: ClipParent,
     pass_through: bool,
+    transformed: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -483,6 +493,8 @@ impl Assembler<'_> {
         self.scene.clips.push(ClipData {
             rect: viewport.as_array(),
             radii: [0.0; 4],
+            inverse: [1.0, 0.0, 0.0, 1.0],
+            inverse_translate: [0.0; 4],
             parent: u32::MAX,
             pad: [0; 3],
         });
@@ -533,6 +545,14 @@ impl Assembler<'_> {
             .layout
             .rect(id)
             .expect("every visible node has a layout rect");
+        let transform = self.layout.transform(id);
+        let subtree_bounds = *self
+            .layout
+            .subtree_bounds(id)
+            .expect("every node has subtree bounds");
+        if subtree_bounds.intersection(clip.bounds).is_none() {
+            return;
+        }
         let node = self.document.node(id);
         let is_editor = node.role() == Role::TextInput
             && self.focused == Some(id)
@@ -603,6 +623,8 @@ impl Assembler<'_> {
                 blur: props.backdrop_blur,
                 shape: rect,
                 radii: fragment.radii,
+                transform,
+                bounds: transform.bounds(rect),
             });
             self.scene.layers.push(SceneLayer {
                 clip_index: clip.index,
@@ -627,17 +649,27 @@ impl Assembler<'_> {
                 ClipParent::Incoming => clip.index,
                 ClipParent::Local(index) => local_clips[index as usize].0,
             };
+            let clip_transform = if local.transformed {
+                transform
+            } else {
+                Transform::IDENTITY
+            };
+            let clip_inverse = clip_transform.inverse();
             let index = self.scene.clips.len() as u32;
             self.scene.clips.push(ClipData {
                 rect: local.rect.as_array(),
                 radii: local.radii.as_array(),
+                inverse: linear(clip_inverse),
+                inverse_translate: offset(clip_inverse),
                 parent,
                 pad: [0; 3],
             });
             let bounds = if local.pass_through {
                 clip.bounds
             } else {
-                clip.bounds.intersection(local.rect).unwrap_or(Rect::ZERO)
+                clip.bounds
+                    .intersection(clip_transform.bounds(local.rect))
+                    .unwrap_or(Rect::ZERO)
             };
             local_clips.push((index, bounds));
         }
@@ -652,26 +684,50 @@ impl Assembler<'_> {
         };
         let body_clip = resolve(fragment.body_clip);
         let content_clip = resolve(fragment.content_clip);
-        self.emit_ops(&fragment.outer, active_layer, body_clip);
-        self.emit_ops(&fragment.inner, active_layer, content_clip);
+        self.emit_ops(&fragment.outer, active_layer, body_clip, transform);
+        self.emit_ops(&fragment.inner, active_layer, content_clip, transform);
         let children = self.document.node(id).children().to_vec();
         for child in children {
             self.paint_node(child, content_clip, active_layer);
         }
-        self.emit_ops(&fragment.post, active_layer, body_clip);
+        self.emit_ops(&fragment.post, active_layer, body_clip, transform);
     }
 
-    fn emit_ops(&mut self, ops: &[DrawOp], layer: usize, clip: ClipState) {
+    fn emit_ops(&mut self, ops: &[DrawOp], layer: usize, clip: ClipState, transform: Transform) {
+        let inverse = transform.inverse();
         for op in ops {
+            let local = Rect::new(
+                op.instance.rect[0],
+                op.instance.rect[1],
+                op.instance.rect[2],
+                op.instance.rect[3],
+            );
+            let bounds = transform.bounds(local);
+            if bounds.intersection(clip.bounds).is_none() {
+                continue;
+            }
             let mut instance = op.instance;
+            instance.bounds = bounds.as_array();
             instance.clip = clip.bounds.as_array();
             instance.clip_index = clip.index;
+            instance.transform = linear(transform);
+            instance.translate = offset(transform);
+            instance.inverse = linear(inverse);
+            instance.inverse_translate = offset(inverse);
             if let Some(gradient) = &op.gradient {
                 instance.gradient = push_gradient(&mut self.scene, gradient);
             }
             self.scene.push(layer, instance);
         }
     }
+}
+
+fn linear(transform: Transform) -> [f32; 4] {
+    [transform.m11, transform.m12, transform.m21, transform.m22]
+}
+
+fn offset(transform: Transform) -> [f32; 4] {
+    [transform.tx, transform.ty, 0.0, 0.0]
 }
 
 struct FragmentBuildInput<'a> {
@@ -726,6 +782,7 @@ fn build_fragment(input: FragmentBuildInput<'_>) -> NodeFragment {
             radii: Corners::ZERO,
             parent: ClipParent::Root,
             pass_through: true,
+            transformed: false,
         });
         body_clip = ClipRef::Local(0);
         if clipped {
@@ -734,6 +791,7 @@ fn build_fragment(input: FragmentBuildInput<'_>) -> NodeFragment {
                 radii: style.clip_radius(),
                 parent: ClipParent::Local(0),
                 pass_through: false,
+                transformed: true,
             });
             content_clip = ClipRef::Local(1);
         } else {
@@ -747,6 +805,7 @@ fn build_fragment(input: FragmentBuildInput<'_>) -> NodeFragment {
                 radii: style.clip_radius(),
                 parent: ClipParent::Incoming,
                 pass_through: false,
+                transformed: true,
             });
             content_clip = ClipRef::Local(0);
         } else {
@@ -914,6 +973,11 @@ impl FragmentBuilder<'_> {
                 clip_index: 0,
                 page: 0,
                 pad: [0; 2],
+                bounds: [0.0; 4],
+                transform: [1.0, 0.0, 0.0, 1.0],
+                translate: [0.0; 4],
+                inverse: [1.0, 0.0, 0.0, 1.0],
+                inverse_translate: [0.0; 4],
             },
             gradient,
         });
@@ -963,6 +1027,11 @@ impl FragmentBuilder<'_> {
                 clip_index: 0,
                 page: 0,
                 pad: [0; 2],
+                bounds: [0.0; 4],
+                transform: [1.0, 0.0, 0.0, 1.0],
+                translate: [0.0; 4],
+                inverse: [1.0, 0.0, 0.0, 1.0],
+                inverse_translate: [0.0; 4],
             },
             gradient: None,
         });
@@ -1108,6 +1177,11 @@ impl FragmentBuilder<'_> {
                 clip_index: 0,
                 page: 0,
                 pad: [0; 2],
+                bounds: [0.0; 4],
+                transform: [1.0, 0.0, 0.0, 1.0],
+                translate: [0.0; 4],
+                inverse: [1.0, 0.0, 0.0, 1.0],
+                inverse_translate: [0.0; 4],
             },
             gradient: None,
         });
@@ -1306,6 +1380,11 @@ impl Brush<'_> {
                 clip_index: 0,
                 page: entry.page,
                 pad: [0; 2],
+                bounds: [0.0; 4],
+                transform: [1.0, 0.0, 0.0, 1.0],
+                translate: [0.0; 4],
+                inverse: [1.0, 0.0, 0.0, 1.0],
+                inverse_translate: [0.0; 4],
             },
             gradient: None,
         });
@@ -1329,6 +1408,11 @@ impl Brush<'_> {
                 clip_index: 0,
                 page: 0,
                 pad: [0; 2],
+                bounds: [0.0; 4],
+                transform: [1.0, 0.0, 0.0, 1.0],
+                translate: [0.0; 4],
+                inverse: [1.0, 0.0, 0.0, 1.0],
+                inverse_translate: [0.0; 4],
             },
             gradient: None,
         });

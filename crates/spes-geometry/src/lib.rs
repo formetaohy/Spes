@@ -110,6 +110,20 @@ impl Rect {
         )
     }
 
+    pub fn union(&self, other: Self) -> Self {
+        if self.is_empty() {
+            return other;
+        }
+        if other.is_empty() {
+            return *self;
+        }
+        let left = self.origin.x.min(other.origin.x);
+        let top = self.origin.y.min(other.origin.y);
+        let right = self.right().max(other.right());
+        let bottom = self.bottom().max(other.bottom());
+        Self::new(left, top, right - left, bottom - top)
+    }
+
     pub fn as_array(&self) -> [f32; 4] {
         [
             self.origin.x,
@@ -117,6 +131,138 @@ impl Rect {
             self.size.width,
             self.size.height,
         ]
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Transform {
+    pub m11: f32,
+    pub m12: f32,
+    pub m21: f32,
+    pub m22: f32,
+    pub tx: f32,
+    pub ty: f32,
+}
+
+impl Default for Transform {
+    fn default() -> Self {
+        Self::IDENTITY
+    }
+}
+
+impl Transform {
+    pub const IDENTITY: Self = Self {
+        m11: 1.0,
+        m12: 0.0,
+        m21: 0.0,
+        m22: 1.0,
+        tx: 0.0,
+        ty: 0.0,
+    };
+
+    pub const fn translation(x: f32, y: f32) -> Self {
+        Self {
+            m11: 1.0,
+            m12: 0.0,
+            m21: 0.0,
+            m22: 1.0,
+            tx: x,
+            ty: y,
+        }
+    }
+
+    pub fn rotation(degrees: f32) -> Self {
+        let radians = degrees.to_radians();
+        let (sin, cos) = radians.sin_cos();
+        Self {
+            m11: cos,
+            m12: -sin,
+            m21: sin,
+            m22: cos,
+            tx: 0.0,
+            ty: 0.0,
+        }
+    }
+
+    pub const fn scale(x: f32, y: f32) -> Self {
+        Self {
+            m11: x,
+            m12: 0.0,
+            m21: 0.0,
+            m22: y,
+            tx: 0.0,
+            ty: 0.0,
+        }
+    }
+
+    pub fn inverse(self) -> Self {
+        let determinant = self.m11 * self.m22 - self.m12 * self.m21;
+        assert!(
+            determinant.is_finite() && determinant.abs() > f32::EPSILON,
+            "a transform is invertible"
+        );
+        let m11 = self.m22 / determinant;
+        let m12 = -self.m12 / determinant;
+        let m21 = -self.m21 / determinant;
+        let m22 = self.m11 / determinant;
+        Self {
+            m11,
+            m12,
+            m21,
+            m22,
+            tx: -(m11 * self.tx + m12 * self.ty),
+            ty: -(m21 * self.tx + m22 * self.ty),
+        }
+    }
+
+    pub fn apply(&self, point: Point) -> Point {
+        Point::new(
+            self.m11 * point.x + self.m12 * point.y + self.tx,
+            self.m21 * point.x + self.m22 * point.y + self.ty,
+        )
+    }
+
+    pub fn bounds(&self, rect: Rect) -> Rect {
+        if rect.is_empty() {
+            return Rect::ZERO;
+        }
+        let corners = [
+            Point::new(rect.origin.x, rect.origin.y),
+            Point::new(rect.right(), rect.origin.y),
+            Point::new(rect.origin.x, rect.bottom()),
+            Point::new(rect.right(), rect.bottom()),
+        ];
+        let mut left = f32::INFINITY;
+        let mut top = f32::INFINITY;
+        let mut right = f32::NEG_INFINITY;
+        let mut bottom = f32::NEG_INFINITY;
+        for corner in corners {
+            let point = self.apply(corner);
+            left = left.min(point.x);
+            top = top.min(point.y);
+            right = right.max(point.x);
+            bottom = bottom.max(point.y);
+        }
+        Rect::new(left, top, right - left, bottom - top)
+    }
+
+    pub fn is_identity(&self) -> bool {
+        *self == Self::IDENTITY
+    }
+}
+
+impl std::ops::Mul for Transform {
+    type Output = Self;
+
+    fn mul(self, other: Self) -> Self {
+        Self {
+            m11: self.m11 * other.m11 + self.m12 * other.m21,
+            m12: self.m11 * other.m12 + self.m12 * other.m22,
+            m21: self.m21 * other.m11 + self.m22 * other.m21,
+            m22: self.m21 * other.m12 + self.m22 * other.m22,
+            tx: self.m11 * other.tx + self.m12 * other.ty + self.tx,
+            ty: self.m21 * other.tx + self.m22 * other.ty + self.ty,
+        }
     }
 }
 
