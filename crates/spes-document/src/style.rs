@@ -132,6 +132,50 @@ pub enum Role {
     Checkbox,
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum BlendMode {
+    #[default]
+    Normal,
+    Multiply,
+    Screen,
+    Overlay,
+    Darken,
+    Lighten,
+    ColorDodge,
+    ColorBurn,
+    HardLight,
+    SoftLight,
+    Difference,
+    Exclusion,
+    Hue,
+    Saturation,
+    Color,
+    Luminosity,
+}
+
+impl BlendMode {
+    pub fn index(self) -> u32 {
+        match self {
+            Self::Normal => 0,
+            Self::Multiply => 1,
+            Self::Screen => 2,
+            Self::Overlay => 3,
+            Self::Darken => 4,
+            Self::Lighten => 5,
+            Self::ColorDodge => 6,
+            Self::ColorBurn => 7,
+            Self::HardLight => 8,
+            Self::SoftLight => 9,
+            Self::Difference => 10,
+            Self::Exclusion => 11,
+            Self::Hue => 12,
+            Self::Saturation => 13,
+            Self::Color => 14,
+            Self::Luminosity => 15,
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Easing {
     Linear,
@@ -229,6 +273,10 @@ pub struct Style {
     pub border_color: Color,
     pub scrollbar_color: Color,
     pub text: TextStyle,
+    pub opacity: f32,
+    pub blur: f32,
+    pub backdrop_blur: f32,
+    pub blend_mode: BlendMode,
     pub pointer: bool,
 }
 
@@ -272,6 +320,10 @@ impl Default for Style {
             border_color: Color::BLACK,
             scrollbar_color: Color::from_rgba8(128, 128, 128, 140),
             text: TextStyle::default(),
+            opacity: 1.0,
+            blur: 0.0,
+            backdrop_blur: 0.0,
+            blend_mode: BlendMode::Normal,
             pointer: false,
         }
     }
@@ -306,6 +358,10 @@ pub struct StylePatch {
     pub background: Option<Background>,
     pub shadows: Option<Vec<BoxShadow>>,
     pub radius: Option<Corners>,
+    pub opacity: Option<f32>,
+    pub blur: Option<f32>,
+    pub backdrop_blur: Option<f32>,
+    pub blend_mode: Option<BlendMode>,
     pub pointer: Option<bool>,
     pub text_color: Option<Color>,
     pub font_size: Option<f32>,
@@ -399,6 +455,18 @@ impl StylePatch {
         if let Some(value) = self.radius {
             style.radius = value;
         }
+        if let Some(value) = self.opacity {
+            style.opacity = value;
+        }
+        if let Some(value) = self.blur {
+            style.blur = value;
+        }
+        if let Some(value) = self.backdrop_blur {
+            style.backdrop_blur = value;
+        }
+        if let Some(value) = self.blend_mode {
+            style.blend_mode = value;
+        }
         if let Some(value) = self.pointer {
             style.pointer = value;
         }
@@ -476,6 +544,8 @@ pub struct VisualStyle {
     pub border_color: Color,
     pub radius: Corners,
     pub text_color: Color,
+    pub opacity: f32,
+    pub blur: f32,
 }
 
 impl VisualStyle {
@@ -485,6 +555,8 @@ impl VisualStyle {
             border_color: style.border_color,
             radius: style.radius,
             text_color: style.text.color,
+            opacity: style.opacity,
+            blur: style.blur,
         }
     }
 
@@ -493,6 +565,8 @@ impl VisualStyle {
         style.border_color = self.border_color;
         style.radius = self.radius;
         style.text.color = self.text_color;
+        style.opacity = self.opacity;
+        style.blur = self.blur;
     }
 
     pub fn lerp(&self, other: &Self, t: f32) -> Self {
@@ -503,6 +577,8 @@ impl VisualStyle {
                 .lerp(other.border_color, t.clamp(0.0, 1.0)),
             radius: lerp_corners(self.radius, other.radius, t),
             text_color: self.text_color.lerp(other.text_color, t.clamp(0.0, 1.0)),
+            opacity: self.opacity + (other.opacity - self.opacity) * t,
+            blur: (self.blur + (other.blur - self.blur) * t).max(0.0),
         }
     }
 }

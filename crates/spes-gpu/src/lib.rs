@@ -122,9 +122,14 @@ impl GpuDevice {
             "the adapter uses a modern backend: {:?}",
             info.backend
         );
+        let required_features = wgpu::Features::INDIRECT_FIRST_INSTANCE;
+        assert!(
+            adapter.features().contains(required_features),
+            "the adapter supports indirect first-instance draws"
+        );
         let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
             label: Some("spes"),
-            required_features: wgpu::Features::empty(),
+            required_features,
             required_limits: adapter.limits(),
             ..Default::default()
         }))

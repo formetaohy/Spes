@@ -11,6 +11,7 @@ workspace = true
 
 [dependencies]
 bytemuck = { workspace = true }
+spes-document = { workspace = true }
 spes-geometry = { workspace = true }
 spes-gpu = { workspace = true }
 spes-image = { workspace = true }
@@ -21,6 +22,5 @@ wgpu = { workspace = true }
 [dev-dependencies]
 pollster = { workspace = true }
 spes-data = { workspace = true }
-spes-document = { workspace = true }
 spes-layout = { workspace = true }
 spes-ui = { workspace = true }

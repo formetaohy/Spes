@@ -22,9 +22,9 @@ struct Instance {
     gradient: u32,
     flags: u32,
     clip_index: u32,
+    page: u32,
     pad0: u32,
     pad1: u32,
-    pad2: u32,
 };
 
 struct ClipData {
@@ -54,7 +54,7 @@ struct GradientStopData {
 @group(0) @binding(0) var<uniform> uniforms: Uniforms;
 @group(0) @binding(1) var<storage, read> instances: array<Instance>;
 @group(0) @binding(2) var<storage, read> visible_indices: array<u32>;
-@group(0) @binding(3) var atlas_texture: texture_2d<f32>;
+@group(0) @binding(3) var atlas_texture: texture_2d_array<f32>;
 @group(0) @binding(4) var atlas_sampler: sampler;
 @group(0) @binding(5) var<storage, read> clips: array<ClipData>;
 @group(0) @binding(6) var<storage, read> gradients: array<GradientInfo>;
@@ -198,6 +198,7 @@ fn fs_main(input: VertexOut) -> @location(0) vec4<f32> {
             atlas_texture,
             atlas_sampler,
             input.texture_uv / uniforms.atlas_size,
+            i32(instance.page),
             0.0,
         );
         if ((instance.flags & 1u) != 0u) {

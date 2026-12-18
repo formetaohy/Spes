@@ -1,33 +1,43 @@
+mod pool;
 mod target;
 
 pub use target::{OFFSCREEN_FORMAT, Offscreen};
 
 use bytemuck::{Pod, Zeroable};
+use pool::{PooledTexture, TexturePool};
+use spes_document::BlendMode;
 use spes_geometry::Size;
 use spes_gpu::GpuDevice;
 use spes_image::ImageAtlas;
-use spes_paint::{ClipData, GradientInfo, GradientStopData, Instance, KIND_IMAGE, Scene};
-use spes_text::{ATLAS_SIZE, GlyphAtlas};
+use spes_paint::{
+    Backdrop, ClipData, GradientInfo, GradientStopData, Instance, KIND_IMAGE, LayerItem, Scene,
+};
+use spes_text::GlyphAtlas;
 use std::mem::size_of;
+use std::num::NonZeroU64;
 use wgpu::{
     BindGroup, BindGroupDescriptor, BindGroupEntry, BindGroupLayout, BindGroupLayoutDescriptor,
     BindGroupLayoutEntry, BindingResource, BindingType, BlendComponent, BlendFactor,
-    BlendOperation, BlendState, Buffer, BufferBindingType, BufferDescriptor, BufferUsages,
-    ColorTargetState, ColorWrites, CommandEncoderDescriptor, ComputePassDescriptor,
-    ComputePipeline, ComputePipelineDescriptor, Device, Extent3d, FragmentState, LoadOp,
-    MultisampleState, Operations, Origin3d, PipelineLayout, PipelineLayoutDescriptor,
-    PrimitiveState, PrimitiveTopology, RenderPassColorAttachment, RenderPassDescriptor,
-    RenderPipeline, RenderPipelineDescriptor, SamplerBindingType, SamplerDescriptor,
-    ShaderModuleDescriptor, ShaderSource, ShaderStages, StoreOp, TextureAspect, TextureDescriptor,
-    TextureDimension, TextureFormat, TextureSampleType, TextureUsages, TextureView,
-    TextureViewDescriptor, TextureViewDimension, VertexState,
+    BlendOperation, BlendState, Buffer, BufferBinding, BufferBindingType, BufferDescriptor,
+    BufferUsages, ColorTargetState, ColorWrites, CommandEncoder, CommandEncoderDescriptor,
+    ComputePassDescriptor, ComputePipeline, ComputePipelineDescriptor, Device, Extent3d,
+    FragmentState, LoadOp, MultisampleState, Operations, Origin3d, PipelineLayout,
+    PipelineLayoutDescriptor, PrimitiveState, PrimitiveTopology, RenderPassColorAttachment,
+    RenderPassDescriptor, RenderPipeline, RenderPipelineDescriptor, SamplerBindingType,
+    SamplerDescriptor, ShaderModuleDescriptor, ShaderSource, ShaderStages, StoreOp, TextureAspect,
+    TextureDescriptor, TextureDimension, TextureFormat, TextureSampleType, TextureUsages,
+    TextureView, TextureViewDescriptor, TextureViewDimension, VertexState,
 };
 
 const INITIAL_CAPACITY: usize = 256;
 const INITIAL_CLIPS: usize = 64;
 const INITIAL_GRADIENTS: usize = 32;
 const INITIAL_STOPS: usize = 128;
+const INITIAL_BATCHES: usize = 32;
 const WORKGROUP_SIZE: u32 = 64;
+const UNIFORM_SLOT: usize = 256;
+const INITIAL_COMPOSITE_SLOTS: usize = 16;
+const INITIAL_BLUR_SLOTS: usize = 64;
 
 const PREMULTIPLIED: BlendState = BlendState {
     color: BlendComponent {
@@ -50,7 +60,35 @@ struct Uniforms {
     count: u32,
     atlas_size: f32,
     image_atlas_size: f32,
-    padding: [f32; 2],
+    batch_count: u32,
+    pad0: f32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable)]
+struct CompositeUniforms {
+    viewport: [f32; 2],
+    scale: f32,
+    opacity: f32,
+    clip_index: u32,
+    blend_mode: u32,
+    has_backdrop: u32,
+    pad0: u32,
+    backdrop_shape: [f32; 4],
+    backdrop_radii: [f32; 4],
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable)]
+struct BlurUniforms {
+    physical_size: [f32; 2],
+    direction: [f32; 2],
+    source_origin: [f32; 2],
+    source_span: [f32; 2],
+    sigma: f32,
+    pad0: f32,
+    pad1: f32,
+    pad2: f32,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -59,6 +97,7 @@ struct Capacities {
     clips: usize,
     gradients: usize,
     stops: usize,
+    batches: usize,
 }
 
 impl Capacities {
@@ -68,10 +107,18 @@ impl Capacities {
             clips: INITIAL_CLIPS,
             gradients: INITIAL_GRADIENTS,
             stops: INITIAL_STOPS,
+            batches: INITIAL_BATCHES,
         }
     }
 
-    fn fit(self, instances: usize, clips: usize, gradients: usize, stops: usize) -> Self {
+    fn fit(
+        self,
+        instances: usize,
+        clips: usize,
+        gradients: usize,
+        stops: usize,
+        batches: usize,
+    ) -> Self {
         fn grow(current: usize, required: usize, minimum: usize) -> usize {
             if required <= current {
                 current
@@ -84,6 +131,7 @@ impl Capacities {
             clips: grow(self.clips, clips, INITIAL_CLIPS),
             gradients: grow(self.gradients, gradients, INITIAL_GRADIENTS),
             stops: grow(self.stops, stops, INITIAL_STOPS),
+            batches: grow(self.batches, batches, INITIAL_BATCHES),
         }
     }
 }
@@ -96,6 +144,7 @@ struct Buffers {
     gradient_stops: Buffer,
     indices: Buffer,
     draw_args: Buffer,
+    batches: Buffer,
 }
 
 struct Resources {
@@ -145,6 +194,12 @@ impl Resources {
             usage: BufferUsages::STORAGE | BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
+        let batch_buffer = device.create_buffer(&BufferDescriptor {
+            label: Some("spes.batches"),
+            size: (capacities.batches * size_of::<spes_paint::Batch>()) as u64,
+            usage: BufferUsages::STORAGE | BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
         let index_buffer = storage_buffer(
             device,
             "spes.visible_indices",
@@ -153,10 +208,10 @@ impl Resources {
         let rank_buffer =
             storage_buffer(device, "spes.block_ranks", capacities.instances as u64 * 4);
         let sum_buffer = storage_buffer(device, "spes.block_sums", blocks * 4);
-        let offset_buffer = storage_buffer(device, "spes.block_offsets", blocks * 4);
+        let offset_buffer = storage_buffer(device, "spes.block_offsets", (blocks + 1) * 4);
         let args_buffer = device.create_buffer(&BufferDescriptor {
             label: Some("spes.draw_args"),
-            size: 16,
+            size: capacities.batches as u64 * 16,
             usage: BufferUsages::STORAGE | BufferUsages::INDIRECT | BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
@@ -168,6 +223,7 @@ impl Resources {
             gradient_stops: stop_buffer,
             indices: index_buffer,
             draw_args: args_buffer,
+            batches: batch_buffer,
         };
         let compute_group = device.create_bind_group(&BindGroupDescriptor {
             label: Some("spes.compute.group"),
@@ -200,6 +256,10 @@ impl Resources {
                 BindGroupEntry {
                     binding: 6,
                     resource: buffers.draw_args.as_entire_binding(),
+                },
+                BindGroupEntry {
+                    binding: 7,
+                    resource: buffers.batches.as_entire_binding(),
                 },
             ],
         });
@@ -317,6 +377,28 @@ fn texture(
     (texture, view)
 }
 
+fn glyph_texture(device: &Device, size: u32, pages: u32) -> (wgpu::Texture, TextureView) {
+    let texture = device.create_texture(&TextureDescriptor {
+        label: Some("spes.atlas"),
+        size: Extent3d {
+            width: size,
+            height: size,
+            depth_or_array_layers: pages.max(1),
+        },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: TextureDimension::D2,
+        format: TextureFormat::Rgba8Unorm,
+        usage: TextureUsages::TEXTURE_BINDING | TextureUsages::COPY_DST,
+        view_formats: &[],
+    });
+    let view = texture.create_view(&TextureViewDescriptor {
+        dimension: Some(TextureViewDimension::D2Array),
+        ..Default::default()
+    });
+    (texture, view)
+}
+
 pub struct RenderFrame<'a> {
     pub scene: &'a Scene,
     pub atlas: &'a GlyphAtlas,
@@ -327,19 +409,32 @@ pub struct Renderer {
     format: TextureFormat,
     compute_layout: BindGroupLayout,
     render_layout: BindGroupLayout,
+    composite_layout: BindGroupLayout,
+    blur_layout: BindGroupLayout,
+    blit_layout: BindGroupLayout,
     cull_pipeline: ComputePipeline,
     scan_pipeline: ComputePipeline,
+    batch_pipeline: ComputePipeline,
     scatter_pipeline: ComputePipeline,
     render_pipeline: RenderPipeline,
+    composite_pipeline: RenderPipeline,
+    blur_pipeline: RenderPipeline,
+    blit_pipeline: RenderPipeline,
     atlas_texture: wgpu::Texture,
     atlas_view: TextureView,
+    atlas_size: u32,
+    atlas_pages: u32,
+    atlas_page_revisions: Vec<u64>,
     image_texture: wgpu::Texture,
     image_view: TextureView,
     sampler: wgpu::Sampler,
     capacities: Capacities,
     resources: Resources,
-    atlas_revision: u64,
-    atlas_size: u32,
+    composite_uniforms: Buffer,
+    composite_slots: usize,
+    blur_uniforms: Buffer,
+    blur_slots: usize,
+    pool: TexturePool,
     image_revision: u64,
     image_size: u32,
 }
@@ -354,6 +449,18 @@ impl Renderer {
         let paint_shader = device.create_shader_module(ShaderModuleDescriptor {
             label: Some("spes.paint"),
             source: ShaderSource::Wgsl(include_str!("paint.wgsl").into()),
+        });
+        let composite_shader = device.create_shader_module(ShaderModuleDescriptor {
+            label: Some("spes.composite"),
+            source: ShaderSource::Wgsl(include_str!("composite.wgsl").into()),
+        });
+        let blur_shader = device.create_shader_module(ShaderModuleDescriptor {
+            label: Some("spes.blur"),
+            source: ShaderSource::Wgsl(include_str!("blur.wgsl").into()),
+        });
+        let blit_shader = device.create_shader_module(ShaderModuleDescriptor {
+            label: Some("spes.blit"),
+            source: ShaderSource::Wgsl(include_str!("blit.wgsl").into()),
         });
         let compute_layout = device.create_bind_group_layout(&BindGroupLayoutDescriptor {
             label: Some("spes.compute.layout"),
@@ -389,6 +496,11 @@ impl Renderer {
                     BufferBindingType::Storage { read_only: false },
                     ShaderStages::COMPUTE,
                 ),
+                storage_entry(
+                    7,
+                    BufferBindingType::Storage { read_only: true },
+                    ShaderStages::COMPUTE,
+                ),
             ],
         });
         let render_layout = device.create_bind_group_layout(&BindGroupLayoutDescriptor {
@@ -405,7 +517,7 @@ impl Renderer {
                     BufferBindingType::Storage { read_only: true },
                     ShaderStages::VERTEX,
                 ),
-                texture_entry(3),
+                texture_array_entry(3),
                 sampler_entry(4),
                 storage_entry(
                     5,
@@ -426,6 +538,33 @@ impl Renderer {
                 sampler_entry(9),
             ],
         });
+        let composite_layout = device.create_bind_group_layout(&BindGroupLayoutDescriptor {
+            label: Some("spes.composite.layout"),
+            entries: &[
+                dynamic_uniform_entry(0, ShaderStages::FRAGMENT),
+                texture_entry(1),
+                texture_entry(2),
+                texture_entry(3),
+                storage_entry(
+                    4,
+                    BufferBindingType::Storage { read_only: true },
+                    ShaderStages::FRAGMENT,
+                ),
+                sampler_entry(5),
+            ],
+        });
+        let blur_layout = device.create_bind_group_layout(&BindGroupLayoutDescriptor {
+            label: Some("spes.blur.layout"),
+            entries: &[
+                dynamic_uniform_entry(0, ShaderStages::FRAGMENT),
+                texture_entry(1),
+                sampler_entry(2),
+            ],
+        });
+        let blit_layout = device.create_bind_group_layout(&BindGroupLayoutDescriptor {
+            label: Some("spes.blit.layout"),
+            entries: &[texture_entry(0), sampler_entry(1)],
+        });
         let compute_pipeline_layout = device.create_pipeline_layout(&PipelineLayoutDescriptor {
             label: Some("spes.compute.pipeline_layout"),
             bind_group_layouts: &[Some(&compute_layout)],
@@ -434,6 +573,21 @@ impl Renderer {
         let render_pipeline_layout = device.create_pipeline_layout(&PipelineLayoutDescriptor {
             label: Some("spes.render.pipeline_layout"),
             bind_group_layouts: &[Some(&render_layout)],
+            immediate_size: 0,
+        });
+        let composite_pipeline_layout = device.create_pipeline_layout(&PipelineLayoutDescriptor {
+            label: Some("spes.composite.pipeline_layout"),
+            bind_group_layouts: &[Some(&composite_layout)],
+            immediate_size: 0,
+        });
+        let blur_pipeline_layout = device.create_pipeline_layout(&PipelineLayoutDescriptor {
+            label: Some("spes.blur.pipeline_layout"),
+            bind_group_layouts: &[Some(&blur_layout)],
+            immediate_size: 0,
+        });
+        let blit_pipeline_layout = device.create_pipeline_layout(&PipelineLayoutDescriptor {
+            label: Some("spes.blit.pipeline_layout"),
+            bind_group_layouts: &[Some(&blit_layout)],
             immediate_size: 0,
         });
         let cull_pipeline = compute_pipeline(
@@ -449,6 +603,13 @@ impl Renderer {
             &compute_shader,
             "spes.scan",
             "scan_blocks",
+        );
+        let batch_pipeline = compute_pipeline(
+            device,
+            &compute_pipeline_layout,
+            &compute_shader,
+            "spes.batch_args",
+            "batch_args",
         );
         let scatter_pipeline = compute_pipeline(
             device,
@@ -478,7 +639,7 @@ impl Renderer {
                 entry_point: Some("fs_main"),
                 compilation_options: Default::default(),
                 targets: &[Some(ColorTargetState {
-                    format,
+                    format: OFFSCREEN_FORMAT,
                     blend: Some(PREMULTIPLIED),
                     write_mask: ColorWrites::ALL,
                 })],
@@ -486,8 +647,39 @@ impl Renderer {
             multiview_mask: None,
             cache: None,
         });
-        let (atlas_texture, atlas_view) =
-            texture(device, "spes.atlas", ATLAS_SIZE, TextureFormat::Rgba8Unorm);
+        let composite_pipeline = fullscreen_pipeline(
+            device,
+            &composite_pipeline_layout,
+            &composite_shader,
+            "spes.composite",
+            "vs_main",
+            "fs_main",
+            OFFSCREEN_FORMAT,
+        );
+        let blur_pipeline = fullscreen_pipeline(
+            device,
+            &blur_pipeline_layout,
+            &blur_shader,
+            "spes.blur",
+            "vs_main",
+            "fs_main",
+            OFFSCREEN_FORMAT,
+        );
+        let encode_blit = !format.is_srgb()
+            && matches!(
+                format,
+                TextureFormat::Rgba8Unorm | TextureFormat::Bgra8Unorm
+            );
+        let blit_pipeline = fullscreen_pipeline(
+            device,
+            &blit_pipeline_layout,
+            &blit_shader,
+            "spes.blit",
+            "vs_main",
+            if encode_blit { "fs_encode" } else { "fs_main" },
+            format,
+        );
+        let (atlas_texture, atlas_view) = glyph_texture(device, spes_text::ATLAS_SIZE, 1);
         let (image_texture, image_view) =
             texture(device, "spes.image_atlas", 1, TextureFormat::Rgba8UnormSrgb);
         let sampler = device.create_sampler(&SamplerDescriptor {
@@ -508,23 +700,40 @@ impl Renderer {
             &sampler,
             capacities,
         );
+        let composite_uniforms =
+            dynamic_uniform_buffer(device, "spes.composite_uniforms", INITIAL_COMPOSITE_SLOTS);
+        let blur_uniforms =
+            dynamic_uniform_buffer(device, "spes.blur_uniforms", INITIAL_BLUR_SLOTS);
         Self {
             format,
             compute_layout,
             render_layout,
+            composite_layout,
+            blur_layout,
+            blit_layout,
             cull_pipeline,
             scan_pipeline,
+            batch_pipeline,
             scatter_pipeline,
             render_pipeline,
+            composite_pipeline,
+            blur_pipeline,
+            blit_pipeline,
             atlas_texture,
             atlas_view,
+            atlas_size: spes_text::ATLAS_SIZE,
+            atlas_pages: 1,
+            atlas_page_revisions: vec![0],
             image_texture,
             image_view,
             sampler,
             capacities,
             resources,
-            atlas_revision: 0,
-            atlas_size: ATLAS_SIZE,
+            composite_uniforms,
+            composite_slots: INITIAL_COMPOSITE_SLOTS,
+            blur_uniforms,
+            blur_slots: INITIAL_BLUR_SLOTS,
+            pool: TexturePool::default(),
             image_revision: 0,
             image_size: 1,
         }
@@ -596,16 +805,14 @@ impl Renderer {
         let device = gpu.device();
         let queue = gpu.queue();
         let mut textures_changed = false;
-        if atlas.size() != self.atlas_size {
-            let (created, view) = texture(
-                device,
-                "spes.atlas",
-                atlas.size(),
-                TextureFormat::Rgba8Unorm,
-            );
+        let pages = atlas.page_count().max(1);
+        if atlas.size() != self.atlas_size || pages != self.atlas_pages {
+            let (created, view) = glyph_texture(device, atlas.size(), pages);
             self.atlas_texture = created;
             self.atlas_view = view;
             self.atlas_size = atlas.size();
+            self.atlas_pages = pages;
+            self.atlas_page_revisions = vec![0; pages as usize];
             textures_changed = true;
         }
         let image_atlas_size = if let Some(images) = images {
@@ -633,7 +840,6 @@ impl Renderer {
                 &self.image_view,
                 &self.sampler,
             );
-            self.atlas_revision = 0;
             self.image_revision = 0;
         }
         let count = scene.instances().len();
@@ -642,6 +848,7 @@ impl Renderer {
             scene.clips().len(),
             scene.gradients().len(),
             scene.gradient_stops().len(),
+            scene.batches().len(),
         );
         if capacities != self.capacities {
             self.capacities = capacities;
@@ -661,7 +868,8 @@ impl Renderer {
             count: count as u32,
             atlas_size: atlas.size() as f32,
             image_atlas_size,
-            padding: [0.0; 2],
+            batch_count: scene.batches().len() as u32,
+            pad0: 0.0,
         };
         queue.write_buffer(
             &self.resources.buffers.uniforms,
@@ -696,27 +904,41 @@ impl Renderer {
                 bytemuck::cast_slice(scene.gradient_stops()),
             );
         }
-        if atlas.revision() != self.atlas_revision {
-            queue.write_texture(
-                wgpu::TexelCopyTextureInfo {
-                    texture: &self.atlas_texture,
-                    mip_level: 0,
-                    origin: Origin3d::ZERO,
-                    aspect: TextureAspect::All,
-                },
-                atlas.pixels(),
-                wgpu::TexelCopyBufferLayout {
-                    offset: 0,
-                    bytes_per_row: Some(atlas.size() * 4),
-                    rows_per_image: Some(atlas.size()),
-                },
-                Extent3d {
-                    width: atlas.size(),
-                    height: atlas.size(),
-                    depth_or_array_layers: 1,
-                },
+        if !scene.batches().is_empty() {
+            queue.write_buffer(
+                &self.resources.buffers.batches,
+                0,
+                bytemuck::cast_slice(scene.batches()),
             );
-            self.atlas_revision = atlas.revision();
+        }
+        for page in 0..pages {
+            let revision = atlas.page_revision(page);
+            if self.atlas_page_revisions[page as usize] != revision || revision == 0 {
+                queue.write_texture(
+                    wgpu::TexelCopyTextureInfo {
+                        texture: &self.atlas_texture,
+                        mip_level: 0,
+                        origin: Origin3d {
+                            x: 0,
+                            y: 0,
+                            z: page,
+                        },
+                        aspect: TextureAspect::All,
+                    },
+                    atlas.page_pixels(page),
+                    wgpu::TexelCopyBufferLayout {
+                        offset: 0,
+                        bytes_per_row: Some(atlas.size() * 4),
+                        rows_per_image: Some(atlas.size()),
+                    },
+                    Extent3d {
+                        width: atlas.size(),
+                        height: atlas.size(),
+                        depth_or_array_layers: 1,
+                    },
+                );
+                self.atlas_page_revisions[page as usize] = revision;
+            }
         }
         if let Some(images) = images
             && images.revision() != self.image_revision
@@ -742,6 +964,29 @@ impl Renderer {
             );
             self.image_revision = images.revision();
         }
+        let physical_width = (viewport.width * scale).round().max(1.0) as u32;
+        let physical_height = (viewport.height * scale).round().max(1.0) as u32;
+        let layer_count = scene.layers().len();
+        let composite_needed = layer_count.max(1);
+        let blur_needed = (layer_count * 4).max(2);
+        ensure_uniform_slots(
+            device,
+            &mut self.composite_uniforms,
+            &mut self.composite_slots,
+            composite_needed,
+            INITIAL_COMPOSITE_SLOTS,
+            "spes.composite_uniforms",
+        );
+        ensure_uniform_slots(
+            device,
+            &mut self.blur_uniforms,
+            &mut self.blur_slots,
+            blur_needed,
+            INITIAL_BLUR_SLOTS,
+            "spes.blur_uniforms",
+        );
+        let mut composite_data = Vec::with_capacity(composite_needed);
+        let mut blur_data = Vec::with_capacity(blur_needed);
         let mut encoder = device.create_command_encoder(&CommandEncoderDescriptor {
             label: Some("spes.frame"),
         });
@@ -752,20 +997,58 @@ impl Renderer {
             });
             pass.set_bind_group(0, &self.resources.compute_group, &[]);
             let blocks = (count as u32).div_ceil(WORKGROUP_SIZE);
+            let batch_groups = uniforms.batch_count.div_ceil(WORKGROUP_SIZE);
             if blocks > 0 {
                 pass.set_pipeline(&self.cull_pipeline);
                 pass.dispatch_workgroups(blocks, 1, 1);
             }
             pass.set_pipeline(&self.scan_pipeline);
             pass.dispatch_workgroups(1, 1, 1);
+            if batch_groups > 0 {
+                pass.set_pipeline(&self.batch_pipeline);
+                pass.dispatch_workgroups(batch_groups, 1, 1);
+            }
             if blocks > 0 {
                 pass.set_pipeline(&self.scatter_pipeline);
                 pass.dispatch_workgroups(blocks, 1, 1);
             }
         }
+        let mut state = EncodeState {
+            physical_size: [physical_width, physical_height],
+            viewport,
+            scale,
+            composite: &mut composite_data,
+            blur: &mut blur_data,
+        };
+        let root = if layer_count == 0 {
+            let texture = self.pool.acquire(device, physical_width, physical_height);
+            clear_layer(&mut encoder, texture.view());
+            texture
+        } else {
+            self.encode_layer(&mut encoder, device, scene, 0, &mut state)
+        };
+        let EncodeState {
+            composite: composite_data,
+            blur: blur_data,
+            ..
+        } = state;
+        let blit_group = device.create_bind_group(&BindGroupDescriptor {
+            label: Some("spes.blit.group"),
+            layout: &self.blit_layout,
+            entries: &[
+                BindGroupEntry {
+                    binding: 0,
+                    resource: BindingResource::TextureView(root.view()),
+                },
+                BindGroupEntry {
+                    binding: 1,
+                    resource: BindingResource::Sampler(&self.sampler),
+                },
+            ],
+        });
         {
             let mut pass = encoder.begin_render_pass(&RenderPassDescriptor {
-                label: Some("spes.paint"),
+                label: Some("spes.present"),
                 color_attachments: &[Some(RenderPassColorAttachment {
                     view: target,
                     depth_slice: None,
@@ -777,12 +1060,398 @@ impl Renderer {
                 })],
                 ..Default::default()
             });
-            pass.set_pipeline(&self.render_pipeline);
-            pass.set_bind_group(0, &self.resources.render_group, &[]);
-            pass.draw_indirect(&self.resources.buffers.draw_args, 0);
+            pass.set_pipeline(&self.blit_pipeline);
+            pass.set_bind_group(0, &blit_group, &[]);
+            pass.draw(0..3, 0..1);
+        }
+        self.pool.release(root);
+        for (slot, uniform) in composite_data.iter().enumerate() {
+            queue.write_buffer(
+                &self.composite_uniforms,
+                (slot * UNIFORM_SLOT) as u64,
+                bytemuck::bytes_of(uniform),
+            );
+        }
+        for (slot, uniform) in blur_data.iter().enumerate() {
+            queue.write_buffer(
+                &self.blur_uniforms,
+                (slot * UNIFORM_SLOT) as u64,
+                bytemuck::bytes_of(uniform),
+            );
         }
         queue.submit([encoder.finish()]);
+        self.pool.end_frame();
     }
+
+    fn encode_layer(
+        &mut self,
+        encoder: &mut CommandEncoder,
+        device: &Device,
+        scene: &Scene,
+        layer_index: usize,
+        state: &mut EncodeState<'_>,
+    ) -> PooledTexture {
+        let physical_size = state.physical_size;
+        let viewport = state.viewport;
+        let scale = state.scale;
+        let mut accumulator = self
+            .pool
+            .acquire(device, physical_size[0], physical_size[1]);
+        clear_layer(encoder, accumulator.view());
+        let items = &scene.layers()[layer_index].items;
+        let mut cursor = 0;
+        while cursor < items.len() {
+            match items[cursor] {
+                LayerItem::Draw(_) => {
+                    let mut pass = encoder.begin_render_pass(&RenderPassDescriptor {
+                        label: Some("spes.paint"),
+                        color_attachments: &[Some(RenderPassColorAttachment {
+                            view: accumulator.view(),
+                            depth_slice: None,
+                            resolve_target: None,
+                            ops: Operations {
+                                load: LoadOp::Load,
+                                store: StoreOp::Store,
+                            },
+                        })],
+                        ..Default::default()
+                    });
+                    pass.set_pipeline(&self.render_pipeline);
+                    pass.set_bind_group(0, &self.resources.render_group, &[]);
+                    while cursor < items.len() {
+                        if let LayerItem::Draw(batch) = items[cursor] {
+                            pass.draw_indirect(
+                                &self.resources.buffers.draw_args,
+                                u64::from(batch) * 16,
+                            );
+                            cursor += 1;
+                        } else {
+                            break;
+                        }
+                    }
+                }
+                LayerItem::Layer(child) => {
+                    let layer = &scene.layers()[child as usize];
+                    let opacity = layer.opacity;
+                    let blur = layer.blur;
+                    let blend = layer.blend;
+                    let backdrop = layer.backdrop;
+                    let clip_index = layer.clip_index;
+                    let child_texture =
+                        self.encode_layer(encoder, device, scene, child as usize, state);
+                    let source_texture = if blur > 0.0 {
+                        let blurred = self.encode_gaussian(
+                            encoder,
+                            device,
+                            child_texture.view(),
+                            physical_size,
+                            blur * scale,
+                            state.blur,
+                        );
+                        self.pool.release(child_texture);
+                        blurred
+                    } else {
+                        child_texture
+                    };
+                    let blurred_backdrop = if let Some(filter) = backdrop {
+                        Some(self.encode_gaussian(
+                            encoder,
+                            device,
+                            accumulator.view(),
+                            physical_size,
+                            filter.blur * scale,
+                            state.blur,
+                        ))
+                    } else {
+                        None
+                    };
+                    let blurred_view = blurred_backdrop
+                        .as_ref()
+                        .map_or(accumulator.view(), PooledTexture::view);
+                    let output = self.encode_composite(
+                        encoder,
+                        device,
+                        CompositeSpec {
+                            backdrop_view: accumulator.view(),
+                            layer_view: source_texture.view(),
+                            blurred_view,
+                            viewport,
+                            scale,
+                            opacity,
+                            clip_index,
+                            blend,
+                            backdrop,
+                            backdrop_blurred: blurred_backdrop.is_some(),
+                        },
+                        physical_size,
+                        state.composite,
+                    );
+                    self.pool.release(source_texture);
+                    if let Some(texture) = blurred_backdrop {
+                        self.pool.release(texture);
+                    }
+                    self.pool.release(accumulator);
+                    accumulator = output;
+                    cursor += 1;
+                }
+            }
+        }
+        accumulator
+    }
+
+    fn encode_gaussian(
+        &mut self,
+        encoder: &mut CommandEncoder,
+        device: &Device,
+        source: &TextureView,
+        physical_size: [u32; 2],
+        sigma: f32,
+        blur_data: &mut Vec<BlurUniforms>,
+    ) -> PooledTexture {
+        let width = physical_size[0];
+        let height = physical_size[1];
+        let physical_size = [width as f32, height as f32];
+        let scratch = self.pool.acquire(device, width, height);
+        let output = self.pool.acquire(device, width, height);
+        let horizontal = blur_data.len();
+        blur_data.push(BlurUniforms {
+            physical_size,
+            direction: [1.0, 0.0],
+            source_origin: [0.0, 0.0],
+            source_span: [1.0, 1.0],
+            sigma,
+            pad0: 0.0,
+            pad1: 0.0,
+            pad2: 0.0,
+        });
+        let horizontal_group = self.blur_group(device, source);
+        self.blur_pass(
+            encoder,
+            &horizontal_group,
+            scratch.view(),
+            horizontal * UNIFORM_SLOT,
+        );
+        let vertical = blur_data.len();
+        blur_data.push(BlurUniforms {
+            physical_size,
+            direction: [0.0, 1.0],
+            source_origin: [0.0, 0.0],
+            source_span: [1.0, 1.0],
+            sigma,
+            pad0: 0.0,
+            pad1: 0.0,
+            pad2: 0.0,
+        });
+        let vertical_group = self.blur_group(device, scratch.view());
+        self.blur_pass(
+            encoder,
+            &vertical_group,
+            output.view(),
+            vertical * UNIFORM_SLOT,
+        );
+        self.pool.release(scratch);
+        output
+    }
+
+    fn blur_group(&self, device: &Device, source: &TextureView) -> BindGroup {
+        device.create_bind_group(&BindGroupDescriptor {
+            label: Some("spes.blur.group"),
+            layout: &self.blur_layout,
+            entries: &[
+                BindGroupEntry {
+                    binding: 0,
+                    resource: BindingResource::Buffer(BufferBinding {
+                        buffer: &self.blur_uniforms,
+                        offset: 0,
+                        size: Some(
+                            NonZeroU64::new(size_of::<BlurUniforms>() as u64)
+                                .expect("a uniform struct is non-empty"),
+                        ),
+                    }),
+                },
+                BindGroupEntry {
+                    binding: 1,
+                    resource: BindingResource::TextureView(source),
+                },
+                BindGroupEntry {
+                    binding: 2,
+                    resource: BindingResource::Sampler(&self.sampler),
+                },
+            ],
+        })
+    }
+
+    fn blur_pass(
+        &self,
+        encoder: &mut CommandEncoder,
+        group: &BindGroup,
+        target: &TextureView,
+        offset: usize,
+    ) {
+        let mut pass = encoder.begin_render_pass(&RenderPassDescriptor {
+            label: Some("spes.blur"),
+            color_attachments: &[Some(RenderPassColorAttachment {
+                view: target,
+                depth_slice: None,
+                resolve_target: None,
+                ops: Operations {
+                    load: LoadOp::Clear(wgpu::Color::TRANSPARENT),
+                    store: StoreOp::Store,
+                },
+            })],
+            ..Default::default()
+        });
+        pass.set_pipeline(&self.blur_pipeline);
+        pass.set_bind_group(0, group, &[offset as u32]);
+        pass.draw(0..3, 0..1);
+    }
+
+    fn encode_composite(
+        &mut self,
+        encoder: &mut CommandEncoder,
+        device: &Device,
+        spec: CompositeSpec<'_>,
+        physical_size: [u32; 2],
+        composite_data: &mut Vec<CompositeUniforms>,
+    ) -> PooledTexture {
+        let slot = composite_data.len();
+        composite_data.push(CompositeUniforms {
+            viewport: [spec.viewport.width, spec.viewport.height],
+            scale: spec.scale,
+            opacity: spec.opacity,
+            clip_index: spec.clip_index,
+            blend_mode: spec.blend.index(),
+            has_backdrop: u32::from(spec.backdrop_blurred),
+            pad0: 0,
+            backdrop_shape: spec
+                .backdrop
+                .map_or([0.0; 4], |backdrop| backdrop.shape.as_array()),
+            backdrop_radii: spec
+                .backdrop
+                .map_or([0.0; 4], |backdrop| backdrop.radii.as_array()),
+        });
+        let output = self
+            .pool
+            .acquire(device, physical_size[0], physical_size[1]);
+        let group = device.create_bind_group(&BindGroupDescriptor {
+            label: Some("spes.composite.group"),
+            layout: &self.composite_layout,
+            entries: &[
+                BindGroupEntry {
+                    binding: 0,
+                    resource: BindingResource::Buffer(BufferBinding {
+                        buffer: &self.composite_uniforms,
+                        offset: 0,
+                        size: Some(
+                            NonZeroU64::new(size_of::<CompositeUniforms>() as u64)
+                                .expect("a uniform struct is non-empty"),
+                        ),
+                    }),
+                },
+                BindGroupEntry {
+                    binding: 1,
+                    resource: BindingResource::TextureView(spec.backdrop_view),
+                },
+                BindGroupEntry {
+                    binding: 2,
+                    resource: BindingResource::TextureView(spec.layer_view),
+                },
+                BindGroupEntry {
+                    binding: 3,
+                    resource: BindingResource::TextureView(spec.blurred_view),
+                },
+                BindGroupEntry {
+                    binding: 4,
+                    resource: self.resources.buffers.clips.as_entire_binding(),
+                },
+                BindGroupEntry {
+                    binding: 5,
+                    resource: BindingResource::Sampler(&self.sampler),
+                },
+            ],
+        });
+        {
+            let mut pass = encoder.begin_render_pass(&RenderPassDescriptor {
+                label: Some("spes.composite"),
+                color_attachments: &[Some(RenderPassColorAttachment {
+                    view: output.view(),
+                    depth_slice: None,
+                    resolve_target: None,
+                    ops: Operations {
+                        load: LoadOp::Clear(wgpu::Color::TRANSPARENT),
+                        store: StoreOp::Store,
+                    },
+                })],
+                ..Default::default()
+            });
+            pass.set_pipeline(&self.composite_pipeline);
+            pass.set_bind_group(0, &group, &[(slot * UNIFORM_SLOT) as u32]);
+            pass.draw(0..3, 0..1);
+        }
+        output
+    }
+}
+
+struct EncodeState<'a> {
+    physical_size: [u32; 2],
+    viewport: Size,
+    scale: f32,
+    composite: &'a mut Vec<CompositeUniforms>,
+    blur: &'a mut Vec<BlurUniforms>,
+}
+
+struct CompositeSpec<'a> {
+    backdrop_view: &'a TextureView,
+    layer_view: &'a TextureView,
+    blurred_view: &'a TextureView,
+    viewport: Size,
+    scale: f32,
+    opacity: f32,
+    clip_index: u32,
+    blend: BlendMode,
+    backdrop: Option<Backdrop>,
+    backdrop_blurred: bool,
+}
+
+fn clear_layer(encoder: &mut CommandEncoder, view: &TextureView) {
+    let _pass = encoder.begin_render_pass(&RenderPassDescriptor {
+        label: Some("spes.layer.clear"),
+        color_attachments: &[Some(RenderPassColorAttachment {
+            view,
+            depth_slice: None,
+            resolve_target: None,
+            ops: Operations {
+                load: LoadOp::Clear(wgpu::Color::TRANSPARENT),
+                store: StoreOp::Store,
+            },
+        })],
+        ..Default::default()
+    });
+}
+
+fn dynamic_uniform_buffer(device: &Device, label: &str, slots: usize) -> Buffer {
+    device.create_buffer(&BufferDescriptor {
+        label: Some(label),
+        size: (slots * UNIFORM_SLOT) as u64,
+        usage: BufferUsages::UNIFORM | BufferUsages::COPY_DST,
+        mapped_at_creation: false,
+    })
+}
+
+fn ensure_uniform_slots(
+    device: &Device,
+    buffer: &mut Buffer,
+    slots: &mut usize,
+    needed: usize,
+    initial: usize,
+    label: &str,
+) {
+    if needed <= *slots {
+        return;
+    }
+    let next = needed.next_power_of_two().max(initial);
+    *buffer = dynamic_uniform_buffer(device, label, next);
+    *slots = next;
 }
 
 fn storage_buffer(device: &Device, label: &str, size: u64) -> Buffer {
@@ -807,6 +1476,19 @@ fn uniform_entry(binding: u32, visibility: ShaderStages) -> BindGroupLayoutEntry
     }
 }
 
+fn dynamic_uniform_entry(binding: u32, visibility: ShaderStages) -> BindGroupLayoutEntry {
+    BindGroupLayoutEntry {
+        binding,
+        visibility,
+        ty: BindingType::Buffer {
+            ty: BufferBindingType::Uniform,
+            has_dynamic_offset: true,
+            min_binding_size: None,
+        },
+        count: None,
+    }
+}
+
 fn texture_entry(binding: u32) -> BindGroupLayoutEntry {
     BindGroupLayoutEntry {
         binding,
@@ -814,6 +1496,19 @@ fn texture_entry(binding: u32) -> BindGroupLayoutEntry {
         ty: BindingType::Texture {
             sample_type: TextureSampleType::Float { filterable: true },
             view_dimension: TextureViewDimension::D2,
+            multisampled: false,
+        },
+        count: None,
+    }
+}
+
+fn texture_array_entry(binding: u32) -> BindGroupLayoutEntry {
+    BindGroupLayoutEntry {
+        binding,
+        visibility: ShaderStages::FRAGMENT,
+        ty: BindingType::Texture {
+            sample_type: TextureSampleType::Float { filterable: true },
+            view_dimension: TextureViewDimension::D2Array,
             multisampled: false,
         },
         count: None,
@@ -863,6 +1558,46 @@ fn compute_pipeline(
     })
 }
 
+fn fullscreen_pipeline(
+    device: &Device,
+    layout: &PipelineLayout,
+    shader: &wgpu::ShaderModule,
+    label: &str,
+    vertex_entry: &str,
+    fragment_entry: &str,
+    format: TextureFormat,
+) -> RenderPipeline {
+    device.create_render_pipeline(&RenderPipelineDescriptor {
+        label: Some(label),
+        layout: Some(layout),
+        vertex: VertexState {
+            module: shader,
+            entry_point: Some(vertex_entry),
+            compilation_options: Default::default(),
+            buffers: &[],
+        },
+        primitive: PrimitiveState {
+            topology: PrimitiveTopology::TriangleList,
+            cull_mode: None,
+            ..Default::default()
+        },
+        depth_stencil: None,
+        multisample: MultisampleState::default(),
+        fragment: Some(FragmentState {
+            module: shader,
+            entry_point: Some(fragment_entry),
+            compilation_options: Default::default(),
+            targets: &[Some(ColorTargetState {
+                format,
+                blend: None,
+                write_mask: ColorWrites::ALL,
+            })],
+        }),
+        multiview_mask: None,
+        cache: None,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -875,12 +1610,17 @@ mod tests {
     use spes_text::TextEngine;
     use spes_ui::Ui;
 
-    fn paint(text: &str, width: f32, height: f32, scale: f32) -> (Scene, GlyphAtlas) {
+    fn paint_with_atlas(
+        text: &str,
+        width: f32,
+        height: f32,
+        scale: f32,
+        atlas: &mut GlyphAtlas,
+    ) -> Scene {
         let file = parse_document(text);
         let store = Store::new(file.data);
         let resolved = file.document.resolve(&store);
         let mut engine = TextEngine::new();
-        let mut atlas = GlyphAtlas::new(512);
         let mut layout = LayoutEngine::new();
         layout.rebuild(
             &file.document,
@@ -891,20 +1631,25 @@ mod tests {
         let mut editors = std::collections::HashMap::new();
         let images = spes_image::ImageStore::new();
         let mut image_atlas = spes_image::ImageAtlas::new(256);
-        let scene = Painter::new(PaintInput {
+        Painter::new(PaintInput {
             document: &file.document,
             resolved: &resolved,
             layout: &layout,
             editors: &mut editors,
             focused: None,
             text: &mut engine,
-            atlas: &mut atlas,
+            atlas,
             images: &images,
             image_atlas: &mut image_atlas,
             scale,
             viewport: Size::new(width, height),
         })
-        .paint();
+        .paint()
+    }
+
+    fn paint(text: &str, width: f32, height: f32, scale: f32) -> (Scene, GlyphAtlas) {
+        let mut atlas = GlyphAtlas::new(512);
+        let scene = paint_with_atlas(text, width, height, scale, &mut atlas);
         (scene, atlas)
     }
 
@@ -1199,6 +1944,207 @@ mod tests {
                 text_pixels > 10,
                 "text coverage on {backend:?}: {text_pixels}"
             );
+        }
+    }
+
+    #[test]
+    fn renders_group_opacity_blur_backdrop_and_blend_modes() {
+        let source = r##"
+            [ui]
+            width = 240
+            height = 160
+            background = "#000000"
+
+            [[ui.children]]
+            name = "group"
+            position = "absolute"
+            left = 8
+            top = 8
+            width = 48
+            height = 48
+            opacity = 0.5
+
+            [[ui.children.children]]
+            position = "absolute"
+            left = 0
+            top = 0
+            width = 40
+            height = 40
+            background = "#ff0000"
+
+            [[ui.children.children]]
+            position = "absolute"
+            left = 8
+            top = 8
+            width = 40
+            height = 40
+            background = "#0000ff"
+
+            [[ui.children]]
+            name = "blurred"
+            position = "absolute"
+            left = 72
+            top = 8
+            width = 40
+            height = 40
+            background = "#ffffff"
+            blur = 5
+
+            [[ui.children]]
+            name = "stripe"
+            position = "absolute"
+            left = 0
+            top = 64
+            width = 88
+            height = 80
+            background = "#ffffff"
+
+            [[ui.children]]
+            name = "backdrop"
+            position = "absolute"
+            left = 60
+            top = 70
+            width = 56
+            height = 60
+            backdrop_blur = 6
+
+            [[ui.children]]
+            name = "multiply_base"
+            position = "absolute"
+            left = 140
+            top = 0
+            width = 60
+            height = 56
+            background = "#00ff00"
+
+            [[ui.children]]
+            name = "multiply"
+            position = "absolute"
+            left = 150
+            top = 8
+            width = 40
+            height = 40
+            background = "#ff0000"
+            blend_mode = "multiply"
+
+            [[ui.children]]
+            name = "clipped"
+            position = "absolute"
+            left = 150
+            top = 70
+            width = 64
+            height = 64
+            radius = 32
+            overflow = "hidden"
+
+            [[ui.children.children]]
+            name = "clipped_layer"
+            position = "absolute"
+            left = 0
+            top = 0
+            width = 64
+            height = 64
+            background = "#ff0000"
+            opacity = 0.5
+            "##;
+        for backend in Backend::ALL {
+            let Some(gpu) = open_backend(backend) else {
+                continue;
+            };
+            let mut ui = Ui::from_toml(source, Size::new(240.0, 160.0));
+            let pixels = render_ui(&mut ui, &gpu, 240, 160);
+            let overlap = pixel(&pixels, 240, 28, 28);
+            assert!(
+                overlap[0] < 25 && overlap[2] > 140,
+                "group opacity isolation on {backend:?}: {overlap:?}"
+            );
+            let halo = pixel(&pixels, 240, 68, 28);
+            assert!(
+                halo[0] > 15 && halo[0] < 230,
+                "blur halo on {backend:?}: {halo:?}"
+            );
+            let blurred_center = pixel(&pixels, 240, 92, 28);
+            assert!(
+                blurred_center[0] > 100,
+                "blur center on {backend:?}: {blurred_center:?}"
+            );
+            let backdrop_edge = pixel(&pixels, 240, 90, 100);
+            assert!(
+                backdrop_edge[0] > 40 && backdrop_edge[0] < 230,
+                "backdrop blur edge on {backend:?}: {backdrop_edge:?}"
+            );
+            let sharp_white = pixel(&pixels, 240, 86, 140);
+            let sharp_black = pixel(&pixels, 240, 92, 140);
+            assert!(
+                sharp_white[0] > 200 && sharp_black[0] < 30,
+                "sharp stripe edge on {backend:?}: {sharp_white:?} {sharp_black:?}"
+            );
+            let multiplied = pixel(&pixels, 240, 170, 28);
+            assert!(
+                multiplied[0] < 30 && multiplied[1] < 30 && multiplied[2] < 30,
+                "multiply blend on {backend:?}: {multiplied:?}"
+            );
+            let clip_corner = pixel(&pixels, 240, 152, 72);
+            assert!(
+                clip_corner[0] < 30 && clip_corner[1] < 30,
+                "cross-layer clip corner on {backend:?}: {clip_corner:?}"
+            );
+            let clip_center = pixel(&pixels, 240, 182, 102);
+            assert!(
+                clip_center[0] > 140 && clip_center[1] < 30,
+                "cross-layer clip center on {backend:?}: {clip_center:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn renders_glyphs_from_multiple_atlas_pages() {
+        let document = r##"
+            [ui]
+            width = 800
+            height = 80
+            background = "#000000"
+
+            [[ui.children]]
+            width = 800
+            height = 80
+            text = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789"
+            color = "#ffffff"
+            font_size = 18
+            wrap = "none"
+            "##;
+        let mut atlas = GlyphAtlas::new(64);
+        let scene = paint_with_atlas(document, 800.0, 80.0, 1.0, &mut atlas);
+        assert!(atlas.page_count() > 1, "glyphs spill onto more pages");
+        assert!(
+            scene
+                .instances()
+                .iter()
+                .any(|instance| instance.kind == spes_paint::KIND_GLYPH && instance.page > 0),
+            "at least one glyph lives on a later page"
+        );
+        for backend in Backend::ALL {
+            let Some(gpu) = open_backend(backend) else {
+                continue;
+            };
+            let target = Offscreen::new(gpu.device(), 800, 80);
+            let mut renderer = Renderer::new(&gpu, Offscreen::format());
+            renderer.render(
+                &gpu,
+                target.view(),
+                Size::new(800.0, 80.0),
+                1.0,
+                &scene,
+                &atlas,
+            );
+            let pixels = target.read_rgba8(&gpu);
+            let lit = pixels
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .filter(|pixel| pixel[0] > 200 && pixel[1] > 200 && pixel[2] > 200)
+                .count();
+            assert!(lit > 400, "multi-page glyph coverage on {backend:?}: {lit}");
         }
     }
 

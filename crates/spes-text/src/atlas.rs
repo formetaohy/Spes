@@ -4,6 +4,7 @@ use std::collections::HashMap;
 
 pub const ATLAS_SIZE: u32 = 2048;
 pub const MAX_ATLAS_SIZE: u32 = 4096;
+pub const MAX_ATLAS_PAGES: u32 = 8;
 
 impl Default for GlyphAtlas {
     fn default() -> Self {
@@ -14,6 +15,7 @@ impl Default for GlyphAtlas {
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct AtlasGlyph {
     pub uv: [f32; 4],
+    pub page: u32,
     pub left: i32,
     pub top: i32,
     pub width: u32,
@@ -27,155 +29,33 @@ struct Entry {
     last_used: u64,
 }
 
-pub struct GlyphAtlas {
-    size: u32,
+struct Page {
     pixels: Vec<u8>,
     cursor_x: u32,
     cursor_y: u32,
     row_height: u32,
     free: Vec<[u32; 4]>,
-    entries: HashMap<CacheKey, Entry>,
     revision: u64,
-    frame: u64,
-    max_size: u32,
-    max_alloc_height: u32,
 }
 
-impl GlyphAtlas {
-    pub fn new(size: u32) -> Self {
-        assert!(size.is_power_of_two(), "the atlas size is a power of two");
-        assert!(
-            size <= MAX_ATLAS_SIZE,
-            "the atlas initial size does not exceed the maximum"
-        );
+impl Page {
+    fn new(size: u32) -> Self {
         Self {
-            size,
             pixels: vec![0; (size as usize) * (size as usize) * 4],
             cursor_x: 0,
             cursor_y: 0,
             row_height: 0,
             free: Vec::new(),
-            entries: HashMap::new(),
             revision: 1,
-            frame: 0,
-            max_size: MAX_ATLAS_SIZE,
-            max_alloc_height: 0,
         }
     }
 
-    pub fn begin_frame(&mut self) {
-        self.frame += 1;
-        if self.entries.is_empty() {
-            return;
-        }
-        let bottom = self.cursor_y + self.row_height;
-        let has_row_room = self.size.saturating_sub(bottom) >= self.max_alloc_height;
-        if (!self.free.is_empty() || !has_row_room) && self.compact() {
-            let bottom = self.cursor_y + self.row_height;
-            let has_row_room = self.size.saturating_sub(bottom) >= self.max_alloc_height;
-            if !has_row_room {
-                self.clear();
-            }
-        }
-    }
-
-    pub fn size(&self) -> u32 {
-        self.size
-    }
-
-    pub fn pixels(&self) -> &[u8] {
-        &self.pixels
-    }
-
-    pub fn revision(&self) -> u64 {
-        self.revision
-    }
-
-    pub fn glyph(&mut self, engine: &mut TextEngine, key: CacheKey) -> AtlasGlyph {
-        if let Some(entry) = self.entries.get_mut(&key) {
-            entry.last_used = self.frame;
-            return entry.glyph;
-        }
-        let raster = engine.rasterize(key);
-        if raster.width == 0 || raster.height == 0 {
-            let empty = AtlasGlyph {
-                uv: [0.0; 4],
-                left: raster.left,
-                top: raster.top,
-                width: 0,
-                height: 0,
-                color: raster.content == GlyphContent::Color,
-            };
-            self.entries.insert(
-                key,
-                Entry {
-                    glyph: empty,
-                    alloc: [0; 4],
-                    last_used: self.frame,
-                },
-            );
-            return empty;
-        }
-        let alloc_width = raster.width + 1;
-        let alloc_height = raster.height + 1;
-        self.max_alloc_height = self.max_alloc_height.max(alloc_height);
-        let (x, y) = self.place(alloc_width, alloc_height);
-        self.write(x, y, &raster);
-        let entry = AtlasGlyph {
-            uv: [
-                x as f32,
-                y as f32,
-                (x + raster.width) as f32,
-                (y + raster.height) as f32,
-            ],
-            left: raster.left,
-            top: raster.top,
-            width: raster.width,
-            height: raster.height,
-            color: raster.content == GlyphContent::Color,
-        };
-        self.entries.insert(
-            key,
-            Entry {
-                glyph: entry,
-                alloc: [x, y, alloc_width, alloc_height],
-                last_used: self.frame,
-            },
-        );
-        self.revision += 1;
-        entry
-    }
-
-    fn place(&mut self, width: u32, height: u32) -> (u32, u32) {
-        loop {
-            if let Some(position) = self.place_free(width, height) {
-                return position;
-            }
-            if let Some(position) = self.place_shelf(width, height) {
-                return position;
-            }
-            if self.size < self.max_size {
-                let required = width.max(height).next_power_of_two();
-                let next = (self.size * 2).max(required).min(self.max_size);
-                if next > self.size {
-                    self.grow(next);
-                    continue;
-                }
-            }
-            if self.evict() {
-                if self.entries.is_empty() {
-                    self.cursor_x = 0;
-                    self.cursor_y = 0;
-                    self.row_height = 0;
-                    self.free.clear();
-                }
-                continue;
-            }
-            panic!(
-                "the glyph atlas of size {} cannot hold a {}x{} glyph",
-                self.size, width, height
-            );
-        }
+    fn reset(&mut self) {
+        self.pixels.fill(0);
+        self.cursor_x = 0;
+        self.cursor_y = 0;
+        self.row_height = 0;
+        self.free.clear();
     }
 
     fn place_free(&mut self, width: u32, height: u32) -> Option<(u32, u32)> {
@@ -197,13 +77,13 @@ impl GlyphAtlas {
         Some((x, y))
     }
 
-    fn place_shelf(&mut self, width: u32, height: u32) -> Option<(u32, u32)> {
-        if self.cursor_x + width > self.size {
+    fn place_shelf(&mut self, width: u32, height: u32, size: u32) -> Option<(u32, u32)> {
+        if self.cursor_x + width > size {
             self.cursor_x = 0;
             self.cursor_y += self.row_height;
             self.row_height = 0;
         }
-        if self.cursor_y + height > self.size {
+        if self.cursor_y + height > size {
             return None;
         }
         let position = (self.cursor_x, self.cursor_y);
@@ -212,100 +92,230 @@ impl GlyphAtlas {
         Some(position)
     }
 
-    fn compact(&mut self) -> bool {
-        let old_pixels = std::mem::take(&mut self.pixels);
-        let old_size = self.size as usize;
-        let old_stride = old_size * 4;
-        let new_stride = old_size * 4;
-        self.pixels = vec![0; old_size * old_size * 4];
-        self.cursor_x = 0;
-        self.cursor_y = 0;
-        self.row_height = 0;
-        self.free.clear();
-        let entries = std::mem::take(&mut self.entries);
-        let mut placed = HashMap::with_capacity(entries.len());
-        for (key, mut entry) in entries {
-            let alloc_width = entry.alloc[2];
-            let alloc_height = entry.alloc[3];
-            if alloc_width > 0 && alloc_height > 0 {
-                let Some((x, y)) = self.place_shelf(alloc_width, alloc_height) else {
-                    self.entries.clear();
-                    self.cursor_x = 0;
-                    self.cursor_y = 0;
-                    self.row_height = 0;
-                    self.pixels.fill(0);
-                    self.revision += 1;
-                    return false;
-                };
-                let width = entry.glyph.width as usize;
-                let height = entry.glyph.height as usize;
-                for row in 0..height {
-                    let source =
-                        (entry.alloc[1] as usize + row) * old_stride + entry.alloc[0] as usize * 4;
-                    let target = (y as usize + row) * new_stride + x as usize * 4;
-                    let length = width * 4;
-                    self.pixels[target..target + length]
-                        .copy_from_slice(&old_pixels[source..source + length]);
-                }
-                entry.alloc = [x, y, alloc_width, alloc_height];
-                entry.glyph.uv = [
-                    x as f32,
-                    y as f32,
-                    (x + entry.glyph.width) as f32,
-                    (y + entry.glyph.height) as f32,
-                ];
+    fn place(&mut self, width: u32, height: u32, size: u32) -> Option<(u32, u32)> {
+        self.place_free(width, height)
+            .or_else(|| self.place_shelf(width, height, size))
+    }
+}
+
+pub struct GlyphAtlas {
+    size: u32,
+    max_pages: u32,
+    pages: Vec<Page>,
+    entries: HashMap<CacheKey, Entry>,
+    revision: u64,
+    frame: u64,
+}
+
+impl GlyphAtlas {
+    pub fn new(size: u32) -> Self {
+        assert!(
+            size.is_power_of_two(),
+            "the atlas page size is a power of two"
+        );
+        assert!(
+            size <= MAX_ATLAS_SIZE,
+            "the atlas page size does not exceed the maximum"
+        );
+        Self {
+            size,
+            max_pages: MAX_ATLAS_PAGES,
+            pages: vec![Page::new(size)],
+            entries: HashMap::new(),
+            revision: 1,
+            frame: 0,
+        }
+    }
+
+    pub fn begin_frame(&mut self) {
+        self.frame += 1;
+        for index in 0..self.pages.len() {
+            if !self.pages[index].free.is_empty() {
+                self.compact(index);
             }
-            placed.insert(key, entry);
         }
-        self.entries = placed;
-        self.revision += 1;
-        true
-    }
-
-    fn clear(&mut self) {
-        self.entries.clear();
-        self.cursor_x = 0;
-        self.cursor_y = 0;
-        self.row_height = 0;
-        self.free.clear();
-        self.revision += 1;
-    }
-
-    fn grow(&mut self, new_size: u32) {
-        let old_size = self.size;
-        let old_stride = old_size as usize * 4;
-        let new_stride = new_size as usize * 4;
-        let mut pixels = vec![0; (new_size as usize) * (new_size as usize) * 4];
-        for row in 0..old_size as usize {
-            let source = row * old_stride;
-            let target = row * new_stride;
-            pixels[target..target + old_stride]
-                .copy_from_slice(&self.pixels[source..source + old_stride]);
+        while self.pages.len() > 1 {
+            let last = (self.pages.len() - 1) as u32;
+            let used = self
+                .entries
+                .values()
+                .any(|entry| entry.glyph.width > 0 && entry.glyph.page == last);
+            if used {
+                break;
+            }
+            self.pages.pop();
         }
-        self.size = new_size;
-        self.pixels = pixels;
-        self.revision += 1;
     }
 
-    fn evict(&mut self) -> bool {
+    pub fn size(&self) -> u32 {
+        self.size
+    }
+
+    pub fn page_count(&self) -> u32 {
+        self.pages.len() as u32
+    }
+
+    pub fn page_pixels(&self, page: u32) -> &[u8] {
+        &self.pages[page as usize].pixels
+    }
+
+    pub fn page_revision(&self, page: u32) -> u64 {
+        self.pages[page as usize].revision
+    }
+
+    pub fn revision(&self) -> u64 {
+        self.revision
+    }
+
+    pub fn glyph(&mut self, engine: &mut TextEngine, key: CacheKey) -> AtlasGlyph {
+        if let Some(entry) = self.entries.get_mut(&key) {
+            entry.last_used = self.frame;
+            return entry.glyph;
+        }
+        let raster = engine.rasterize(key);
+        if raster.width == 0 || raster.height == 0 {
+            let empty = AtlasGlyph {
+                uv: [0.0; 4],
+                page: 0,
+                left: raster.left,
+                top: raster.top,
+                width: 0,
+                height: 0,
+                color: raster.content == GlyphContent::Color,
+            };
+            self.entries.insert(
+                key,
+                Entry {
+                    glyph: empty,
+                    alloc: [0; 4],
+                    last_used: self.frame,
+                },
+            );
+            return empty;
+        }
+        let alloc_width = raster.width + 1;
+        let alloc_height = raster.height + 1;
+        assert!(
+            alloc_width <= self.size && alloc_height <= self.size,
+            "the glyph atlas page of size {} cannot hold a {}x{} glyph",
+            self.size,
+            alloc_width,
+            alloc_height
+        );
+        let (page, x, y) = self.allocate(alloc_width, alloc_height);
+        self.write(page as usize, x, y, &raster);
+        let entry = AtlasGlyph {
+            uv: [
+                x as f32,
+                y as f32,
+                (x + raster.width) as f32,
+                (y + raster.height) as f32,
+            ],
+            page,
+            left: raster.left,
+            top: raster.top,
+            width: raster.width,
+            height: raster.height,
+            color: raster.content == GlyphContent::Color,
+        };
+        self.entries.insert(
+            key,
+            Entry {
+                glyph: entry,
+                alloc: [x, y, alloc_width, alloc_height],
+                last_used: self.frame,
+            },
+        );
+        self.revision += 1;
+        self.pages[page as usize].revision += 1;
+        entry
+    }
+
+    fn allocate(&mut self, width: u32, height: u32) -> (u32, u32, u32) {
+        loop {
+            for index in 0..self.pages.len() {
+                if let Some((x, y)) = self.pages[index].place(width, height, self.size) {
+                    return (index as u32, x, y);
+                }
+            }
+            if self.pages.len() < self.max_pages as usize {
+                let page = self.pages.len() as u32;
+                self.pages.push(Page::new(self.size));
+                let (x, y) = self.pages[page as usize]
+                    .place_shelf(width, height, self.size)
+                    .expect("a new page holds the glyph");
+                return (page, x, y);
+            }
+            assert!(
+                self.evict_lru(),
+                "the glyph atlas of {} pages of size {} is exhausted by glyphs in use",
+                self.pages.len(),
+                self.size
+            );
+        }
+    }
+
+    fn evict_lru(&mut self) -> bool {
         let victim = self
             .entries
             .iter()
-            .filter(|(_, entry)| entry.last_used < self.frame)
+            .filter(|(_, entry)| entry.last_used < self.frame && entry.alloc[2] > 0)
             .min_by_key(|(_, entry)| entry.last_used)
             .map(|(key, _)| *key);
         let Some(key) = victim else {
             return false;
         };
         let entry = self.entries.remove(&key).expect("the evicted entry exists");
-        if entry.alloc[2] > 0 && entry.alloc[3] > 0 {
-            self.free.push(entry.alloc);
-        }
-        self.revision += 1;
+        self.pages[entry.glyph.page as usize].free.push(entry.alloc);
         true
     }
 
-    fn write(&mut self, x: u32, y: u32, raster: &crate::engine::GlyphRaster) {
+    fn compact(&mut self, index: usize) {
+        let old_pixels = std::mem::take(&mut self.pages[index].pixels);
+        let stride = self.size as usize * 4;
+        let mut keys: Vec<(CacheKey, u32, u32)> = self
+            .entries
+            .iter()
+            .filter(|(_, entry)| entry.alloc[2] > 0 && entry.glyph.page == index as u32)
+            .map(|(key, entry)| (*key, entry.alloc[2], entry.alloc[3]))
+            .collect();
+        keys.sort_by(|left, right| right.2.cmp(&left.2).then_with(|| right.1.cmp(&left.1)));
+        self.pages[index].reset();
+        let mut overflow = Vec::new();
+        for (key, alloc_width, alloc_height) in keys {
+            let Some((x, y)) = self.pages[index].place_shelf(alloc_width, alloc_height, self.size)
+            else {
+                overflow.push(key);
+                continue;
+            };
+            let entry = self
+                .entries
+                .get_mut(&key)
+                .expect("the compacted entry exists");
+            let width = entry.glyph.width as usize;
+            let height = entry.glyph.height as usize;
+            for row in 0..height {
+                let source = (entry.alloc[1] as usize + row) * stride + entry.alloc[0] as usize * 4;
+                let target = (y as usize + row) * stride + x as usize * 4;
+                let length = width * 4;
+                self.pages[index].pixels[target..target + length]
+                    .copy_from_slice(&old_pixels[source..source + length]);
+            }
+            entry.alloc = [x, y, alloc_width, alloc_height];
+            entry.glyph.uv = [
+                x as f32,
+                y as f32,
+                (x + entry.glyph.width) as f32,
+                (y + entry.glyph.height) as f32,
+            ];
+        }
+        for key in overflow {
+            self.entries.remove(&key);
+        }
+        self.pages[index].revision += 1;
+    }
+
+    fn write(&mut self, page: usize, x: u32, y: u32, raster: &crate::engine::GlyphRaster) {
         let stride = self.size as usize * 4;
         match raster.content {
             GlyphContent::Mask => {
@@ -313,10 +323,11 @@ impl GlyphAtlas {
                     for column in 0..raster.width {
                         let alpha = raster.pixels[(row * raster.width + column) as usize];
                         let offset = (y + row) as usize * stride + (x + column) as usize * 4;
-                        self.pixels[offset] = alpha;
-                        self.pixels[offset + 1] = alpha;
-                        self.pixels[offset + 2] = alpha;
-                        self.pixels[offset + 3] = alpha;
+                        let pixels = &mut self.pages[page].pixels;
+                        pixels[offset] = alpha;
+                        pixels[offset + 1] = alpha;
+                        pixels[offset + 2] = alpha;
+                        pixels[offset + 3] = alpha;
                     }
                 }
             }
@@ -325,7 +336,7 @@ impl GlyphAtlas {
                     let source = (row * raster.width * 4) as usize;
                     let target = (y + row) as usize * stride + x as usize * 4;
                     let length = raster.width as usize * 4;
-                    self.pixels[target..target + length]
+                    self.pages[page].pixels[target..target + length]
                         .copy_from_slice(&raster.pixels[source..source + length]);
                 }
             }
@@ -338,10 +349,10 @@ mod tests {
     use super::*;
     use crate::engine::{TextAlign, TextEngine, TextFormat, TextWrap};
 
-    fn format() -> TextFormat {
+    fn format(size: f32) -> TextFormat {
         TextFormat {
             family: None,
-            size: 32.0,
+            size,
             line_height: None,
             weight: 400,
             wrap: TextWrap::WordOrGlyph,
@@ -352,7 +363,7 @@ mod tests {
     #[test]
     fn shapes_and_rasterizes_text() {
         let mut engine = TextEngine::new();
-        let shaped = engine.shape("Hello", &format(), None);
+        let shaped = engine.shape("Hello", &format(32.0), None);
         assert!(shaped.size.width > 0.0);
         assert!(shaped.size.height > 0.0);
         assert!(!shaped.glyphs.is_empty());
@@ -373,37 +384,34 @@ mod tests {
     #[test]
     fn wraps_to_max_width() {
         let mut engine = TextEngine::new();
-        let wide = engine.shape("one two three four five", &format(), None);
-        let narrow = engine.shape("one two three four five", &format(), Some(60.0));
+        let wide = engine.shape("one two three four five", &format(32.0), None);
+        let narrow = engine.shape("one two three four five", &format(32.0), Some(60.0));
         assert!(narrow.size.height > wide.size.height);
     }
 
     #[test]
-    fn grows_and_evicts_when_full() {
+    fn allocates_pages_compacts_and_evicts_lru() {
         let mut engine = TextEngine::new();
-        let small = TextFormat {
-            family: None,
-            size: 12.0,
-            line_height: None,
-            weight: 400,
-            wrap: TextWrap::WordOrGlyph,
-            align: TextAlign::Left,
-        };
-        let mut atlas = GlyphAtlas::new(16);
-        atlas.max_size = 64;
-        let mut seen = 0;
+        let small = format(12.0);
+        let mut atlas = GlyphAtlas::new(64);
         atlas.begin_frame();
-        let wide = engine.shape("abcdefghijklmnop", &small, None);
-        for glyph in &wide.glyphs {
+        let mut seen = 0;
+        let text: String = ('a'..='z').chain('A'..='Z').collect();
+        let shaped = engine.shape(&text, &small, None);
+        for glyph in &shaped.glyphs {
             let physical = glyph.glyph.physical((0.0, glyph.line_y), 1.0);
             let entry = atlas.glyph(&mut engine, physical.cache_key);
             if entry.width > 0 {
+                assert!(entry.page < atlas.page_count());
+                assert!(entry.uv[2] <= atlas.size() as f32);
+                assert!(entry.uv[3] <= atlas.size() as f32);
                 seen += 1;
             }
         }
-        assert!(atlas.size() > 16);
+        assert!(seen > 0);
+        assert!(atlas.page_count() > 1);
         let revision = atlas.revision();
-        for frame in 0..8 {
+        for frame in 0..6 {
             atlas.begin_frame();
             let first = char::from(b'a' + frame * 2);
             let second = char::from(b'b' + frame * 2);
@@ -413,7 +421,7 @@ mod tests {
                 let physical = glyph.glyph.physical((0.0, glyph.line_y), 1.0);
                 let entry = atlas.glyph(&mut engine, physical.cache_key);
                 if entry.width > 0 {
-                    assert!(entry.uv[0] >= 0.0);
+                    assert!(entry.page < atlas.page_count());
                     assert!(entry.uv[2] <= atlas.size() as f32);
                     assert!(entry.uv[3] <= atlas.size() as f32);
                     seen += 1;
@@ -422,7 +430,6 @@ mod tests {
         }
         assert!(seen > 0);
         assert!(atlas.revision() > revision);
-        assert!(atlas.size() <= 64);
-        assert!(atlas.size() > 16);
+        assert!(atlas.page_count() <= atlas.max_pages);
     }
 }

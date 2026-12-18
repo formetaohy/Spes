@@ -1635,6 +1635,8 @@ mod tests {
 
             [ui.children.states.hover]
             background = "#ffffff"
+            opacity = 0.5
+            blur = 4
 
             [ui.children.states.focus]
             background = "#ff0000"
@@ -1658,8 +1660,15 @@ mod tests {
         ui.advance(0.05);
         let mid = background(&ui).to_rgba8()[0];
         assert!(mid > 20 && mid < 235, "mid frame color {mid}");
+        let mid_opacity = ui.resolved(button).unwrap().style.opacity;
+        assert!(
+            mid_opacity < 1.0 && mid_opacity > 0.4,
+            "mid opacity {mid_opacity}"
+        );
         assert!(!ui.advance(0.05));
         assert_eq!(background(&ui).to_rgba8()[0], 255);
+        assert_eq!(ui.resolved(button).unwrap().style.opacity, 0.5);
+        assert_eq!(ui.resolved(button).unwrap().style.blur, 4.0);
         ui.key(KeyInput::new(Key::Named(NamedKey::Tab), KeyState::Pressed));
         assert_eq!(ui.focused(), Some(button));
         assert_eq!(ui.rect(button).unwrap().size.width, 60.0);

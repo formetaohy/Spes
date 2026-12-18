@@ -4,8 +4,8 @@ struct Uniforms {
     count: u32,
     atlas_size: f32,
     image_atlas_size: f32,
+    batch_count: u32,
     pad0: f32,
-    pad1: f32,
 };
 
 struct Instance {
@@ -22,9 +22,16 @@ struct Instance {
     gradient: u32,
     flags: u32,
     clip_index: u32,
+    page: u32,
     pad0: u32,
     pad1: u32,
-    pad2: u32,
+};
+
+struct Batch {
+    first: u32,
+    count: u32,
+    pad0: u32,
+    pad1: u32,
 };
 
 struct DrawArgs {
@@ -40,7 +47,8 @@ struct DrawArgs {
 @group(0) @binding(3) var<storage, read_write> block_ranks: array<u32>;
 @group(0) @binding(4) var<storage, read_write> block_sums: array<u32>;
 @group(0) @binding(5) var<storage, read_write> block_offsets: array<u32>;
-@group(0) @binding(6) var<storage, read_write> draw_args: DrawArgs;
+@group(0) @binding(6) var<storage, read_write> draw_args: array<DrawArgs>;
+@group(0) @binding(7) var<storage, read> batches: array<Batch>;
 
 var<workgroup> scan: array<u32, 64>;
 
@@ -113,10 +121,34 @@ fn scan_blocks() {
         total = total + block_sums[block];
         block = block + 1u;
     }
-    draw_args.vertex_count = 6u;
-    draw_args.instance_count = total;
-    draw_args.first_vertex = 0u;
-    draw_args.first_instance = 0u;
+    block_offsets[block_count] = total;
+}
+
+@compute @workgroup_size(64)
+fn batch_args(
+    @builtin(workgroup_id) group: vec3<u32>,
+    @builtin(local_invocation_id) local: vec3<u32>,
+) {
+    let index = group.x * 64u + local.x;
+    if (index >= uniforms.batch_count) {
+        return;
+    }
+    let batch = batches[index];
+    let blocks = (uniforms.count + 63u) / 64u;
+    var start = block_offsets[blocks];
+    let start_position = batch.first;
+    if (start_position < uniforms.count) {
+        start = block_offsets[start_position / 64u] + block_ranks[start_position];
+    }
+    var end = block_offsets[blocks];
+    let end_position = batch.first + batch.count;
+    if (end_position < uniforms.count) {
+        end = block_offsets[end_position / 64u] + block_ranks[end_position];
+    }
+    draw_args[index].vertex_count = 6u;
+    draw_args[index].instance_count = end - start;
+    draw_args[index].first_vertex = 0u;
+    draw_args[index].first_instance = start;
 }
 
 @compute @workgroup_size(64)

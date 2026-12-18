@@ -2,7 +2,7 @@ use crate::action::{Action, parse_action};
 use crate::document::Document;
 use crate::node::{Binding, Node, NodeId, NodeKind, NodeTemplate};
 use crate::style::{
-    Align, Background, BoxShadow, Dimension, Direction, Display, Easing, Gradient,
+    Align, Background, BlendMode, BoxShadow, Dimension, Direction, Display, Easing, Gradient,
     GradientDirection, GradientStop, ImageBackground, ImageFit, Justify, Overflow, Position, Role,
     Spring, StateStyles, Style, StylePatch, TextAlign, TextWrap, Transition,
 };
@@ -223,6 +223,10 @@ const NODE_KEYS: &[&str] = &[
     "background",
     "box_shadow",
     "radius",
+    "opacity",
+    "blur",
+    "backdrop_blur",
+    "blend_mode",
     "color",
     "font_size",
     "line_height",
@@ -448,6 +452,51 @@ fn parse_style_property(patch: &mut StylePatch, key: &str, value: &Toml) {
         "background" => patch.background = Some(parse_background(value)),
         "box_shadow" => patch.shadows = Some(parse_box_shadows(value)),
         "radius" => patch.radius = Some(parse_corners(value)),
+        "opacity" => {
+            let opacity = parse_number(value);
+            assert!(
+                opacity.is_finite() && (0.0..=1.0).contains(&opacity),
+                "opacity lies between zero and one"
+            );
+            patch.opacity = Some(opacity);
+        }
+        "blur" => {
+            let blur = parse_number(value);
+            assert!(
+                blur.is_finite() && blur >= 0.0,
+                "blur radius is non-negative and finite"
+            );
+            patch.blur = Some(blur);
+        }
+        "backdrop_blur" => {
+            let blur = parse_number(value);
+            assert!(
+                blur.is_finite() && blur >= 0.0,
+                "backdrop blur radius is non-negative and finite"
+            );
+            patch.backdrop_blur = Some(blur);
+        }
+        "blend_mode" => {
+            patch.blend_mode = Some(match parse_name(value) {
+                "normal" => BlendMode::Normal,
+                "multiply" => BlendMode::Multiply,
+                "screen" => BlendMode::Screen,
+                "overlay" => BlendMode::Overlay,
+                "darken" => BlendMode::Darken,
+                "lighten" => BlendMode::Lighten,
+                "color_dodge" => BlendMode::ColorDodge,
+                "color_burn" => BlendMode::ColorBurn,
+                "hard_light" => BlendMode::HardLight,
+                "soft_light" => BlendMode::SoftLight,
+                "difference" => BlendMode::Difference,
+                "exclusion" => BlendMode::Exclusion,
+                "hue" => BlendMode::Hue,
+                "saturation" => BlendMode::Saturation,
+                "color" => BlendMode::Color,
+                "luminosity" => BlendMode::Luminosity,
+                other => panic!("unknown blend mode {other:?}"),
+            })
+        }
         "color" => patch.text_color = Some(parse_color(value)),
         "font_size" => patch.font_size = Some(parse_number(value)),
         "line_height" => patch.line_height = Some(parse_number(value)),

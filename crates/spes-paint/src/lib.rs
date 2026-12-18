@@ -1,8 +1,8 @@
 use bytemuck::{Pod, Zeroable};
 use spes_color::Color;
 use spes_document::{
-    Background, BoxShadow, Document, Gradient, GradientDirection, ImageBackground, ImageFit,
-    NodeId, NodeKind, Overflow, ResolvedNode, Role, Style,
+    Background, BlendMode, BoxShadow, Document, Gradient, GradientDirection, ImageBackground,
+    ImageFit, NodeId, NodeKind, Overflow, ResolvedNode, Role, Style,
 };
 use spes_geometry::{Corners, Edges, Point, Rect, Size};
 use spes_image::{AtlasImage, ImageAtlas, ImageIntrinsic, ImageStore};
@@ -32,7 +32,39 @@ pub struct Instance {
     pub gradient: u32,
     pub flags: u32,
     pub clip_index: u32,
-    pub pad: [u32; 3],
+    pub page: u32,
+    pub pad: [u32; 2],
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Pod, Zeroable)]
+pub struct Batch {
+    pub first: u32,
+    pub count: u32,
+    pub pad: [u32; 2],
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LayerItem {
+    Draw(u32),
+    Layer(u32),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Backdrop {
+    pub blur: f32,
+    pub shape: Rect,
+    pub radii: Corners,
+}
+
+#[derive(Clone, Debug)]
+pub struct SceneLayer {
+    pub clip_index: u32,
+    pub opacity: f32,
+    pub blur: f32,
+    pub blend: BlendMode,
+    pub backdrop: Option<Backdrop>,
+    pub items: Vec<LayerItem>,
 }
 
 #[repr(C)]
@@ -67,6 +99,8 @@ pub struct Scene {
     clips: Vec<ClipData>,
     gradients: Vec<GradientInfo>,
     gradient_stops: Vec<GradientStopData>,
+    layers: Vec<SceneLayer>,
+    batches: Vec<Batch>,
 }
 
 impl Scene {
@@ -90,6 +124,14 @@ impl Scene {
         &self.gradient_stops
     }
 
+    pub fn layers(&self) -> &[SceneLayer] {
+        &self.layers
+    }
+
+    pub fn batches(&self) -> &[Batch] {
+        &self.batches
+    }
+
     pub fn is_empty(&self) -> bool {
         self.instances.is_empty()
     }
@@ -99,6 +141,28 @@ impl Scene {
         self.clips.clear();
         self.gradients.clear();
         self.gradient_stops.clear();
+        self.layers.clear();
+        self.batches.clear();
+    }
+
+    fn push(&mut self, layer: usize, instance: Instance) {
+        let index = self.instances.len() as u32;
+        self.instances.push(instance);
+        let items = &mut self.layers[layer].items;
+        if let Some(LayerItem::Draw(batch_index)) = items.last_mut() {
+            let batch = &mut self.batches[*batch_index as usize];
+            if batch.first + batch.count == index {
+                batch.count += 1;
+                return;
+            }
+        }
+        let batch_index = self.batches.len() as u32;
+        self.batches.push(Batch {
+            first: index,
+            count: 1,
+            pad: [0; 2],
+        });
+        items.push(LayerItem::Draw(batch_index));
     }
 }
 
@@ -129,6 +193,7 @@ pub struct Painter<'a> {
     scale: f32,
     viewport: Size,
     scene: Scene,
+    current_layer: usize,
 }
 
 #[derive(Clone, Copy)]
@@ -152,6 +217,7 @@ impl<'a> Painter<'a> {
             scale: input.scale,
             viewport: input.viewport,
             scene: Scene::new(),
+            current_layer: 0,
         }
     }
 
@@ -159,6 +225,14 @@ impl<'a> Painter<'a> {
         self.atlas.begin_frame();
         self.image_atlas.begin_frame();
         let viewport = Rect::new(0.0, 0.0, self.viewport.width, self.viewport.height);
+        self.scene.layers.push(SceneLayer {
+            clip_index: 0,
+            opacity: 1.0,
+            blur: 0.0,
+            blend: BlendMode::Normal,
+            backdrop: None,
+            items: Vec::new(),
+        });
         self.scene.clips.push(ClipData {
             rect: viewport.as_array(),
             radii: [0.0; 4],
@@ -178,7 +252,59 @@ impl<'a> Painter<'a> {
         if !resolved.visible {
             return;
         }
+        let style = &resolved.style;
+        let opacity = style.opacity.clamp(0.0, 1.0);
+        let blur = style.blur;
+        let backdrop_blur = style.backdrop_blur;
+        let blend = style.blend_mode;
+        let radii = style.radius;
+        let rect = *self
+            .layout
+            .rect(id)
+            .expect("every visible node has a layout rect");
+        let layered =
+            opacity < 1.0 || blur > 0.0 || backdrop_blur > 0.0 || blend != BlendMode::Normal;
+        if layered {
+            let layer_index = self.scene.layers.len();
+            let backdrop = (backdrop_blur > 0.0).then_some(Backdrop {
+                blur: backdrop_blur,
+                shape: rect,
+                radii,
+            });
+            let parent = self.current_layer;
+            self.scene.layers.push(SceneLayer {
+                clip_index: clip.index,
+                opacity,
+                blur,
+                blend,
+                backdrop,
+                items: Vec::new(),
+            });
+            self.scene.layers[parent]
+                .items
+                .push(LayerItem::Layer(layer_index as u32));
+            let local_clip_index = self.scene.clips.len() as u32;
+            self.scene.clips.push(ClipData {
+                rect: [0.0, 0.0, self.viewport.width, self.viewport.height],
+                radii: [0.0; 4],
+                parent: u32::MAX,
+                pad: [0; 3],
+            });
+            let local_clip = ClipState {
+                bounds: clip.bounds,
+                index: local_clip_index,
+            };
+            self.current_layer = layer_index;
+            self.paint_node_body(id, local_clip);
+            self.current_layer = parent;
+        } else {
+            self.paint_node_body(id, clip);
+        }
+    }
+
+    fn paint_node_body(&mut self, id: NodeId, layer_clip: ClipState) {
         let node = self.document.node(id);
+        let resolved = self.resolved.get(&id).expect("every node is resolved");
         let style = &resolved.style;
         let rect = *self
             .layout
@@ -190,26 +316,26 @@ impl<'a> Painter<'a> {
             || style.border_width.left > 0.0;
         if !rect.is_empty() {
             for shadow in &style.shadows {
-                self.emit_shadow(rect, style, shadow, clip);
+                self.emit_shadow(rect, style, shadow, layer_clip);
             }
             match &style.background {
                 Background::None => {
                     if has_border {
-                        self.emit_rect(rect, style, None, 0, clip);
+                        self.emit_rect(rect, style, None, 0, layer_clip);
                     }
                 }
                 Background::Solid(color) => {
-                    self.emit_rect(rect, style, Some(*color), 0, clip);
+                    self.emit_rect(rect, style, Some(*color), 0, layer_clip);
                 }
                 Background::Gradient(gradient) => {
                     let index = self.add_gradient(gradient);
                     let first = gradient.stops[0].color;
-                    self.emit_rect(rect, style, Some(first), index, clip);
+                    self.emit_rect(rect, style, Some(first), index, layer_clip);
                 }
                 Background::Image(image) => {
-                    self.paint_image(rect, style, image, clip);
+                    self.paint_image(rect, style, image, layer_clip);
                     if has_border {
-                        self.emit_rect(rect, style, None, 0, clip);
+                        self.emit_rect(rect, style, None, 0, layer_clip);
                     }
                 }
             }
@@ -217,17 +343,20 @@ impl<'a> Painter<'a> {
         let content_clip = if matches!(style.overflow, Overflow::Hidden | Overflow::Scroll) {
             let content = rect.inset(style.border_width);
             let radii = style.clip_radius();
-            let bounds = clip.bounds.intersection(content).unwrap_or(Rect::ZERO);
+            let bounds = layer_clip
+                .bounds
+                .intersection(content)
+                .unwrap_or(Rect::ZERO);
             let index = self.scene.clips.len() as u32;
             self.scene.clips.push(ClipData {
                 rect: content.as_array(),
                 radii: radii.as_array(),
-                parent: clip.index,
+                parent: layer_clip.index,
                 pad: [0; 3],
             });
             ClipState { bounds, index }
         } else {
-            clip
+            layer_clip
         };
         if node.kind() == NodeKind::Text {
             let editor = if node.role() == Role::TextInput && self.focused == Some(id) {
@@ -235,11 +364,13 @@ impl<'a> Painter<'a> {
             } else {
                 None
             };
+            let layer = self.current_layer;
             let mut brush = Brush {
                 scene: &mut self.scene,
                 text: self.text,
                 atlas: self.atlas,
                 scale: self.scale,
+                layer,
             };
             if let Some(editor) = editor {
                 brush.editor(EditorDraw {
@@ -264,7 +395,7 @@ impl<'a> Painter<'a> {
             self.paint_node(*child, content_clip);
         }
         if style.overflow == Overflow::Scroll && !rect.is_empty() {
-            self.paint_scrollbar(id, rect, style, clip);
+            self.paint_scrollbar(id, rect, style, layer_clip);
         }
     }
 
@@ -324,22 +455,26 @@ impl<'a> Painter<'a> {
         clip: ClipState,
     ) {
         let color = fill.unwrap_or(Color::TRANSPARENT).linear_array();
-        self.scene.instances.push(Instance {
-            rect: rect.as_array(),
-            shape: rect.as_array(),
-            clip: clip.bounds.as_array(),
-            radii: style.radius.as_array(),
-            color,
-            border_color: style.border_color.linear_array(),
-            uv: [0.0; 4],
-            params: [0.0; 4],
-            border_width: Self::border_width(style),
-            kind: KIND_RECT,
-            gradient,
-            flags: 0,
-            clip_index: clip.index,
-            pad: [0; 3],
-        });
+        self.scene.push(
+            self.current_layer,
+            Instance {
+                rect: rect.as_array(),
+                shape: rect.as_array(),
+                clip: clip.bounds.as_array(),
+                radii: style.radius.as_array(),
+                color,
+                border_color: style.border_color.linear_array(),
+                uv: [0.0; 4],
+                params: [0.0; 4],
+                border_width: Self::border_width(style),
+                kind: KIND_RECT,
+                gradient,
+                flags: 0,
+                clip_index: clip.index,
+                page: 0,
+                pad: [0; 2],
+            },
+        );
     }
 
     fn emit_shadow(&mut self, rect: Rect, style: &Style, shadow: &BoxShadow, clip: ClipState) {
@@ -369,22 +504,26 @@ impl<'a> Painter<'a> {
             shape.size.width + padding * 2.0,
             shape.size.height + padding * 2.0,
         );
-        self.scene.instances.push(Instance {
-            rect: quad.as_array(),
-            shape: shape.as_array(),
-            clip: clip.bounds.as_array(),
-            radii: radii.as_array(),
-            color: shadow.color.linear_array(),
-            border_color: [0.0; 4],
-            uv: [0.0; 4],
-            params: [shadow.blur, 0.0, 0.0, 0.0],
-            border_width: 0.0,
-            kind: KIND_SHADOW,
-            gradient: 0,
-            flags: 0,
-            clip_index: clip.index,
-            pad: [0; 3],
-        });
+        self.scene.push(
+            self.current_layer,
+            Instance {
+                rect: quad.as_array(),
+                shape: shape.as_array(),
+                clip: clip.bounds.as_array(),
+                radii: radii.as_array(),
+                color: shadow.color.linear_array(),
+                border_color: [0.0; 4],
+                uv: [0.0; 4],
+                params: [shadow.blur, 0.0, 0.0, 0.0],
+                border_width: 0.0,
+                kind: KIND_SHADOW,
+                gradient: 0,
+                flags: 0,
+                clip_index: clip.index,
+                page: 0,
+                pad: [0; 2],
+            },
+        );
     }
 
     fn paint_image(&mut self, rect: Rect, style: &Style, image: &ImageBackground, clip: ClipState) {
@@ -510,22 +649,26 @@ impl<'a> Painter<'a> {
         uv: [f32; 4],
         clip: ClipState,
     ) {
-        self.scene.instances.push(Instance {
-            rect: quad.as_array(),
-            shape: shape.as_array(),
-            clip: clip.bounds.as_array(),
-            radii: radii.as_array(),
-            color: [1.0; 4],
-            border_color: [0.0; 4],
-            uv,
-            params: [0.0; 4],
-            border_width: 0.0,
-            kind: KIND_IMAGE,
-            gradient: 0,
-            flags: 0,
-            clip_index: clip.index,
-            pad: [0; 3],
-        });
+        self.scene.push(
+            self.current_layer,
+            Instance {
+                rect: quad.as_array(),
+                shape: shape.as_array(),
+                clip: clip.bounds.as_array(),
+                radii: radii.as_array(),
+                color: [1.0; 4],
+                border_color: [0.0; 4],
+                uv,
+                params: [0.0; 4],
+                border_width: 0.0,
+                kind: KIND_IMAGE,
+                gradient: 0,
+                flags: 0,
+                clip_index: clip.index,
+                page: 0,
+                pad: [0; 2],
+            },
+        );
     }
 
     fn paint_scrollbar(&mut self, id: NodeId, rect: Rect, style: &Style, clip: ClipState) {
@@ -544,11 +687,13 @@ impl<'a> Painter<'a> {
         if thickness <= 0.0 {
             return;
         }
+        let layer = self.current_layer;
         let mut brush = Brush {
             scene: &mut self.scene,
             text: self.text,
             atlas: self.atlas,
             scale: self.scale,
+            layer,
         };
         if range.height > 0.0 && track.size.height > 0.0 {
             let track_height = (track.size.height - 4.0).max(0.0);
@@ -586,6 +731,7 @@ struct Brush<'a> {
     text: &'a mut TextEngine,
     atlas: &'a mut GlyphAtlas,
     scale: f32,
+    layer: usize,
 }
 
 struct TextDraw<'a> {
@@ -691,41 +837,49 @@ impl Brush<'_> {
         let width = entry.width as f32 / self.scale;
         let height = entry.height as f32 / self.scale;
         let rect = [x, y, width, height];
-        self.scene.instances.push(Instance {
-            rect,
-            shape: rect,
-            clip: clip.bounds.as_array(),
-            radii: [0.0; 4],
-            color: color.linear_array(),
-            border_color: [0.0; 4],
-            uv: entry.uv,
-            params: [0.0; 4],
-            border_width: 0.0,
-            kind: KIND_GLYPH,
-            gradient: 0,
-            flags: if entry.color { FLAG_COLOR_GLYPH } else { 0 },
-            clip_index: clip.index,
-            pad: [0; 3],
-        });
+        self.scene.push(
+            self.layer,
+            Instance {
+                rect,
+                shape: rect,
+                clip: clip.bounds.as_array(),
+                radii: [0.0; 4],
+                color: color.linear_array(),
+                border_color: [0.0; 4],
+                uv: entry.uv,
+                params: [0.0; 4],
+                border_width: 0.0,
+                kind: KIND_GLYPH,
+                gradient: 0,
+                flags: if entry.color { FLAG_COLOR_GLYPH } else { 0 },
+                clip_index: clip.index,
+                page: entry.page,
+                pad: [0; 2],
+            },
+        );
     }
 
     fn solid_rect(&mut self, rect: Rect, clip: ClipState, color: Color, radius: Corners) {
-        self.scene.instances.push(Instance {
-            rect: rect.as_array(),
-            shape: rect.as_array(),
-            clip: clip.bounds.as_array(),
-            radii: radius.as_array(),
-            color: color.linear_array(),
-            border_color: [0.0; 4],
-            uv: [0.0; 4],
-            params: [0.0; 4],
-            border_width: 0.0,
-            kind: KIND_RECT,
-            gradient: 0,
-            flags: 0,
-            clip_index: clip.index,
-            pad: [0; 3],
-        });
+        self.scene.push(
+            self.layer,
+            Instance {
+                rect: rect.as_array(),
+                shape: rect.as_array(),
+                clip: clip.bounds.as_array(),
+                radii: radius.as_array(),
+                color: color.linear_array(),
+                border_color: [0.0; 4],
+                uv: [0.0; 4],
+                params: [0.0; 4],
+                border_width: 0.0,
+                kind: KIND_RECT,
+                gradient: 0,
+                flags: 0,
+                clip_index: clip.index,
+                page: 0,
+                pad: [0; 2],
+            },
+        );
     }
 }
 
@@ -876,6 +1030,67 @@ mod tests {
         assert_eq!(scene.instances()[2].clip, [0.0, 0.0, 100.0, 100.0]);
         assert_eq!(scene.clips()[1].radii, [12.0, 12.0, 12.0, 12.0]);
         assert_eq!(scene.clips()[1].parent, 0);
+    }
+
+    #[test]
+    fn isolates_layers_and_rebases_clip_chains() {
+        let (scene, _) = paint_document(
+            r##"
+            [ui]
+            width = 120
+            height = 80
+
+            [[ui.children]]
+            width = 40
+            height = 20
+            background = "#ff0000"
+
+            [[ui.children]]
+            name = "group"
+            position = "absolute"
+            left = 0
+            top = 20
+            width = 80
+            height = 40
+            radius = 8
+            opacity = 0.5
+            blur = 4
+            backdrop_blur = 2
+            blend_mode = "multiply"
+
+            [[ui.children.children]]
+            width = 120
+            height = 40
+            overflow = "hidden"
+            background = "#00ff00"
+
+            [[ui.children.children.children]]
+            width = 200
+            height = 20
+            background = "#0000ff"
+            "##,
+            120.0,
+            80.0,
+            |_| {},
+        );
+        assert_eq!(scene.instances().len(), 3);
+        assert_eq!(scene.layers().len(), 2);
+        let root = &scene.layers()[0];
+        assert_eq!(root.clip_index, 0);
+        assert_eq!(root.items, vec![LayerItem::Draw(0), LayerItem::Layer(1)]);
+        let group = &scene.layers()[1];
+        assert_eq!(group.clip_index, 0);
+        assert_eq!(group.opacity, 0.5);
+        assert_eq!(group.blur, 4.0);
+        assert_eq!(group.blend, BlendMode::Multiply);
+        assert_eq!(group.backdrop.unwrap().blur, 2.0);
+        assert_eq!(group.items, vec![LayerItem::Draw(1)]);
+        assert_eq!(scene.batches()[1].first, 1);
+        assert_eq!(scene.batches()[1].count, 2);
+        assert_eq!(scene.instances()[1].clip_index, 1);
+        assert_eq!(scene.instances()[2].clip_index, 2);
+        assert_eq!(scene.clips()[1].parent, u32::MAX);
+        assert_eq!(scene.clips()[2].parent, 1);
     }
 
     #[test]
