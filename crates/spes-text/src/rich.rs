@@ -7,8 +7,8 @@ use parley::editing::{Cursor, Selection};
 use parley::{Affinity, Layout};
 use spes_color::Color;
 use spes_data::{
-    RichBlock, RichDocument, RichList, RichParagraph, RichRun, RichStyle, RichTable,
-    TextAlign as RichAlign, Value, normalize_runs, parse_color, push_run,
+    RichBlock, RichCell, RichDocument, RichList, RichParagraph, RichRow, RichRun, RichStyle,
+    RichTable, TextAlign as RichAlign, Value, normalize_runs, parse_color, push_run,
 };
 use spes_geometry::{Point, Rect, Size};
 use std::cmp::Ordering;
@@ -57,12 +57,55 @@ pub struct RichStaticText {
     pub shaped: Arc<ShapedText>,
 }
 
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, PartialEq)]
+pub enum RichOutlineKind {
+    Paragraph,
+    Heading(u8),
+    CodeBlock,
+    List {
+        ordered: bool,
+        start: u64,
+    },
+    ListItem,
+    Table,
+    TableRow,
+    TableCell {
+        header: bool,
+    },
+    Quote,
+    Link {
+        target: String,
+        leaf: usize,
+        range: Range<usize>,
+    },
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct RichOutlineNode {
+    pub key: u64,
+    pub parent: Option<usize>,
+    pub kind: RichOutlineKind,
+    pub rect: Rect,
+    pub leaves: Range<usize>,
+}
+
+#[derive(Clone, Debug)]
 pub struct RichDocumentLayout {
     pub size: Size,
     pub rects: Vec<RichLayoutRect>,
     pub leaves: Vec<RichLeafLayout>,
     pub static_texts: Vec<RichStaticText>,
+    pub outline: Vec<RichOutlineNode>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RichTableContext {
+    pub rows: usize,
+    pub columns: usize,
+    pub row: usize,
+    pub column: usize,
+    pub header_row: bool,
+    pub alignments: Vec<Option<RichAlign>>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -309,14 +352,97 @@ fn paragraph_spans(paragraph: &RichParagraph, base: &TextFormat) -> (String, Vec
     (text, spans)
 }
 
+const OUTLINE_ROOT_KEY: u64 = 0xcbf29ce484222325;
+const OUTLINE_TAG_BLOCK: u8 = 1;
+const OUTLINE_TAG_ITEM: u8 = 2;
+const OUTLINE_TAG_ROW: u8 = 3;
+const OUTLINE_TAG_CELL: u8 = 4;
+const OUTLINE_TAG_LINK: u8 = 5;
+
+fn outline_key(parent: u64, tag: u8, index: usize) -> u64 {
+    let mut hash = parent ^ 0x100000001b3;
+    hash ^= u64::from(tag);
+    hash = hash.wrapping_mul(0x100000001b3);
+    hash ^= index as u64;
+    hash.wrapping_mul(0x9e3779b97f4a7c15)
+}
+
+fn paragraph_links(paragraph: &RichParagraph) -> Vec<(Range<usize>, String)> {
+    let mut links: Vec<(Range<usize>, String)> = Vec::new();
+    let mut offset = 0usize;
+    for run in &paragraph.runs {
+        let start = offset;
+        offset += run.text.len();
+        let Some(Value::Text(target)) = run.style.get("link") else {
+            continue;
+        };
+        if target.is_empty() || start >= offset {
+            continue;
+        }
+        if let Some((range, previous)) = links.last_mut()
+            && range.end == start
+            && *previous == *target
+        {
+            range.end = offset;
+        } else {
+            links.push((start..offset, target.clone()));
+        }
+    }
+    links
+}
+
+fn leaf_range_rects(
+    engine: &mut TextEngine,
+    leaf: &RichLeafLayout,
+    range: Range<usize>,
+) -> Vec<Rect> {
+    let start = clamp_byte(&leaf.text, range.start);
+    let end = clamp_byte(&leaf.text, range.end);
+    if start >= end {
+        return Vec::new();
+    }
+    let layout = build_leaf_parley(engine, leaf);
+    let selection = Selection::new(
+        Cursor::from_byte_index(&layout, start, Affinity::Downstream),
+        Cursor::from_byte_index(&layout, end, Affinity::Downstream),
+    );
+    let mut rects = Vec::new();
+    selection.geometry_with(&layout, |bbox, _| {
+        rects.push(rect_from_bbox(bbox));
+    });
+    rects
+}
+
+#[derive(Clone, Copy)]
+struct LayoutArea<'a> {
+    x: f32,
+    y: f32,
+    width: f32,
+    base: &'a TextFormat,
+    fallback_align: Option<RichAlign>,
+}
+
 struct Layouter<'a> {
     engine: &'a mut TextEngine,
     rects: Vec<RichLayoutRect>,
     leaves: Vec<RichLeafLayout>,
     static_texts: Vec<RichStaticText>,
+    outline: Vec<RichOutlineNode>,
 }
 
 impl Layouter<'_> {
+    fn reserve_outline(&mut self, key: u64, parent: Option<usize>, kind: RichOutlineKind) -> usize {
+        let index = self.outline.len();
+        self.outline.push(RichOutlineNode {
+            key,
+            parent,
+            kind,
+            rect: Rect::ZERO,
+            leaves: 0..0,
+        });
+        index
+    }
+
     fn shape_spans(&mut self, spans: &[RichLeafSpan], width: f32) -> Arc<ShapedText> {
         let borrowed: Vec<(&str, &TextFormat)> = spans
             .iter()
@@ -332,35 +458,41 @@ impl Layouter<'_> {
     fn layout_blocks(
         &mut self,
         blocks: &[RichBlock],
-        x: f32,
-        y: f32,
-        width: f32,
-        base: &TextFormat,
-        fallback_align: Option<RichAlign>,
+        parent: Option<usize>,
+        parent_key: u64,
+        area: &LayoutArea<'_>,
     ) -> f32 {
-        let gap = base.size * 0.45;
-        let mut cursor = y;
+        let gap = area.base.size * 0.45;
+        let mut cursor = area.y;
         for (index, block) in blocks.iter().enumerate() {
             if index > 0 {
                 cursor += gap;
             }
-            cursor += self.layout_block(block, x, cursor, width, base, fallback_align);
+            let key = outline_key(parent_key, OUTLINE_TAG_BLOCK, index);
+            let block_area = LayoutArea { y: cursor, ..*area };
+            cursor += self.layout_block(block, parent, key, &block_area);
         }
-        cursor - y
+        cursor - area.y
     }
 
     fn layout_block(
         &mut self,
         block: &RichBlock,
-        x: f32,
-        y: f32,
-        width: f32,
-        base: &TextFormat,
-        fallback_align: Option<RichAlign>,
+        parent: Option<usize>,
+        key: u64,
+        area: &LayoutArea<'_>,
     ) -> f32 {
+        let LayoutArea {
+            x, y, width, base, ..
+        } = *area;
+        let first_leaf = self.leaves.len();
         match block {
             RichBlock::Paragraph(paragraph) => {
-                self.layout_paragraph(paragraph, x, y, width, base, fallback_align)
+                let outline = self.reserve_outline(key, parent, RichOutlineKind::Paragraph);
+                let height = self.layout_paragraph(paragraph, outline, key, area);
+                self.outline[outline].rect = Rect::new(x, y, width, height);
+                self.outline[outline].leaves = first_leaf..self.leaves.len();
+                height
             }
             RichBlock::Heading { level, paragraph } => {
                 let scale = match level {
@@ -374,9 +506,18 @@ impl Layouter<'_> {
                 let mut heading = base.clone();
                 heading.size = base.size * scale;
                 heading.weight = base.weight.max(700);
-                self.layout_paragraph(paragraph, x, y, width, &heading, fallback_align)
+                let outline = self.reserve_outline(key, parent, RichOutlineKind::Heading(*level));
+                let heading_area = LayoutArea {
+                    base: &heading,
+                    ..*area
+                };
+                let height = self.layout_paragraph(paragraph, outline, key, &heading_area);
+                self.outline[outline].rect = Rect::new(x, y, width, height);
+                self.outline[outline].leaves = first_leaf..self.leaves.len();
+                height
             }
             RichBlock::CodeBlock { text, .. } => {
+                let outline = self.reserve_outline(key, parent, RichOutlineKind::CodeBlock);
                 let padding = base.size * 0.45;
                 let inner_width = (width - padding * 2.0).max(1.0);
                 let mut format = base.clone();
@@ -385,9 +526,10 @@ impl Layouter<'_> {
                 format.align = TextAlign::Left;
                 let shaped = self.shape_single(text, &format);
                 let height = shaped.size.height.max(line_height(&format));
+                let total = height + padding * 2.0;
                 let fallback = base.color.unwrap_or(Color::WHITE);
                 self.rects.push(RichLayoutRect {
-                    rect: Rect::new(x, y, width, height + padding * 2.0),
+                    rect: Rect::new(x, y, width, total),
                     color: fallback.with_alpha(0.08),
                     radius: 4.0,
                 });
@@ -406,27 +548,39 @@ impl Layouter<'_> {
                     align: TextAlign::Left,
                 };
                 self.leaves.push(leaf);
-                height + padding * 2.0
+                self.outline[outline].rect = Rect::new(x, y, width, total);
+                self.outline[outline].leaves = first_leaf..self.leaves.len();
+                total
             }
             RichBlock::BlockQuote(blocks) => {
+                let outline = self.reserve_outline(key, parent, RichOutlineKind::Quote);
                 let indent = base.size;
-                let height = self.layout_blocks(
-                    blocks,
-                    x + indent,
-                    y,
-                    (width - indent).max(1.0),
-                    base,
-                    fallback_align,
-                );
+                let quote_area = LayoutArea {
+                    x: x + indent,
+                    width: (width - indent).max(1.0),
+                    ..*area
+                };
+                let height = self.layout_blocks(blocks, Some(outline), key, &quote_area);
                 let fallback = base.color.unwrap_or(Color::WHITE);
+                let total = height.max(line_height(base));
                 self.rects.push(RichLayoutRect {
-                    rect: Rect::new(x, y, 3.0, height.max(line_height(base))),
+                    rect: Rect::new(x, y, 3.0, total),
                     color: fallback.with_alpha(0.35),
                     radius: 1.5,
                 });
-                height.max(line_height(base))
+                self.outline[outline].rect = Rect::new(x, y, width, total);
+                self.outline[outline].leaves = first_leaf..self.leaves.len();
+                total
             }
             RichBlock::List(list) => {
+                let outline = self.reserve_outline(
+                    key,
+                    parent,
+                    RichOutlineKind::List {
+                        ordered: list.ordered,
+                        start: list.start,
+                    },
+                );
                 let indent = base.size * 1.5;
                 let item_width = (width - indent).max(1.0);
                 let item_gap = base.size * 0.25;
@@ -452,26 +606,52 @@ impl Layouter<'_> {
                         spans: marker_spans,
                         shaped: marker_shaped,
                     });
+                    let item_key = outline_key(key, OUTLINE_TAG_ITEM, index);
+                    let item_outline =
+                        self.reserve_outline(item_key, Some(outline), RichOutlineKind::ListItem);
+                    let item_first_leaf = self.leaves.len();
+                    let item_area = LayoutArea {
+                        x: x + indent,
+                        y: item_y,
+                        width: item_width,
+                        ..*area
+                    };
                     let item_height = self
-                        .layout_blocks(item, x + indent, item_y, item_width, base, fallback_align)
+                        .layout_blocks(item, Some(item_outline), item_key, &item_area)
                         .max(line_height(base));
+                    self.outline[item_outline].rect = Rect::new(x, item_y, width, item_height);
+                    self.outline[item_outline].leaves = item_first_leaf..self.leaves.len();
                     cursor = item_y + item_height;
                 }
-                cursor - y
+                let total = cursor - y;
+                self.outline[outline].rect = Rect::new(x, y, width, total);
+                self.outline[outline].leaves = first_leaf..self.leaves.len();
+                total
             }
-            RichBlock::Table(table) => self.layout_table(table, x, y, width, base, fallback_align),
+            RichBlock::Table(table) => {
+                let outline = self.reserve_outline(key, parent, RichOutlineKind::Table);
+                let height = self.layout_table(table, outline, key, area);
+                self.outline[outline].rect = Rect::new(x, y, width, height);
+                self.outline[outline].leaves = first_leaf..self.leaves.len();
+                height
+            }
         }
     }
 
     fn layout_paragraph(
         &mut self,
         paragraph: &RichParagraph,
-        x: f32,
-        y: f32,
-        width: f32,
-        base: &TextFormat,
-        fallback_align: Option<RichAlign>,
+        outline: usize,
+        key: u64,
+        area: &LayoutArea<'_>,
     ) -> f32 {
+        let LayoutArea {
+            x,
+            y,
+            width,
+            base,
+            fallback_align,
+        } = *area;
         let mut format = base.clone();
         if let Some(align) = paragraph.align.or(fallback_align) {
             format.align = map_align(align);
@@ -522,6 +702,32 @@ impl Layouter<'_> {
             shaped,
             align,
         };
+        let leaf_index = self.leaves.len();
+        let links = paragraph_links(paragraph);
+        for (link_index, (range, target)) in links.into_iter().enumerate() {
+            let rects = leaf_range_rects(self.engine, &leaf, range.clone());
+            let mut rects = rects.into_iter();
+            let Some(mut rect) = rects.next() else {
+                continue;
+            };
+            for other in rects {
+                rect = rect.union(other);
+            }
+            rect.origin.x += leaf.origin.x;
+            rect.origin.y += leaf.origin.y;
+            let link_key = outline_key(key, OUTLINE_TAG_LINK, link_index);
+            let link_outline = self.reserve_outline(
+                link_key,
+                Some(outline),
+                RichOutlineKind::Link {
+                    target,
+                    leaf: leaf_index,
+                    range,
+                },
+            );
+            self.outline[link_outline].rect = rect;
+            self.outline[link_outline].leaves = leaf_index..leaf_index + 1;
+        }
         self.leaves.push(leaf);
         height
     }
@@ -529,20 +735,18 @@ impl Layouter<'_> {
     fn layout_table(
         &mut self,
         table: &RichTable,
-        x: f32,
-        y: f32,
-        width: f32,
-        base: &TextFormat,
-        fallback_align: Option<RichAlign>,
+        outline: usize,
+        key: u64,
+        area: &LayoutArea<'_>,
     ) -> f32 {
-        let columns = table.alignments.len().max(
-            table
-                .rows
-                .iter()
-                .map(|row| row.cells.len())
-                .max()
-                .unwrap_or(0),
-        );
+        let LayoutArea {
+            x,
+            y,
+            width,
+            base,
+            fallback_align,
+        } = *area;
+        let columns = table_dimensions(table).1;
         if columns == 0 {
             return 0.0;
         }
@@ -551,13 +755,27 @@ impl Layouter<'_> {
         let fallback = base.color.unwrap_or(Color::WHITE);
         let border = fallback.with_alpha(0.25);
         let mut cursor = y;
-        for row in &table.rows {
+        for (row_index, row) in table.rows.iter().enumerate() {
             let row_y = cursor;
+            let row_key = outline_key(key, OUTLINE_TAG_ROW, row_index);
+            let row_outline =
+                self.reserve_outline(row_key, Some(outline), RichOutlineKind::TableRow);
+            let row_first_leaf = self.leaves.len();
             let mut row_height = line_height(base) + padding * 2.0;
             let mut heights = Vec::with_capacity(columns);
+            let mut cell_outlines = Vec::with_capacity(columns);
             for column in 0..columns {
                 let cell_x = x + column as f32 * column_width;
                 if let Some(cell) = row.cells.get(column) {
+                    let cell_key = outline_key(row_key, OUTLINE_TAG_CELL, column);
+                    let cell_outline = self.reserve_outline(
+                        cell_key,
+                        Some(row_outline),
+                        RichOutlineKind::TableCell {
+                            header: cell.header,
+                        },
+                    );
+                    let cell_first_leaf = self.leaves.len();
                     let mut cell_base = base.clone();
                     if cell.header {
                         cell_base.weight = base.weight.max(700);
@@ -566,24 +784,38 @@ impl Layouter<'_> {
                         .align
                         .or_else(|| table.alignments.get(column).copied().flatten())
                         .or(fallback_align);
-                    let height = self.layout_blocks(
-                        &cell.blocks,
-                        cell_x + padding,
-                        row_y + padding,
-                        (column_width - padding * 2.0).max(1.0),
-                        &cell_base,
+                    let cell_area = LayoutArea {
+                        x: cell_x + padding,
+                        y: row_y + padding,
+                        width: (column_width - padding * 2.0).max(1.0),
+                        base: &cell_base,
                         fallback_align,
-                    );
+                    };
+                    let height =
+                        self.layout_blocks(&cell.blocks, Some(cell_outline), cell_key, &cell_area);
+                    let cell_leaf_end = self.leaves.len();
+                    cell_outlines.push(Some((
+                        cell_outline,
+                        cell_x,
+                        cell_first_leaf,
+                        cell_leaf_end,
+                    )));
                     heights.push(height + padding * 2.0);
                 } else {
+                    cell_outlines.push(None);
                     heights.push(line_height(base) + padding * 2.0);
                 }
             }
             for height in heights {
                 row_height = row_height.max(height);
             }
-            for column in 0..columns {
+            for (column, info) in cell_outlines.into_iter().enumerate() {
                 let cell_x = x + column as f32 * column_width;
+                if let Some((cell_outline, _, leaf_start, leaf_end)) = info {
+                    self.outline[cell_outline].rect =
+                        Rect::new(cell_x, row_y, column_width, row_height);
+                    self.outline[cell_outline].leaves = leaf_start..leaf_end;
+                }
                 if let Some(cell) = row.cells.get(column)
                     && cell.header
                 {
@@ -614,10 +846,25 @@ impl Layouter<'_> {
                 color: border,
                 radius: 0.0,
             });
+            self.outline[row_outline].rect = Rect::new(x, row_y, width, row_height);
+            self.outline[row_outline].leaves = row_first_leaf..self.leaves.len();
             cursor = row_y + row_height;
         }
         cursor - y
     }
+}
+
+pub fn rich_semantic_text(document: &RichDocument) -> String {
+    let mut leaves = Vec::new();
+    collect_leaves(&document.blocks, &ContainerPath::Root, &mut leaves);
+    let mut out = String::new();
+    for (index, address) in leaves.iter().enumerate() {
+        if index > 0 {
+            out.push('\n');
+        }
+        out.push_str(&leaf_text(document, address));
+    }
+    out
 }
 
 pub fn layout_rich_document(
@@ -635,17 +882,26 @@ pub fn layout_rich_document(
         rects: Vec::new(),
         leaves: Vec::new(),
         static_texts: Vec::new(),
+        outline: Vec::new(),
     };
     let height = if document.blocks.is_empty() {
         line_height(base)
     } else {
-        layouter.layout_blocks(&document.blocks, 0.0, 0.0, width, base, None)
+        let area = LayoutArea {
+            x: 0.0,
+            y: 0.0,
+            width,
+            base,
+            fallback_align: None,
+        };
+        layouter.layout_blocks(&document.blocks, None, OUTLINE_ROOT_KEY, &area)
     };
     RichDocumentLayout {
         size: Size::new(width, height),
         rects: layouter.rects,
         leaves: layouter.leaves,
         static_texts: layouter.static_texts,
+        outline: layouter.outline,
     }
 }
 
@@ -1634,10 +1890,10 @@ fn split_paragraph_at(paragraph: &RichParagraph, byte: usize) -> (RichParagraph,
 fn table_with_cells(rows: usize, columns: usize) -> RichTable {
     let mut table = RichTable::default();
     for row_index in 0..rows {
-        let mut row = spes_data::RichRow::default();
+        let mut row = RichRow::default();
         for _ in 0..columns {
-            row.cells.push(spes_data::RichCell {
-                blocks: vec![RichBlock::Paragraph(RichParagraph::default())],
+            row.cells.push(RichCell {
+                blocks: vec![default_empty_paragraph()],
                 align: None,
                 header: row_index == 0,
             });
@@ -1646,6 +1902,73 @@ fn table_with_cells(rows: usize, columns: usize) -> RichTable {
     }
     table.alignments = vec![None; columns];
     table
+}
+
+fn empty_table_cell() -> RichCell {
+    RichCell {
+        blocks: vec![default_empty_paragraph()],
+        align: None,
+        header: false,
+    }
+}
+
+fn table_dimensions(table: &RichTable) -> (usize, usize) {
+    let columns = table.alignments.len().max(
+        table
+            .rows
+            .iter()
+            .map(|row| row.cells.len())
+            .max()
+            .unwrap_or(0),
+    );
+    (table.rows.len(), columns)
+}
+
+fn normalize_table(table: &mut RichTable) -> bool {
+    let (_, columns) = table_dimensions(table);
+    let mut changed = false;
+    if table.alignments.len() != columns {
+        table.alignments.resize(columns, None);
+        changed = true;
+    }
+    for row in &mut table.rows {
+        if row.cells.len() < columns {
+            row.cells.resize_with(columns, empty_table_cell);
+            changed = true;
+        } else if row.cells.len() > columns {
+            row.cells.truncate(columns);
+            changed = true;
+        }
+    }
+    changed
+}
+
+fn table_header_row(table: &RichTable) -> bool {
+    table
+        .rows
+        .first()
+        .is_some_and(|row| !row.cells.is_empty() && row.cells.iter().all(|cell| cell.header))
+}
+
+fn cell_first_leaf(
+    document: &RichDocument,
+    table: &BlockPath,
+    row: usize,
+    col: usize,
+) -> Option<usize> {
+    let RichBlock::Table(value) = block_ref(document, table) else {
+        panic!("a table path names a table");
+    };
+    let cell = value.rows.get(row)?.cells.get(col)?;
+    let container = ContainerPath::Cell {
+        table: Box::new(table.clone()),
+        row,
+        col,
+    };
+    let mut leaves = Vec::new();
+    collect_leaves(&cell.blocks, &container, &mut leaves);
+    let first = leaves.first()?;
+    leaf_index_of(document, first)
 }
 
 fn default_empty_paragraph() -> RichBlock {
@@ -2179,6 +2502,39 @@ impl RichTextEditor {
             cursor
         };
         (offset(self.anchor), offset(self.focus))
+    }
+
+    pub fn semantic_text(&self) -> String {
+        rich_semantic_text(&self.document)
+    }
+
+    pub fn set_selection_offsets(&mut self, anchor: usize, focus: usize) -> bool {
+        let leaves = self.leaves();
+        if leaves.is_empty() {
+            return self.set_selection(
+                RichDocumentPos { leaf: 0, byte: 0 },
+                RichDocumentPos { leaf: 0, byte: 0 },
+            );
+        }
+        let position = |offset: usize| -> RichDocumentPos {
+            let mut cursor = 0usize;
+            for (leaf_index, address) in leaves.iter().enumerate() {
+                let text = leaf_text(&self.document, address);
+                let length = text.len();
+                if offset <= cursor + length || leaf_index + 1 == leaves.len() {
+                    let byte = offset.saturating_sub(cursor).min(length);
+                    return RichDocumentPos {
+                        leaf: leaf_index,
+                        byte: clamp_byte(&text, byte),
+                    };
+                }
+                cursor += length + 1;
+            }
+            RichDocumentPos { leaf: 0, byte: 0 }
+        };
+        let anchor = position(anchor);
+        let focus = position(focus);
+        self.set_selection(anchor, focus)
     }
 
     pub fn selection_range(&self) -> Option<(RichDocumentPos, RichDocumentPos)> {
@@ -3522,7 +3878,15 @@ impl RichTextEditor {
         self.commit_change(snapshot)
     }
 
-    pub fn insert_table_row(&mut self) -> bool {
+    pub fn insert_table_row_above(&mut self) -> bool {
+        self.insert_table_row_at(false)
+    }
+
+    pub fn insert_table_row_below(&mut self) -> bool {
+        self.insert_table_row_at(true)
+    }
+
+    fn insert_table_row_at(&mut self, below: bool) -> bool {
         self.leave_preedit();
         let snapshot = self.snapshot();
         let leaves = self.leaves();
@@ -3533,51 +3897,30 @@ impl RichTextEditor {
         let Some((table_path, row, _col)) = find_table_ancestor(&leaves[focus.leaf]) else {
             return false;
         };
-        let columns = match block_ref(&self.document, &table_path) {
-            RichBlock::Table(table) => table.alignments.len().max(
-                table
-                    .rows
-                    .iter()
-                    .map(|row| row.cells.len())
-                    .max()
-                    .unwrap_or(0),
-            ),
-            _ => return false,
-        };
-        if columns == 0 {
-            return false;
-        }
-        let new_row = spes_data::RichRow {
-            cells: (0..columns)
-                .map(|_| spes_data::RichCell {
-                    blocks: vec![default_empty_paragraph()],
-                    align: None,
-                    header: false,
-                })
-                .collect(),
-        };
         let insert_at = match block_mut(&mut self.document, &table_path) {
             RichBlock::Table(table) => {
-                let insert_at = (row + 1).min(table.rows.len());
-                table.rows.insert(insert_at, new_row);
+                normalize_table(table);
+                let (_, columns) = table_dimensions(table);
+                if columns == 0 {
+                    return false;
+                }
+                let insert_at = if below {
+                    (row + 1).min(table.rows.len())
+                } else {
+                    row.min(table.rows.len())
+                };
+                let cells = (0..columns).map(|_| empty_table_cell()).collect();
+                table.rows.insert(insert_at, RichRow { cells });
                 insert_at
             }
-            _ => return false,
+            _ => panic!("a table ancestor is a table"),
         };
-        let new_cell = LeafAddress {
-            block: BlockPath {
-                container: ContainerPath::Cell {
-                    table: Box::new(table_path),
-                    row: insert_at,
-                    col: 0,
-                },
-                index: 0,
-            },
-            kind: LeafKind::Paragraph,
-        };
-        if let Some(leaf) = leaf_index_of(&self.document, &new_cell) {
+        if let Some(leaf) = cell_first_leaf(&self.document, &table_path, insert_at, 0) {
             self.collapse(RichDocumentPos { leaf, byte: 0 });
         }
+        let leaves = self.leaves();
+        self.anchor = clamp_position(&self.document, &leaves, self.anchor);
+        self.focus = clamp_position(&self.document, &leaves, self.focus);
         self.commit_change(snapshot)
     }
 
@@ -3592,30 +3935,22 @@ impl RichTextEditor {
         let Some((table_path, row, col)) = find_table_ancestor(&leaves[focus.leaf]) else {
             return false;
         };
-        match block_mut(&mut self.document, &table_path) {
+        let target = match block_mut(&mut self.document, &table_path) {
             RichBlock::Table(table) => {
                 if table.rows.len() <= 1 {
                     return false;
                 }
+                normalize_table(table);
                 table.rows.remove(row);
                 let target_row = row.min(table.rows.len() - 1);
                 let target_col = col.min(table.rows[target_row].cells.len().saturating_sub(1));
-                let new_cell = LeafAddress {
-                    block: BlockPath {
-                        container: ContainerPath::Cell {
-                            table: Box::new(table_path.clone()),
-                            row: target_row,
-                            col: target_col,
-                        },
-                        index: 0,
-                    },
-                    kind: LeafKind::Paragraph,
-                };
-                if let Some(leaf) = leaf_index_of(&self.document, &new_cell) {
-                    self.collapse(RichDocumentPos { leaf, byte: 0 });
-                }
+                Some((target_row, target_col))
             }
-            _ => return false,
+            _ => None,
+        };
+        let (target_row, target_col) = target.expect("a table ancestor is a table");
+        if let Some(leaf) = cell_first_leaf(&self.document, &table_path, target_row, target_col) {
+            self.collapse(RichDocumentPos { leaf, byte: 0 });
         }
         let leaves = self.leaves();
         self.anchor = clamp_position(&self.document, &leaves, self.anchor);
@@ -3623,7 +3958,15 @@ impl RichTextEditor {
         self.commit_change(snapshot)
     }
 
-    pub fn insert_table_column(&mut self) -> bool {
+    pub fn insert_table_column_before(&mut self) -> bool {
+        self.insert_table_column_at(false)
+    }
+
+    pub fn insert_table_column_after(&mut self) -> bool {
+        self.insert_table_column_at(true)
+    }
+
+    fn insert_table_column_at(&mut self, after: bool) -> bool {
         self.leave_preedit();
         let snapshot = self.snapshot();
         let leaves = self.leaves();
@@ -3634,55 +3977,24 @@ impl RichTextEditor {
         let Some((table_path, row, col)) = find_table_ancestor(&leaves[focus.leaf]) else {
             return false;
         };
-        match block_mut(&mut self.document, &table_path) {
+        let insert_col = match block_mut(&mut self.document, &table_path) {
             RichBlock::Table(table) => {
-                let columns = table.alignments.len().max(
-                    table
-                        .rows
-                        .iter()
-                        .map(|row| row.cells.len())
-                        .max()
-                        .unwrap_or(0),
-                );
-                let insert_col = (col + 1).min(columns);
+                normalize_table(table);
+                let (_, columns) = table_dimensions(table);
+                if columns == 0 {
+                    return false;
+                }
+                let insert_col = if after { (col + 1).min(columns) } else { col };
                 for row in &mut table.rows {
-                    while row.cells.len() < insert_col {
-                        row.cells.push(spes_data::RichCell {
-                            blocks: vec![default_empty_paragraph()],
-                            align: None,
-                            header: false,
-                        });
-                    }
-                    row.cells.insert(
-                        insert_col,
-                        spes_data::RichCell {
-                            blocks: vec![default_empty_paragraph()],
-                            align: None,
-                            header: false,
-                        },
-                    );
+                    row.cells.insert(insert_col, empty_table_cell());
                 }
-                if insert_col <= table.alignments.len() {
-                    table.alignments.insert(insert_col, None);
-                } else {
-                    table.alignments.resize(insert_col + 1, None);
-                }
-                let new_cell = LeafAddress {
-                    block: BlockPath {
-                        container: ContainerPath::Cell {
-                            table: Box::new(table_path.clone()),
-                            row,
-                            col: insert_col,
-                        },
-                        index: 0,
-                    },
-                    kind: LeafKind::Paragraph,
-                };
-                if let Some(leaf) = leaf_index_of(&self.document, &new_cell) {
-                    self.collapse(RichDocumentPos { leaf, byte: 0 });
-                }
+                table.alignments.insert(insert_col, None);
+                insert_col
             }
-            _ => return false,
+            _ => panic!("a table ancestor is a table"),
+        };
+        if let Some(leaf) = cell_first_leaf(&self.document, &table_path, row, insert_col) {
+            self.collapse(RichDocumentPos { leaf, byte: 0 });
         }
         let leaves = self.leaves();
         self.anchor = clamp_position(&self.document, &leaves, self.anchor);
@@ -3701,49 +4013,174 @@ impl RichTextEditor {
         let Some((table_path, row, col)) = find_table_ancestor(&leaves[focus.leaf]) else {
             return false;
         };
-        match block_mut(&mut self.document, &table_path) {
+        let (target_row, target_col) = match block_mut(&mut self.document, &table_path) {
             RichBlock::Table(table) => {
-                let columns = table.alignments.len().max(
-                    table
-                        .rows
-                        .iter()
-                        .map(|row| row.cells.len())
-                        .max()
-                        .unwrap_or(0),
-                );
+                let (rows, columns) = table_dimensions(table);
                 if columns <= 1 {
                     return false;
                 }
+                normalize_table(table);
                 for row in &mut table.rows {
-                    if col < row.cells.len() {
-                        row.cells.remove(col);
-                    }
+                    row.cells.remove(col);
                 }
-                if col < table.alignments.len() {
-                    table.alignments.remove(col);
-                }
+                table.alignments.remove(col);
+                let target_row = row.min(rows - 1);
                 let target_col = col.min(columns - 2);
-                let new_cell = LeafAddress {
-                    block: BlockPath {
-                        container: ContainerPath::Cell {
-                            table: Box::new(table_path.clone()),
-                            row: row.min(table.rows.len().saturating_sub(1)),
-                            col: target_col,
-                        },
-                        index: 0,
-                    },
-                    kind: LeafKind::Paragraph,
-                };
-                if let Some(leaf) = leaf_index_of(&self.document, &new_cell) {
-                    self.collapse(RichDocumentPos { leaf, byte: 0 });
-                }
+                (target_row, target_col)
             }
-            _ => return false,
+            _ => panic!("a table ancestor is a table"),
+        };
+        if let Some(leaf) = cell_first_leaf(&self.document, &table_path, target_row, target_col) {
+            self.collapse(RichDocumentPos { leaf, byte: 0 });
         }
         let leaves = self.leaves();
         self.anchor = clamp_position(&self.document, &leaves, self.anchor);
         self.focus = clamp_position(&self.document, &leaves, self.focus);
         self.commit_change(snapshot)
+    }
+
+    pub fn toggle_table_header_row(&mut self) -> bool {
+        self.leave_preedit();
+        let snapshot = self.snapshot();
+        let leaves = self.leaves();
+        if leaves.is_empty() {
+            return false;
+        }
+        let focus = clamp_position(&self.document, &leaves, self.focus);
+        let Some((table_path, _, _)) = find_table_ancestor(&leaves[focus.leaf]) else {
+            return false;
+        };
+        match block_mut(&mut self.document, &table_path) {
+            RichBlock::Table(table) => {
+                if table.rows.is_empty() || table_dimensions(table).1 == 0 {
+                    return false;
+                }
+                normalize_table(table);
+                let header = !table_header_row(table);
+                for cell in &mut table.rows[0].cells {
+                    cell.header = header;
+                }
+            }
+            _ => panic!("a table ancestor is a table"),
+        }
+        self.commit_change(snapshot)
+    }
+
+    pub fn set_table_column_alignment(&mut self, align: Option<RichAlign>) -> bool {
+        self.leave_preedit();
+        let snapshot = self.snapshot();
+        let leaves = self.leaves();
+        if leaves.is_empty() {
+            return false;
+        }
+        let focus = clamp_position(&self.document, &leaves, self.focus);
+        let Some((table_path, _, col)) = find_table_ancestor(&leaves[focus.leaf]) else {
+            return false;
+        };
+        match block_mut(&mut self.document, &table_path) {
+            RichBlock::Table(table) => {
+                if table_dimensions(table).1 == 0 {
+                    return false;
+                }
+                normalize_table(table);
+                let col = col.min(table.alignments.len() - 1);
+                table.alignments[col] = align;
+            }
+            _ => panic!("a table ancestor is a table"),
+        }
+        self.commit_change(snapshot)
+    }
+
+    pub fn table_context(&self) -> Option<RichTableContext> {
+        let leaves = self.leaves();
+        if leaves.is_empty() {
+            return None;
+        }
+        let focus = clamp_position(&self.document, &leaves, self.focus);
+        let (table_path, row, column) = find_table_ancestor(&leaves[focus.leaf])?;
+        let RichBlock::Table(table) = block_ref(&self.document, &table_path) else {
+            panic!("a table ancestor is a table");
+        };
+        let (rows, columns) = table_dimensions(table);
+        let mut alignments = table.alignments.clone();
+        alignments.resize(columns, None);
+        Some(RichTableContext {
+            rows,
+            columns,
+            row,
+            column,
+            header_row: table_header_row(table),
+            alignments,
+        })
+    }
+
+    pub fn in_table(&self) -> bool {
+        self.table_context().is_some()
+    }
+
+    pub fn move_table_cell(&mut self, forward: bool) -> bool {
+        self.leave_preedit();
+        let snapshot = self.snapshot();
+        let leaves = self.leaves();
+        if leaves.is_empty() {
+            return false;
+        }
+        let focus = clamp_position(&self.document, &leaves, self.focus);
+        let Some((table_path, row, col)) = find_table_ancestor(&leaves[focus.leaf]) else {
+            return false;
+        };
+        let (rows, columns) = match block_ref(&self.document, &table_path) {
+            RichBlock::Table(table) => table_dimensions(table),
+            _ => panic!("a table ancestor is a table"),
+        };
+        if rows == 0 || columns == 0 || row >= rows || col >= columns {
+            return false;
+        }
+        let current = row * columns + col;
+        if forward {
+            for index in current + 1..rows * columns {
+                let target_row = index / columns;
+                let target_col = index % columns;
+                if let Some(leaf) =
+                    cell_first_leaf(&self.document, &table_path, target_row, target_col)
+                {
+                    self.collapse(RichDocumentPos { leaf, byte: 0 });
+                    self.commit_change(snapshot);
+                    return true;
+                }
+            }
+            let new_row = match block_mut(&mut self.document, &table_path) {
+                RichBlock::Table(table) => {
+                    normalize_table(table);
+                    let (_, columns) = table_dimensions(table);
+                    if columns == 0 {
+                        return false;
+                    }
+                    let cells = (0..columns).map(|_| empty_table_cell()).collect();
+                    let new_row = table.rows.len();
+                    table.rows.push(RichRow { cells });
+                    new_row
+                }
+                _ => panic!("a table ancestor is a table"),
+            };
+            if let Some(leaf) = cell_first_leaf(&self.document, &table_path, new_row, 0) {
+                self.collapse(RichDocumentPos { leaf, byte: 0 });
+            }
+            let leaves = self.leaves();
+            self.anchor = clamp_position(&self.document, &leaves, self.anchor);
+            self.focus = clamp_position(&self.document, &leaves, self.focus);
+            return self.commit_change(snapshot);
+        }
+        for index in (0..current).rev() {
+            let target_row = index / columns;
+            let target_col = index % columns;
+            if let Some(leaf) = cell_first_leaf(&self.document, &table_path, target_row, target_col)
+            {
+                self.collapse(RichDocumentPos { leaf, byte: 0 });
+                return self.commit_change(snapshot);
+            }
+        }
+        false
     }
 }
 
@@ -4067,8 +4504,8 @@ mod tests {
             RichBlock::Table(_)
         ));
         assert!(editor.insert_text("Cell"));
-        assert!(editor.insert_table_row());
-        assert!(editor.insert_table_column());
+        assert!(editor.insert_table_row_below());
+        assert!(editor.insert_table_column_after());
         assert!(editor.remove_table_row());
         assert!(editor.remove_table_column());
         assert!(matches!(
@@ -4471,7 +4908,7 @@ mod tests {
             (table.rows.len(), table.rows[0].cells.len())
         };
         assert_eq!(table(&table_editor), (2, 2));
-        assert!(table_editor.insert_table_row());
+        assert!(table_editor.insert_table_row_below());
         assert_eq!(table(&table_editor), (3, 2));
         assert!(table_editor.undo());
         assert_eq!(table(&table_editor), (2, 2));
@@ -4481,7 +4918,7 @@ mod tests {
         assert_eq!(table(&table_editor), (2, 2));
         assert!(table_editor.undo());
         assert_eq!(table(&table_editor), (3, 2));
-        assert!(table_editor.insert_table_column());
+        assert!(table_editor.insert_table_column_after());
         assert_eq!(table(&table_editor), (3, 3));
         assert!(table_editor.undo());
         assert_eq!(table(&table_editor), (3, 2));
@@ -4491,6 +4928,337 @@ mod tests {
         assert_eq!(table(&table_editor), (3, 2));
         assert!(table_editor.undo());
         assert_eq!(table(&table_editor), (3, 3));
+    }
+
+    fn table_cell(paragraph: &str, header: bool) -> RichCell {
+        RichCell {
+            blocks: vec![RichBlock::paragraph(paragraph)],
+            align: None,
+            header,
+        }
+    }
+
+    fn table_document() -> RichDocument {
+        RichDocument::new(vec![
+            RichBlock::Table(RichTable {
+                alignments: vec![None, None],
+                rows: vec![
+                    RichRow {
+                        cells: vec![table_cell("A", true), table_cell("B", true)],
+                    },
+                    RichRow {
+                        cells: vec![table_cell("C", false), table_cell("D", false)],
+                    },
+                ],
+            }),
+            RichBlock::paragraph("tail"),
+        ])
+    }
+
+    fn table_texts(editor: &RichTextEditor) -> Vec<Vec<String>> {
+        let Some(RichBlock::Table(table)) = editor
+            .document()
+            .blocks
+            .iter()
+            .find(|block| matches!(block, RichBlock::Table(_)))
+        else {
+            panic!("table exists");
+        };
+        table
+            .rows
+            .iter()
+            .map(|row| {
+                row.cells
+                    .iter()
+                    .map(|cell| cell.blocks[0].paragraph_text().unwrap_or_default())
+                    .collect()
+            })
+            .collect()
+    }
+
+    #[test]
+    fn layout_outline_tracks_structure_links_and_tables() {
+        let document = RichDocument::new(vec![
+            RichBlock::heading(2, "Title"),
+            RichBlock::Paragraph(RichParagraph::new(vec![
+                RichRun::plain("see "),
+                RichRun::new(
+                    "docs",
+                    style(&[("link", Value::Text("https://spes.dev".to_string()))]),
+                ),
+                RichRun::plain(" now"),
+            ])),
+            RichBlock::List(RichList {
+                ordered: true,
+                start: 3,
+                items: vec![
+                    vec![RichBlock::paragraph("one")],
+                    vec![RichBlock::paragraph("two")],
+                ],
+            }),
+            RichBlock::Table(RichTable {
+                alignments: vec![Some(RichAlign::Right), None],
+                rows: vec![
+                    RichRow {
+                        cells: vec![table_cell("H1", true), table_cell("H2", true)],
+                    },
+                    RichRow {
+                        cells: vec![table_cell("A", false), table_cell("B", false)],
+                    },
+                ],
+            }),
+        ]);
+        let mut engine = TextEngine::new();
+        let base = base_format();
+        let layout = layout_rich_document(&mut engine, &document, &base, 320.0);
+        let keys: std::collections::HashSet<u64> =
+            layout.outline.iter().map(|node| node.key).collect();
+        assert_eq!(keys.len(), layout.outline.len());
+        let heading_index = layout
+            .outline
+            .iter()
+            .position(|node| node.kind == RichOutlineKind::Heading(2))
+            .expect("heading outline exists");
+        let heading = &layout.outline[heading_index];
+        assert_eq!(heading.parent, None);
+        assert_eq!(heading.leaves, 0..1);
+        assert!(heading.rect.size.height > base.size);
+        let link_index = layout
+            .outline
+            .iter()
+            .position(|node| matches!(node.kind, RichOutlineKind::Link { .. }))
+            .expect("link outline exists");
+        let link = &layout.outline[link_index];
+        assert_eq!(link.parent, Some(1));
+        let RichOutlineKind::Link {
+            ref target,
+            leaf,
+            ref range,
+        } = link.kind
+        else {
+            panic!("link kind");
+        };
+        assert_eq!(target, "https://spes.dev");
+        assert_eq!(leaf, 1);
+        assert_eq!(&layout.leaves[leaf].text[range.clone()], "docs");
+        assert!(link.rect.size.width > 0.0);
+        assert_eq!(layout.outline[1].kind, RichOutlineKind::Paragraph);
+        let list_index = layout
+            .outline
+            .iter()
+            .position(|node| {
+                matches!(
+                    node.kind,
+                    RichOutlineKind::List {
+                        ordered: true,
+                        start: 3
+                    }
+                )
+            })
+            .expect("list outline exists");
+        let items: Vec<&RichOutlineNode> = layout
+            .outline
+            .iter()
+            .filter(|node| {
+                node.kind == RichOutlineKind::ListItem && node.parent == Some(list_index)
+            })
+            .collect();
+        assert_eq!(items.len(), 2);
+        assert_eq!(items[0].leaves, 2..3);
+        assert_eq!(items[1].leaves, 3..4);
+        let table_index = layout
+            .outline
+            .iter()
+            .position(|node| node.kind == RichOutlineKind::Table)
+            .expect("table outline exists");
+        let rows: Vec<usize> = layout
+            .outline
+            .iter()
+            .enumerate()
+            .filter(|(_, node)| node.kind == RichOutlineKind::TableRow)
+            .map(|(index, _)| index)
+            .collect();
+        assert_eq!(rows.len(), 2);
+        assert!(
+            rows.iter()
+                .all(|row| layout.outline[*row].parent == Some(table_index))
+        );
+        let first_cells: Vec<&RichOutlineNode> = layout
+            .outline
+            .iter()
+            .filter(|node| {
+                node.parent == Some(rows[0])
+                    && node.kind == RichOutlineKind::TableCell { header: true }
+            })
+            .collect();
+        let second_cells: Vec<&RichOutlineNode> = layout
+            .outline
+            .iter()
+            .filter(|node| {
+                node.parent == Some(rows[1])
+                    && node.kind == RichOutlineKind::TableCell { header: false }
+            })
+            .collect();
+        assert_eq!(first_cells.len(), 2);
+        assert_eq!(second_cells.len(), 2);
+        assert!(second_cells.iter().all(|cell| cell.rect.size.height > 0.0));
+    }
+
+    #[test]
+    fn editor_contextual_table_commands_preserve_shape_and_undo() {
+        let mut editor = editor(table_document());
+        let context = editor.table_context().expect("cursor starts in a table");
+        assert_eq!((context.rows, context.columns), (2, 2));
+        assert_eq!((context.row, context.column), (0, 0));
+        assert!(context.header_row);
+        assert_eq!(context.alignments, vec![None, None]);
+        assert!(editor.in_table());
+        assert!(!editor.move_table_cell(false));
+        assert!(editor.move_table_cell(true));
+        assert_eq!(editor.focus(), RichDocumentPos { leaf: 1, byte: 0 });
+        assert_eq!(editor.table_context().unwrap().column, 1);
+        assert!(editor.toggle_table_header_row());
+        assert!(!editor.table_context().unwrap().header_row);
+        assert!(editor.undo());
+        assert!(editor.table_context().unwrap().header_row);
+        assert!(editor.redo());
+        assert!(!editor.table_context().unwrap().header_row);
+        assert!(editor.undo());
+        assert!(editor.set_table_column_alignment(Some(RichAlign::Right)));
+        let context = editor.table_context().unwrap();
+        assert_eq!(context.alignments, vec![None, Some(RichAlign::Right)]);
+        let mut engine = TextEngine::new();
+        let layout = layout_rich_document(&mut engine, editor.document(), &base_format(), 240.0);
+        assert!(
+            layout
+                .leaves
+                .iter()
+                .any(|leaf| leaf.format.align == TextAlign::Right)
+        );
+        assert!(editor.undo());
+        assert_eq!(editor.table_context().unwrap().alignments, vec![None, None]);
+        assert!(editor.set_selection(
+            RichDocumentPos { leaf: 2, byte: 0 },
+            RichDocumentPos { leaf: 2, byte: 0 }
+        ));
+        assert!(editor.insert_table_row_above());
+        assert_eq!(
+            table_texts(&editor),
+            vec![
+                vec!["A".to_string(), "B".to_string()],
+                vec!["".to_string(), "".to_string()],
+                vec!["C".to_string(), "D".to_string()],
+            ]
+        );
+        assert_eq!(editor.table_context().unwrap().row, 1);
+        assert!(editor.undo());
+        assert_eq!(
+            table_texts(&editor),
+            vec![
+                vec!["A".to_string(), "B".to_string()],
+                vec!["C".to_string(), "D".to_string()],
+            ]
+        );
+        assert_eq!(editor.table_context().unwrap().row, 1);
+        assert!(editor.insert_table_column_before());
+        assert_eq!(
+            table_texts(&editor),
+            vec![
+                vec!["".to_string(), "A".to_string(), "B".to_string()],
+                vec!["".to_string(), "C".to_string(), "D".to_string()],
+            ]
+        );
+        assert_eq!(editor.table_context().unwrap().alignments.len(), 3);
+        assert!(editor.undo());
+        assert_eq!(editor.table_context().unwrap().alignments.len(), 2);
+    }
+
+    #[test]
+    fn editor_tab_navigation_extend_creates_rows_and_handles_empty_tables() {
+        let mut editor = editor(table_document());
+        assert!(editor.set_selection(
+            RichDocumentPos { leaf: 3, byte: 1 },
+            RichDocumentPos { leaf: 3, byte: 1 }
+        ));
+        assert!(editor.move_table_cell(true));
+        assert_eq!(table_texts(&editor).len(), 3);
+        assert!(table_texts(&editor).iter().all(|row| row.len() == 2));
+        assert_eq!(editor.table_context().unwrap().row, 2);
+        assert_eq!(editor.focus(), RichDocumentPos { leaf: 4, byte: 0 });
+        assert!(editor.undo());
+        assert_eq!(table_texts(&editor).len(), 2);
+        assert_eq!(editor.focus(), RichDocumentPos { leaf: 3, byte: 1 });
+        assert!(editor.set_selection(
+            RichDocumentPos { leaf: 1, byte: 1 },
+            RichDocumentPos { leaf: 2, byte: 1 }
+        ));
+        assert!(editor.remove_table_column());
+        assert_eq!(
+            table_texts(&editor),
+            vec![vec!["B".to_string()], vec!["D".to_string()]]
+        );
+        assert!(!editor.remove_table_column());
+        assert!(editor.undo());
+        assert_eq!(
+            table_texts(&editor),
+            vec![
+                vec!["A".to_string(), "B".to_string()],
+                vec!["C".to_string(), "D".to_string()],
+            ]
+        );
+        let mut single = RichTextEditor::new(RichDocument::new(vec![
+            RichBlock::Table(table_with_cells(1, 1)),
+            RichBlock::paragraph("tail"),
+        ]));
+        assert!(!single.remove_table_row());
+        assert!(!single.remove_table_column());
+        assert!(single.toggle_table_header_row());
+        assert!(single.undo());
+        let mut empty = RichTextEditor::new(RichDocument::new(vec![
+            RichBlock::Table(RichTable::default()),
+            RichBlock::paragraph("outside"),
+        ]));
+        assert!(!empty.in_table());
+        assert!(empty.table_context().is_none());
+        assert!(!empty.insert_table_row_above());
+        assert!(!empty.insert_table_column_after());
+        assert!(!empty.remove_table_row());
+        assert!(!empty.remove_table_column());
+        assert!(!empty.toggle_table_header_row());
+        assert!(!empty.set_table_column_alignment(Some(RichAlign::Center)));
+        assert!(!empty.move_table_cell(true));
+        let mut ragged =
+            RichTextEditor::new(RichDocument::new(vec![RichBlock::Table(RichTable {
+                alignments: vec![None],
+                rows: vec![
+                    RichRow {
+                        cells: vec![table_cell("only", false)],
+                    },
+                    RichRow {
+                        cells: vec![table_cell("one", false), table_cell("two", false)],
+                    },
+                ],
+            })]));
+        assert!(ragged.insert_table_column_after());
+        let RichBlock::Table(table) = &ragged.document().blocks[0] else {
+            panic!("table exists");
+        };
+        assert_eq!(table.alignments.len(), 3);
+        assert!(table.rows.iter().all(|row| row.cells.len() == 3));
+    }
+
+    #[test]
+    fn editor_maps_semantic_offsets_and_selection_across_blocks() {
+        let mut editor = editor(table_document());
+        let text = editor.semantic_text();
+        assert_eq!(text, "A\nB\nC\nD\ntail");
+        let start = text.find("C").unwrap();
+        let end = start + 5;
+        assert!(editor.set_selection_offsets(start, end));
+        assert_eq!(editor.selection_plain_offsets(), (start, end));
+        assert_eq!(editor.selected_text().as_deref(), Some("C\nD\nt"));
+        assert!(editor.set_selection_offsets(0, text.len()));
+        assert_eq!(editor.selected_text().as_deref(), Some(text.as_str()));
     }
 
     #[test]

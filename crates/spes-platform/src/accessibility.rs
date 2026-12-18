@@ -6,29 +6,54 @@ use accesskit::{
 };
 use spes_document::{LiveRegion, NodeId, Role, SortDirection, TextDirection};
 use spes_geometry::Point;
-use spes_ui::{SemanticAction, Semantics, SemanticsNode};
+use spes_ui::{RichNavigation, SemanticAction, SemanticId, Semantics, SemanticsNode};
 use std::collections::HashMap;
 use unicode_segmentation::UnicodeSegmentation;
 
 const CUSTOM_ACTION_TOGGLE_SELECTION: i32 = 1;
 const CUSTOM_ACTION_SORT: i32 = 2;
+const CUSTOM_ACTION_NEXT_HEADING: i32 = 3;
+const CUSTOM_ACTION_PREVIOUS_HEADING: i32 = 4;
+const CUSTOM_ACTION_NEXT_LIST: i32 = 5;
+const CUSTOM_ACTION_PREVIOUS_LIST: i32 = 6;
+const CUSTOM_ACTION_NEXT_TABLE: i32 = 7;
+const CUSTOM_ACTION_PREVIOUS_TABLE: i32 = 8;
+const CUSTOM_ACTION_NEXT_LINK: i32 = 9;
+const CUSTOM_ACTION_PREVIOUS_LINK: i32 = 10;
 
 #[derive(Clone, Debug)]
 pub struct Snapshot {
     semantics: Semantics,
     scale: f32,
+    targets: HashMap<AccessNodeId, SemanticId>,
 }
 
-pub fn access_node_id(id: NodeId) -> AccessNodeId {
-    AccessNodeId(id.as_u64() << 1)
+impl Snapshot {
+    pub fn semantic_id(&self, id: AccessNodeId) -> Option<SemanticId> {
+        self.targets.get(&id).copied()
+    }
+}
+
+pub fn semantic_access_node_id(id: SemanticId) -> AccessNodeId {
+    match id {
+        SemanticId::Node(node) => AccessNodeId(node.as_u64() << 1),
+        SemanticId::Rich { editor, key } => AccessNodeId(
+            (1u64 << 63) | (rich_access_hash(editor.as_u64(), key) & ((1u64 << 62) - 1)),
+        ),
+    }
+}
+
+fn rich_access_hash(editor: u64, key: u64) -> u64 {
+    let mut hash = editor ^ 0xcbf29ce484222325;
+    hash ^= key;
+    hash = hash.wrapping_mul(0x100000001b3);
+    hash ^= hash >> 33;
+    hash = hash.wrapping_mul(0xff51afd7ed558ccd);
+    hash ^ (hash >> 33)
 }
 
 pub fn text_run_node_id(id: NodeId) -> AccessNodeId {
     AccessNodeId((id.as_u64() << 1) | 1)
-}
-
-pub fn document_node_id(id: AccessNodeId) -> NodeId {
-    NodeId::from_u64(id.0 >> 1)
 }
 
 fn role(role: Role) -> AccessRole {
@@ -191,7 +216,7 @@ fn build_node(node: &SemanticsNode, scale: f32) -> (Node, Option<(AccessNodeId, 
         accessibility.set_has_popup(HasPopup::Menu);
     }
     if let Some(owner) = node.popup_for {
-        accessibility.set_popup_for(access_node_id(owner));
+        accessibility.set_popup_for(semantic_access_node_id(owner));
     }
     if let Some(access_key) = &node.access_key {
         accessibility.set_access_key(access_key.clone());
@@ -210,11 +235,19 @@ fn build_node(node: &SemanticsNode, scale: f32) -> (Node, Option<(AccessNodeId, 
             accessibility.set_live_atomic();
         }
     }
-    let mut children: Vec<AccessNodeId> =
-        node.children.iter().copied().map(access_node_id).collect();
+    let mut children: Vec<AccessNodeId> = node
+        .children
+        .iter()
+        .copied()
+        .map(semantic_access_node_id)
+        .collect();
     let mut text_run = None;
     if node.editable {
-        let run_id = text_run_node_id(node.id);
+        let document_id = node
+            .id
+            .node()
+            .expect("an editable semantic node belongs to a document node");
+        let run_id = text_run_node_id(document_id);
         children.push(run_id);
         let text = node.value.as_deref().unwrap_or("");
         let mut lengths = Vec::new();
@@ -272,6 +305,23 @@ fn build_node(node: &SemanticsNode, scale: f32) -> (Node, Option<(AccessNodeId, 
             description: "Sort".to_string(),
         });
     }
+    if node.rich {
+        for (id, description) in [
+            (CUSTOM_ACTION_NEXT_HEADING, "Next heading"),
+            (CUSTOM_ACTION_PREVIOUS_HEADING, "Previous heading"),
+            (CUSTOM_ACTION_NEXT_LIST, "Next list"),
+            (CUSTOM_ACTION_PREVIOUS_LIST, "Previous list"),
+            (CUSTOM_ACTION_NEXT_TABLE, "Next table"),
+            (CUSTOM_ACTION_PREVIOUS_TABLE, "Previous table"),
+            (CUSTOM_ACTION_NEXT_LINK, "Next link"),
+            (CUSTOM_ACTION_PREVIOUS_LINK, "Previous link"),
+        ] {
+            accessibility.push_custom_action(CustomAction {
+                id,
+                description: description.to_string(),
+            });
+        }
+    }
     if node.context_menu {
         accessibility.add_action(Action::ShowContextMenu);
     }
@@ -301,7 +351,7 @@ fn build_node(node: &SemanticsNode, scale: f32) -> (Node, Option<(AccessNodeId, 
 
 fn push_node(nodes: &mut Vec<(AccessNodeId, Node)>, node: &SemanticsNode, scale: f32) {
     let (accessibility, text_run) = build_node(node, scale);
-    nodes.push((access_node_id(node.id), accessibility));
+    nodes.push((semantic_access_node_id(node.id), accessibility));
     if let Some(run) = text_run {
         nodes.push(run);
     }
@@ -313,13 +363,13 @@ pub fn update_tree(
     scale: f32,
     force_full: bool,
 ) -> (TreeUpdate, Snapshot) {
-    let root = access_node_id(semantics.root);
-    let current: HashMap<NodeId, &SemanticsNode> =
+    let root = semantic_access_node_id(semantics.root);
+    let current: HashMap<SemanticId, &SemanticsNode> =
         semantics.nodes.iter().map(|node| (node.id, node)).collect();
     let focus = semantics
         .focus
         .filter(|id| current.contains_key(id))
-        .map_or(root, access_node_id);
+        .map_or(root, semantic_access_node_id);
     let full = force_full
         || previous.is_none()
         || previous.is_some_and(|snapshot| {
@@ -337,7 +387,7 @@ pub fn update_tree(
             toolkit_version: Some(env!("CARGO_PKG_VERSION").to_string()),
         });
     } else if let Some(previous) = previous {
-        let previous_nodes: HashMap<NodeId, &SemanticsNode> = previous
+        let previous_nodes: HashMap<SemanticId, &SemanticsNode> = previous
             .semantics
             .nodes
             .iter()
@@ -349,6 +399,17 @@ pub fn update_tree(
             }
         }
     }
+    let mut targets = HashMap::new();
+    for node in &semantics.nodes {
+        targets.insert(semantic_access_node_id(node.id), node.id);
+        if node.editable {
+            let document_id = node
+                .id
+                .node()
+                .expect("an editable semantic node belongs to a document node");
+            targets.insert(text_run_node_id(document_id), node.id);
+        }
+    }
     let update = TreeUpdate {
         nodes,
         tree,
@@ -358,6 +419,7 @@ pub fn update_tree(
     let snapshot = Snapshot {
         semantics: semantics.clone(),
         scale,
+        targets,
     };
     (update, snapshot)
 }
@@ -373,6 +435,30 @@ pub fn action(action: Action, data: Option<&ActionData>) -> Option<SemanticActio
                 Some(SemanticAction::ToggleSelected)
             }
             Some(ActionData::CustomAction(CUSTOM_ACTION_SORT)) => Some(SemanticAction::Sort),
+            Some(ActionData::CustomAction(CUSTOM_ACTION_NEXT_HEADING)) => {
+                Some(SemanticAction::RichNavigate(RichNavigation::NextHeading))
+            }
+            Some(ActionData::CustomAction(CUSTOM_ACTION_PREVIOUS_HEADING)) => Some(
+                SemanticAction::RichNavigate(RichNavigation::PreviousHeading),
+            ),
+            Some(ActionData::CustomAction(CUSTOM_ACTION_NEXT_LIST)) => {
+                Some(SemanticAction::RichNavigate(RichNavigation::NextList))
+            }
+            Some(ActionData::CustomAction(CUSTOM_ACTION_PREVIOUS_LIST)) => {
+                Some(SemanticAction::RichNavigate(RichNavigation::PreviousList))
+            }
+            Some(ActionData::CustomAction(CUSTOM_ACTION_NEXT_TABLE)) => {
+                Some(SemanticAction::RichNavigate(RichNavigation::NextTable))
+            }
+            Some(ActionData::CustomAction(CUSTOM_ACTION_PREVIOUS_TABLE)) => {
+                Some(SemanticAction::RichNavigate(RichNavigation::PreviousTable))
+            }
+            Some(ActionData::CustomAction(CUSTOM_ACTION_NEXT_LINK)) => {
+                Some(SemanticAction::RichNavigate(RichNavigation::NextLink))
+            }
+            Some(ActionData::CustomAction(CUSTOM_ACTION_PREVIOUS_LINK)) => {
+                Some(SemanticAction::RichNavigate(RichNavigation::PreviousLink))
+            }
             _ => None,
         },
         Action::Focus => Some(SemanticAction::Focus),
@@ -421,18 +507,19 @@ mod tests {
         update_tree(None, &ui.semantics(), ui.scale(), true)
     }
 
-    fn find(update: &TreeUpdate, id: NodeId) -> &Node {
+    fn find(update: &TreeUpdate, id: impl Into<SemanticId>) -> &Node {
+        let id = semantic_access_node_id(id.into());
         &update
             .nodes
             .iter()
-            .find(|(node_id, _)| *node_id == access_node_id(id))
+            .find(|(node_id, _)| *node_id == id)
             .unwrap()
             .1
     }
 
     fn menu_panel_item(ui: &Ui, label: &str) -> SemanticsNode {
         let semantics = ui.semantics();
-        let by_id: HashMap<NodeId, &SemanticsNode> =
+        let by_id: HashMap<SemanticId, &SemanticsNode> =
             semantics.nodes.iter().map(|node| (node.id, node)).collect();
         semantics
             .nodes
@@ -480,7 +567,10 @@ mod tests {
         let semantics = ui.semantics();
         let (update, _) = full_update(&ui);
         let tree = update.tree.as_ref().unwrap();
-        assert_eq!(tree.root, access_node_id(ui.document().root()));
+        assert_eq!(
+            tree.root,
+            semantic_access_node_id(SemanticId::Node(ui.document().root()))
+        );
         let button = semantics
             .nodes
             .iter()
@@ -546,7 +636,10 @@ mod tests {
         let (update, snapshot) = update_tree(Some(&snapshot), &semantics, ui.scale(), false);
         assert!(update.tree.is_none());
         assert_eq!(update.nodes.len(), 1);
-        assert_eq!(update.nodes[0].0, access_node_id(status));
+        assert_eq!(
+            update.nodes[0].0,
+            semantic_access_node_id(SemanticId::Node(status))
+        );
         assert_eq!(update.nodes[0].1.label(), Some("Done"));
         assert_eq!(update.nodes[0].1.live(), Some(Live::Polite));
         ui.store_mut().set(
@@ -561,14 +654,10 @@ mod tests {
             update
                 .nodes
                 .iter()
-                .any(|(id, _)| *id == access_node_id(root))
+                .any(|(id, _)| *id == semantic_access_node_id(SemanticId::Node(root)))
         );
-        assert!(
-            !update
-                .nodes
-                .iter()
-                .any(|(id, _)| *id == access_node_id(ui.document().find("extra").unwrap()))
-        );
+        assert!(!update.nodes.iter().any(|(id, _)| *id
+            == semantic_access_node_id(SemanticId::Node(ui.document().find("extra").unwrap(),))));
     }
 
     #[test]
@@ -699,6 +788,154 @@ mod tests {
     }
 
     #[test]
+    fn exposes_rich_text_structure_selection_and_navigation() {
+        let mut ui = Ui::from_toml(
+            r##"
+            [data.note]
+            blocks = [
+                { kind = "heading", level = 1, runs = [{ text = "Title" }] },
+                { kind = "paragraph", runs = [
+                    { text = "See " },
+                    { text = "site", link = "https://spes.dev" },
+                ] },
+                { kind = "list", ordered = true, items = [
+                    { blocks = [{ kind = "paragraph", runs = [{ text = "one" }] }] },
+                    { blocks = [{ kind = "paragraph", runs = [{ text = "two" }] }] },
+                ] },
+                { kind = "table", rows = [
+                    { cells = [
+                        { header = true, blocks = [{ kind = "paragraph", runs = [{ text = "A" }] }] },
+                        { header = true, blocks = [{ kind = "paragraph", runs = [{ text = "B" }] }] },
+                    ] },
+                    { cells = [
+                        { blocks = [{ kind = "paragraph", runs = [{ text = "C" }] }] },
+                        { blocks = [{ kind = "paragraph", runs = [{ text = "D" }] }] },
+                    ] },
+                ] },
+            ]
+
+            [ui]
+            width = 360
+            height = 320
+
+            [[ui.children]]
+            name = "editor"
+            role = "multiline_text_input"
+            text = "{note}"
+            width = 340
+            height = 300
+            "##,
+            Size::new(360.0, 320.0),
+        );
+        let editor = ui.document().find("editor").unwrap();
+        ui.set_focus(Some(editor));
+        let (update, snapshot) = full_update(&ui);
+        let semantics = ui.semantics();
+        let heading = semantics
+            .nodes
+            .iter()
+            .find(|node| node.role == Role::Heading)
+            .expect("heading semantics exist");
+        let heading_access = find(&update, heading.id);
+        assert_eq!(heading_access.role(), AccessRole::Heading);
+        assert_eq!(heading_access.label(), Some("Title"));
+        assert_eq!(heading_access.level(), Some(1));
+        assert!(heading_access.supports_action(Action::Focus));
+        let link = semantics
+            .nodes
+            .iter()
+            .find(|node| node.role == Role::Link)
+            .expect("link semantics exist");
+        let link_access = find(&update, link.id);
+        assert_eq!(link_access.role(), AccessRole::Link);
+        assert_eq!(link_access.label(), Some("site"));
+        assert_eq!(link_access.description(), Some("https://spes.dev"));
+        assert!(link_access.supports_action(Action::Click));
+        assert!(link_access.supports_action(Action::Focus));
+        let table = semantics
+            .nodes
+            .iter()
+            .find(|node| node.role == Role::Table)
+            .expect("table semantics exist");
+        let table_access = find(&update, table.id);
+        assert_eq!(table_access.role(), AccessRole::Table);
+        assert_eq!(table_access.row_count(), Some(2));
+        assert_eq!(table_access.column_count(), Some(2));
+        let header_cell = semantics
+            .nodes
+            .iter()
+            .find(|node| node.role == Role::ColumnHeader)
+            .expect("column header semantics exist");
+        let header_access = find(&update, header_cell.id);
+        assert_eq!(header_access.role(), AccessRole::ColumnHeader);
+        assert_eq!(header_access.row_index(), Some(0));
+        assert_eq!(header_access.column_index(), Some(0));
+        assert_eq!(
+            snapshot.semantic_id(semantic_access_node_id(heading.id)),
+            Some(heading.id)
+        );
+        assert_eq!(
+            snapshot.semantic_id(semantic_access_node_id(link.id)),
+            Some(link.id)
+        );
+        let canonical = "Title\nSee site\none\ntwo\nA\nB\nC\nD";
+        let editor_node = semantics
+            .nodes
+            .iter()
+            .find(|node| node.id == editor)
+            .expect("editor semantics exist");
+        assert_eq!(editor_node.value.as_deref(), Some(canonical));
+        let run = &update
+            .nodes
+            .iter()
+            .find(|(id, _)| *id == text_run_node_id(editor))
+            .expect("rich editor text run exists")
+            .1;
+        assert_eq!(run.value(), Some(canonical));
+        assert_eq!(
+            ui.semantic_action_id(heading.id, SemanticAction::Focus),
+            Some(spes_ui::UiEvent::FocusChanged(Some(editor)))
+        );
+        assert_eq!(
+            ui.semantic_action_id(link.id, SemanticAction::Click),
+            Some(spes_ui::UiEvent::LinkActivated {
+                node: editor,
+                target: "https://spes.dev".to_string(),
+            })
+        );
+        assert_eq!(
+            action(Action::CustomAction, Some(&ActionData::CustomAction(3))),
+            Some(SemanticAction::RichNavigate(
+                spes_ui::RichNavigation::NextHeading
+            ))
+        );
+        let start = canonical.find("one").unwrap();
+        let end = start + "one\ntwo".len();
+        ui.semantic_action(
+            editor,
+            SemanticAction::SetTextSelection {
+                anchor: start,
+                focus: end,
+            },
+        );
+        assert_eq!(ui.copy_selection().as_deref(), Some("one\ntwo"));
+        ui.semantic_action(
+            editor,
+            SemanticAction::RichNavigate(spes_ui::RichNavigation::NextTable),
+        );
+        let next = ui.semantics();
+        let editor_node = next.nodes.iter().find(|node| node.id == editor).unwrap();
+        let table_start = canonical.find('A').unwrap();
+        assert_eq!(
+            editor_node.text_selection,
+            Some(spes_ui::SemanticsTextSelection {
+                anchor: table_start,
+                focus: table_start,
+            })
+        );
+    }
+
+    #[test]
     fn menu_accessibility_exposes_popup_relations_shortcuts_and_actions() {
         let mut ui = Ui::from_toml(
             r##"
@@ -740,7 +977,9 @@ mod tests {
         let more = menu_panel_item(&ui, "More");
         assert_eq!(
             ui.semantic_action(more.id, SemanticAction::Expand),
-            Some(spes_ui::UiEvent::Click(more.id))
+            Some(spes_ui::UiEvent::Click(
+                more.id.node().expect("a menu node is a document node")
+            ))
         );
         let save = menu_panel_item(&ui, "Save");
         let file_bar = ui
@@ -761,7 +1000,10 @@ mod tests {
         assert_eq!(file_access.is_expanded(), Some(true));
         assert!(file_access.supports_action(Action::Collapse));
         let menu_access = find(&update, menu_panel.id);
-        assert_eq!(menu_access.popup_for(), Some(access_node_id(more.id)));
+        assert_eq!(
+            menu_access.popup_for(),
+            Some(semantic_access_node_id(more.id))
+        );
         let save_access = find(&update, save.id);
         assert_eq!(save_access.access_key(), Some("S"));
         assert_eq!(save_access.keyboard_shortcut(), Some("ctrl+s"));
@@ -777,7 +1019,9 @@ mod tests {
         );
         assert_eq!(
             ui.semantic_action(save.id, SemanticAction::Click),
-            Some(spes_ui::UiEvent::Click(save.id))
+            Some(spes_ui::UiEvent::Click(
+                save.id.node().expect("a menu node is a document node")
+            ))
         );
         assert!(
             ui.store()
@@ -792,11 +1036,11 @@ mod tests {
             .semantics()
             .nodes
             .into_iter()
-            .find(|node| node.role == Role::Menu && node.popup_for == Some(area))
+            .find(|node| node.role == Role::Menu && node.popup_for == Some(area.into()))
             .expect("the context menu popup exists");
         assert_eq!(
             find(&update, context_menu.id).popup_for(),
-            Some(access_node_id(area))
+            Some(semantic_access_node_id(SemanticId::Node(area)))
         );
     }
 

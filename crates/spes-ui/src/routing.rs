@@ -447,32 +447,40 @@ impl Ui {
                 if input.modifiers.alt || input.modifiers.super_key || input.modifiers.control {
                     return EditableOutcome::Unhandled;
                 }
-                let cancelled = self.cancel_preedit_for(Some(id));
                 let in_list = self
                     .rich_editors
                     .get(&id)
                     .is_some_and(RichTextEditor::in_list);
-                if !in_list {
-                    if cancelled {
+                if in_list {
+                    let cancelled = self.cancel_preedit_for(Some(id));
+                    let changed = if input.modifiers.shift {
+                        self.rich_editors
+                            .get_mut(&id)
+                            .is_some_and(|editor| editor.outdent_list_item())
+                    } else {
+                        self.rich_editors
+                            .get_mut(&id)
+                            .is_some_and(|editor| editor.indent_list_item())
+                    };
+                    if changed {
+                        self.rich_edit_finished(resources, id, true);
+                    } else if cancelled {
                         self.refresh_editor_scene(resources);
                     }
-                    return EditableOutcome::Unhandled;
+                    return EditableOutcome::Consumed(None);
                 }
-                let changed = if input.modifiers.shift {
-                    self.rich_editors
-                        .get_mut(&id)
-                        .is_some_and(|editor| editor.outdent_list_item())
-                } else {
-                    self.rich_editors
-                        .get_mut(&id)
-                        .is_some_and(|editor| editor.indent_list_item())
-                };
-                if changed {
-                    self.rich_edit_finished(resources, id, true);
-                } else if cancelled {
-                    self.refresh_editor_scene(resources);
+                let in_table = self
+                    .rich_editors
+                    .get(&id)
+                    .is_some_and(RichTextEditor::in_table);
+                if in_table {
+                    let forward = !input.modifiers.shift;
+                    if self.rich_apply_call(resources, id, |editor| editor.move_table_cell(forward))
+                    {
+                        return EditableOutcome::Consumed(None);
+                    }
                 }
-                EditableOutcome::Consumed(None)
+                EditableOutcome::Unhandled
             }
             Key::Named(NamedKey::Escape) => {
                 if self.cancel_preedit_for(Some(id)) {

@@ -1,10 +1,11 @@
 use super::{Ui, UiEvent, UiResources};
+use crate::{RichNavigation, SemanticAction};
 use spes_data::{RichDocument, TextAlign, style_decoration, style_is_italic, style_weight};
 use spes_document::{NodeId, TextDecoration, TextStylePatch, UnderlineStyle};
 use spes_geometry::Point;
 use spes_text::{
-    EditorMotion, RichBlockKind, RichDocumentLayout, RichDocumentPos, RichTextEditor,
-    layout_rich_document,
+    EditorMotion, RichBlockKind, RichDocumentLayout, RichDocumentPos, RichOutlineKind,
+    RichOutlineNode, RichTextEditor, layout_rich_document,
 };
 use spes_transfer::TransferData;
 
@@ -16,10 +17,14 @@ pub enum RichCommand {
     IndentList,
     OutdentList,
     InsertTable { rows: usize, columns: usize },
-    InsertTableRow,
-    InsertTableColumn,
+    InsertTableRowAbove,
+    InsertTableRowBelow,
+    InsertTableColumnBefore,
+    InsertTableColumnAfter,
     RemoveTableRow,
     RemoveTableColumn,
+    ToggleTableHeaderRow,
+    SetTableColumnAlignment(Option<TextAlign>),
     Undo,
     Redo,
     SelectAll,
@@ -313,10 +318,16 @@ impl Ui {
                 RichCommand::IndentList => editor.indent_list_item(),
                 RichCommand::OutdentList => editor.outdent_list_item(),
                 RichCommand::InsertTable { rows, columns } => editor.insert_table(rows, columns),
-                RichCommand::InsertTableRow => editor.insert_table_row(),
-                RichCommand::InsertTableColumn => editor.insert_table_column(),
+                RichCommand::InsertTableRowAbove => editor.insert_table_row_above(),
+                RichCommand::InsertTableRowBelow => editor.insert_table_row_below(),
+                RichCommand::InsertTableColumnBefore => editor.insert_table_column_before(),
+                RichCommand::InsertTableColumnAfter => editor.insert_table_column_after(),
                 RichCommand::RemoveTableRow => editor.remove_table_row(),
                 RichCommand::RemoveTableColumn => editor.remove_table_column(),
+                RichCommand::ToggleTableHeaderRow => editor.toggle_table_header_row(),
+                RichCommand::SetTableColumnAlignment(align) => {
+                    editor.set_table_column_alignment(align)
+                }
                 RichCommand::Undo => editor.undo(),
                 RichCommand::Redo => editor.redo(),
                 RichCommand::SelectAll => editor.select_all(),
@@ -524,31 +535,232 @@ impl Ui {
         let Some(editor) = self.rich_editors.get_mut(&id) else {
             return;
         };
-        let (anchor, focus) = positions_from_offsets(editor.document(), anchor, focus);
-        editor.set_selection(anchor, focus);
+        editor.set_selection_offsets(anchor, focus);
         self.refresh_editor_scene(resources);
+    }
+
+    fn rich_display_layout(
+        &self,
+        resources: &mut UiResources,
+        id: NodeId,
+    ) -> Option<RichDocumentLayout> {
+        let resolved = self.resolved.get(&id)?;
+        let document = self
+            .rich_editors
+            .get(&id)
+            .map(RichTextEditor::document)
+            .or(resolved.document.as_ref())?;
+        let (_, width) = self.text_input_geometry(id)?;
+        Some(rich_layout(resources, document, &resolved.style, width))
+    }
+
+    pub(crate) fn rich_semantic_action(
+        &mut self,
+        resources: &mut UiResources,
+        editor: NodeId,
+        key: u64,
+        action: SemanticAction,
+    ) -> Option<UiEvent> {
+        self.update_with(resources);
+        if !self.document.contains(editor)
+            || !self.is_editable_enabled(editor)
+            || !self.is_rich_node(editor)
+        {
+            return None;
+        }
+        let layout = self.rich_display_layout(resources, editor)?;
+        let outline = layout.outline.iter().find(|node| node.key == key)?;
+        let (target, link) = match &outline.kind {
+            RichOutlineKind::Link {
+                target,
+                leaf,
+                range,
+            } => (
+                RichDocumentPos {
+                    leaf: *leaf,
+                    byte: range.start,
+                },
+                Some(target.clone()),
+            ),
+            _ => {
+                if outline.leaves.is_empty() {
+                    return None;
+                }
+                (
+                    RichDocumentPos {
+                        leaf: outline.leaves.start,
+                        byte: 0,
+                    },
+                    None,
+                )
+            }
+        };
+        match action {
+            SemanticAction::Focus => {}
+            SemanticAction::Click => {
+                link.as_ref()?;
+            }
+            _ => return None,
+        }
+        let mut focused_changed = false;
+        if self.is_focusable_node(editor) && self.focused != Some(editor) {
+            self.set_focus_with(resources, Some(editor));
+            focused_changed = true;
+        }
+        self.cancel_preedit_for(Some(editor));
+        if !self.rich_editors.contains_key(&editor) {
+            let document = self.resolved.get(&editor)?.document.clone()?;
+            self.rich_editors
+                .insert(editor, RichTextEditor::new(document));
+        }
+        let selection_changed = self
+            .rich_editors
+            .get_mut(&editor)?
+            .set_selection(target, target);
+        if selection_changed || focused_changed {
+            self.refresh_editor_scene(resources);
+        }
+        match action {
+            SemanticAction::Click => link.map(|target| UiEvent::LinkActivated {
+                node: editor,
+                target,
+            }),
+            SemanticAction::Focus => Some(UiEvent::FocusChanged(Some(editor))),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn rich_navigate(
+        &mut self,
+        resources: &mut UiResources,
+        id: NodeId,
+        navigation: RichNavigation,
+    ) -> bool {
+        self.update_with(resources);
+        if !self.document.contains(id) || !self.is_editable_enabled(id) || !self.is_rich_node(id) {
+            return false;
+        }
+        let Some(layout) = self.rich_display_layout(resources, id) else {
+            return false;
+        };
+        if !self.rich_editors.contains_key(&id) {
+            let Some(document) = self.resolved.get(&id).and_then(|r| r.document.clone()) else {
+                return false;
+            };
+            self.rich_editors.insert(id, RichTextEditor::new(document));
+        }
+        let current = self
+            .rich_editors
+            .get(&id)
+            .expect("the rich editor exists")
+            .focus();
+        let forward = navigation_forward(navigation);
+        let current_key = (current.leaf, current.byte);
+        let mut best: Option<((usize, usize), RichDocumentPos)> = None;
+        for outline in &layout.outline {
+            if !navigation_matches(&outline.kind, navigation) {
+                continue;
+            }
+            if outline_contains(outline, current) {
+                continue;
+            }
+            let Some((position_key, target)) = outline_position(outline) else {
+                continue;
+            };
+            if forward && position_key <= current_key {
+                continue;
+            }
+            if !forward && position_key >= current_key {
+                continue;
+            }
+            let better = match best {
+                None => true,
+                Some((best_key, _)) => {
+                    if forward {
+                        position_key < best_key
+                    } else {
+                        position_key > best_key
+                    }
+                }
+            };
+            if better {
+                best = Some((position_key, target));
+            }
+        }
+        let Some((_, target)) = best else {
+            return false;
+        };
+        let mut focused_changed = false;
+        if self.is_focusable_node(id) && self.focused != Some(id) {
+            self.set_focus_with(resources, Some(id));
+            focused_changed = true;
+        }
+        self.cancel_preedit_for(Some(id));
+        let changed = self
+            .rich_editors
+            .get_mut(&id)
+            .is_some_and(|editor| editor.set_selection(target, target));
+        if changed || focused_changed {
+            self.refresh_editor_scene(resources);
+        }
+        true
     }
 }
 
-fn positions_from_offsets(
-    document: &RichDocument,
-    anchor: usize,
-    focus: usize,
-) -> (RichDocumentPos, RichDocumentPos) {
-    let mut lengths = Vec::new();
-    collect_leaf_lengths(document, &mut lengths);
-    let position = |offset: usize| {
-        let mut cursor = 0usize;
-        for (leaf, (_, length)) in lengths.iter().enumerate() {
-            if offset <= cursor + length || leaf + 1 == lengths.len() {
-                let byte = offset.saturating_sub(cursor).min(*length);
-                return RichDocumentPos { leaf, byte };
-            }
-            cursor += length + 1;
+fn navigation_forward(navigation: RichNavigation) -> bool {
+    matches!(
+        navigation,
+        RichNavigation::NextHeading
+            | RichNavigation::NextList
+            | RichNavigation::NextTable
+            | RichNavigation::NextLink
+    )
+}
+
+fn navigation_matches(kind: &RichOutlineKind, navigation: RichNavigation) -> bool {
+    match navigation {
+        RichNavigation::NextHeading | RichNavigation::PreviousHeading => {
+            matches!(kind, RichOutlineKind::Heading(_))
         }
-        RichDocumentPos { leaf: 0, byte: 0 }
-    };
-    (position(anchor), position(focus))
+        RichNavigation::NextList | RichNavigation::PreviousList => {
+            matches!(kind, RichOutlineKind::List { .. })
+        }
+        RichNavigation::NextTable | RichNavigation::PreviousTable => {
+            matches!(kind, RichOutlineKind::Table)
+        }
+        RichNavigation::NextLink | RichNavigation::PreviousLink => {
+            matches!(kind, RichOutlineKind::Link { .. })
+        }
+    }
+}
+
+fn outline_contains(outline: &RichOutlineNode, position: RichDocumentPos) -> bool {
+    match &outline.kind {
+        RichOutlineKind::Link { leaf, range, .. } => {
+            *leaf == position.leaf && range.start <= position.byte && position.byte <= range.end
+        }
+        _ => !outline.leaves.is_empty() && outline.leaves.contains(&position.leaf),
+    }
+}
+
+fn outline_position(outline: &RichOutlineNode) -> Option<((usize, usize), RichDocumentPos)> {
+    match &outline.kind {
+        RichOutlineKind::Link { leaf, range, .. } => Some((
+            (*leaf, range.start),
+            RichDocumentPos {
+                leaf: *leaf,
+                byte: range.start,
+            },
+        )),
+        _ => {
+            if outline.leaves.is_empty() {
+                None
+            } else {
+                let leaf = outline.leaves.start;
+                Some(((leaf, 0), RichDocumentPos { leaf, byte: 0 }))
+            }
+        }
+    }
 }
 
 fn document_from_plain(text: &str) -> RichDocument {
@@ -559,46 +771,13 @@ fn document_from_plain(text: &str) -> RichDocument {
     RichDocument::new(blocks)
 }
 
-fn collect_leaf_lengths(document: &RichDocument, out: &mut Vec<(usize, usize)>) {
-    fn block_length(block: &spes_data::RichBlock) -> usize {
-        match block {
-            spes_data::RichBlock::Paragraph(paragraph)
-            | spes_data::RichBlock::Heading { paragraph, .. } => paragraph.text_len(),
-            spes_data::RichBlock::CodeBlock { text, .. } => text.len(),
-            _ => panic!("a leaf block has text"),
-        }
-    }
-    fn walk(blocks: &[spes_data::RichBlock], out: &mut Vec<(usize, usize)>) {
-        for block in blocks {
-            match block {
-                spes_data::RichBlock::Paragraph(_)
-                | spes_data::RichBlock::Heading { .. }
-                | spes_data::RichBlock::CodeBlock { .. } => {
-                    out.push((out.len(), block_length(block)));
-                }
-                spes_data::RichBlock::List(list) => {
-                    for item in &list.items {
-                        walk(item, out);
-                    }
-                }
-                spes_data::RichBlock::Table(table) => {
-                    for row in &table.rows {
-                        for cell in &row.cells {
-                            walk(&cell.blocks, out);
-                        }
-                    }
-                }
-                spes_data::RichBlock::BlockQuote(blocks) => walk(blocks, out),
-            }
-        }
-    }
-    walk(&document.blocks, out);
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{Key, KeyInput, KeyState, Modifiers, NamedKey, SemanticAction, Ui, UiEvent};
+    use crate::{
+        Key, KeyInput, KeyState, Modifiers, NamedKey, RichNavigation, SemanticAction, SemanticId,
+        Ui, UiEvent,
+    };
     use spes_data::{Path, RichBlock, Value};
     use spes_geometry::Size;
     use spes_transfer::TransferFormat;
@@ -940,8 +1119,8 @@ mod tests {
             panic!("cell paragraph exists");
         };
         assert_eq!(paragraph.text(), "Cell");
-        assert!(ui.rich_command(editor, RichCommand::InsertTableRow));
-        assert!(ui.rich_command(editor, RichCommand::InsertTableColumn));
+        assert!(ui.rich_command(editor, RichCommand::InsertTableRowBelow));
+        assert!(ui.rich_command(editor, RichCommand::InsertTableColumnAfter));
         let document = rich_data(&ui);
         let RichBlock::Table(table) = &document.blocks[0] else {
             panic!("table exists");
@@ -1141,5 +1320,361 @@ mod tests {
         ));
         assert!(ui.rich_command(editor, RichCommand::Redo));
         assert_eq!(rich_data(&ui).blocks.len(), 2);
+    }
+
+    fn tab_input(shift: bool) -> KeyInput {
+        KeyInput::new(Key::Named(NamedKey::Tab), KeyState::Pressed).with_modifiers(Modifiers {
+            shift,
+            ..Modifiers::default()
+        })
+    }
+
+    fn typed(text: &str) -> KeyInput {
+        KeyInput::new(Key::Character(text.into()), KeyState::Pressed)
+    }
+
+    #[test]
+    fn rich_table_tab_navigation_header_alignment_and_undo_route_through_ui() {
+        let mut ui = Ui::from_toml(
+            r##"
+            [data.note]
+            blocks = [{ kind = "paragraph", runs = [{ text = "" }] }]
+
+            [ui]
+            width = 320
+            height = 240
+
+            [[ui.children]]
+            name = "editor"
+            role = "multiline_text_input"
+            text = "{note}"
+            width = 300
+            height = 220
+        "##,
+            Size::new(320.0, 240.0),
+        );
+        let editor = ui.document().find("editor").unwrap();
+        ui.set_focus(Some(editor));
+        assert!(ui.rich_command(
+            editor,
+            RichCommand::InsertTable {
+                rows: 2,
+                columns: 2
+            }
+        ));
+        assert_eq!(ui.key(typed("A")), None);
+        assert_eq!(ui.key(tab_input(false)), None);
+        assert_eq!(ui.key(typed("B")), None);
+        assert_eq!(ui.key(tab_input(true)), None);
+        assert_eq!(
+            ui.key(KeyInput::new(
+                Key::Named(NamedKey::Delete),
+                KeyState::Pressed
+            )),
+            None
+        );
+        let cells = |ui: &Ui| -> Vec<Vec<String>> {
+            let document = rich_data(ui);
+            let RichBlock::Table(table) = &document.blocks[0] else {
+                panic!("table exists");
+            };
+            table
+                .rows
+                .iter()
+                .map(|row| {
+                    row.cells
+                        .iter()
+                        .map(|cell| cell.blocks[0].paragraph_text().unwrap_or_default())
+                        .collect()
+                })
+                .collect()
+        };
+        assert_eq!(
+            cells(&ui),
+            vec![
+                vec!["".to_string(), "B".to_string()],
+                vec!["".to_string(), "".to_string()]
+            ]
+        );
+        assert!(ui.undo());
+        assert_eq!(
+            cells(&ui),
+            vec![
+                vec!["A".to_string(), "B".to_string()],
+                vec!["".to_string(), "".to_string()]
+            ]
+        );
+        assert_eq!(ui.key(tab_input(false)), None);
+        assert_eq!(ui.key(tab_input(false)), None);
+        assert_eq!(ui.key(typed("C")), None);
+        assert_eq!(ui.key(tab_input(false)), None);
+        assert_eq!(ui.key(typed("D")), None);
+        assert_eq!(
+            cells(&ui),
+            vec![
+                vec!["A".to_string(), "B".to_string()],
+                vec!["C".to_string(), "D".to_string()]
+            ]
+        );
+        assert_eq!(ui.key(tab_input(false)), None);
+        assert_eq!(ui.key(typed("E")), None);
+        assert_eq!(cells(&ui).len(), 3);
+        assert_eq!(cells(&ui)[2], vec!["E".to_string(), "".to_string()]);
+        assert!(ui.undo());
+        assert_eq!(cells(&ui)[2], vec!["".to_string(), "".to_string()]);
+        assert!(ui.undo());
+        assert_eq!(cells(&ui).len(), 2);
+        assert!(ui.rich_command(editor, RichCommand::ToggleTableHeaderRow));
+        let document = rich_data(&ui);
+        let RichBlock::Table(table) = &document.blocks[0] else {
+            panic!("table exists");
+        };
+        assert!(table.rows[0].cells.iter().all(|cell| !cell.header));
+        assert!(ui.rich_command(
+            editor,
+            RichCommand::SetTableColumnAlignment(Some(spes_data::TextAlign::Center))
+        ));
+        let document = rich_data(&ui);
+        let RichBlock::Table(table) = &document.blocks[0] else {
+            panic!("table exists");
+        };
+        assert_eq!(table.alignments.len(), 2);
+        assert!(ui.rich_command(editor, RichCommand::Undo));
+        let document = rich_data(&ui);
+        let RichBlock::Table(table) = &document.blocks[0] else {
+            panic!("table exists");
+        };
+        assert_eq!(table.alignments, vec![None, None]);
+        assert!(ui.rich_command(editor, RichCommand::Undo));
+        let document = rich_data(&ui);
+        let RichBlock::Table(table) = &document.blocks[0] else {
+            panic!("table exists");
+        };
+        assert!(table.rows[0].cells.iter().all(|cell| cell.header));
+    }
+
+    #[test]
+    fn rich_semantics_expose_structure_links_selection_and_navigation() {
+        let source = r##"
+            [data.note]
+            blocks = [
+                { kind = "heading", level = 1, runs = [{ text = "Title" }] },
+                { kind = "paragraph", runs = [
+                    { text = "See " },
+                    { text = "site", link = "https://spes.dev" },
+                ] },
+                { kind = "list", ordered = true, items = [
+                    { blocks = [{ kind = "paragraph", runs = [{ text = "one" }] }] },
+                    { blocks = [{ kind = "paragraph", runs = [{ text = "two" }] }] },
+                ] },
+                { kind = "table", alignments = ["left", "right"], rows = [
+                    { cells = [
+                        { header = true, blocks = [{ kind = "paragraph", runs = [{ text = "A" }] }] },
+                        { header = true, blocks = [{ kind = "paragraph", runs = [{ text = "B" }] }] },
+                    ] },
+                    { cells = [
+                        { blocks = [{ kind = "paragraph", runs = [{ text = "C" }] }] },
+                        { blocks = [{ kind = "paragraph", runs = [{ text = "D" }] }] },
+                    ] },
+                ] },
+                { kind = "paragraph", runs = [{ text = "tail" }] },
+            ]
+
+            [ui]
+            width = 360
+            height = 320
+
+            [[ui.children]]
+            name = "editor"
+            role = "multiline_text_input"
+            text = "{note}"
+            width = 340
+            height = 300
+        "##;
+        let mut ui = Ui::from_toml(source, Size::new(360.0, 320.0));
+        let editor = ui.document().find("editor").unwrap();
+        ui.set_focus(Some(editor));
+        let semantics = ui.semantics();
+        let canonical = "Title\nSee site\none\ntwo\nA\nB\nC\nD\ntail";
+        let editor_node = semantics
+            .nodes
+            .iter()
+            .find(|node| node.id == SemanticId::Node(editor))
+            .unwrap();
+        assert!(editor_node.rich);
+        assert_eq!(editor_node.value.as_deref(), Some(canonical));
+        let rich_nodes: Vec<&crate::SemanticsNode> = semantics
+            .nodes
+            .iter()
+            .filter(|node| matches!(node.id, SemanticId::Rich { .. }))
+            .collect();
+        let heading = rich_nodes
+            .iter()
+            .find(|node| node.role == spes_document::Role::Heading)
+            .expect("heading semantics exist");
+        assert_eq!(heading.level, Some(1));
+        assert_eq!(heading.label.as_deref(), Some("Title"));
+        assert!(heading.focusable);
+        assert!(heading.bounds.size.height > 0.0);
+        let heading_id = heading.id;
+        let link = rich_nodes
+            .iter()
+            .find(|node| node.role == spes_document::Role::Link)
+            .expect("link semantics exist");
+        assert_eq!(link.label.as_deref(), Some("site"));
+        assert_eq!(link.description.as_deref(), Some("https://spes.dev"));
+        assert!(link.clickable && link.focusable);
+        let link_id = link.id;
+        let parent = semantics
+            .nodes
+            .iter()
+            .find(|node| Some(node.id) == link.parent)
+            .expect("link parent exists");
+        assert_eq!(parent.role, spes_document::Role::Paragraph);
+        assert_eq!(parent.label.as_deref(), Some("See site"));
+        let list = rich_nodes
+            .iter()
+            .find(|node| node.role == spes_document::Role::List)
+            .expect("list semantics exist");
+        assert_eq!(list.size_of_set, Some(2));
+        let items: Vec<&crate::SemanticsNode> = rich_nodes
+            .iter()
+            .copied()
+            .filter(|node| {
+                node.role == spes_document::Role::ListItem && node.parent == Some(list.id)
+            })
+            .collect();
+        assert_eq!(items.len(), 2);
+        assert_eq!(items[0].position_in_set, Some(0));
+        assert_eq!(items[1].position_in_set, Some(1));
+        assert_eq!(items[0].size_of_set, None);
+        let table = rich_nodes
+            .iter()
+            .find(|node| node.role == spes_document::Role::Table)
+            .expect("table semantics exist");
+        assert_eq!(table.row_count, Some(2));
+        assert_eq!(table.column_count, Some(2));
+        let cells: Vec<&crate::SemanticsNode> = rich_nodes
+            .iter()
+            .copied()
+            .filter(|node| {
+                matches!(
+                    node.role,
+                    spes_document::Role::Cell | spes_document::Role::ColumnHeader
+                )
+            })
+            .collect();
+        assert_eq!(cells.len(), 4);
+        let header_a = cells
+            .iter()
+            .find(|node| node.label.as_deref() == Some("A"))
+            .unwrap();
+        assert_eq!(header_a.role, spes_document::Role::ColumnHeader);
+        assert_eq!(
+            (header_a.row_index, header_a.column_index),
+            (Some(0), Some(0))
+        );
+        let cell_d = cells
+            .iter()
+            .find(|node| node.label.as_deref() == Some("D"))
+            .unwrap();
+        assert_eq!(cell_d.role, spes_document::Role::Cell);
+        assert_eq!((cell_d.row_index, cell_d.column_index), (Some(1), Some(1)));
+        let selection_start = canonical.find("one").unwrap();
+        let selection_end = selection_start + "one\ntwo".len();
+        assert_eq!(
+            ui.semantic_action(
+                editor,
+                SemanticAction::SetTextSelection {
+                    anchor: selection_start,
+                    focus: selection_end,
+                }
+            ),
+            None
+        );
+        assert_eq!(ui.copy_selection().as_deref(), Some("one\ntwo"));
+        let after_selection = ui.semantics();
+        let editor_node = after_selection
+            .nodes
+            .iter()
+            .find(|node| node.id == SemanticId::Node(editor))
+            .unwrap();
+        assert_eq!(
+            editor_node.text_selection,
+            Some(crate::SemanticsTextSelection {
+                anchor: selection_start,
+                focus: selection_end,
+            })
+        );
+        ui.semantic_action(
+            editor,
+            SemanticAction::SetTextSelection {
+                anchor: 0,
+                focus: 0,
+            },
+        );
+        let link_start = canonical.find("site").unwrap();
+        let table_start = canonical.find("A").unwrap();
+        ui.semantic_action(
+            editor,
+            SemanticAction::RichNavigate(RichNavigation::NextLink),
+        );
+        let semantics = ui.semantics();
+        let editor_node = semantics
+            .nodes
+            .iter()
+            .find(|node| node.id == SemanticId::Node(editor))
+            .unwrap();
+        assert_eq!(
+            editor_node.text_selection,
+            Some(crate::SemanticsTextSelection {
+                anchor: link_start,
+                focus: link_start,
+            })
+        );
+        ui.semantic_action(
+            editor,
+            SemanticAction::RichNavigate(RichNavigation::NextTable),
+        );
+        let semantics = ui.semantics();
+        let editor_node = semantics
+            .nodes
+            .iter()
+            .find(|node| node.id == SemanticId::Node(editor))
+            .unwrap();
+        assert_eq!(
+            editor_node.text_selection,
+            Some(crate::SemanticsTextSelection {
+                anchor: table_start,
+                focus: table_start,
+            })
+        );
+        ui.semantic_action(
+            editor,
+            SemanticAction::RichNavigate(RichNavigation::PreviousHeading),
+        );
+        let semantics = ui.semantics();
+        let editor_node = semantics
+            .nodes
+            .iter()
+            .find(|node| node.id == SemanticId::Node(editor))
+            .unwrap();
+        assert_eq!(
+            editor_node.text_selection,
+            Some(crate::SemanticsTextSelection {
+                anchor: 0,
+                focus: 0,
+            })
+        );
+        let heading_action = ui.semantic_action_id(heading_id, SemanticAction::Focus);
+        assert_eq!(heading_action, Some(UiEvent::FocusChanged(Some(editor))));
+        let clicked = ui.semantic_action_id(link_id, SemanticAction::Click);
+        assert_eq!(
+            clicked,
+            Some(UiEvent::LinkActivated {
+                node: editor,
+                target: "https://spes.dev".to_string(),
+            })
+        );
     }
 }

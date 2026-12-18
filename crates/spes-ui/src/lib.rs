@@ -18,7 +18,9 @@ pub use input::{
 };
 pub use resources::UiResources;
 pub use rich::RichCommand;
-pub use semantics::{SemanticAction, Semantics, SemanticsNode, SemanticsTextSelection};
+pub use semantics::{
+    RichNavigation, SemanticAction, SemanticId, Semantics, SemanticsNode, SemanticsTextSelection,
+};
 pub use spes_input::KeyChord;
 
 use animation::{KeyframeAnimation, MotionClock, NodeAnimation, VisualAnimation};
@@ -2516,14 +2518,21 @@ impl Ui {
     }
 
     pub fn semantics(&self) -> Semantics {
+        let mut resources = self
+            .resources
+            .lock()
+            .expect("ui resources are not borrowed recursively");
         semantics::build(
-            &self.document,
-            &self.resolved,
-            &self.layout,
-            self.focused,
-            &self.scrolls,
-            &self.editors,
-            &self.rich_editors,
+            semantics::SemanticsInput {
+                document: &self.document,
+                resolved: &self.resolved,
+                layout: &self.layout,
+                focused: self.focused,
+                scrolls: &self.scrolls,
+                editors: &self.editors,
+                rich_editors: &self.rich_editors,
+            },
+            &mut resources.text,
         )
     }
 
@@ -2584,185 +2593,216 @@ impl Ui {
         });
     }
 
-    pub fn semantic_action(&mut self, id: NodeId, action: SemanticAction) -> Option<UiEvent> {
-        self.with_resources(|ui, resources| {
-            ui.update_with(resources);
-            let resolved = ui
-                .resolved
-                .get(&id)
-                .unwrap_or_else(|| panic!("node {id:?} is resolved"));
-            let visible = resolved.visible && resolved.style.display != Display::None;
-            let disabled = resolved.disabled;
-            let role = ui.document.node(id).role();
-            if !visible || disabled {
-                return None;
+    pub fn semantic_action(
+        &mut self,
+        id: impl Into<SemanticId>,
+        action: SemanticAction,
+    ) -> Option<UiEvent> {
+        self.semantic_action_id(id.into(), action)
+    }
+
+    pub fn semantic_action_id(
+        &mut self,
+        id: SemanticId,
+        action: SemanticAction,
+    ) -> Option<UiEvent> {
+        self.with_resources(|ui, resources| match id {
+            SemanticId::Node(node) => ui.document_semantic_action(resources, node, action),
+            SemanticId::Rich { editor, key } => {
+                ui.rich_semantic_action(resources, editor, key, action)
             }
-            match action {
-                SemanticAction::Click => {
-                    if !ui.is_actionable_node(id) {
-                        return None;
-                    }
-                    if ui.menu_click_with(resources, id) {
-                        return Some(UiEvent::Click(id));
-                    }
-                    if ui.is_focusable_node(id) {
-                        ui.set_focus_with(resources, Some(id));
-                    }
-                    Some(ui.trigger_click_with(resources, id, crate::input::Modifiers::default()))
+        })
+    }
+
+    fn document_semantic_action(
+        &mut self,
+        resources: &mut UiResources,
+        id: NodeId,
+        action: SemanticAction,
+    ) -> Option<UiEvent> {
+        let ui = self;
+        ui.update_with(resources);
+        let resolved = ui
+            .resolved
+            .get(&id)
+            .unwrap_or_else(|| panic!("node {id:?} is resolved"));
+        let visible = resolved.visible && resolved.style.display != Display::None;
+        let disabled = resolved.disabled;
+        let role = ui.document.node(id).role();
+        if !visible || disabled {
+            return None;
+        }
+        match action {
+            SemanticAction::Click => {
+                if !ui.is_actionable_node(id) {
+                    return None;
                 }
-                SemanticAction::Expand => {
-                    if ui.menu_expand_with(resources, id) {
-                        return Some(UiEvent::Click(id));
-                    }
-                    ui.expand_item_with(resources, id, true)
+                if ui.menu_click_with(resources, id) {
+                    return Some(UiEvent::Click(id));
                 }
-                SemanticAction::Collapse => {
-                    if ui.menu_collapse_with(resources, id) {
-                        return Some(UiEvent::Click(id));
-                    }
-                    ui.expand_item_with(resources, id, false)
-                }
-                SemanticAction::Select => ui
-                    .select_item_with(resources, id, false)
-                    .map(|(node, selected)| UiEvent::SelectionChanged { node, selected }),
-                SemanticAction::ToggleSelected => ui
-                    .select_item_with(resources, id, true)
-                    .map(|(node, selected)| UiEvent::SelectionChanged { node, selected }),
-                SemanticAction::Sort => {
-                    if !role.is_header() {
-                        return None;
-                    }
-                    Some(ui.sort_event_with(resources, id))
-                }
-                SemanticAction::ShowContextMenu => {
-                    if ui.context_menu_for_node_with(resources, id) {
-                        return Some(UiEvent::Click(id));
-                    }
-                    None
-                }
-                SemanticAction::Focus => {
-                    if !ui.is_focusable_node(id) {
-                        return None;
-                    }
+                if ui.is_focusable_node(id) {
                     ui.set_focus_with(resources, Some(id));
-                    ui.scroll_into_view(resources, id);
-                    Some(UiEvent::FocusChanged(Some(id)))
                 }
-                SemanticAction::Blur => {
-                    if ui.focused != Some(id) {
-                        return None;
-                    }
-                    ui.set_focus_with(resources, None);
-                    Some(UiEvent::FocusChanged(None))
+                Some(ui.trigger_click_with(resources, id, crate::input::Modifiers::default()))
+            }
+            SemanticAction::Expand => {
+                if ui.menu_expand_with(resources, id) {
+                    return Some(UiEvent::Click(id));
                 }
-                SemanticAction::ScrollUp
-                | SemanticAction::ScrollDown
-                | SemanticAction::ScrollLeft
-                | SemanticAction::ScrollRight => {
-                    if !ui.scrolls.contains_key(&id) {
-                        return None;
-                    }
-                    let rect = *ui.layout.rect(id)?;
-                    let delta = match action {
-                        SemanticAction::ScrollUp => Point::new(0.0, -rect.size.height * 0.9),
-                        SemanticAction::ScrollDown => Point::new(0.0, rect.size.height * 0.9),
-                        SemanticAction::ScrollLeft => Point::new(-rect.size.width * 0.9, 0.0),
-                        SemanticAction::ScrollRight => Point::new(rect.size.width * 0.9, 0.0),
-                        _ => Point::ZERO,
-                    };
-                    ui.scroll_node(resources, id, delta);
-                    None
+                ui.expand_item_with(resources, id, true)
+            }
+            SemanticAction::Collapse => {
+                if ui.menu_collapse_with(resources, id) {
+                    return Some(UiEvent::Click(id));
                 }
-                SemanticAction::ScrollIntoView => {
-                    ui.scroll_into_view(resources, id);
-                    None
+                ui.expand_item_with(resources, id, false)
+            }
+            SemanticAction::Select => ui
+                .select_item_with(resources, id, false)
+                .map(|(node, selected)| UiEvent::SelectionChanged { node, selected }),
+            SemanticAction::ToggleSelected => ui
+                .select_item_with(resources, id, true)
+                .map(|(node, selected)| UiEvent::SelectionChanged { node, selected }),
+            SemanticAction::Sort => {
+                if !role.is_header() {
+                    return None;
                 }
-                SemanticAction::SetScrollOffset(offset) => {
-                    let state = ui.scrolls.get_mut(&id)?;
-                    if !state.scroll_to(offset) {
-                        return None;
-                    }
-                    let target = state.offset;
-                    ui.layout.set_scroll_offset(id, target);
-                    ui.settle_scroll(resources);
-                    None
+                Some(ui.sort_event_with(resources, id))
+            }
+            SemanticAction::ShowContextMenu => {
+                if ui.context_menu_for_node_with(resources, id) {
+                    return Some(UiEvent::Click(id));
                 }
-                SemanticAction::SetValue(text) => {
-                    if !ui.is_editable_enabled(id) {
-                        return None;
-                    }
-                    if ui.is_rich_node(id) {
-                        ui.rich_set_value(resources, id, &text);
-                        return Some(UiEvent::TextChanged { node: id, text });
-                    }
-                    if let Some(editor) = ui.editors.get_mut(&id) {
-                        editor.set_text(&mut resources.text, &text);
-                    }
-                    ui.commit_editor(resources, id);
-                    Some(UiEvent::TextChanged { node: id, text })
+                None
+            }
+            SemanticAction::Focus => {
+                if !ui.is_focusable_node(id) {
+                    return None;
                 }
-                SemanticAction::SetTextSelection { anchor, focus } => {
-                    if !ui.is_editable(id) {
-                        return None;
-                    }
-                    if ui.is_rich_node(id) {
-                        let content = ui.rich_editor_value(id)?;
-                        let anchor = grapheme_byte_offset(&content, anchor);
-                        let focus = grapheme_byte_offset(&content, focus);
-                        if ui.is_focusable_node(id) && ui.focused != Some(id) {
-                            ui.set_focus_with(resources, Some(id));
-                        }
-                        ui.rich_set_text_selection(resources, id, anchor, focus);
-                        return None;
-                    }
-                    let content = ui
-                        .editors
-                        .get(&id)
-                        .map(|editor| editor.content().to_string())?;
+                ui.set_focus_with(resources, Some(id));
+                ui.scroll_into_view(resources, id);
+                Some(UiEvent::FocusChanged(Some(id)))
+            }
+            SemanticAction::Blur => {
+                if ui.focused != Some(id) {
+                    return None;
+                }
+                ui.set_focus_with(resources, None);
+                Some(UiEvent::FocusChanged(None))
+            }
+            SemanticAction::ScrollUp
+            | SemanticAction::ScrollDown
+            | SemanticAction::ScrollLeft
+            | SemanticAction::ScrollRight => {
+                if !ui.scrolls.contains_key(&id) {
+                    return None;
+                }
+                let rect = *ui.layout.rect(id)?;
+                let delta = match action {
+                    SemanticAction::ScrollUp => Point::new(0.0, -rect.size.height * 0.9),
+                    SemanticAction::ScrollDown => Point::new(0.0, rect.size.height * 0.9),
+                    SemanticAction::ScrollLeft => Point::new(-rect.size.width * 0.9, 0.0),
+                    SemanticAction::ScrollRight => Point::new(rect.size.width * 0.9, 0.0),
+                    _ => Point::ZERO,
+                };
+                ui.scroll_node(resources, id, delta);
+                None
+            }
+            SemanticAction::ScrollIntoView => {
+                ui.scroll_into_view(resources, id);
+                None
+            }
+            SemanticAction::SetScrollOffset(offset) => {
+                let state = ui.scrolls.get_mut(&id)?;
+                if !state.scroll_to(offset) {
+                    return None;
+                }
+                let target = state.offset;
+                ui.layout.set_scroll_offset(id, target);
+                ui.settle_scroll(resources);
+                None
+            }
+            SemanticAction::SetValue(text) => {
+                if !ui.is_editable_enabled(id) {
+                    return None;
+                }
+                if ui.is_rich_node(id) {
+                    ui.rich_set_value(resources, id, &text);
+                    return Some(UiEvent::TextChanged { node: id, text });
+                }
+                if let Some(editor) = ui.editors.get_mut(&id) {
+                    editor.set_text(&mut resources.text, &text);
+                }
+                ui.commit_editor(resources, id);
+                Some(UiEvent::TextChanged { node: id, text })
+            }
+            SemanticAction::SetTextSelection { anchor, focus } => {
+                if !ui.is_editable(id) {
+                    return None;
+                }
+                if ui.is_rich_node(id) {
+                    let content = ui.rich_editors.get(&id)?.semantic_text();
                     let anchor = grapheme_byte_offset(&content, anchor);
                     let focus = grapheme_byte_offset(&content, focus);
                     if ui.is_focusable_node(id) && ui.focused != Some(id) {
                         ui.set_focus_with(resources, Some(id));
                     }
-                    if let Some(editor) = ui.editors.get_mut(&id) {
-                        editor.set_selection_offsets(anchor, focus);
-                    }
-                    ui.refresh_editor_scene(resources);
-                    None
+                    ui.rich_set_text_selection(resources, id, anchor, focus);
+                    return None;
                 }
-                SemanticAction::ReplaceSelectedText(text) => {
-                    if !ui.is_editable_enabled(id) {
-                        return None;
-                    }
-                    if ui.is_rich_node(id) {
-                        let value = ui.rich_replace_selected_text(resources, id, &text)?;
-                        return Some(UiEvent::TextChanged {
-                            node: id,
-                            text: value,
-                        });
-                    }
-                    ui.cancel_preedit_for(Some(id));
-                    let changed = ui
-                        .editors
-                        .get_mut(&id)
-                        .is_some_and(|editor| editor.insert(&text));
-                    if !changed {
-                        return None;
-                    }
-                    let content = ui
-                        .editors
-                        .get(&id)
-                        .expect("the edited field exists")
-                        .content()
-                        .to_string();
-                    ui.commit_editor(resources, id);
-                    Some(UiEvent::TextChanged {
-                        node: id,
-                        text: content,
-                    })
+                let content = ui
+                    .editors
+                    .get(&id)
+                    .map(|editor| editor.content().to_string())?;
+                let anchor = grapheme_byte_offset(&content, anchor);
+                let focus = grapheme_byte_offset(&content, focus);
+                if ui.is_focusable_node(id) && ui.focused != Some(id) {
+                    ui.set_focus_with(resources, Some(id));
                 }
+                if let Some(editor) = ui.editors.get_mut(&id) {
+                    editor.set_selection_offsets(anchor, focus);
+                }
+                ui.refresh_editor_scene(resources);
+                None
             }
-        })
+            SemanticAction::ReplaceSelectedText(text) => {
+                if !ui.is_editable_enabled(id) {
+                    return None;
+                }
+                if ui.is_rich_node(id) {
+                    let value = ui.rich_replace_selected_text(resources, id, &text)?;
+                    return Some(UiEvent::TextChanged {
+                        node: id,
+                        text: value,
+                    });
+                }
+                ui.cancel_preedit_for(Some(id));
+                let changed = ui
+                    .editors
+                    .get_mut(&id)
+                    .is_some_and(|editor| editor.insert(&text));
+                if !changed {
+                    return None;
+                }
+                let content = ui
+                    .editors
+                    .get(&id)
+                    .expect("the edited field exists")
+                    .content()
+                    .to_string();
+                ui.commit_editor(resources, id);
+                Some(UiEvent::TextChanged {
+                    node: id,
+                    text: content,
+                })
+            }
+            SemanticAction::RichNavigate(navigation) => {
+                if ui.is_rich_node(id) {
+                    ui.rich_navigate(resources, id, navigation);
+                }
+                None
+            }
+        }
     }
 }
 
@@ -3511,7 +3551,7 @@ mod tests {
         assert!(node.focusable);
         assert!(node.focused);
         assert!(node.clickable);
-        assert_eq!(semantics.focus, Some(button));
+        assert_eq!(semantics.focus, Some(button.into()));
         let click = ui.semantic_action(button, SemanticAction::Click);
         assert_eq!(click, Some(UiEvent::Click(button)));
         let title = ui.document().find("title").unwrap();
@@ -5940,7 +5980,7 @@ mod tests {
 
     fn menu_panel_item(ui: &Ui, label: &str) -> crate::SemanticsNode {
         let semantics = ui.semantics();
-        let by_id: HashMap<NodeId, &crate::SemanticsNode> =
+        let by_id: HashMap<crate::SemanticId, &crate::SemanticsNode> =
             semantics.nodes.iter().map(|node| (node.id, node)).collect();
         semantics
             .nodes
@@ -6130,7 +6170,10 @@ mod tests {
             .into_iter()
             .find(|node| node.scrollable && node.scroll_limit.height > 0.0)
             .expect("the long menu scrolls");
-        let scroll_id = scroll_menu.id;
+        let scroll_id = scroll_menu
+            .id
+            .node()
+            .expect("a menu node is a document node");
         assert!(scroll_menu.scroll_limit.height > 0.0);
         ui.key(KeyInput::new(Key::Named(NamedKey::End), KeyState::Pressed));
         assert_eq!(
@@ -6223,7 +6266,10 @@ mod tests {
             Key::Named(NamedKey::ArrowDown),
             KeyState::Pressed,
         ));
-        assert_eq!(ui.focused(), Some(sub.id));
+        assert_eq!(
+            ui.focused(),
+            Some(sub.id.node().expect("a menu node is a document node"))
+        );
         ui.key(KeyInput::new(
             Key::Named(NamedKey::ArrowRight),
             KeyState::Pressed,
@@ -6380,7 +6426,7 @@ mod tests {
         ui.semantic_action(area, SemanticAction::ShowContextMenu);
         assert!(ui.menu_open());
         let menu = menu_roles(&ui, Role::Menu);
-        assert_eq!(menu[0].popup_for, Some(area));
+        assert_eq!(menu[0].popup_for, Some(area.into()));
         ui.close_menu();
         let file_bar = ui
             .semantics()
@@ -6758,9 +6804,12 @@ mod tests {
         assert_eq!(node(tab1).position_in_set, Some(0));
         assert_eq!(node(tab2).position_in_set, Some(1));
         assert_eq!(node(tab1).size_of_set, None);
-        let tabs_id = node(tab1).parent.unwrap();
+        let tabs_id = node(tab1).parent.and_then(crate::SemanticId::node).unwrap();
         assert_eq!(node(tabs_id).size_of_set, Some(2));
-        let list_id = node(item_a).parent.unwrap();
+        let list_id = node(item_a)
+            .parent
+            .and_then(crate::SemanticId::node)
+            .unwrap();
         assert_eq!(node(list_id).size_of_set, Some(3));
         assert!(node(list_id).multiselectable);
         assert_eq!(node(item_b).position_in_set, Some(1));
@@ -6957,7 +7006,10 @@ mod tests {
             .into_iter()
             .find(|node| node.scrollable && node.scroll_limit.height > 0.0)
             .expect("the long menu scrolls");
-        let scroll_id = scroll_menu.id;
+        let scroll_id = scroll_menu
+            .id
+            .node()
+            .expect("a menu node is a document node");
         ui.key(KeyInput::new(Key::Named(NamedKey::End), KeyState::Pressed));
         let offset = ui.scroll_offset(scroll_id).expect("the menu scroll exists");
         assert!(offset.y > 0.0);
@@ -6972,7 +7024,7 @@ mod tests {
             .find(|node| node.scrollable && node.scroll_limit.height > 0.0)
             .expect("the refreshed menu scrolls");
         assert_eq!(
-            ui.scroll_offset(refreshed.id)
+            ui.scroll_offset(refreshed.id.node().expect("a menu node is a document node"))
                 .expect("the refreshed scroll exists"),
             offset
         );

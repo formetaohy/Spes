@@ -5,13 +5,61 @@ use spes_document::{
 };
 use spes_geometry::{Point, Rect, Size};
 use spes_layout::LayoutEngine;
-use spes_text::{RichTextEditor, TextEditor};
-use std::collections::HashMap;
+use spes_text::{
+    RichDocumentLayout, RichOutlineKind, RichTextEditor, TextEditor, TextEngine,
+    layout_rich_document, rich_semantic_text,
+};
+use std::collections::{HashMap, HashSet};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum SemanticId {
+    Node(NodeId),
+    Rich { editor: NodeId, key: u64 },
+}
+
+impl SemanticId {
+    pub fn node(self) -> Option<NodeId> {
+        match self {
+            Self::Node(id) => Some(id),
+            Self::Rich { .. } => None,
+        }
+    }
+}
+
+impl From<NodeId> for SemanticId {
+    fn from(id: NodeId) -> Self {
+        Self::Node(id)
+    }
+}
+
+impl PartialEq<NodeId> for SemanticId {
+    fn eq(&self, other: &NodeId) -> bool {
+        *self == SemanticId::Node(*other)
+    }
+}
+
+impl PartialEq<SemanticId> for NodeId {
+    fn eq(&self, other: &SemanticId) -> bool {
+        *other == SemanticId::Node(*self)
+    }
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct SemanticsTextSelection {
     pub anchor: usize,
     pub focus: usize,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RichNavigation {
+    NextHeading,
+    PreviousHeading,
+    NextList,
+    PreviousList,
+    NextTable,
+    PreviousTable,
+    NextLink,
+    PreviousLink,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -34,12 +82,13 @@ pub enum SemanticAction {
     Select,
     ToggleSelected,
     Sort,
+    RichNavigate(RichNavigation),
 }
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct SemanticsNode {
-    pub id: NodeId,
-    pub parent: Option<NodeId>,
+    pub id: SemanticId,
+    pub parent: Option<SemanticId>,
     pub role: Role,
     pub label: Option<String>,
     pub value: Option<String>,
@@ -68,7 +117,7 @@ pub struct SemanticsNode {
     pub column_count: Option<u32>,
     pub sort_direction: Option<SortDirection>,
     pub has_popup: bool,
-    pub popup_for: Option<NodeId>,
+    pub popup_for: Option<SemanticId>,
     pub access_key: Option<String>,
     pub keyboard_shortcut: Option<String>,
     pub context_menu: bool,
@@ -77,16 +126,17 @@ pub struct SemanticsNode {
     pub focused: bool,
     pub clickable: bool,
     pub editable: bool,
+    pub rich: bool,
     pub scrollable: bool,
     pub scroll: Point,
     pub scroll_limit: Size,
-    pub children: Vec<NodeId>,
+    pub children: Vec<SemanticId>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct Semantics {
-    pub root: NodeId,
-    pub focus: Option<NodeId>,
+    pub root: SemanticId,
+    pub focus: Option<SemanticId>,
     pub nodes: Vec<SemanticsNode>,
 }
 
@@ -97,19 +147,31 @@ struct Builder<'a> {
     scrolls: &'a HashMap<NodeId, ScrollState>,
     editors: &'a HashMap<NodeId, TextEditor>,
     rich_editors: &'a HashMap<NodeId, RichTextEditor>,
+    text: &'a mut TextEngine,
     focused: Option<NodeId>,
     nodes: Vec<SemanticsNode>,
 }
 
-pub fn build(
-    document: &Document,
-    resolved: &HashMap<NodeId, ResolvedNode>,
-    layout: &LayoutEngine,
-    focused: Option<NodeId>,
-    scrolls: &HashMap<NodeId, ScrollState>,
-    editors: &HashMap<NodeId, TextEditor>,
-    rich_editors: &HashMap<NodeId, RichTextEditor>,
-) -> Semantics {
+pub struct SemanticsInput<'a> {
+    pub document: &'a Document,
+    pub resolved: &'a HashMap<NodeId, ResolvedNode>,
+    pub layout: &'a LayoutEngine,
+    pub focused: Option<NodeId>,
+    pub scrolls: &'a HashMap<NodeId, ScrollState>,
+    pub editors: &'a HashMap<NodeId, TextEditor>,
+    pub rich_editors: &'a HashMap<NodeId, RichTextEditor>,
+}
+
+pub fn build(input: SemanticsInput<'_>, text: &mut TextEngine) -> Semantics {
+    let SemanticsInput {
+        document,
+        resolved,
+        layout,
+        focused,
+        scrolls,
+        editors,
+        rich_editors,
+    } = input;
     let mut builder = Builder {
         document,
         resolved,
@@ -117,6 +179,7 @@ pub fn build(
         scrolls,
         editors,
         rich_editors,
+        text,
         focused,
         nodes: Vec::new(),
     };
@@ -126,13 +189,47 @@ pub fn build(
     annotate(&mut builder.nodes);
     Semantics {
         root,
-        focus: focused,
+        focus: focused.map(SemanticId::Node),
         nodes: builder.nodes,
     }
 }
 
+fn outline_text(layout: &RichDocumentLayout, leaves: std::ops::Range<usize>) -> String {
+    leaves
+        .filter_map(|index| layout.leaves.get(index))
+        .map(|leaf| leaf.text.as_str())
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+fn outline_role(kind: &RichOutlineKind) -> Role {
+    match kind {
+        RichOutlineKind::Paragraph | RichOutlineKind::CodeBlock => Role::Paragraph,
+        RichOutlineKind::Heading(_) => Role::Heading,
+        RichOutlineKind::List { .. } => Role::List,
+        RichOutlineKind::ListItem => Role::ListItem,
+        RichOutlineKind::Table => Role::Table,
+        RichOutlineKind::TableRow => Role::Row,
+        RichOutlineKind::TableCell { header: true } => Role::ColumnHeader,
+        RichOutlineKind::TableCell { header: false } => Role::Cell,
+        RichOutlineKind::Quote => Role::Group,
+        RichOutlineKind::Link { .. } => Role::Link,
+    }
+}
+
+fn outline_focusable(kind: &RichOutlineKind) -> bool {
+    matches!(
+        kind,
+        RichOutlineKind::Paragraph
+            | RichOutlineKind::Heading(_)
+            | RichOutlineKind::CodeBlock
+            | RichOutlineKind::TableCell { .. }
+            | RichOutlineKind::Link { .. }
+    )
+}
+
 fn annotate(nodes: &mut [SemanticsNode]) {
-    let index: HashMap<NodeId, usize> = nodes
+    let index: HashMap<SemanticId, usize> = nodes
         .iter()
         .enumerate()
         .map(|(position, node)| (node.id, position))
@@ -231,7 +328,13 @@ fn annotate(nodes: &mut [SemanticsNode]) {
 }
 
 impl Builder<'_> {
-    fn visit(&mut self, id: NodeId, parent: Option<NodeId>, is_root: bool) -> Option<NodeId> {
+    fn visit(
+        &mut self,
+        id: NodeId,
+        parent: Option<SemanticId>,
+        is_root: bool,
+    ) -> Option<SemanticId> {
+        let self_id = SemanticId::Node(id);
         let node = self.document.node(id);
         let value = self
             .resolved
@@ -246,7 +349,7 @@ impl Builder<'_> {
         let collapsed = role == Role::TreeItem && value.expanded == Some(false);
         if !hidden && !collapsed {
             for child in node.children() {
-                if let Some(child_id) = self.visit(*child, Some(id), false) {
+                if let Some(child_id) = self.visit(*child, Some(self_id), false) {
                     children.push(child_id);
                 }
             }
@@ -281,16 +384,24 @@ impl Builder<'_> {
         } else {
             None
         };
+        let rich_document = if editable {
+            rich_editor
+                .map(RichTextEditor::document)
+                .or(value.document.as_ref())
+        } else {
+            value.document.as_ref()
+        };
         let node_value = if editable {
-            Some(rich_editor.map_or_else(
-                || {
-                    editor.map_or_else(
-                        || value.text.clone().unwrap_or_default(),
-                        |editor| editor.content().to_string(),
-                    )
-                },
-                |editor| editor.document().plain_text(),
-            ))
+            Some(if let Some(editor) = rich_editor {
+                editor.semantic_text()
+            } else if let Some(document) = rich_document {
+                rich_semantic_text(document)
+            } else {
+                editor.map_or_else(
+                    || value.text.clone().unwrap_or_default(),
+                    |editor| editor.content().to_string(),
+                )
+            })
         } else if value_bearing {
             value.text.clone()
         } else {
@@ -328,8 +439,131 @@ impl Builder<'_> {
                 || role.is_selectable()
                 || role.is_header()
                 || (role == Role::TreeItem && value.expanded.is_some()));
+        let rich_node = rich_document.is_some();
+        let node_focusable = node.focusable() || editable;
+        if let Some(document) = rich_document
+            && !hidden
+            && !collapsed
+        {
+            let base = spes_layout::text_format(&value.style.text);
+            let rect = *self
+                .layout
+                .rect(id)
+                .unwrap_or_else(|| panic!("rich semantic node {id:?} has a layout rect"));
+            let origin = Point::new(
+                rect.origin.x + value.style.border_width.left + value.style.padding.left,
+                rect.origin.y + value.style.border_width.top + value.style.padding.top,
+            );
+            let width = (rect.size.width
+                - value.style.border_width.horizontal()
+                - value.style.padding.horizontal())
+            .max(1.0);
+            let layout = layout_rich_document(self.text, document, &base, width);
+            let transform = self.layout.transform(id);
+            let mut ids: Vec<SemanticId> = Vec::with_capacity(layout.outline.len());
+            let mut positions: Vec<usize> = Vec::with_capacity(layout.outline.len());
+            let mut keys = HashSet::new();
+            for outline in &layout.outline {
+                assert!(
+                    keys.insert(outline.key),
+                    "rich outline node keys are unique"
+                );
+                let (label, description) = match &outline.kind {
+                    RichOutlineKind::Link {
+                        target,
+                        leaf,
+                        range,
+                    } => {
+                        let text = layout
+                            .leaves
+                            .get(*leaf)
+                            .map(|leaf| leaf.text[range.clone()].to_string())
+                            .unwrap_or_default();
+                        ((!text.is_empty()).then_some(text), Some(target.clone()))
+                    }
+                    _ => {
+                        let text = outline_text(&layout, outline.leaves.clone());
+                        ((!text.is_empty()).then_some(text), None)
+                    }
+                };
+                let world = Rect::new(
+                    origin.x + outline.rect.origin.x,
+                    origin.y + outline.rect.origin.y,
+                    outline.rect.size.width,
+                    outline.rect.size.height,
+                );
+                let bounds = transform.bounds(world);
+                let parent_id = outline.parent.map_or(self_id, |index| ids[index]);
+                let rich_id = SemanticId::Rich {
+                    editor: id,
+                    key: outline.key,
+                };
+                let kind = &outline.kind;
+                let role = outline_role(kind);
+                let level = match kind {
+                    RichOutlineKind::Heading(level) => Some(u32::from(*level)),
+                    _ => None,
+                };
+                let semantic = SemanticsNode {
+                    id: rich_id,
+                    parent: Some(parent_id),
+                    role,
+                    label,
+                    value: None,
+                    description,
+                    placeholder: None,
+                    text_selection: None,
+                    text_direction: value.style.text.direction,
+                    bounds,
+                    hidden: false,
+                    disabled: value.disabled,
+                    invalid: false,
+                    validation_error: None,
+                    required: false,
+                    read_only: value.read_only,
+                    checked: None,
+                    selected: None,
+                    expanded: None,
+                    multiselectable: false,
+                    selectable: false,
+                    position_in_set: None,
+                    size_of_set: None,
+                    level,
+                    row_index: None,
+                    column_index: None,
+                    row_count: None,
+                    column_count: None,
+                    sort_direction: None,
+                    has_popup: false,
+                    popup_for: None,
+                    access_key: None,
+                    keyboard_shortcut: None,
+                    context_menu: false,
+                    live: LiveRegion::Off,
+                    focusable: outline_focusable(kind) && node_focusable && !value.disabled,
+                    focused: false,
+                    clickable: matches!(kind, RichOutlineKind::Link { .. })
+                        && node_focusable
+                        && !value.disabled,
+                    editable: false,
+                    rich: false,
+                    scrollable: false,
+                    scroll: Point::ZERO,
+                    scroll_limit: Size::ZERO,
+                    children: Vec::new(),
+                };
+                let position = self.nodes.len();
+                self.nodes.push(semantic);
+                ids.push(rich_id);
+                positions.push(position);
+                match outline.parent {
+                    Some(index) => self.nodes[positions[index]].children.push(rich_id),
+                    None => children.push(rich_id),
+                }
+            }
+        }
         self.nodes.push(SemanticsNode {
-            id,
+            id: self_id,
             parent,
             role,
             label,
@@ -359,21 +593,22 @@ impl Builder<'_> {
             column_count: None,
             sort_direction: value.sort_direction,
             has_popup: node.has_popup(),
-            popup_for: node.popup_for(),
+            popup_for: node.popup_for().map(SemanticId::Node),
             access_key: node.access_key().map(str::to_string),
             keyboard_shortcut: node.keyboard_shortcut().map(str::to_string),
             context_menu: node.context_menu().is_some() && !value.disabled,
             live: value.live,
-            focusable: node.focusable() || editable,
+            focusable: node_focusable,
             focused: self.focused == Some(id),
             clickable: actionable,
             editable,
+            rich: rich_node,
             scrollable,
             scroll: scroll_state.map_or(Point::ZERO, |state| state.offset),
             scroll_limit: scroll_state.map_or(Size::ZERO, |state| state.limit),
             children,
         });
-        Some(id)
+        Some(self_id)
     }
 
     fn collect_text(&self, id: NodeId, output: &mut String) {

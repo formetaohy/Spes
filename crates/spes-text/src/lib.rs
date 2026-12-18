@@ -13,5 +13,6 @@ pub use engine::{
 };
 pub use rich::{
     RichBlockKind, RichDocumentLayout, RichDocumentPos, RichLayoutRect, RichLeafLayout,
-    RichLeafSpan, RichStaticText, RichTextEditor, layout_rich_document,
+    RichLeafSpan, RichOutlineKind, RichOutlineNode, RichStaticText, RichTableContext,
+    RichTextEditor, layout_rich_document, rich_semantic_text,
 };

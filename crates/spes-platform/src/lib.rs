@@ -1005,11 +1005,15 @@ impl<A: Application> Runtime<A> {
                 else {
                     return;
                 };
-                let node = accessibility::document_node_id(request.target_node);
-                if !self.application.ui(id).document().contains(node) {
+                let Some(target) = self
+                    .views
+                    .get(&id)
+                    .and_then(|entry| entry.accessibility_snapshot.as_ref())
+                    .and_then(|snapshot| snapshot.semantic_id(request.target_node))
+                else {
                     return;
-                }
-                let produced = self.application.ui(id).semantic_action(node, action);
+                };
+                let produced = self.application.ui(id).semantic_action_id(target, action);
                 self.emit(id, produced);
             }
             accesskit_winit::WindowEvent::AccessibilityDeactivated => {

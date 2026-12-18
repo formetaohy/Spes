@@ -38,6 +38,10 @@ pub enum UiEvent {
         node: NodeId,
         text: String,
     },
+    LinkActivated {
+        node: NodeId,
+        target: String,
+    },
     ValidationChanged {
         node: NodeId,
         valid: bool,
