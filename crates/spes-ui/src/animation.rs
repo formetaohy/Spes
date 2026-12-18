@@ -30,7 +30,7 @@ impl VisualAnimation {
 
     pub fn current(&self) -> VisualStyle {
         if self.done {
-            return self.to;
+            return self.to.clone();
         }
         let t = match self.spec {
             Transition::Instant => 1.0,
@@ -47,7 +47,7 @@ impl VisualAnimation {
             }
             Transition::Spring(_) => self.progress.clamp(0.0, 1.0),
         };
-        self.from.lerp(self.to, t)
+        self.from.lerp(&self.to, t)
     }
 
     pub fn step(&mut self, dt_seconds: f32) {

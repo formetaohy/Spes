@@ -2,8 +2,9 @@ use crate::action::{Action, parse_action};
 use crate::document::Document;
 use crate::node::{Binding, Node, NodeId, NodeKind, NodeTemplate};
 use crate::style::{
-    Align, Background, Dimension, Direction, Display, Easing, GradientDirection, Justify, Overflow,
-    Position, Role, Spring, StateStyles, Style, StylePatch, TextAlign, TextWrap, Transition,
+    Align, Background, BoxShadow, Dimension, Direction, Display, Easing, Gradient,
+    GradientDirection, GradientStop, ImageBackground, ImageFit, Justify, Overflow, Position, Role,
+    Spring, StateStyles, Style, StylePatch, TextAlign, TextWrap, Transition,
 };
 use spes_color::Color;
 use spes_data::{Path, Template, Value};
@@ -220,6 +221,7 @@ const NODE_KEYS: &[&str] = &[
     "left",
     "overflow",
     "background",
+    "box_shadow",
     "radius",
     "color",
     "font_size",
@@ -444,6 +446,7 @@ fn parse_style_property(patch: &mut StylePatch, key: &str, value: &Toml) {
             })
         }
         "background" => patch.background = Some(parse_background(value)),
+        "box_shadow" => patch.shadows = Some(parse_box_shadows(value)),
         "radius" => patch.radius = Some(parse_corners(value)),
         "color" => patch.text_color = Some(parse_color(value)),
         "font_size" => patch.font_size = Some(parse_number(value)),
@@ -639,22 +642,190 @@ fn parse_background(value: &Toml) -> Background {
         Toml::String(text) if text == "none" => Background::None,
         Toml::String(_) => Background::Solid(parse_color(value)),
         Toml::Table(table) => {
-            let from = parse_color(table.get("from").expect("a gradient defines a from color"));
-            let to = parse_color(table.get("to").expect("a gradient defines a to color"));
-            let direction = match table.get("direction") {
-                None => GradientDirection::Vertical,
-                Some(direction) => match parse_name(direction) {
-                    "horizontal" => GradientDirection::Horizontal,
-                    "vertical" => GradientDirection::Vertical,
-                    other => panic!("unknown gradient direction {other:?}"),
-                },
-            };
-            Background::Gradient {
-                from,
-                to,
-                direction,
+            if table.contains_key("image") || table.contains_key("source") {
+                parse_image_background(table)
+            } else {
+                parse_gradient_background(table)
             }
         }
         other => panic!("expected a background, found {other:?}"),
+    }
+}
+
+fn parse_image_background(table: &toml::map::Map<String, Toml>) -> Background {
+    for key in table.keys() {
+        assert!(
+            matches!(key.as_str(), "image" | "source" | "fit" | "slice"),
+            "unknown image background property {key:?}"
+        );
+    }
+    let source = match (table.get("image"), table.get("source")) {
+        (Some(value), None) | (None, Some(value)) => value
+            .as_str()
+            .expect("an image background names a registered image")
+            .to_string(),
+        _ => panic!("an image background declares exactly one image source"),
+    };
+    assert!(
+        !source.is_empty(),
+        "an image background source is not empty"
+    );
+    let fit = match table.get("fit") {
+        None => ImageFit::Fill,
+        Some(value) => match parse_name(value) {
+            "fill" => ImageFit::Fill,
+            "contain" => ImageFit::Contain,
+            "cover" => ImageFit::Cover,
+            other => panic!("unknown image fit {other:?}"),
+        },
+    };
+    let slice = match table.get("slice") {
+        Some(value) => parse_edges(value),
+        None => Edges::ZERO,
+    };
+    assert!(
+        slice.top >= 0.0 && slice.right >= 0.0 && slice.bottom >= 0.0 && slice.left >= 0.0,
+        "nine-slice insets are non-negative"
+    );
+    Background::Image(ImageBackground { source, fit, slice })
+}
+
+fn parse_gradient_background(table: &toml::map::Map<String, Toml>) -> Background {
+    for key in table.keys() {
+        assert!(
+            matches!(
+                key.as_str(),
+                "stops" | "from" | "to" | "direction" | "angle"
+            ),
+            "unknown gradient property {key:?}"
+        );
+    }
+    let stops = match table.get("stops") {
+        Some(value) => {
+            assert!(
+                !table.contains_key("from") && !table.contains_key("to"),
+                "a gradient declares stops or from/to colors, not both"
+            );
+            let items = value
+                .as_array()
+                .expect("gradient stops are an array of tables");
+            assert!(!items.is_empty(), "a gradient declares at least one stop");
+            let stops: Vec<GradientStop> = items
+                .iter()
+                .map(|item| {
+                    let stop = item.as_table().expect("a gradient stop is a table");
+                    for key in stop.keys() {
+                        assert!(
+                            matches!(key.as_str(), "position" | "color"),
+                            "unknown gradient stop property {key:?}"
+                        );
+                    }
+                    let position = parse_number(
+                        stop.get("position")
+                            .expect("a gradient stop defines position"),
+                    );
+                    assert!(
+                        (0.0..=1.0).contains(&position),
+                        "a gradient stop position lies between zero and one"
+                    );
+                    let color =
+                        parse_color(stop.get("color").expect("a gradient stop defines color"));
+                    GradientStop { position, color }
+                })
+                .collect();
+            for pair in stops.windows(2) {
+                assert!(
+                    pair[0].position <= pair[1].position,
+                    "gradient stop positions are non-decreasing"
+                );
+            }
+            stops
+        }
+        None => {
+            let from = parse_color(table.get("from").expect("a gradient defines a from color"));
+            let to = parse_color(table.get("to").expect("a gradient defines a to color"));
+            assert!(
+                !table.contains_key("angle"),
+                "a from/to gradient uses direction rather than angle"
+            );
+            vec![
+                GradientStop {
+                    position: 0.0,
+                    color: from,
+                },
+                GradientStop {
+                    position: 1.0,
+                    color: to,
+                },
+            ]
+        }
+    };
+    let direction = match (table.get("direction"), table.get("angle")) {
+        (Some(_), Some(_)) => panic!("a gradient declares direction or angle, not both"),
+        (Some(direction), None) => match parse_name(direction) {
+            "horizontal" => GradientDirection::Horizontal,
+            "vertical" => GradientDirection::Vertical,
+            other => panic!("unknown gradient direction {other:?}"),
+        },
+        (None, Some(angle)) => {
+            let degrees = parse_number(angle);
+            assert!(degrees.is_finite(), "a gradient angle is finite");
+            GradientDirection::Angle(degrees)
+        }
+        (None, None) => GradientDirection::Vertical,
+    };
+    Background::Gradient(Gradient { stops, direction })
+}
+
+fn parse_box_shadows(value: &Toml) -> Vec<BoxShadow> {
+    let parse_one = |table: &toml::map::Map<String, Toml>| {
+        for key in table.keys() {
+            assert!(
+                matches!(
+                    key.as_str(),
+                    "x" | "y" | "offset_x" | "offset_y" | "blur" | "spread" | "color"
+                ),
+                "unknown box shadow property {key:?}"
+            );
+        }
+        assert!(
+            !(table.contains_key("x") && table.contains_key("offset_x")),
+            "a box shadow declares x or offset_x, not both"
+        );
+        assert!(
+            !(table.contains_key("y") && table.contains_key("offset_y")),
+            "a box shadow declares y or offset_y, not both"
+        );
+        let x = table
+            .get("x")
+            .or_else(|| table.get("offset_x"))
+            .map_or(0.0, parse_number);
+        let y = table
+            .get("y")
+            .or_else(|| table.get("offset_y"))
+            .map_or(0.0, parse_number);
+        let blur = table.get("blur").map_or(0.0, parse_number);
+        let spread = table.get("spread").map_or(0.0, parse_number);
+        assert!(
+            blur >= 0.0 && blur.is_finite(),
+            "shadow blur is non-negative"
+        );
+        assert!(spread.is_finite(), "shadow spread is finite");
+        let color = parse_color(table.get("color").expect("a box shadow defines a color"));
+        BoxShadow {
+            x,
+            y,
+            blur,
+            spread,
+            color,
+        }
+    };
+    match value {
+        Toml::Table(table) => vec![parse_one(table)],
+        Toml::Array(items) => items
+            .iter()
+            .map(|item| parse_one(item.as_table().expect("a box shadow entry is a table")))
+            .collect(),
+        other => panic!("expected a box shadow table or array, found {other:?}"),
     }
 }

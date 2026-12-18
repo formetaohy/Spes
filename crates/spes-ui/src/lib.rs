@@ -18,6 +18,7 @@ use spes_document::{
     Transition, VisualStyle,
 };
 use spes_geometry::{Point, Rect, Size};
+use spes_image::{ImageAtlas, ImageSource, ImageStore};
 use spes_layout::{LayoutEngine, text_format};
 use spes_paint::{PaintInput, Painter, Scene};
 use spes_text::{GlyphAtlas, TextEditor, TextEngine};
@@ -28,14 +29,16 @@ struct ChangeOutcome {
     scene_changed: bool,
 }
 
+struct AnimationStart {
+    from: VisualStyle,
+    to: VisualStyle,
+    transition: Transition,
+}
+
 enum AnimationDecision {
     Snap,
     Keep,
-    Start {
-        from: VisualStyle,
-        to: VisualStyle,
-        transition: Transition,
-    },
+    Start(Box<AnimationStart>),
 }
 
 pub struct Ui {
@@ -46,6 +49,8 @@ pub struct Ui {
     layout: LayoutEngine,
     text: TextEngine,
     atlas: GlyphAtlas,
+    images: ImageStore,
+    image_atlas: ImageAtlas,
     scene: Scene,
     viewport: Size,
     scale: f32,
@@ -66,6 +71,15 @@ pub struct Ui {
 
 impl Ui {
     pub fn new(document: Document, data: Value, viewport: Size) -> Self {
+        Self::new_with_images(document, data, viewport, ImageStore::new())
+    }
+
+    pub fn new_with_images(
+        document: Document,
+        data: Value,
+        viewport: Size,
+        images: ImageStore,
+    ) -> Self {
         assert!(
             viewport.width > 0.0 && viewport.height > 0.0,
             "the viewport has a non-zero area"
@@ -78,6 +92,8 @@ impl Ui {
             layout: LayoutEngine::new(),
             text: TextEngine::new(),
             atlas: GlyphAtlas::default(),
+            images,
+            image_atlas: ImageAtlas::default(),
             scene: Scene::new(),
             viewport,
             scale: 1.0,
@@ -103,6 +119,11 @@ impl Ui {
     pub fn from_toml(source: &str, viewport: Size) -> Self {
         let file = spes_document::parse_document(source);
         Self::new(file.document, file.data, viewport)
+    }
+
+    pub fn from_toml_with_images(source: &str, viewport: Size, images: ImageStore) -> Self {
+        let file = spes_document::parse_document(source);
+        Self::new_with_images(file.document, file.data, viewport, images)
     }
 
     fn rebuild(&mut self) {
@@ -345,7 +366,7 @@ impl Ui {
             animation.step(seconds);
             let done = animation.is_done();
             let after = if done {
-                animation.to
+                animation.to.clone()
             } else {
                 animation.current()
             };
@@ -463,11 +484,11 @@ impl Ui {
         {
             AnimationDecision::Keep
         } else {
-            AnimationDecision::Start {
-                from: current_visual,
+            AnimationDecision::Start(Box::new(AnimationStart {
+                from: current_visual.clone(),
                 to: target_visual,
                 transition,
-            }
+            }))
         };
         let mut style = target_style;
         match decision {
@@ -477,14 +498,12 @@ impl Ui {
             AnimationDecision::Keep => {
                 current_visual.apply(&mut style);
             }
-            AnimationDecision::Start {
-                from,
-                to,
-                transition,
-            } => {
+            AnimationDecision::Start(start) => {
                 current_visual.apply(&mut style);
-                self.animations
-                    .insert(id, VisualAnimation::new(from, to, transition));
+                self.animations.insert(
+                    id,
+                    VisualAnimation::new(start.from, start.to, start.transition),
+                );
             }
         }
         let resolved = ResolvedNode {
@@ -540,6 +559,8 @@ impl Ui {
             focused,
             text,
             atlas,
+            images,
+            image_atlas,
             scene,
             scale,
             viewport,
@@ -553,6 +574,8 @@ impl Ui {
             focused: *focused,
             text,
             atlas,
+            images,
+            image_atlas,
             scale: *scale,
             viewport: *viewport,
         })
@@ -581,6 +604,29 @@ impl Ui {
 
     pub fn atlas(&self) -> &GlyphAtlas {
         &self.atlas
+    }
+
+    pub fn images(&self) -> &ImageStore {
+        &self.images
+    }
+
+    pub fn image_atlas(&self) -> &ImageAtlas {
+        &self.image_atlas
+    }
+
+    pub fn define_image(&mut self, name: impl Into<String>, source: ImageSource) {
+        self.images.insert(name, source);
+        self.rebuild_scene();
+        self.generation += 1;
+    }
+
+    pub fn remove_image(&mut self, name: &str) -> bool {
+        if !self.images.remove(name) {
+            return false;
+        }
+        self.rebuild_scene();
+        self.generation += 1;
+        true
     }
 
     pub fn viewport(&self) -> Size {
@@ -674,7 +720,7 @@ impl Ui {
             let Some(rect) = self.layout.rect(id) else {
                 continue;
             };
-            if !rect.contains(point) {
+            if !rect.rounded_contains(point, resolved.style.radius) {
                 continue;
             }
             if self.clipped_by_ancestor(id, point) {
@@ -701,7 +747,10 @@ impl Ui {
                     .layout
                     .rect(ancestor)
                     .expect("every document node has a layout rect");
-                if !rect.inset(resolved.style.border_width).contains(point) {
+                if !rect
+                    .inset(resolved.style.border_width)
+                    .rounded_contains(point, resolved.style.clip_radius())
+                {
                     return true;
                 }
             }
@@ -1502,6 +1551,57 @@ mod tests {
         assert_eq!(ui.hit_test(Point::new(65.0, 10.0)), None);
         assert_eq!(ui.hit_test(Point::new(10.0, 10.0)), Some(clipper));
         assert_ne!(ui.rect(child).unwrap().size, Size::ZERO);
+    }
+
+    #[test]
+    fn rounded_shapes_and_clips_affect_hit_testing() {
+        let source = r##"
+            [ui]
+            width = 140
+            height = 80
+
+            [[ui.children]]
+            name = "round"
+            pointer = true
+            position = "absolute"
+            left = 0
+            top = 0
+            width = 40
+            height = 40
+            radius = 20
+            background = "#ff0000"
+
+            [[ui.children]]
+            name = "clip"
+            pointer = true
+            position = "absolute"
+            left = 60
+            top = 0
+            width = 40
+            height = 40
+            radius = 20
+            overflow = "hidden"
+
+            [[ui.children.children]]
+            name = "inner"
+            pointer = true
+            position = "absolute"
+            left = 0
+            top = 0
+            width = 40
+            height = 40
+            background = "#00ff00"
+            "##;
+        let mut ui = Ui::from_toml(source, Size::new(140.0, 80.0));
+        let round = ui.document().find("round").unwrap();
+        let clip = ui.document().find("clip").unwrap();
+        let inner = ui.document().find("inner").unwrap();
+        assert_eq!(ui.hit_test(Point::new(20.0, 20.0)), Some(round));
+        assert_eq!(ui.hit_test(Point::new(2.0, 2.0)), None);
+        assert_eq!(ui.hit_test(Point::new(61.0, 20.0)), Some(inner));
+        assert_eq!(ui.hit_test(Point::new(61.0, 2.0)), None);
+        assert_eq!(ui.hit_test(Point::new(80.0, 20.0)), Some(inner));
+        assert_ne!(ui.hit_test(Point::new(61.0, 20.0)), Some(clip));
     }
 
     #[test]

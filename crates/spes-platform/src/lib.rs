@@ -299,13 +299,16 @@ impl<A: Application> Runtime<A> {
                     .texture
                     .create_view(&wgpu::TextureViewDescriptor::default());
                 let ui = application.ui();
-                renderer.render(
+                renderer.render_with_images(
                     gpu,
                     &view,
                     ui.viewport(),
                     ui.scale(),
-                    ui.scene(),
-                    ui.atlas(),
+                    spes_render::RenderFrame {
+                        scene: ui.scene(),
+                        atlas: ui.atlas(),
+                        images: Some(ui.image_atlas()),
+                    },
                 );
                 gpu.queue().present(frame);
                 FrameOutcome::Rendered

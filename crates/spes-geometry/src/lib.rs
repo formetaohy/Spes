@@ -67,6 +67,31 @@ impl Rect {
             && point.y < self.bottom()
     }
 
+    pub fn rounded_contains(&self, point: Point, radii: Corners) -> bool {
+        if !self.contains(point) {
+            return false;
+        }
+        let half = Size::new(self.size.width * 0.5, self.size.height * 0.5);
+        let center = Point::new(self.origin.x + half.width, self.origin.y + half.height);
+        let dx = point.x - center.x;
+        let dy = point.y - center.y;
+        let limit = half.width.min(half.height);
+        let radius = if dx > 0.0 && dy < 0.0 {
+            radii.top_right
+        } else if dx > 0.0 && dy >= 0.0 {
+            radii.bottom_right
+        } else if dx <= 0.0 && dy >= 0.0 {
+            radii.bottom_left
+        } else {
+            radii.top_left
+        }
+        .clamp(0.0, limit);
+        let qx = dx.abs() - half.width + radius;
+        let qy = dy.abs() - half.height + radius;
+        let outside = qx.max(0.0).hypot(qy.max(0.0));
+        qx.max(qy).min(0.0) + outside - radius <= 0.0
+    }
+
     pub fn intersection(&self, other: Self) -> Option<Self> {
         let x = self.origin.x.max(other.origin.x);
         let y = self.origin.y.max(other.origin.y);
@@ -191,6 +216,17 @@ mod tests {
         assert!(rect.contains(Point::new(10.0, 10.0)));
         assert!(rect.contains(Point::new(29.9, 29.9)));
         assert!(!rect.contains(Point::new(30.0, 20.0)));
+    }
+
+    #[test]
+    fn rounded_contains_excludes_clipped_corners() {
+        let rect = Rect::new(0.0, 0.0, 100.0, 100.0);
+        let radii = Corners::all(30.0);
+        assert!(rect.rounded_contains(Point::new(50.0, 50.0), radii));
+        assert!(rect.rounded_contains(Point::new(10.0, 10.0), radii));
+        assert!(!rect.rounded_contains(Point::new(1.0, 1.0), radii));
+        assert!(!rect.rounded_contains(Point::new(95.0, 95.0), radii));
+        assert!(rect.rounded_contains(Point::new(95.0, 50.0), radii));
     }
 
     #[test]

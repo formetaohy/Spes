@@ -15,7 +15,9 @@ accesskit_winit = "0.34"
 arboard = { version = "3.7", default-features = false }
 bytemuck = { version = "1", features = ["derive"] }
 cosmic-text = { version = "0.19", default-features = false, features = ["std", "swash"] }
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp", "gif"] }
 pollster = "0.4"
+resvg = { version = "0.51", default-features = false }
 slotmap = "1"
 taffy = { version = "0.17", default-features = false, features = ["std", "taffy_tree", "flexbox", "grid", "block_layout", "content_size"] }
 toml = "1"
@@ -26,6 +28,7 @@ spes-data = { version = "0.1.0", path = "crates/spes-data" }
 spes-document = { version = "0.1.0", path = "crates/spes-document" }
 spes-geometry = { version = "0.1.0", path = "crates/spes-geometry" }
 spes-gpu = { version = "0.1.0", path = "crates/spes-gpu" }
+spes-image = { version = "0.1.0", path = "crates/spes-image" }
 spes-input = { version = "0.1.0", path = "crates/spes-input" }
 spes-layout = { version = "0.1.0", path = "crates/spes-layout" }
 spes-paint = { version = "0.1.0", path = "crates/spes-paint" }

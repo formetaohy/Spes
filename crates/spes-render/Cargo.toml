@@ -13,6 +13,7 @@ workspace = true
 bytemuck = { workspace = true }
 spes-geometry = { workspace = true }
 spes-gpu = { workspace = true }
+spes-image = { workspace = true }
 spes-paint = { workspace = true }
 spes-text = { workspace = true }
 wgpu = { workspace = true }
@@ -22,3 +23,4 @@ pollster = { workspace = true }
 spes-data = { workspace = true }
 spes-document = { workspace = true }
 spes-layout = { workspace = true }
+spes-ui = { workspace = true }

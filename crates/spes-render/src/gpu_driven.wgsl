@@ -3,23 +3,28 @@ struct Uniforms {
     scale: f32,
     count: u32,
     atlas_size: f32,
+    image_atlas_size: f32,
     pad0: f32,
     pad1: f32,
-    pad2: f32,
 };
 
 struct Instance {
     rect: vec4<f32>,
+    shape: vec4<f32>,
     clip: vec4<f32>,
     radii: vec4<f32>,
     color: vec4<f32>,
-    color2: vec4<f32>,
     border_color: vec4<f32>,
     uv: vec4<f32>,
+    params: vec4<f32>,
     border_width: f32,
     kind: u32,
     gradient: u32,
     flags: u32,
+    clip_index: u32,
+    pad0: u32,
+    pad1: u32,
+    pad2: u32,
 };
 
 struct DrawArgs {
@@ -47,7 +52,15 @@ fn is_visible(index: u32) -> bool {
     if (instance.rect.z <= 0.0 || instance.rect.w <= 0.0) {
         return false;
     }
-    if (instance.color.a <= 0.0 && instance.color2.a <= 0.0 && instance.border_color.a <= 0.0) {
+    if (instance.kind == 0u) {
+        if (
+            instance.gradient == 0u
+            && instance.color.a <= 0.0
+            && instance.border_color.a <= 0.0
+        ) {
+            return false;
+        }
+    } else if (instance.color.a <= 0.0 && instance.border_color.a <= 0.0) {
         return false;
     }
     let left = max(instance.rect.x, instance.clip.x);

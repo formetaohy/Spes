@@ -9,7 +9,8 @@ pub use document::{Document, DocumentChange};
 pub use node::{Binding, Node, NodeId, NodeKind, ResolvedNode};
 pub use parse::{DocumentFile, parse_document};
 pub use style::{
-    Align, Background, Dimension, Direction, Display, Easing, GradientDirection, Insets, Justify,
-    Overflow, Position, Role, Spring, StateFlags, StateStyles, Style, StylePatch, TextAlign,
-    TextStyle, TextWrap, Transition, VisualStyle,
+    Align, Background, BoxShadow, Dimension, Direction, Display, Easing, Gradient,
+    GradientDirection, GradientStop, ImageBackground, ImageFit, Insets, Justify, Overflow,
+    Position, Role, Spring, StateFlags, StateStyles, Style, StylePatch, TextAlign, TextStyle,
+    TextWrap, Transition, VisualStyle,
 };

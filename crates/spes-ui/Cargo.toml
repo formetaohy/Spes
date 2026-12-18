@@ -13,6 +13,7 @@ workspace = true
 spes-data = { workspace = true }
 spes-document = { workspace = true }
 spes-geometry = { workspace = true }
+spes-image = { workspace = true }
 spes-input = { workspace = true }
 spes-layout = { workspace = true }
 spes-paint = { workspace = true }

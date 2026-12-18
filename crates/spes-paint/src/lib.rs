@@ -1,39 +1,72 @@
 use bytemuck::{Pod, Zeroable};
 use spes_color::Color;
 use spes_document::{
-    Background, Document, GradientDirection, NodeId, NodeKind, Overflow, ResolvedNode, Role, Style,
+    Background, BoxShadow, Document, Gradient, GradientDirection, ImageBackground, ImageFit,
+    NodeId, NodeKind, Overflow, ResolvedNode, Role, Style,
 };
 use spes_geometry::{Corners, Edges, Point, Rect, Size};
+use spes_image::{AtlasImage, ImageAtlas, ImageIntrinsic, ImageStore};
 use spes_layout::{LayoutEngine, text_format};
 use spes_text::{GlyphAtlas, ShapedGlyph, TextEditor, TextEngine};
 use std::collections::HashMap;
 
 pub const KIND_RECT: u32 = 0;
 pub const KIND_GLYPH: u32 = 1;
-pub const GRADIENT_NONE: u32 = 0;
-pub const GRADIENT_VERTICAL: u32 = 1;
-pub const GRADIENT_HORIZONTAL: u32 = 2;
+pub const KIND_IMAGE: u32 = 2;
+pub const KIND_SHADOW: u32 = 3;
 pub const FLAG_COLOR_GLYPH: u32 = 1;
 
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Pod, Zeroable)]
 pub struct Instance {
     pub rect: [f32; 4],
+    pub shape: [f32; 4],
     pub clip: [f32; 4],
     pub radii: [f32; 4],
     pub color: [f32; 4],
-    pub color2: [f32; 4],
     pub border_color: [f32; 4],
     pub uv: [f32; 4],
+    pub params: [f32; 4],
     pub border_width: f32,
     pub kind: u32,
     pub gradient: u32,
     pub flags: u32,
+    pub clip_index: u32,
+    pub pad: [u32; 3],
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Pod, Zeroable)]
+pub struct ClipData {
+    pub rect: [f32; 4],
+    pub radii: [f32; 4],
+    pub parent: u32,
+    pub pad: [u32; 3],
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Pod, Zeroable)]
+pub struct GradientInfo {
+    pub first_stop: u32,
+    pub stop_count: u32,
+    pub angle: f32,
+    pub kind: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Pod, Zeroable)]
+pub struct GradientStopData {
+    pub position: f32,
+    pub pad: [f32; 3],
+    pub color: [f32; 4],
 }
 
 #[derive(Clone, Debug, Default)]
 pub struct Scene {
     instances: Vec<Instance>,
+    clips: Vec<ClipData>,
+    gradients: Vec<GradientInfo>,
+    gradient_stops: Vec<GradientStopData>,
 }
 
 impl Scene {
@@ -45,12 +78,27 @@ impl Scene {
         &self.instances
     }
 
+    pub fn clips(&self) -> &[ClipData] {
+        &self.clips
+    }
+
+    pub fn gradients(&self) -> &[GradientInfo] {
+        &self.gradients
+    }
+
+    pub fn gradient_stops(&self) -> &[GradientStopData] {
+        &self.gradient_stops
+    }
+
     pub fn is_empty(&self) -> bool {
         self.instances.is_empty()
     }
 
     pub fn clear(&mut self) {
         self.instances.clear();
+        self.clips.clear();
+        self.gradients.clear();
+        self.gradient_stops.clear();
     }
 }
 
@@ -62,6 +110,8 @@ pub struct PaintInput<'a> {
     pub focused: Option<NodeId>,
     pub text: &'a mut TextEngine,
     pub atlas: &'a mut GlyphAtlas,
+    pub images: &'a ImageStore,
+    pub image_atlas: &'a mut ImageAtlas,
     pub scale: f32,
     pub viewport: Size,
 }
@@ -74,9 +124,17 @@ pub struct Painter<'a> {
     focused: Option<NodeId>,
     text: &'a mut TextEngine,
     atlas: &'a mut GlyphAtlas,
+    images: &'a ImageStore,
+    image_atlas: &'a mut ImageAtlas,
     scale: f32,
     viewport: Size,
     scene: Scene,
+}
+
+#[derive(Clone, Copy)]
+struct ClipState {
+    bounds: Rect,
+    index: u32,
 }
 
 impl<'a> Painter<'a> {
@@ -89,6 +147,8 @@ impl<'a> Painter<'a> {
             focused: input.focused,
             text: input.text,
             atlas: input.atlas,
+            images: input.images,
+            image_atlas: input.image_atlas,
             scale: input.scale,
             viewport: input.viewport,
             scene: Scene::new(),
@@ -97,12 +157,23 @@ impl<'a> Painter<'a> {
 
     pub fn paint(mut self) -> Scene {
         self.atlas.begin_frame();
-        let clip = Rect::new(0.0, 0.0, self.viewport.width, self.viewport.height);
+        self.image_atlas.begin_frame();
+        let viewport = Rect::new(0.0, 0.0, self.viewport.width, self.viewport.height);
+        self.scene.clips.push(ClipData {
+            rect: viewport.as_array(),
+            radii: [0.0; 4],
+            parent: u32::MAX,
+            pad: [0; 3],
+        });
+        let clip = ClipState {
+            bounds: viewport,
+            index: 0,
+        };
         self.paint_node(self.document.root(), clip);
         self.scene
     }
 
-    fn paint_node(&mut self, id: NodeId, clip: Rect) {
+    fn paint_node(&mut self, id: NodeId, clip: ClipState) {
         let resolved = self.resolved.get(&id).expect("every node is resolved");
         if !resolved.visible {
             return;
@@ -117,59 +188,44 @@ impl<'a> Painter<'a> {
             || style.border_width.right > 0.0
             || style.border_width.bottom > 0.0
             || style.border_width.left > 0.0;
-        if (!matches!(style.background, Background::None) || has_border) && !rect.is_empty() {
-            let (color, color2, gradient) = match style.background {
-                Background::None => ([0.0; 4], [0.0; 4], GRADIENT_NONE),
-                Background::Solid(color) => {
-                    (color.linear_array(), color.linear_array(), GRADIENT_NONE)
+        if !rect.is_empty() {
+            for shadow in &style.shadows {
+                self.emit_shadow(rect, style, shadow, clip);
+            }
+            match &style.background {
+                Background::None => {
+                    if has_border {
+                        self.emit_rect(rect, style, None, 0, clip);
+                    }
                 }
-                Background::Gradient {
-                    from,
-                    to,
-                    direction,
-                } => (
-                    from.linear_array(),
-                    to.linear_array(),
-                    match direction {
-                        GradientDirection::Horizontal => GRADIENT_HORIZONTAL,
-                        GradientDirection::Vertical => GRADIENT_VERTICAL,
-                    },
-                ),
-            };
-            let border_width = if has_border {
-                let widths = [
-                    style.border_width.top,
-                    style.border_width.right,
-                    style.border_width.bottom,
-                    style.border_width.left,
-                ];
-                let minimum = widths.iter().copied().fold(f32::INFINITY, f32::min);
-                let maximum = widths.iter().copied().fold(0.0_f32, f32::max);
-                assert!(
-                    (maximum - minimum).abs() < f32::EPSILON,
-                    "per-edge border widths are not supported by the rounded rect shader"
-                );
-                maximum
-            } else {
-                0.0
-            };
-            self.scene.instances.push(Instance {
-                rect: rect.as_array(),
-                clip: clip.as_array(),
-                radii: style.radius.as_array(),
-                color,
-                color2,
-                border_color: style.border_color.linear_array(),
-                uv: [0.0; 4],
-                border_width,
-                kind: KIND_RECT,
-                gradient,
-                flags: 0,
-            });
+                Background::Solid(color) => {
+                    self.emit_rect(rect, style, Some(*color), 0, clip);
+                }
+                Background::Gradient(gradient) => {
+                    let index = self.add_gradient(gradient);
+                    let first = gradient.stops[0].color;
+                    self.emit_rect(rect, style, Some(first), index, clip);
+                }
+                Background::Image(image) => {
+                    self.paint_image(rect, style, image, clip);
+                    if has_border {
+                        self.emit_rect(rect, style, None, 0, clip);
+                    }
+                }
+            }
         }
         let content_clip = if matches!(style.overflow, Overflow::Hidden | Overflow::Scroll) {
-            clip.intersection(rect.inset(style.border_width))
-                .unwrap_or(Rect::ZERO)
+            let content = rect.inset(style.border_width);
+            let radii = style.clip_radius();
+            let bounds = clip.bounds.intersection(content).unwrap_or(Rect::ZERO);
+            let index = self.scene.clips.len() as u32;
+            self.scene.clips.push(ClipData {
+                rect: content.as_array(),
+                radii: radii.as_array(),
+                parent: clip.index,
+                pad: [0; 3],
+            });
+            ClipState { bounds, index }
         } else {
             clip
         };
@@ -212,14 +268,273 @@ impl<'a> Painter<'a> {
         }
     }
 
-    fn paint_scrollbar(&mut self, id: NodeId, rect: Rect, style: &Style, clip: Rect) {
+    fn add_gradient(&mut self, gradient: &Gradient) -> u32 {
+        assert!(
+            !gradient.stops.is_empty(),
+            "a gradient has at least one stop"
+        );
+        let first_stop = self.scene.gradient_stops.len() as u32;
+        for stop in &gradient.stops {
+            self.scene.gradient_stops.push(GradientStopData {
+                position: stop.position,
+                pad: [0.0; 3],
+                color: stop.color.linear_array(),
+            });
+        }
+        let degrees = match gradient.direction {
+            GradientDirection::Horizontal => 90.0,
+            GradientDirection::Vertical => 180.0,
+            GradientDirection::Angle(degrees) => degrees,
+        };
+        let index = self.scene.gradients.len() as u32 + 1;
+        self.scene.gradients.push(GradientInfo {
+            first_stop,
+            stop_count: gradient.stops.len() as u32,
+            angle: degrees.to_radians(),
+            kind: 0,
+        });
+        index
+    }
+
+    fn border_width(style: &Style) -> f32 {
+        let widths = [
+            style.border_width.top,
+            style.border_width.right,
+            style.border_width.bottom,
+            style.border_width.left,
+        ];
+        let minimum = widths.iter().copied().fold(f32::INFINITY, f32::min);
+        let maximum = widths.iter().copied().fold(0.0_f32, f32::max);
+        if maximum == 0.0 {
+            return 0.0;
+        }
+        assert!(
+            (maximum - minimum).abs() < f32::EPSILON,
+            "per-edge border widths are not supported by the rounded rect shader"
+        );
+        maximum
+    }
+
+    fn emit_rect(
+        &mut self,
+        rect: Rect,
+        style: &Style,
+        fill: Option<Color>,
+        gradient: u32,
+        clip: ClipState,
+    ) {
+        let color = fill.unwrap_or(Color::TRANSPARENT).linear_array();
+        self.scene.instances.push(Instance {
+            rect: rect.as_array(),
+            shape: rect.as_array(),
+            clip: clip.bounds.as_array(),
+            radii: style.radius.as_array(),
+            color,
+            border_color: style.border_color.linear_array(),
+            uv: [0.0; 4],
+            params: [0.0; 4],
+            border_width: Self::border_width(style),
+            kind: KIND_RECT,
+            gradient,
+            flags: 0,
+            clip_index: clip.index,
+            pad: [0; 3],
+        });
+    }
+
+    fn emit_shadow(&mut self, rect: Rect, style: &Style, shadow: &BoxShadow, clip: ClipState) {
+        if shadow.color.a <= 0.0 {
+            return;
+        }
+        let spread = shadow.spread;
+        let shape = Rect::new(
+            rect.origin.x + shadow.x - spread,
+            rect.origin.y + shadow.y - spread,
+            rect.size.width + spread * 2.0,
+            rect.size.height + spread * 2.0,
+        );
+        if shape.is_empty() {
+            return;
+        }
+        let radii = Corners {
+            top_left: (style.radius.top_left + spread).max(0.0),
+            top_right: (style.radius.top_right + spread).max(0.0),
+            bottom_right: (style.radius.bottom_right + spread).max(0.0),
+            bottom_left: (style.radius.bottom_left + spread).max(0.0),
+        };
+        let padding = shadow.blur * 1.5 + 1.0;
+        let quad = Rect::new(
+            shape.origin.x - padding,
+            shape.origin.y - padding,
+            shape.size.width + padding * 2.0,
+            shape.size.height + padding * 2.0,
+        );
+        self.scene.instances.push(Instance {
+            rect: quad.as_array(),
+            shape: shape.as_array(),
+            clip: clip.bounds.as_array(),
+            radii: radii.as_array(),
+            color: shadow.color.linear_array(),
+            border_color: [0.0; 4],
+            uv: [0.0; 4],
+            params: [shadow.blur, 0.0, 0.0, 0.0],
+            border_width: 0.0,
+            kind: KIND_SHADOW,
+            gradient: 0,
+            flags: 0,
+            clip_index: clip.index,
+            pad: [0; 3],
+        });
+    }
+
+    fn paint_image(&mut self, rect: Rect, style: &Style, image: &ImageBackground, clip: ClipState) {
+        let intrinsic = self
+            .images
+            .intrinsic(&image.source)
+            .unwrap_or_else(|| panic!("the image {:?} is registered", image.source));
+        let slice = image.slice;
+        if slice.top > 0.0 || slice.right > 0.0 || slice.bottom > 0.0 || slice.left > 0.0 {
+            self.paint_nine_slice(rect, style, image, intrinsic, clip);
+            return;
+        }
+        let (draw_rect, fractions, fitted) = match image.fit {
+            ImageFit::Fill => (rect, [0.0, 0.0, 1.0, 1.0], rect.size),
+            ImageFit::Contain => {
+                let scale = (rect.size.width / intrinsic.size.width)
+                    .min(rect.size.height / intrinsic.size.height);
+                let fitted = Size::new(intrinsic.size.width * scale, intrinsic.size.height * scale);
+                let draw_rect = Rect::new(
+                    rect.origin.x + (rect.size.width - fitted.width) * 0.5,
+                    rect.origin.y + (rect.size.height - fitted.height) * 0.5,
+                    fitted.width,
+                    fitted.height,
+                );
+                (draw_rect, [0.0, 0.0, 1.0, 1.0], fitted)
+            }
+            ImageFit::Cover => {
+                let scale = (rect.size.width / intrinsic.size.width)
+                    .max(rect.size.height / intrinsic.size.height);
+                let fitted = Size::new(intrinsic.size.width * scale, intrinsic.size.height * scale);
+                let u0 = ((1.0 - rect.size.width / fitted.width) * 0.5).max(0.0);
+                let v0 = ((1.0 - rect.size.height / fitted.height) * 0.5).max(0.0);
+                (rect, [u0, v0, 1.0 - u0, 1.0 - v0], fitted)
+            }
+        };
+        let target = intrinsic.vector.then(|| pixel_size(fitted, self.scale));
+        let tile = self.image_atlas.image(self.images, &image.source, target);
+        let uv = crop_uv(tile, fractions);
+        self.emit_image_quad(draw_rect, rect, style.radius, uv, clip);
+    }
+
+    fn paint_nine_slice(
+        &mut self,
+        rect: Rect,
+        style: &Style,
+        image: &ImageBackground,
+        intrinsic: ImageIntrinsic,
+        clip: ClipState,
+    ) {
+        let slice = image.slice;
+        let target = intrinsic.vector.then(|| pixel_size(rect.size, self.scale));
+        let tile = self.image_atlas.image(self.images, &image.source, target);
+        let base = if intrinsic.vector {
+            rect.size
+        } else {
+            intrinsic.size
+        };
+        let base_left = slice.left / base.width;
+        let base_right = slice.right / base.width;
+        let base_top = slice.top / base.height;
+        let base_bottom = slice.bottom / base.height;
+        let horizontal = slice.left + slice.right;
+        let vertical = slice.top + slice.bottom;
+        let factor_x = if horizontal > rect.size.width {
+            rect.size.width / horizontal
+        } else {
+            1.0
+        };
+        let factor_y = if vertical > rect.size.height {
+            rect.size.height / vertical
+        } else {
+            1.0
+        };
+        let left = slice.left * factor_x;
+        let right = slice.right * factor_x;
+        let top = slice.top * factor_y;
+        let bottom = slice.bottom * factor_y;
+        let src_left = base_left * factor_x;
+        let src_right = base_right * factor_x;
+        let src_top = base_top * factor_y;
+        let src_bottom = base_bottom * factor_y;
+        let xs = [
+            rect.origin.x,
+            rect.origin.x + left,
+            rect.right() - right,
+            rect.right(),
+        ];
+        let ys = [
+            rect.origin.y,
+            rect.origin.y + top,
+            rect.bottom() - bottom,
+            rect.bottom(),
+        ];
+        let us = [0.0, src_left, 1.0 - src_right, 1.0];
+        let vs = [0.0, src_top, 1.0 - src_bottom, 1.0];
+        for row in 0..3 {
+            for column in 0..3 {
+                let piece = Rect::new(
+                    xs[column],
+                    ys[row],
+                    xs[column + 1] - xs[column],
+                    ys[row + 1] - ys[row],
+                );
+                if piece.is_empty() {
+                    continue;
+                }
+                let uv = [
+                    mix(tile.uv[0], tile.uv[2], us[column]),
+                    mix(tile.uv[1], tile.uv[3], vs[row]),
+                    mix(tile.uv[0], tile.uv[2], us[column + 1]),
+                    mix(tile.uv[1], tile.uv[3], vs[row + 1]),
+                ];
+                self.emit_image_quad(piece, rect, style.radius, uv, clip);
+            }
+        }
+    }
+
+    fn emit_image_quad(
+        &mut self,
+        quad: Rect,
+        shape: Rect,
+        radii: Corners,
+        uv: [f32; 4],
+        clip: ClipState,
+    ) {
+        self.scene.instances.push(Instance {
+            rect: quad.as_array(),
+            shape: shape.as_array(),
+            clip: clip.bounds.as_array(),
+            radii: radii.as_array(),
+            color: [1.0; 4],
+            border_color: [0.0; 4],
+            uv,
+            params: [0.0; 4],
+            border_width: 0.0,
+            kind: KIND_IMAGE,
+            gradient: 0,
+            flags: 0,
+            clip_index: clip.index,
+            pad: [0; 3],
+        });
+    }
+
+    fn paint_scrollbar(&mut self, id: NodeId, rect: Rect, style: &Style, clip: ClipState) {
         let range = self.layout.scroll_range(id);
         if range.width <= 0.0 && range.height <= 0.0 {
             return;
         }
         let track = rect.inset(style.border_width);
-        let clip = clip.intersection(track).unwrap_or(Rect::ZERO);
-        if clip.is_empty() {
+        if clip.bounds.intersection(track).is_none() {
             return;
         }
         let offset = self.layout.scroll_offset(id);
@@ -278,7 +593,7 @@ struct TextDraw<'a> {
     content: &'a str,
     rect: Rect,
     style: &'a Style,
-    clip: Rect,
+    clip: ClipState,
 }
 
 struct EditorDraw<'a> {
@@ -287,7 +602,7 @@ struct EditorDraw<'a> {
     expected: &'a str,
     rect: Rect,
     style: &'a Style,
-    clip: Rect,
+    clip: ClipState,
 }
 
 impl Brush<'_> {
@@ -365,7 +680,7 @@ impl Brush<'_> {
         }
     }
 
-    fn glyph(&mut self, glyph: &ShapedGlyph, color: Color, origin: Point, clip: Rect) {
+    fn glyph(&mut self, glyph: &ShapedGlyph, color: Color, origin: Point, clip: ClipState) {
         let physical = glyph.glyph.physical((0.0, glyph.line_y), self.scale);
         let entry = self.atlas.glyph(self.text, physical.cache_key);
         if entry.width == 0 || entry.height == 0 {
@@ -375,34 +690,41 @@ impl Brush<'_> {
         let y = origin.y + (physical.y - entry.top) as f32 / self.scale;
         let width = entry.width as f32 / self.scale;
         let height = entry.height as f32 / self.scale;
+        let rect = [x, y, width, height];
         self.scene.instances.push(Instance {
-            rect: [x, y, width, height],
-            clip: clip.as_array(),
+            rect,
+            shape: rect,
+            clip: clip.bounds.as_array(),
             radii: [0.0; 4],
             color: color.linear_array(),
-            color2: [0.0; 4],
             border_color: [0.0; 4],
             uv: entry.uv,
+            params: [0.0; 4],
             border_width: 0.0,
             kind: KIND_GLYPH,
-            gradient: GRADIENT_NONE,
+            gradient: 0,
             flags: if entry.color { FLAG_COLOR_GLYPH } else { 0 },
+            clip_index: clip.index,
+            pad: [0; 3],
         });
     }
 
-    fn solid_rect(&mut self, rect: Rect, clip: Rect, color: Color, radius: Corners) {
+    fn solid_rect(&mut self, rect: Rect, clip: ClipState, color: Color, radius: Corners) {
         self.scene.instances.push(Instance {
             rect: rect.as_array(),
-            clip: clip.as_array(),
+            shape: rect.as_array(),
+            clip: clip.bounds.as_array(),
             radii: radius.as_array(),
             color: color.linear_array(),
-            color2: color.linear_array(),
             border_color: [0.0; 4],
             uv: [0.0; 4],
+            params: [0.0; 4],
             border_width: 0.0,
             kind: KIND_RECT,
-            gradient: GRADIENT_NONE,
+            gradient: 0,
             flags: 0,
+            clip_index: clip.index,
+            pad: [0; 3],
         });
     }
 }
@@ -414,6 +736,26 @@ fn content_rect(rect: Rect, style: &Style) -> Rect {
         bottom: style.border_width.bottom + style.padding.bottom,
         left: style.border_width.left + style.padding.left,
     })
+}
+
+fn pixel_size(size: Size, scale: f32) -> Size {
+    Size::new(
+        (size.width * scale).round().max(1.0),
+        (size.height * scale).round().max(1.0),
+    )
+}
+
+fn mix(start: f32, end: f32, t: f32) -> f32 {
+    start + (end - start) * t
+}
+
+fn crop_uv(tile: AtlasImage, fractions: [f32; 4]) -> [f32; 4] {
+    [
+        mix(tile.uv[0], tile.uv[2], fractions[0]),
+        mix(tile.uv[1], tile.uv[3], fractions[1]),
+        mix(tile.uv[0], tile.uv[2], fractions[2]),
+        mix(tile.uv[1], tile.uv[3], fractions[3]),
+    ]
 }
 
 trait LinearArray {
@@ -431,10 +773,51 @@ mod tests {
     use super::*;
     use spes_data::Store;
     use spes_document::parse_document;
+    use spes_image::{ImageData, ImageSource};
     use spes_layout::LayoutEngine;
 
+    fn paint_document(
+        text: &str,
+        width: f32,
+        height: f32,
+        configure: impl FnOnce(&mut ImageStore),
+    ) -> (Scene, HashMap<NodeId, Rect>) {
+        let file = parse_document(text);
+        let store = Store::new(file.data);
+        let resolved = file.document.resolve(&store);
+        let mut text_engine = TextEngine::new();
+        let mut atlas = GlyphAtlas::new(256);
+        let mut images = ImageStore::new();
+        configure(&mut images);
+        let mut image_atlas = ImageAtlas::new(256);
+        let mut layout = LayoutEngine::new();
+        layout.rebuild(
+            &file.document,
+            &resolved,
+            &mut text_engine,
+            Size::new(width, height),
+        );
+        let rects = layout.rects().clone();
+        let mut editors = HashMap::new();
+        let scene = Painter::new(PaintInput {
+            document: &file.document,
+            resolved: &resolved,
+            layout: &layout,
+            editors: &mut editors,
+            focused: None,
+            text: &mut text_engine,
+            atlas: &mut atlas,
+            images: &images,
+            image_atlas: &mut image_atlas,
+            scale: 1.0,
+            viewport: Size::new(width, height),
+        })
+        .paint();
+        (scene, rects)
+    }
+
     #[test]
-    fn paints_backgrounds_in_tree_order_with_clipping() {
+    fn paints_backgrounds_in_tree_order_with_rounded_clipping() {
         let file = parse_document(
             r##"
             [ui]
@@ -447,6 +830,7 @@ mod tests {
             width = 100
             height = 100
             overflow = "hidden"
+            radius = 12
             background = "#00ff00"
 
             [[ui.children.children]]
@@ -468,6 +852,8 @@ mod tests {
             Size::new(200.0, 100.0),
         );
         let mut editors = HashMap::new();
+        let images = ImageStore::new();
+        let mut image_atlas = ImageAtlas::new(256);
         let scene = Painter::new(PaintInput {
             document: &file.document,
             resolved: &resolved,
@@ -476,14 +862,83 @@ mod tests {
             focused: None,
             text: &mut text,
             atlas: &mut atlas,
+            images: &images,
+            image_atlas: &mut image_atlas,
             scale: 1.0,
             viewport: Size::new(200.0, 100.0),
         })
         .paint();
         assert_eq!(scene.instances().len(), 3);
-        assert_eq!(scene.instances()[0].clip, [0.0, 0.0, 200.0, 100.0]);
-        assert_eq!(scene.instances()[1].clip, [0.0, 0.0, 200.0, 100.0]);
+        assert_eq!(scene.clips().len(), 2);
+        assert_eq!(scene.instances()[0].clip_index, 0);
+        assert_eq!(scene.instances()[1].clip_index, 0);
+        assert_eq!(scene.instances()[2].clip_index, 1);
         assert_eq!(scene.instances()[2].clip, [0.0, 0.0, 100.0, 100.0]);
+        assert_eq!(scene.clips()[1].radii, [12.0, 12.0, 12.0, 12.0]);
+        assert_eq!(scene.clips()[1].parent, 0);
+    }
+
+    #[test]
+    fn paints_shadows_multi_stop_gradients_and_images() {
+        let source = r##"
+            [ui]
+            width = 200
+            height = 100
+            direction = "column"
+
+            [[ui.children]]
+            name = "gradient"
+            width = 100
+            height = 40
+            box_shadow = { x = 2, y = 4, blur = 8, spread = 1, color = "#00000080" }
+            background = { stops = [
+                { position = 0, color = "#ff0000" },
+                { position = 0.5, color = "#00ff00" },
+                { position = 1, color = "#0000ff" },
+            ], angle = 45 }
+
+            [[ui.children]]
+            name = "image"
+            width = 40
+            height = 40
+            background = { image = "tile", fit = "fill" }
+
+            [[ui.children]]
+            name = "nine"
+            width = 60
+            height = 60
+            background = { image = "tile", slice = 8 }
+            "##;
+        let (scene, _) = paint_document(source, 200.0, 100.0, |images| {
+            images.insert(
+                "tile",
+                ImageSource::Raster(ImageData::new(16, 16, vec![128; 16 * 16 * 4])),
+            );
+        });
+        let shadows: Vec<&Instance> = scene
+            .instances()
+            .iter()
+            .filter(|instance| instance.kind == KIND_SHADOW)
+            .collect();
+        assert_eq!(shadows.len(), 1);
+        assert!(shadows[0].color[3] > 0.4);
+        assert_eq!(scene.gradients().len(), 1);
+        assert_eq!(scene.gradients()[0].stop_count, 3);
+        assert_eq!(scene.gradient_stops().len(), 3);
+        let gradient = scene
+            .instances()
+            .iter()
+            .find(|instance| instance.gradient == 1)
+            .unwrap();
+        assert_eq!(gradient.gradient, 1);
+        assert_eq!(
+            scene
+                .instances()
+                .iter()
+                .filter(|instance| instance.kind == KIND_IMAGE)
+                .count(),
+            10
+        );
     }
 
     #[test]
@@ -513,6 +968,8 @@ mod tests {
             Size::new(200.0, 100.0),
         );
         let mut editors = HashMap::new();
+        let images = ImageStore::new();
+        let mut image_atlas = ImageAtlas::new(256);
         let scene = Painter::new(PaintInput {
             document: &file.document,
             resolved: &resolved,
@@ -521,6 +978,8 @@ mod tests {
             focused: None,
             text: &mut text,
             atlas: &mut atlas,
+            images: &images,
+            image_atlas: &mut image_atlas,
             scale: 1.0,
             viewport: Size::new(200.0, 100.0),
         })

@@ -3,6 +3,7 @@ pub use spes_data as data;
 pub use spes_document as document;
 pub use spes_geometry as geometry;
 pub use spes_gpu as gpu;
+pub use spes_image as image;
 pub use spes_input as input;
 pub use spes_layout as layout;
 pub use spes_paint as paint;
@@ -79,7 +80,17 @@ mod tests {
             );
             let target = Offscreen::new(gpu.device(), 192, 120);
             let mut renderer = Renderer::new(&gpu, Offscreen::format());
-            renderer.render(&gpu, target.view(), viewport, 1.0, ui.scene(), ui.atlas());
+            renderer.render_with_images(
+                &gpu,
+                target.view(),
+                viewport,
+                1.0,
+                crate::render::RenderFrame {
+                    scene: ui.scene(),
+                    atlas: ui.atlas(),
+                    images: Some(ui.image_atlas()),
+                },
+            );
             let first = target.read_rgba8(&gpu);
             let background = pixel(&first, 192, 180, 110);
             assert!(
@@ -107,13 +118,33 @@ mod tests {
                 ui.resolved(label).unwrap().text.as_deref(),
                 Some("100 items")
             );
-            renderer.render(&gpu, target.view(), viewport, 1.0, ui.scene(), ui.atlas());
+            renderer.render_with_images(
+                &gpu,
+                target.view(),
+                viewport,
+                1.0,
+                crate::render::RenderFrame {
+                    scene: ui.scene(),
+                    atlas: ui.atlas(),
+                    images: Some(ui.image_atlas()),
+                },
+            );
             let second = target.read_rgba8(&gpu);
             assert_ne!(first, second, "the second frame reflects the new data");
             ui.store_mut()
                 .set(&Path::parse("show_panel"), Value::Bool(false));
             ui.update();
-            renderer.render(&gpu, target.view(), viewport, 1.0, ui.scene(), ui.atlas());
+            renderer.render_with_images(
+                &gpu,
+                target.view(),
+                viewport,
+                1.0,
+                crate::render::RenderFrame {
+                    scene: ui.scene(),
+                    atlas: ui.atlas(),
+                    images: Some(ui.image_atlas()),
+                },
+            );
             let third = target.read_rgba8(&gpu);
             let hidden = pixel(&third, 192, 24, 20);
             assert!(hidden[0] < 40, "panel hidden {hidden:?}");
