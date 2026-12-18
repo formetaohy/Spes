@@ -1,4 +1,6 @@
-use crate::engine::{ShapedGlyph, TextEngine, TextFormat, alignment, wrap};
+use crate::engine::{
+    ShapedDecoration, ShapedGlyph, TextEngine, TextFormat, alignment, collect_decorations, wrap,
+};
 use cosmic_text::{
     Action, Buffer, Cursor, Edit, Editor, LayoutRun, Metrics, Motion, Selection, Shaping,
 };
@@ -22,6 +24,7 @@ pub enum EditorMotion {
 pub struct EditorLayout {
     pub size: Size,
     pub glyphs: Vec<ShapedGlyph>,
+    pub decorations: Vec<ShapedDecoration>,
     pub selection: Vec<Rect>,
     pub preedit: Vec<Rect>,
     pub caret: Option<Rect>,
@@ -263,10 +266,13 @@ impl TextEditor {
         let mut result = EditorLayout {
             size: Size::ZERO,
             glyphs: Vec::new(),
+            decorations: Vec::new(),
             selection: Vec::new(),
             preedit: Vec::new(),
             caret: None,
         };
+        let format = self.format.clone();
+        let formats = [&format];
         self.editor.with_buffer(|buffer| {
             let fallback_width = buffer.size().0.unwrap_or(0.0);
             for run in buffer.layout_runs() {
@@ -278,6 +284,9 @@ impl TextEditor {
                         line_y: run.line_y,
                     });
                 }
+                result
+                    .decorations
+                    .extend(collect_decorations(&run, &formats));
                 if let Some((start, end)) = selection {
                     append_highlights(&mut result.selection, &run, start, end, fallback_width);
                 }

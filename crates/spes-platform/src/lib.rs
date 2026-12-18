@@ -50,6 +50,10 @@ pub trait Application: 'static {
     fn event(&mut self, event: UiEvent, context: &mut RuntimeContext) {
         let _ = (event, context);
     }
+
+    fn frame(&mut self, stats: &spes_render::FrameStats) {
+        let _ = stats;
+    }
 }
 
 enum FrameOutcome {
@@ -310,6 +314,7 @@ impl<A: Application> Runtime<A> {
                         images: Some(ui.image_atlas()),
                     },
                 );
+                application.frame(renderer.stats());
                 gpu.queue().present(frame);
                 FrameOutcome::Rendered
             }

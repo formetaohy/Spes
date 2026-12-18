@@ -1,8 +1,9 @@
 struct Uniforms {
-    physical_size: vec2<f32>,
-    direction: vec2<f32>,
+    target_origin: vec2<f32>,
+    target_size: vec2<f32>,
     source_origin: vec2<f32>,
-    source_span: vec2<f32>,
+    source_size: vec2<f32>,
+    direction: vec2<f32>,
     sigma: f32,
     pad0: f32,
     pad1: f32,
@@ -32,16 +33,26 @@ fn vs_main(@builtin(vertex_index) vertex: u32) -> VertexOut {
     return out;
 }
 
+fn sample_source(global_position: vec2<f32>) -> vec4<f32> {
+    if (params.source_size.x <= 0.0 || params.source_size.y <= 0.0) {
+        return vec4<f32>(0.0);
+    }
+    let uv = (global_position - params.source_origin) / params.source_size;
+    if (uv.x < 0.0 || uv.y < 0.0 || uv.x > 1.0 || uv.y > 1.0) {
+        return vec4<f32>(0.0);
+    }
+    return textureSampleLevel(source_texture, tex_sampler, uv, 0.0);
+}
+
 @fragment
 fn fs_main(input: VertexOut) -> @location(0) vec4<f32> {
     let sigma = max(params.sigma, 0.0001);
     let support = ceil(3.0 * sigma);
     let stride = max(1.0, support / 32.0);
     let tap_count = u32(ceil(support / stride));
-    let base = params.source_origin + input.uv * params.source_span;
-    let step_uv = params.direction * params.source_span * (stride / params.physical_size);
+    let global_position = params.target_origin + input.uv * params.target_size;
     let inverse = 1.0 / (2.0 * sigma * sigma);
-    var total = textureSampleLevel(source_texture, tex_sampler, base, 0.0);
+    var total = sample_source(global_position);
     var weight_sum = 1.0;
     var tap = 1u;
     loop {
@@ -50,12 +61,9 @@ fn fs_main(input: VertexOut) -> @location(0) vec4<f32> {
         }
         let distance = f32(tap) * stride;
         let weight = exp(-distance * distance * inverse);
-        let delta = step_uv * f32(tap);
+        let offset = params.direction * distance;
         total = total
-            + (
-                textureSampleLevel(source_texture, tex_sampler, base + delta, 0.0)
-                + textureSampleLevel(source_texture, tex_sampler, base - delta, 0.0)
-            )
+            + (sample_source(global_position + offset) + sample_source(global_position - offset))
                 * weight;
         weight_sum = weight_sum + 2.0 * weight;
         tap = tap + 1u;

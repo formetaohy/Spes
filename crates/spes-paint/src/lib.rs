@@ -60,11 +60,14 @@ pub struct Backdrop {
 #[derive(Clone, Debug)]
 pub struct SceneLayer {
     pub clip_index: u32,
+    pub clip_bounds: Rect,
     pub opacity: f32,
     pub blur: f32,
     pub blend: BlendMode,
     pub backdrop: Option<Backdrop>,
     pub items: Vec<LayerItem>,
+    pub content_bounds: Rect,
+    pub bounds: Rect,
 }
 
 #[repr(C)]
@@ -143,6 +146,73 @@ impl Scene {
         self.gradient_stops.clear();
         self.layers.clear();
         self.batches.clear();
+    }
+
+    pub fn finalize_bounds(&mut self, viewport: Rect) {
+        let count = self.layers.len();
+        for index in (0..count).rev() {
+            let layer = &self.layers[index];
+            let clip = layer
+                .clip_bounds
+                .intersection(viewport)
+                .unwrap_or(Rect::ZERO);
+            let mut bounds = Rect::ZERO;
+            for item in &layer.items {
+                match *item {
+                    LayerItem::Draw(batch) => {
+                        let batch = self.batches[batch as usize];
+                        let start = batch.first as usize;
+                        let end = start + batch.count as usize;
+                        for instance in &self.instances[start..end] {
+                            let rect = Rect::new(
+                                instance.rect[0],
+                                instance.rect[1],
+                                instance.rect[2],
+                                instance.rect[3],
+                            );
+                            let clip_rect = Rect::new(
+                                instance.clip[0],
+                                instance.clip[1],
+                                instance.clip[2],
+                                instance.clip[3],
+                            );
+                            if let Some(visible) = rect.intersection(clip_rect) {
+                                bounds = union_rect(bounds, visible);
+                            }
+                        }
+                    }
+                    LayerItem::Layer(child) => {
+                        bounds = union_rect(bounds, self.layers[child as usize].bounds);
+                    }
+                }
+            }
+            let content = bounds.intersection(clip).unwrap_or(Rect::ZERO);
+            let mut effect = content;
+            if layer.blur > 0.0 && !content.is_empty() {
+                let padding = (layer.blur * 3.0).ceil();
+                let expanded = Rect::new(
+                    content.origin.x - padding,
+                    content.origin.y - padding,
+                    content.size.width + padding * 2.0,
+                    content.size.height + padding * 2.0,
+                );
+                effect = expanded.intersection(clip).unwrap_or(Rect::ZERO);
+            }
+            if let Some(backdrop) = layer.backdrop {
+                let shape = backdrop.shape.intersection(clip).unwrap_or(Rect::ZERO);
+                if !shape.is_empty() {
+                    effect = union_rect(effect, shape);
+                }
+            }
+            let (content_bounds, bounds) = if index == 0 {
+                (viewport, viewport)
+            } else {
+                (content, effect)
+            };
+            let layer = &mut self.layers[index];
+            layer.content_bounds = content_bounds;
+            layer.bounds = bounds;
+        }
     }
 
     fn push(&mut self, layer: usize, instance: Instance) {
@@ -227,11 +297,14 @@ impl<'a> Painter<'a> {
         let viewport = Rect::new(0.0, 0.0, self.viewport.width, self.viewport.height);
         self.scene.layers.push(SceneLayer {
             clip_index: 0,
+            clip_bounds: viewport,
             opacity: 1.0,
             blur: 0.0,
             blend: BlendMode::Normal,
             backdrop: None,
             items: Vec::new(),
+            content_bounds: viewport,
+            bounds: viewport,
         });
         self.scene.clips.push(ClipData {
             rect: viewport.as_array(),
@@ -244,6 +317,7 @@ impl<'a> Painter<'a> {
             index: 0,
         };
         self.paint_node(self.document.root(), clip);
+        self.scene.finalize_bounds(viewport);
         self.scene
     }
 
@@ -274,11 +348,14 @@ impl<'a> Painter<'a> {
             let parent = self.current_layer;
             self.scene.layers.push(SceneLayer {
                 clip_index: clip.index,
+                clip_bounds: clip.bounds,
                 opacity,
                 blur,
                 blend,
                 backdrop,
                 items: Vec::new(),
+                content_bounds: Rect::ZERO,
+                bounds: Rect::ZERO,
             });
             self.scene.layers[parent]
                 .items
@@ -770,6 +847,10 @@ impl Brush<'_> {
             for glyph in &shaped.glyphs {
                 self.glyph(glyph, draw.color, content_rect.origin, draw.clip);
             }
+            for decoration in &shaped.decorations {
+                let color = decoration.color.unwrap_or(draw.color);
+                self.decoration(decoration, color, content_rect.origin, draw.clip);
+            }
             return;
         }
         let formats: Vec<TextFormat> = draw
@@ -796,6 +877,29 @@ impl Brush<'_> {
                 .unwrap_or(draw.color);
             self.glyph(glyph, color, content_rect.origin, draw.clip);
         }
+        for decoration in &shaped.decorations {
+            let color = decoration
+                .color
+                .or_else(|| colors.get(decoration.metadata).copied())
+                .unwrap_or(draw.color);
+            self.decoration(decoration, color, content_rect.origin, draw.clip);
+        }
+    }
+
+    fn decoration(
+        &mut self,
+        decoration: &spes_text::ShapedDecoration,
+        color: Color,
+        origin: Point,
+        clip: ClipState,
+    ) {
+        let rect = Rect::new(
+            origin.x + decoration.rect.origin.x,
+            origin.y + decoration.rect.origin.y,
+            decoration.rect.size.width,
+            decoration.rect.size.height,
+        );
+        self.solid_rect(rect, clip, color, Corners::ZERO);
     }
 
     fn editor(&mut self, draw: EditorDraw<'_>) {
@@ -826,6 +930,10 @@ impl Brush<'_> {
         }
         for glyph in &layout.glyphs {
             self.glyph(glyph, draw.color, content_rect.origin, draw.clip);
+        }
+        for decoration in &layout.decorations {
+            let color = decoration.color.unwrap_or(draw.color);
+            self.decoration(decoration, color, content_rect.origin, draw.clip);
         }
         for underline in &layout.preedit {
             self.solid_rect(
@@ -930,6 +1038,20 @@ fn pixel_size(size: Size, scale: f32) -> Size {
 
 fn mix(start: f32, end: f32, t: f32) -> f32 {
     start + (end - start) * t
+}
+
+fn union_rect(a: Rect, b: Rect) -> Rect {
+    if a.is_empty() {
+        return b;
+    }
+    if b.is_empty() {
+        return a;
+    }
+    let left = a.origin.x.min(b.origin.x);
+    let top = a.origin.y.min(b.origin.y);
+    let right = a.right().max(b.right());
+    let bottom = a.bottom().max(b.bottom());
+    Rect::new(left, top, right - left, bottom - top)
 }
 
 fn crop_uv(tile: AtlasImage, fractions: [f32; 4]) -> [f32; 4] {
@@ -1235,6 +1357,63 @@ mod tests {
                 .any(|instance| instance.kind == KIND_GLYPH)
         );
         assert!(atlas.revision() > 1);
+    }
+
+    #[test]
+    fn bounds_layers_to_content_and_draws_text_decorations() {
+        let source = r##"
+            [ui]
+            width = 200
+            height = 160
+            background = "#000000"
+
+            [[ui.children]]
+            name = "group"
+            position = "absolute"
+            left = 120
+            top = 100
+            width = 30
+            height = 20
+            opacity = 0.5
+
+            [[ui.children.children]]
+            width = 30
+            height = 20
+            background = "#ffffff"
+
+            [[ui.children]]
+            name = "label"
+            position = "absolute"
+            left = 8
+            top = 8
+            width = 120
+            height = 32
+            text = "Hi"
+            color = "#ffffff"
+            font_size = 24
+            text_decoration = "underline"
+            text_decoration_color = "#ff0000"
+            "##;
+        let (scene, _) = paint_document(source, 200.0, 160.0, |_| {});
+        assert_eq!(scene.layers().len(), 2);
+        let group = &scene.layers()[1];
+        assert!(
+            group.bounds.size.width <= 31.0 && group.bounds.size.height <= 21.0,
+            "group bounds stay tight: {:?}",
+            group.bounds
+        );
+        assert!(group.bounds.origin.x >= 119.0 && group.bounds.origin.y >= 99.0);
+        let underline = scene
+            .instances()
+            .iter()
+            .find(|instance| {
+                instance.kind == KIND_RECT
+                    && instance.color[0] > 0.9
+                    && instance.color[1] < 0.01
+                    && instance.color[2] < 0.01
+            })
+            .expect("underline decoration draws a red rect");
+        assert!(underline.rect[2] > 2.0);
     }
 
     #[test]

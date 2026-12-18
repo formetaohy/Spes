@@ -49,6 +49,7 @@ struct DrawArgs {
 @group(0) @binding(5) var<storage, read_write> block_offsets: array<u32>;
 @group(0) @binding(6) var<storage, read_write> draw_args: array<DrawArgs>;
 @group(0) @binding(7) var<storage, read> batches: array<Batch>;
+@group(0) @binding(8) var<storage, read_write> stats: array<atomic<u32>, 2>;
 
 var<workgroup> scan: array<u32, 64>;
 
@@ -83,6 +84,9 @@ fn cull(@builtin(workgroup_id) group: vec3<u32>, @builtin(local_invocation_id) l
     let lane = local.x;
     let index = group.x * 64u + lane;
     let visible = is_visible(index);
+    if (visible) {
+        atomicAdd(&stats[0], 1u);
+    }
     scan[lane] = select(0u, 1u, visible);
     workgroupBarrier();
     var offset = 1u;
@@ -149,6 +153,7 @@ fn batch_args(
     draw_args[index].instance_count = end - start;
     draw_args[index].first_vertex = 0u;
     draw_args[index].first_instance = start;
+    atomicAdd(&stats[1], end - start);
 }
 
 @compute @workgroup_size(64)

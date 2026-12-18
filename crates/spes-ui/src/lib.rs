@@ -1,4 +1,5 @@
 mod animation;
+mod dependencies;
 mod input;
 mod lists;
 mod routing;
@@ -10,6 +11,7 @@ pub use semantics::{SemanticAction, Semantics, SemanticsNode};
 pub use spes_input::KeyChord;
 
 use animation::VisualAnimation;
+use dependencies::DependencyIndex;
 use lists::ListView;
 use scroll::ScrollState;
 use spes_data::{Path, Store, Value, resolve_path};
@@ -45,7 +47,8 @@ pub struct Ui {
     document: Document,
     store: Store,
     resolved: HashMap<NodeId, ResolvedNode>,
-    dependencies: HashMap<NodeId, Vec<Path>>,
+    dependencies: DependencyIndex,
+    list_sources: HashMap<NodeId, Path>,
     layout: LayoutEngine,
     text: TextEngine,
     atlas: GlyphAtlas,
@@ -88,7 +91,8 @@ impl Ui {
             document,
             store: Store::new(data),
             resolved: HashMap::new(),
-            dependencies: HashMap::new(),
+            dependencies: DependencyIndex::default(),
+            list_sources: HashMap::new(),
             layout: LayoutEngine::new(),
             text: TextEngine::new(),
             atlas: GlyphAtlas::default(),
@@ -132,8 +136,16 @@ impl Ui {
         for id in self.document.preorder() {
             let node = self.document.node(id);
             self.resolved.insert(id, node.resolve(&self.store));
-            self.dependencies.insert(id, node.dependencies());
+            self.dependencies.replace(id, node.dependencies());
+            if let Some(source) = node.list_source() {
+                self.list_sources
+                    .insert(id, resolve_path(source, node.scope()));
+            } else {
+                self.list_sources.remove(&id);
+            }
         }
+        self.list_sources
+            .retain(|id, _| self.document.contains(*id));
         self.layout.rebuild(
             &self.document,
             &self.resolved,
@@ -172,7 +184,7 @@ impl Ui {
                 scene_changed = true;
             }
             if self.sync_auxiliary() {
-                self.layout.refresh_rects(&self.document);
+                self.layout.refresh_scrolled(&self.document);
                 scene_changed = true;
             }
             let outcome = self.sync_lists();
@@ -206,7 +218,8 @@ impl Ui {
                 } => {
                     for id in &subtree {
                         self.resolved.remove(id);
-                        self.dependencies.remove(id);
+                        self.dependencies.remove(*id);
+                        self.list_sources.remove(id);
                         self.animations.remove(id);
                         self.editors.remove(id);
                         self.scrolls.remove(id);
@@ -236,28 +249,20 @@ impl Ui {
             }
         }
         if !dirty_paths.is_empty() {
-            let list_source_changed = self.document.preorder().into_iter().any(|id| {
-                self.document.node(id).list_source().is_some_and(|source| {
-                    let source = resolve_path(source, self.document.node(id).scope());
-                    dirty_paths.iter().any(|dirty| source.overlaps(dirty))
-                })
-            });
+            let list_source_changed = self
+                .list_sources
+                .values()
+                .any(|source| dirty_paths.iter().any(|dirty| source.overlaps(dirty)));
             if list_source_changed {
                 scene_changed |= self.reconcile_layout(false, false);
             }
-            let affected: Vec<NodeId> = self
-                .document
-                .preorder()
-                .into_iter()
-                .filter(|id| {
-                    self.dependencies.get(id).is_some_and(|dependencies| {
-                        dependencies.iter().any(|dependency| {
-                            dirty_paths.iter().any(|dirty| dependency.overlaps(dirty))
-                        })
-                    })
-                })
-                .collect();
+            let affected = self.dependencies.affected(&dirty_paths);
+            let mut affected: Vec<NodeId> = affected.into_iter().collect();
+            affected.sort_by_key(|id| id.as_u64());
             for id in affected {
+                if !self.document.contains(id) {
+                    continue;
+                }
                 let outcome = self.recompute_node(id);
                 layout_changed |= outcome.layout_changed;
                 scene_changed |= outcome.scene_changed;
@@ -397,7 +402,7 @@ impl Ui {
             }
         }
         if scroll_moved {
-            self.layout.refresh_rects(&self.document);
+            self.layout.refresh_scrolled(&self.document);
             scene_changed |= self.reconcile_layout(false, true);
         }
         if scene_changed {
@@ -428,7 +433,7 @@ impl Ui {
             .node(id)
             .resolve_with_flags(&self.store, flags);
         let dependencies = self.document.node(id).dependencies();
-        self.dependencies.insert(id, dependencies);
+        self.dependencies.replace(id, dependencies);
         self.resolved.insert(id, resolved);
         self.animations.remove(&id);
     }
@@ -495,7 +500,7 @@ impl Ui {
             message: resolved.validation_error.clone(),
         });
         self.resolved.insert(id, resolved);
-        self.dependencies.insert(id, dependencies);
+        self.dependencies.replace(id, dependencies);
         if is_text_input {
             self.sync_editor(id, &text_value, &format, text_changed);
         }
@@ -1187,7 +1192,7 @@ impl Ui {
     }
 
     fn settle_scroll(&mut self) {
-        self.layout.refresh_rects(&self.document);
+        self.layout.refresh_scrolled(&self.document);
         self.reconcile_layout(false, true);
         self.refresh_editor_scene();
     }
@@ -1255,7 +1260,7 @@ impl Ui {
             if state.scroll_to(offset) {
                 let target = state.offset;
                 self.layout.set_scroll_offset(ancestor, target);
-                self.layout.refresh_rects(&self.document);
+                self.layout.refresh_scrolled(&self.document);
                 changed = true;
             }
         }

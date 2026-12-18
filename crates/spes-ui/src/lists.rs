@@ -176,6 +176,11 @@ impl Ui {
             for root in recycled {
                 let nodes = self.document.remove_list_item(root);
                 self.clear_subtree_state(&nodes);
+                for id in &nodes {
+                    self.resolved.remove(id);
+                    self.dependencies.remove(*id);
+                    self.list_sources.remove(id);
+                }
                 self.layout.remove_subtree(&self.document, content, &nodes);
                 layout_changed = true;
                 scene_changed = true;

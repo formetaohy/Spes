@@ -2,11 +2,11 @@ use spes_document::{
     Align as DocumentAlign, Dimension as DocumentDimension, Direction as DocumentDirection,
     Display as DocumentDisplay, Document, FontStretch, FontStyle, Justify as DocumentJustify,
     NodeId, NodeKind, Overflow as DocumentOverflow, Position as DocumentPosition, ResolvedNode,
-    Style, TextAlign, TextStyle, TextStylePatch, TextWrap,
+    Style, TextAlign, TextStyle, TextStylePatch, TextWrap, UnderlineStyle,
 };
 use spes_geometry::{Point, Rect, Size};
 use spes_text::{TextEngine, TextFormat};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use taffy::TaffyTree;
 use taffy::geometry::{Point as TaffyPoint, Rect as TaffyRect, Size as TaffySize};
 use taffy::style::{
@@ -18,9 +18,15 @@ pub struct LayoutEngine {
     tree: TaffyTree<NodeId>,
     nodes: HashMap<NodeId, taffy::NodeId>,
     styles: HashMap<NodeId, TaffyStyle>,
+    local_rects: HashMap<NodeId, Rect>,
     rects: HashMap<NodeId, Rect>,
     scroll_offsets: HashMap<NodeId, Point>,
     scroll_ranges: HashMap<NodeId, Size>,
+    scroll_nodes: HashSet<NodeId>,
+    scroll_dirty: HashSet<NodeId>,
+    dirty_roots: HashSet<NodeId>,
+    measure_widths: HashMap<NodeId, Option<f32>>,
+    viewport: Size,
     built: bool,
 }
 
@@ -36,9 +42,15 @@ impl LayoutEngine {
             tree: TaffyTree::new(),
             nodes: HashMap::new(),
             styles: HashMap::new(),
+            local_rects: HashMap::new(),
             rects: HashMap::new(),
             scroll_offsets: HashMap::new(),
             scroll_ranges: HashMap::new(),
+            scroll_nodes: HashSet::new(),
+            scroll_dirty: HashSet::new(),
+            dirty_roots: HashSet::new(),
+            measure_widths: HashMap::new(),
+            viewport: Size::ZERO,
             built: false,
         }
     }
@@ -53,7 +65,14 @@ impl LayoutEngine {
         self.tree = TaffyTree::new();
         self.nodes.clear();
         self.styles.clear();
+        self.local_rects.clear();
         self.rects.clear();
+        self.scroll_offsets.clear();
+        self.scroll_ranges.clear();
+        self.scroll_nodes.clear();
+        self.scroll_dirty.clear();
+        self.dirty_roots.clear();
+        self.measure_widths.clear();
         build_tree(
             &mut self.tree,
             document,
@@ -61,8 +80,12 @@ impl LayoutEngine {
             document.root(),
             &mut self.nodes,
             &mut self.styles,
+            &mut self.scroll_nodes,
         );
         self.built = true;
+        self.viewport = Size::ZERO;
+        self.rects.clear();
+        self.dirty_roots.insert(document.root());
         self.compute(document, resolved, text, viewport)
     }
 
@@ -87,6 +110,10 @@ impl LayoutEngine {
             .expect("taffy accepts a leaf node");
         self.nodes.insert(id, taffy_id);
         self.styles.insert(id, style);
+        if resolved_node.style.overflow == DocumentOverflow::Scroll {
+            self.scroll_nodes.insert(id);
+        }
+        self.dirty_roots.insert(id);
         self.sync_children(document, parent);
     }
 
@@ -102,9 +129,14 @@ impl LayoutEngine {
                     .expect("taffy removes a known node");
             }
             self.styles.remove(id);
+            self.local_rects.remove(id);
             self.rects.remove(id);
             self.scroll_offsets.remove(id);
             self.scroll_ranges.remove(id);
+            self.scroll_nodes.remove(id);
+            self.scroll_dirty.remove(id);
+            self.dirty_roots.remove(id);
+            self.measure_widths.remove(id);
         }
         self.sync_children(document, parent);
     }
@@ -120,6 +152,7 @@ impl LayoutEngine {
         self.tree
             .set_children(parent_taffy, &children)
             .expect("taffy accepts the document children");
+        self.dirty_roots.insert(parent);
     }
 
     pub fn update_node(
@@ -143,6 +176,12 @@ impl LayoutEngine {
                 .set_style(taffy_id, style.clone())
                 .expect("taffy updates a known node style");
             self.styles.insert(id, style);
+            if resolved_node.style.overflow == DocumentOverflow::Scroll {
+                self.scroll_nodes.insert(id);
+            } else {
+                self.scroll_nodes.remove(&id);
+                self.scroll_ranges.remove(&id);
+            }
             changed = true;
         }
         if text_changed {
@@ -150,6 +189,9 @@ impl LayoutEngine {
                 .mark_dirty(taffy_id)
                 .expect("taffy marks a known node dirty");
             changed = true;
+        }
+        if changed {
+            self.dirty_roots.insert(id);
         }
         changed
     }
@@ -162,7 +204,49 @@ impl LayoutEngine {
         viewport: Size,
     ) -> &HashMap<NodeId, Rect> {
         assert!(self.built, "the layout tree is built before computing");
-        let root_taffy = self.nodes[&document.root()];
+        if self.viewport != viewport {
+            self.viewport = viewport;
+            self.dirty_roots.insert(document.root());
+        }
+        let root = document.root();
+        let mut roots: Vec<NodeId> = self.dirty_roots.drain().collect();
+        if roots.is_empty() {
+            return &self.rects;
+        }
+        let full = roots.contains(&root) || self.local_rects.is_empty();
+        let mut ancestors = HashSet::new();
+        if !full {
+            for id in &roots {
+                let mut current = document.node(*id).parent();
+                while let Some(parent) = current {
+                    ancestors.insert(parent);
+                    current = document.node(parent).parent();
+                }
+            }
+        }
+        let root_taffy = self.nodes[&root];
+        if !full {
+            let mut seen = HashSet::new();
+            let mut requests = Vec::new();
+            for dirty in &roots {
+                for id in document.subtree(*dirty) {
+                    if !seen.insert(id) || document.node(id).kind() != NodeKind::Text {
+                        continue;
+                    }
+                    let Some(max_width) = self.measure_widths.get(&id).copied() else {
+                        continue;
+                    };
+                    let Some(resolved_node) = resolved.get(&id) else {
+                        continue;
+                    };
+                    requests.push(shape_request(resolved_node, max_width));
+                }
+            }
+            if !requests.is_empty() {
+                text.prewarm(&requests);
+            }
+        }
+        let mut measured_widths = HashMap::new();
         let available = TaffySize {
             width: AvailableSpace::Definite(viewport.width),
             height: AvailableSpace::Definite(viewport.height),
@@ -198,6 +282,7 @@ impl LayoutEngine {
                                 AvailableSpace::MinContent => Some(0.0),
                                 AvailableSpace::MaxContent => None,
                             };
+                            measured_widths.insert(document_id, max_width);
                             let shaped = if resolved_node.spans.is_empty() {
                                 let format = text_format(&resolved_node.style.text);
                                 let content = resolved_node.text.as_deref().unwrap_or("");
@@ -230,23 +315,146 @@ impl LayoutEngine {
                 },
             )
             .expect("the document tree is valid for taffy");
-        let mut scroll_ranges = HashMap::new();
-        for (id, taffy_id) in &self.nodes {
-            let resolved_node = resolved.get(id).expect("every laid out node is resolved");
-            if resolved_node.style.overflow == DocumentOverflow::Scroll {
+        self.measure_widths.extend(measured_widths);
+        let scroll_nodes: Vec<NodeId> = self.scroll_nodes.iter().copied().collect();
+        for id in scroll_nodes {
+            if let Some(taffy_id) = self.nodes.get(&id) {
                 let layout = self
                     .tree
                     .layout(*taffy_id)
                     .expect("every document node has a taffy layout");
-                scroll_ranges.insert(
-                    *id,
-                    Size::new(layout.scroll_width(), layout.scroll_height()),
-                );
+                self.scroll_ranges
+                    .insert(id, Size::new(layout.scroll_width(), layout.scroll_height()));
             }
         }
-        self.scroll_ranges = scroll_ranges;
-        self.refresh_rects(document);
+        if full {
+            self.local_rects.clear();
+            self.rects.clear();
+            let mut maps = RectMaps {
+                local: &mut self.local_rects,
+                world: &mut self.rects,
+                scroll_offsets: &self.scroll_offsets,
+            };
+            collect_rects(
+                &self.tree,
+                &self.nodes,
+                document,
+                root,
+                Point::ZERO,
+                &mut maps,
+            );
+            return &self.rects;
+        }
+        let mut refresh: HashSet<NodeId> = roots.iter().copied().collect();
+        roots.sort_by_key(|id| depth_of(document, *id));
+        for parent in ancestors {
+            let children: Vec<NodeId> = document.node(parent).children().to_vec();
+            for child in children {
+                let Some(taffy_id) = self.nodes.get(&child) else {
+                    continue;
+                };
+                let layout = self
+                    .tree
+                    .layout(*taffy_id)
+                    .expect("every document node has a taffy layout");
+                let local = Rect::new(
+                    layout.location.x,
+                    layout.location.y,
+                    layout.size.width,
+                    layout.size.height,
+                );
+                if self.local_rects.get(&child) != Some(&local) {
+                    refresh.insert(child);
+                }
+            }
+        }
+        if let Some(taffy_id) = self.nodes.get(&root) {
+            let layout = self
+                .tree
+                .layout(*taffy_id)
+                .expect("the root node has a taffy layout");
+            let local = Rect::new(
+                layout.location.x,
+                layout.location.y,
+                layout.size.width,
+                layout.size.height,
+            );
+            if self.local_rects.get(&root) != Some(&local) {
+                refresh.insert(root);
+            }
+        }
+        let mut ordered: Vec<NodeId> = refresh.into_iter().collect();
+        ordered.sort_by_key(|id| depth_of(document, *id));
+        let mut covered = HashSet::new();
+        for id in ordered {
+            if covered.contains(&id) || !document.contains(id) || !self.nodes.contains_key(&id) {
+                continue;
+            }
+            self.refresh_world_subtree(document, id, &mut covered);
+        }
         &self.rects
+    }
+
+    fn refresh_world_subtree(
+        &mut self,
+        document: &Document,
+        root: NodeId,
+        covered: &mut HashSet<NodeId>,
+    ) {
+        let origin = match document.node(root).parent() {
+            Some(parent) => {
+                let parent_rect = *self
+                    .rects
+                    .get(&parent)
+                    .expect("the parent has a layout rect");
+                let offset = self
+                    .scroll_offsets
+                    .get(&parent)
+                    .copied()
+                    .unwrap_or(Point::ZERO);
+                Point::new(
+                    parent_rect.origin.x - offset.x,
+                    parent_rect.origin.y - offset.y,
+                )
+            }
+            None => Point::ZERO,
+        };
+        self.refresh_world_node(document, root, origin, covered);
+    }
+
+    fn refresh_world_node(
+        &mut self,
+        document: &Document,
+        id: NodeId,
+        origin: Point,
+        covered: &mut HashSet<NodeId>,
+    ) {
+        let taffy_id = self.nodes[&id];
+        let layout = self
+            .tree
+            .layout(taffy_id)
+            .expect("every document node has a taffy layout");
+        let local = Rect::new(
+            layout.location.x,
+            layout.location.y,
+            layout.size.width,
+            layout.size.height,
+        );
+        self.local_rects.insert(id, local);
+        let rect = Rect::new(
+            origin.x + local.origin.x,
+            origin.y + local.origin.y,
+            local.size.width,
+            local.size.height,
+        );
+        self.rects.insert(id, rect);
+        covered.insert(id);
+        let offset = self.scroll_offsets.get(&id).copied().unwrap_or(Point::ZERO);
+        let child_origin = Point::new(rect.origin.x - offset.x, rect.origin.y - offset.y);
+        let children = document.node(id).children().to_vec();
+        for child in children {
+            self.refresh_world_node(document, child, child_origin, covered);
+        }
     }
 
     pub fn refresh_rects(&mut self, document: &Document) {
@@ -254,16 +462,40 @@ impl LayoutEngine {
             self.built,
             "the layout tree is built before collecting rects"
         );
+        self.local_rects.clear();
         self.rects.clear();
+        let mut maps = RectMaps {
+            local: &mut self.local_rects,
+            world: &mut self.rects,
+            scroll_offsets: &self.scroll_offsets,
+        };
         collect_rects(
             &self.tree,
             &self.nodes,
             document,
             document.root(),
             Point::ZERO,
-            &self.scroll_offsets,
-            &mut self.rects,
+            &mut maps,
         );
+    }
+
+    pub fn refresh_scrolled(&mut self, document: &Document) {
+        assert!(
+            self.built,
+            "the layout tree is built before refreshing scroll rects"
+        );
+        let mut roots: Vec<NodeId> = self.scroll_dirty.drain().collect();
+        roots.sort_by_key(|id| depth_of(document, *id));
+        if roots.is_empty() {
+            return;
+        }
+        let mut covered = HashSet::new();
+        for id in roots {
+            if covered.contains(&id) || !document.contains(id) || !self.nodes.contains_key(&id) {
+                continue;
+            }
+            self.refresh_world_subtree(document, id, &mut covered);
+        }
     }
 
     pub fn set_scroll_offset(&mut self, id: NodeId, offset: Point) -> bool {
@@ -279,6 +511,7 @@ impl LayoutEngine {
         } else {
             self.scroll_offsets.insert(id, offset);
         }
+        self.scroll_dirty.insert(id);
         true
     }
 
@@ -313,15 +546,29 @@ fn build_tree(
     id: NodeId,
     mapping: &mut HashMap<NodeId, taffy::NodeId>,
     styles: &mut HashMap<NodeId, TaffyStyle>,
+    scroll_nodes: &mut HashSet<NodeId>,
 ) -> taffy::NodeId {
     let node = document.node(id);
     let resolved_node = resolved.get(&id).expect("every document node is resolved");
     let style = taffy_style(&resolved_node.style, resolved_node.visible);
     styles.insert(id, style.clone());
+    if resolved_node.style.overflow == DocumentOverflow::Scroll {
+        scroll_nodes.insert(id);
+    }
     let children: Vec<taffy::NodeId> = node
         .children()
         .iter()
-        .map(|child| build_tree(tree, document, resolved, *child, mapping, styles))
+        .map(|child| {
+            build_tree(
+                tree,
+                document,
+                resolved,
+                *child,
+                mapping,
+                styles,
+                scroll_nodes,
+            )
+        })
         .collect();
     let taffy_id = if children.is_empty() {
         tree.new_leaf_with_context(style, id)
@@ -334,34 +581,49 @@ fn build_tree(
     taffy_id
 }
 
+struct RectMaps<'a> {
+    local: &'a mut HashMap<NodeId, Rect>,
+    world: &'a mut HashMap<NodeId, Rect>,
+    scroll_offsets: &'a HashMap<NodeId, Point>,
+}
+
 fn collect_rects(
     tree: &TaffyTree<NodeId>,
     mapping: &HashMap<NodeId, taffy::NodeId>,
     document: &Document,
     id: NodeId,
     origin: Point,
-    scroll_offsets: &HashMap<NodeId, Point>,
-    rects: &mut HashMap<NodeId, Rect>,
+    maps: &mut RectMaps<'_>,
 ) {
     let layout = tree
         .layout(mapping[&id])
         .expect("every document node has a taffy layout");
+    let local = Rect::new(
+        layout.location.x,
+        layout.location.y,
+        layout.size.width,
+        layout.size.height,
+    );
+    maps.local.insert(id, local);
     let x = origin.x + layout.location.x;
     let y = origin.y + layout.location.y;
-    rects.insert(id, Rect::new(x, y, layout.size.width, layout.size.height));
-    let offset = scroll_offsets.get(&id).copied().unwrap_or(Point::ZERO);
+    maps.world
+        .insert(id, Rect::new(x, y, layout.size.width, layout.size.height));
+    let offset = maps.scroll_offsets.get(&id).copied().unwrap_or(Point::ZERO);
     let child_origin = Point::new(x - offset.x, y - offset.y);
     for child in document.node(id).children() {
-        collect_rects(
-            tree,
-            mapping,
-            document,
-            *child,
-            child_origin,
-            scroll_offsets,
-            rects,
-        );
+        collect_rects(tree, mapping, document, *child, child_origin, maps);
     }
+}
+
+fn depth_of(document: &Document, id: NodeId) -> usize {
+    let mut depth = 0;
+    let mut current = document.node(id).parent();
+    while let Some(parent) = current {
+        depth += 1;
+        current = document.node(parent).parent();
+    }
+    depth
 }
 
 fn taffy_style(style: &Style, visible: bool) -> TaffyStyle {
@@ -478,6 +740,27 @@ pub fn text_format_with_patch(style: &TextStyle, patch: &TextStylePatch) -> Text
     text_format(&patched)
 }
 
+fn shape_request(resolved: &ResolvedNode, max_width: Option<f32>) -> spes_text::ShapeRequest {
+    let spans = if resolved.spans.is_empty() {
+        vec![(
+            resolved.text.clone().unwrap_or_default(),
+            text_format(&resolved.style.text),
+        )]
+    } else {
+        resolved
+            .spans
+            .iter()
+            .map(|span| {
+                (
+                    span.text.clone(),
+                    text_format_with_patch(&resolved.style.text, &span.style),
+                )
+            })
+            .collect()
+    };
+    spes_text::ShapeRequest { spans, max_width }
+}
+
 pub fn text_format(style: &TextStyle) -> TextFormat {
     TextFormat {
         family: style.family.clone(),
@@ -513,6 +796,16 @@ pub fn text_format(style: &TextStyle) -> TextFormat {
             .iter()
             .map(|variation| spes_text::FontVariation::new(variation.tag, variation.value))
             .collect(),
+        decoration: spes_text::TextDecoration {
+            underline: match style.decoration.underline {
+                UnderlineStyle::None => spes_text::UnderlineStyle::None,
+                UnderlineStyle::Single => spes_text::UnderlineStyle::Single,
+                UnderlineStyle::Double => spes_text::UnderlineStyle::Double,
+            },
+            strikethrough: style.decoration.strikethrough,
+            overline: style.decoration.overline,
+        },
+        decoration_color: style.decoration_color,
         wrap: match style.wrap {
             TextWrap::None => spes_text::TextWrap::None,
             TextWrap::Word => spes_text::TextWrap::Word,

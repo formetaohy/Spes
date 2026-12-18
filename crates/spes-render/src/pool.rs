@@ -18,6 +18,10 @@ impl PooledTexture {
     pub fn view(&self) -> &TextureView {
         &self.view
     }
+
+    pub fn texture(&self) -> &Texture {
+        &self._texture
+    }
 }
 
 #[derive(Default)]
@@ -48,7 +52,10 @@ impl TexturePool {
             sample_count: 1,
             dimension: TextureDimension::D2,
             format: LAYER_FORMAT,
-            usage: TextureUsages::RENDER_ATTACHMENT | TextureUsages::TEXTURE_BINDING,
+            usage: TextureUsages::RENDER_ATTACHMENT
+                | TextureUsages::TEXTURE_BINDING
+                | TextureUsages::COPY_SRC
+                | TextureUsages::COPY_DST,
             view_formats: &[],
         });
         let view = texture.create_view(&TextureViewDescriptor::default());

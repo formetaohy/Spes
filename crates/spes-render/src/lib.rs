@@ -6,7 +6,7 @@ pub use target::{OFFSCREEN_FORMAT, Offscreen};
 use bytemuck::{Pod, Zeroable};
 use pool::{PooledTexture, TexturePool};
 use spes_document::BlendMode;
-use spes_geometry::Size;
+use spes_geometry::{Rect, Size};
 use spes_gpu::GpuDevice;
 use spes_image::ImageAtlas;
 use spes_paint::{
@@ -15,6 +15,7 @@ use spes_paint::{
 use spes_text::GlyphAtlas;
 use std::mem::size_of;
 use std::num::NonZeroU64;
+use std::time::Instant;
 use wgpu::{
     BindGroup, BindGroupDescriptor, BindGroupEntry, BindGroupLayout, BindGroupLayoutDescriptor,
     BindGroupLayoutEntry, BindingResource, BindingType, BlendComponent, BlendFactor,
@@ -66,6 +67,13 @@ struct Uniforms {
 
 #[repr(C)]
 #[derive(Clone, Copy, Pod, Zeroable)]
+struct LayerUniforms {
+    origin: [f32; 2],
+    size: [f32; 2],
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable)]
 struct CompositeUniforms {
     viewport: [f32; 2],
     scale: f32,
@@ -76,19 +84,47 @@ struct CompositeUniforms {
     pad0: u32,
     backdrop_shape: [f32; 4],
     backdrop_radii: [f32; 4],
+    target_origin: [f32; 2],
+    target_size: [f32; 2],
+    layer_origin: [f32; 2],
+    layer_size: [f32; 2],
+    backdrop_origin: [f32; 2],
+    backdrop_size: [f32; 2],
+    blur_origin: [f32; 2],
+    blur_size: [f32; 2],
 }
 
 #[repr(C)]
 #[derive(Clone, Copy, Pod, Zeroable)]
 struct BlurUniforms {
-    physical_size: [f32; 2],
-    direction: [f32; 2],
+    target_origin: [f32; 2],
+    target_size: [f32; 2],
     source_origin: [f32; 2],
-    source_span: [f32; 2],
+    source_size: [f32; 2],
+    direction: [f32; 2],
     sigma: f32,
-    pad0: f32,
-    pad1: f32,
-    pad2: f32,
+    pad: [f32; 3],
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct GpuStats {
+    pub visible_instances: u32,
+    pub drawn_instances: u32,
+}
+
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct FrameStats {
+    pub instances: usize,
+    pub batches: usize,
+    pub layers: usize,
+    pub active_layers: usize,
+    pub draw_calls: usize,
+    pub composite_passes: usize,
+    pub blur_passes: usize,
+    pub layer_pixels: u64,
+    pub composite_pixels: u64,
+    pub blur_pixels: u64,
+    pub cpu_encode_nanos: u64,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -145,6 +181,7 @@ struct Buffers {
     indices: Buffer,
     draw_args: Buffer,
     batches: Buffer,
+    stats: Buffer,
 }
 
 struct Resources {
@@ -153,16 +190,25 @@ struct Resources {
     render_group: BindGroup,
 }
 
+struct ResourceInputs<'a> {
+    compute_layout: &'a BindGroupLayout,
+    render_layout: &'a BindGroupLayout,
+    layer_uniforms: &'a Buffer,
+    atlas_view: &'a TextureView,
+    image_view: &'a TextureView,
+    sampler: &'a wgpu::Sampler,
+}
+
 impl Resources {
-    fn new(
-        device: &Device,
-        compute_layout: &BindGroupLayout,
-        render_layout: &BindGroupLayout,
-        atlas_view: &TextureView,
-        image_view: &TextureView,
-        sampler: &wgpu::Sampler,
-        capacities: Capacities,
-    ) -> Self {
+    fn new(device: &Device, inputs: ResourceInputs<'_>, capacities: Capacities) -> Self {
+        let ResourceInputs {
+            compute_layout,
+            render_layout,
+            layer_uniforms,
+            atlas_view,
+            image_view,
+            sampler,
+        } = inputs;
         let blocks = capacities.instances.div_ceil(WORKGROUP_SIZE as usize) as u64;
         let uniform_buffer = device.create_buffer(&BufferDescriptor {
             label: Some("spes.uniforms"),
@@ -215,6 +261,12 @@ impl Resources {
             usage: BufferUsages::STORAGE | BufferUsages::INDIRECT | BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
+        let stats_buffer = device.create_buffer(&BufferDescriptor {
+            label: Some("spes.stats"),
+            size: 32,
+            usage: BufferUsages::STORAGE | BufferUsages::COPY_DST | BufferUsages::COPY_SRC,
+            mapped_at_creation: false,
+        });
         let buffers = Buffers {
             uniforms: uniform_buffer,
             instances: instance_buffer,
@@ -224,6 +276,7 @@ impl Resources {
             indices: index_buffer,
             draw_args: args_buffer,
             batches: batch_buffer,
+            stats: stats_buffer,
         };
         let compute_group = device.create_bind_group(&BindGroupDescriptor {
             label: Some("spes.compute.group"),
@@ -261,12 +314,17 @@ impl Resources {
                     binding: 7,
                     resource: buffers.batches.as_entire_binding(),
                 },
+                BindGroupEntry {
+                    binding: 8,
+                    resource: buffers.stats.as_entire_binding(),
+                },
             ],
         });
         let render_group = render_bind_group(
             device,
             render_layout,
             &buffers,
+            layer_uniforms,
             atlas_view,
             image_view,
             sampler,
@@ -282,6 +340,7 @@ impl Resources {
         &mut self,
         device: &Device,
         render_layout: &BindGroupLayout,
+        layer_uniforms: &Buffer,
         atlas_view: &TextureView,
         image_view: &TextureView,
         sampler: &wgpu::Sampler,
@@ -290,6 +349,7 @@ impl Resources {
             device,
             render_layout,
             &self.buffers,
+            layer_uniforms,
             atlas_view,
             image_view,
             sampler,
@@ -301,6 +361,7 @@ fn render_bind_group(
     device: &Device,
     layout: &BindGroupLayout,
     buffers: &Buffers,
+    layer_uniforms: &Buffer,
     atlas_view: &TextureView,
     image_view: &TextureView,
     sampler: &wgpu::Sampler,
@@ -348,6 +409,17 @@ fn render_bind_group(
             BindGroupEntry {
                 binding: 9,
                 resource: BindingResource::Sampler(sampler),
+            },
+            BindGroupEntry {
+                binding: 10,
+                resource: BindingResource::Buffer(BufferBinding {
+                    buffer: layer_uniforms,
+                    offset: 0,
+                    size: Some(
+                        NonZeroU64::new(size_of::<LayerUniforms>() as u64)
+                            .expect("a uniform struct is non-empty"),
+                    ),
+                }),
             },
         ],
     })
@@ -434,6 +506,9 @@ pub struct Renderer {
     composite_slots: usize,
     blur_uniforms: Buffer,
     blur_slots: usize,
+    layer_uniforms: Buffer,
+    layer_uniform_slots: usize,
+    last_stats: FrameStats,
     pool: TexturePool,
     image_revision: u64,
     image_size: u32,
@@ -501,6 +576,11 @@ impl Renderer {
                     BufferBindingType::Storage { read_only: true },
                     ShaderStages::COMPUTE,
                 ),
+                storage_entry(
+                    8,
+                    BufferBindingType::Storage { read_only: false },
+                    ShaderStages::COMPUTE,
+                ),
             ],
         });
         let render_layout = device.create_bind_group_layout(&BindGroupLayoutDescriptor {
@@ -536,6 +616,7 @@ impl Renderer {
                 ),
                 texture_entry(8),
                 sampler_entry(9),
+                dynamic_uniform_entry(10, ShaderStages::VERTEX),
             ],
         });
         let composite_layout = device.create_bind_group_layout(&BindGroupLayoutDescriptor {
@@ -691,13 +772,18 @@ impl Renderer {
             ..Default::default()
         });
         let capacities = Capacities::initial();
+        let layer_uniforms =
+            dynamic_uniform_buffer(device, "spes.layer_uniforms", INITIAL_COMPOSITE_SLOTS);
         let resources = Resources::new(
             device,
-            &compute_layout,
-            &render_layout,
-            &atlas_view,
-            &image_view,
-            &sampler,
+            ResourceInputs {
+                compute_layout: &compute_layout,
+                render_layout: &render_layout,
+                layer_uniforms: &layer_uniforms,
+                atlas_view: &atlas_view,
+                image_view: &image_view,
+                sampler: &sampler,
+            },
             capacities,
         );
         let composite_uniforms =
@@ -733,6 +819,9 @@ impl Renderer {
             composite_slots: INITIAL_COMPOSITE_SLOTS,
             blur_uniforms,
             blur_slots: INITIAL_BLUR_SLOTS,
+            layer_uniforms,
+            layer_uniform_slots: INITIAL_COMPOSITE_SLOTS,
+            last_stats: FrameStats::default(),
             pool: TexturePool::default(),
             image_revision: 0,
             image_size: 1,
@@ -741,6 +830,48 @@ impl Renderer {
 
     pub fn format(&self) -> TextureFormat {
         self.format
+    }
+
+    pub fn stats(&self) -> &FrameStats {
+        &self.last_stats
+    }
+
+    pub fn read_gpu_stats(&self, gpu: &GpuDevice) -> GpuStats {
+        let device = gpu.device();
+        let buffer = device.create_buffer(&BufferDescriptor {
+            label: Some("spes.stats.readback"),
+            size: 32,
+            usage: BufferUsages::COPY_DST | BufferUsages::MAP_READ,
+            mapped_at_creation: false,
+        });
+        let mut encoder = device.create_command_encoder(&CommandEncoderDescriptor {
+            label: Some("spes.stats.readback"),
+        });
+        encoder.copy_buffer_to_buffer(&self.resources.buffers.stats, 0, &buffer, 0, 32);
+        gpu.queue().submit([encoder.finish()]);
+        let slice = buffer.slice(..8);
+        let (sender, receiver) = std::sync::mpsc::channel();
+        slice.map_async(wgpu::MapMode::Read, move |result| {
+            let _ = sender.send(result);
+        });
+        device
+            .poll(wgpu::PollType::wait_indefinitely())
+            .expect("the device completes the stats readback");
+        receiver
+            .recv()
+            .expect("the stats readback callback reports")
+            .expect("the stats buffer maps");
+        let mapped = slice
+            .get_mapped_range()
+            .expect("the mapped stats range is readable");
+        let visible_instances = u32::from_ne_bytes(mapped[0..4].try_into().unwrap());
+        let drawn_instances = u32::from_ne_bytes(mapped[4..8].try_into().unwrap());
+        drop(mapped);
+        buffer.unmap();
+        GpuStats {
+            visible_instances,
+            drawn_instances,
+        }
     }
 
     pub fn render(
@@ -784,6 +915,7 @@ impl Renderer {
         scale: f32,
         frame: RenderFrame<'_>,
     ) {
+        let started = Instant::now();
         assert!(
             viewport.width > 0.0 && viewport.height > 0.0,
             "the viewport has a non-zero area"
@@ -832,17 +964,20 @@ impl Renderer {
         } else {
             self.image_size as f32
         };
-        if textures_changed {
-            self.resources.rebind_textures(
-                device,
-                &self.render_layout,
-                &self.atlas_view,
-                &self.image_view,
-                &self.sampler,
-            );
-            self.image_revision = 0;
-        }
         let count = scene.instances().len();
+        let layer_count = scene.layers().len();
+        let composite_needed = layer_count.max(1);
+        let blur_needed = (layer_count * 4).max(2);
+        let layer_uniform_slots_before = self.layer_uniform_slots;
+        ensure_uniform_slots(
+            device,
+            &mut self.layer_uniforms,
+            &mut self.layer_uniform_slots,
+            layer_count.max(1),
+            INITIAL_COMPOSITE_SLOTS,
+            "spes.layer_uniforms",
+        );
+        let layer_uniforms_changed = self.layer_uniform_slots != layer_uniform_slots_before;
         let capacities = self.capacities.fit(
             count,
             scene.clips().len(),
@@ -854,14 +989,48 @@ impl Renderer {
             self.capacities = capacities;
             self.resources = Resources::new(
                 device,
-                &self.compute_layout,
+                ResourceInputs {
+                    compute_layout: &self.compute_layout,
+                    render_layout: &self.render_layout,
+                    layer_uniforms: &self.layer_uniforms,
+                    atlas_view: &self.atlas_view,
+                    image_view: &self.image_view,
+                    sampler: &self.sampler,
+                },
+                self.capacities,
+            );
+            if textures_changed {
+                self.image_revision = 0;
+            }
+        } else if textures_changed || layer_uniforms_changed {
+            self.resources.rebind_textures(
+                device,
                 &self.render_layout,
+                &self.layer_uniforms,
                 &self.atlas_view,
                 &self.image_view,
                 &self.sampler,
-                self.capacities,
             );
+            if textures_changed {
+                self.image_revision = 0;
+            }
         }
+        ensure_uniform_slots(
+            device,
+            &mut self.composite_uniforms,
+            &mut self.composite_slots,
+            composite_needed,
+            INITIAL_COMPOSITE_SLOTS,
+            "spes.composite_uniforms",
+        );
+        ensure_uniform_slots(
+            device,
+            &mut self.blur_uniforms,
+            &mut self.blur_slots,
+            blur_needed,
+            INITIAL_BLUR_SLOTS,
+            "spes.blur_uniforms",
+        );
         let uniforms = Uniforms {
             viewport: [viewport.width, viewport.height],
             scale,
@@ -876,6 +1045,7 @@ impl Renderer {
             0,
             bytemuck::bytes_of(&uniforms),
         );
+        queue.write_buffer(&self.resources.buffers.stats, 0, &[0u8; 32]);
         if count > 0 {
             queue.write_buffer(
                 &self.resources.buffers.instances,
@@ -966,27 +1136,23 @@ impl Renderer {
         }
         let physical_width = (viewport.width * scale).round().max(1.0) as u32;
         let physical_height = (viewport.height * scale).round().max(1.0) as u32;
-        let layer_count = scene.layers().len();
-        let composite_needed = layer_count.max(1);
-        let blur_needed = (layer_count * 4).max(2);
-        ensure_uniform_slots(
-            device,
-            &mut self.composite_uniforms,
-            &mut self.composite_slots,
-            composite_needed,
-            INITIAL_COMPOSITE_SLOTS,
-            "spes.composite_uniforms",
-        );
-        ensure_uniform_slots(
-            device,
-            &mut self.blur_uniforms,
-            &mut self.blur_slots,
-            blur_needed,
-            INITIAL_BLUR_SLOTS,
-            "spes.blur_uniforms",
-        );
+        let viewport_px = [physical_width, physical_height];
+        let areas = layer_areas(scene, viewport_px, scale);
+        let mut stats = FrameStats {
+            instances: count,
+            batches: scene.batches().len(),
+            layers: layer_count,
+            ..FrameStats::default()
+        };
         let mut composite_data = Vec::with_capacity(composite_needed);
         let mut blur_data = Vec::with_capacity(blur_needed);
+        let mut layer_uniform_data = vec![
+            LayerUniforms {
+                origin: [0.0, 0.0],
+                size: [1.0, 1.0],
+            };
+            layer_count.max(1)
+        ];
         let mut encoder = device.create_command_encoder(&CommandEncoderDescriptor {
             label: Some("spes.frame"),
         });
@@ -1013,25 +1179,23 @@ impl Renderer {
                 pass.dispatch_workgroups(blocks, 1, 1);
             }
         }
-        let mut state = EncodeState {
-            physical_size: [physical_width, physical_height],
-            viewport,
-            scale,
-            composite: &mut composite_data,
-            blur: &mut blur_data,
-        };
         let root = if layer_count == 0 {
             let texture = self.pool.acquire(device, physical_width, physical_height);
             clear_layer(&mut encoder, texture.view());
             texture
         } else {
+            let mut state = EncodeState {
+                viewport_px,
+                viewport,
+                scale,
+                areas: &areas,
+                layer_uniforms: &mut layer_uniform_data,
+                composite: &mut composite_data,
+                blur: &mut blur_data,
+                stats: &mut stats,
+            };
             self.encode_layer(&mut encoder, device, scene, 0, &mut state)
         };
-        let EncodeState {
-            composite: composite_data,
-            blur: blur_data,
-            ..
-        } = state;
         let blit_group = device.create_bind_group(&BindGroupDescriptor {
             label: Some("spes.blit.group"),
             layout: &self.blit_layout,
@@ -1065,6 +1229,13 @@ impl Renderer {
             pass.draw(0..3, 0..1);
         }
         self.pool.release(root);
+        for (slot, uniform) in layer_uniform_data.iter().enumerate() {
+            queue.write_buffer(
+                &self.layer_uniforms,
+                (slot * UNIFORM_SLOT) as u64,
+                bytemuck::bytes_of(uniform),
+            );
+        }
         for (slot, uniform) in composite_data.iter().enumerate() {
             queue.write_buffer(
                 &self.composite_uniforms,
@@ -1081,6 +1252,8 @@ impl Renderer {
         }
         queue.submit([encoder.finish()]);
         self.pool.end_frame();
+        stats.cpu_encode_nanos = started.elapsed().as_nanos() as u64;
+        self.last_stats = stats;
     }
 
     fn encode_layer(
@@ -1091,18 +1264,41 @@ impl Renderer {
         layer_index: usize,
         state: &mut EncodeState<'_>,
     ) -> PooledTexture {
-        let physical_size = state.physical_size;
-        let viewport = state.viewport;
-        let scale = state.scale;
-        let mut accumulator = self
-            .pool
-            .acquire(device, physical_size[0], physical_size[1]);
+        let area = state.areas[layer_index].content;
+        let accumulator_area = if area.is_empty() {
+            PixelRect::new(0, 0, 1, 1)
+        } else {
+            state.stats.active_layers += 1;
+            state.stats.layer_pixels += area.pixels();
+            area
+        };
+        let mut accumulator =
+            self.pool
+                .acquire(device, accumulator_area.width, accumulator_area.height);
         clear_layer(encoder, accumulator.view());
+        state.layer_uniforms[layer_index] = LayerUniforms {
+            origin: if area.is_empty() {
+                [0.0, 0.0]
+            } else {
+                area.origin_f()
+            },
+            size: if area.is_empty() {
+                [1.0, 1.0]
+            } else {
+                area.size_f()
+            },
+        };
         let items = &scene.layers()[layer_index].items;
         let mut cursor = 0;
         while cursor < items.len() {
             match items[cursor] {
                 LayerItem::Draw(_) => {
+                    if area.is_empty() {
+                        while cursor < items.len() && matches!(items[cursor], LayerItem::Draw(_)) {
+                            cursor += 1;
+                        }
+                        continue;
+                    }
                     let mut pass = encoder.begin_render_pass(&RenderPassDescriptor {
                         label: Some("spes.paint"),
                         color_attachments: &[Some(RenderPassColorAttachment {
@@ -1117,13 +1313,18 @@ impl Renderer {
                         ..Default::default()
                     });
                     pass.set_pipeline(&self.render_pipeline);
-                    pass.set_bind_group(0, &self.resources.render_group, &[]);
+                    pass.set_bind_group(
+                        0,
+                        &self.resources.render_group,
+                        &[(layer_index * UNIFORM_SLOT) as u32],
+                    );
                     while cursor < items.len() {
                         if let LayerItem::Draw(batch) = items[cursor] {
                             pass.draw_indirect(
                                 &self.resources.buffers.draw_args,
                                 u64::from(batch) * 16,
                             );
+                            state.stats.draw_calls += 1;
                             cursor += 1;
                         } else {
                             break;
@@ -1131,68 +1332,125 @@ impl Renderer {
                     }
                 }
                 LayerItem::Layer(child) => {
-                    let layer = &scene.layers()[child as usize];
+                    cursor += 1;
+                    let child_index = child as usize;
+                    let child_areas = state.areas[child_index];
+                    if child_areas.effect.is_empty() {
+                        continue;
+                    }
+                    let layer = &scene.layers()[child_index];
                     let opacity = layer.opacity;
                     let blur = layer.blur;
                     let blend = layer.blend;
                     let backdrop = layer.backdrop;
                     let clip_index = layer.clip_index;
                     let child_texture =
-                        self.encode_layer(encoder, device, scene, child as usize, state);
-                    let source_texture = if blur > 0.0 {
+                        self.encode_layer(encoder, device, scene, child_index, state);
+                    let (source_texture, source_area) = if blur > 0.0
+                        && !child_areas.content.is_empty()
+                        && !child_areas.blur.is_empty()
+                    {
                         let blurred = self.encode_gaussian(
                             encoder,
                             device,
-                            child_texture.view(),
-                            physical_size,
-                            blur * scale,
-                            state.blur,
+                            BlurRequest {
+                                source: child_texture.view(),
+                                source_area: child_areas.content,
+                                target_area: child_areas.blur,
+                                sigma: blur * state.scale,
+                            },
+                            state,
                         );
                         self.pool.release(child_texture);
-                        blurred
+                        (blurred, child_areas.blur)
                     } else {
-                        child_texture
+                        (child_texture, child_areas.content)
                     };
                     let blurred_backdrop = if let Some(filter) = backdrop {
-                        Some(self.encode_gaussian(
-                            encoder,
-                            device,
-                            accumulator.view(),
-                            physical_size,
-                            filter.blur * scale,
-                            state.blur,
-                        ))
+                        let shape =
+                            PixelRect::from_logical(filter.shape, state.scale, state.viewport_px);
+                        let padding = (filter.blur * state.scale * 3.0).ceil() as u32;
+                        let target_area = shape
+                            .and_then(|shape| shape.expand(padding).intersection(accumulator_area));
+                        if let Some(target_area) = target_area {
+                            Some((
+                                self.encode_gaussian(
+                                    encoder,
+                                    device,
+                                    BlurRequest {
+                                        source: accumulator.view(),
+                                        source_area: accumulator_area,
+                                        target_area,
+                                        sigma: filter.blur * state.scale,
+                                    },
+                                    state,
+                                ),
+                                target_area,
+                            ))
+                        } else {
+                            None
+                        }
                     } else {
                         None
                     };
-                    let blurred_view = blurred_backdrop
-                        .as_ref()
-                        .map_or(accumulator.view(), PooledTexture::view);
-                    let output = self.encode_composite(
-                        encoder,
-                        device,
-                        CompositeSpec {
-                            backdrop_view: accumulator.view(),
-                            layer_view: source_texture.view(),
-                            blurred_view,
-                            viewport,
-                            scale,
-                            opacity,
-                            clip_index,
-                            blend,
-                            backdrop,
-                            backdrop_blurred: blurred_backdrop.is_some(),
-                        },
-                        physical_size,
-                        state.composite,
-                    );
+                    let scissor = {
+                        let mut region = child_areas.effect;
+                        if let Some(filter) = backdrop
+                            && let Some(shape) = PixelRect::from_logical(
+                                filter.shape,
+                                state.scale,
+                                state.viewport_px,
+                            )
+                        {
+                            region = region.union(shape);
+                        }
+                        region
+                            .intersection(accumulator_area)
+                            .unwrap_or(PixelRect::EMPTY)
+                    };
+                    let output =
+                        self.pool
+                            .acquire(device, accumulator_area.width, accumulator_area.height);
+                    copy_layer(encoder, &accumulator, &output, accumulator_area);
+                    if !scissor.is_empty() {
+                        state.stats.composite_passes += 1;
+                        state.stats.composite_pixels += scissor.pixels();
+                        let blurred_view = blurred_backdrop
+                            .as_ref()
+                            .map_or(accumulator.view(), |(texture, _)| texture.view());
+                        let blur_area = blurred_backdrop
+                            .as_ref()
+                            .map_or(PixelRect::EMPTY, |(_, area)| *area);
+                        self.record_composite(
+                            encoder,
+                            device,
+                            output.view(),
+                            CompositeSpec {
+                                backdrop_view: accumulator.view(),
+                                layer_view: source_texture.view(),
+                                blurred_view,
+                                viewport: state.viewport,
+                                scale: state.scale,
+                                opacity,
+                                clip_index,
+                                blend,
+                                backdrop,
+                                backdrop_blurred: blurred_backdrop.is_some(),
+                                target_area: accumulator_area,
+                                layer_area: source_area,
+                                backdrop_area: accumulator_area,
+                                blur_area,
+                                scissor,
+                            },
+                            state.composite,
+                        );
+                    }
                     self.pool.release(source_texture);
-                    if let Some(texture) = blurred_backdrop {
+                    if let Some((texture, _)) = blurred_backdrop {
                         self.pool.release(texture);
                     }
                     self.pool.release(accumulator);
                     accumulator = output;
-                    cursor += 1;
                 }
             }
         }
@@ -1203,26 +1461,37 @@ impl Renderer {
         &mut self,
         encoder: &mut CommandEncoder,
         device: &Device,
-        source: &TextureView,
-        physical_size: [u32; 2],
-        sigma: f32,
-        blur_data: &mut Vec<BlurUniforms>,
+        request: BlurRequest<'_>,
+        state: &mut EncodeState<'_>,
     ) -> PooledTexture {
-        let width = physical_size[0];
-        let height = physical_size[1];
-        let physical_size = [width as f32, height as f32];
+        let BlurRequest {
+            source,
+            source_area,
+            target_area,
+            sigma,
+        } = request;
+        let downsample = if sigma >= 1.0 {
+            1u32 << (sigma.log2().floor() as u32).min(3)
+        } else {
+            1
+        };
+        let width = target_area.width.div_ceil(downsample).max(1);
+        let height = target_area.height.div_ceil(downsample).max(1);
         let scratch = self.pool.acquire(device, width, height);
         let output = self.pool.acquire(device, width, height);
-        let horizontal = blur_data.len();
-        blur_data.push(BlurUniforms {
-            physical_size,
+        state.stats.blur_passes += 2;
+        state.stats.blur_pixels += u64::from(width) * u64::from(height) * 2;
+        let target_origin = target_area.origin_f();
+        let target_size = target_area.size_f();
+        let horizontal = state.blur.len();
+        state.blur.push(BlurUniforms {
+            target_origin,
+            target_size,
+            source_origin: source_area.origin_f(),
+            source_size: source_area.size_f(),
             direction: [1.0, 0.0],
-            source_origin: [0.0, 0.0],
-            source_span: [1.0, 1.0],
             sigma,
-            pad0: 0.0,
-            pad1: 0.0,
-            pad2: 0.0,
+            pad: [0.0; 3],
         });
         let horizontal_group = self.blur_group(device, source);
         self.blur_pass(
@@ -1231,16 +1500,15 @@ impl Renderer {
             scratch.view(),
             horizontal * UNIFORM_SLOT,
         );
-        let vertical = blur_data.len();
-        blur_data.push(BlurUniforms {
-            physical_size,
+        let vertical = state.blur.len();
+        state.blur.push(BlurUniforms {
+            target_origin,
+            target_size,
+            source_origin: target_origin,
+            source_size: target_size,
             direction: [0.0, 1.0],
-            source_origin: [0.0, 0.0],
-            source_span: [1.0, 1.0],
             sigma,
-            pad0: 0.0,
-            pad1: 0.0,
-            pad2: 0.0,
+            pad: [0.0; 3],
         });
         let vertical_group = self.blur_group(device, scratch.view());
         self.blur_pass(
@@ -1306,14 +1574,14 @@ impl Renderer {
         pass.draw(0..3, 0..1);
     }
 
-    fn encode_composite(
-        &mut self,
+    fn record_composite(
+        &self,
         encoder: &mut CommandEncoder,
         device: &Device,
+        output: &TextureView,
         spec: CompositeSpec<'_>,
-        physical_size: [u32; 2],
         composite_data: &mut Vec<CompositeUniforms>,
-    ) -> PooledTexture {
+    ) {
         let slot = composite_data.len();
         composite_data.push(CompositeUniforms {
             viewport: [spec.viewport.width, spec.viewport.height],
@@ -1329,10 +1597,15 @@ impl Renderer {
             backdrop_radii: spec
                 .backdrop
                 .map_or([0.0; 4], |backdrop| backdrop.radii.as_array()),
+            target_origin: spec.target_area.origin_f(),
+            target_size: spec.target_area.size_f(),
+            layer_origin: spec.layer_area.origin_f(),
+            layer_size: spec.layer_area.size_f(),
+            backdrop_origin: spec.backdrop_area.origin_f(),
+            backdrop_size: spec.backdrop_area.size_f(),
+            blur_origin: spec.blur_area.origin_f(),
+            blur_size: spec.blur_area.size_f(),
         });
-        let output = self
-            .pool
-            .acquire(device, physical_size[0], physical_size[1]);
         let group = device.create_bind_group(&BindGroupDescriptor {
             label: Some("spes.composite.group"),
             layout: &self.composite_layout,
@@ -1370,34 +1643,215 @@ impl Renderer {
                 },
             ],
         });
-        {
-            let mut pass = encoder.begin_render_pass(&RenderPassDescriptor {
-                label: Some("spes.composite"),
-                color_attachments: &[Some(RenderPassColorAttachment {
-                    view: output.view(),
-                    depth_slice: None,
-                    resolve_target: None,
-                    ops: Operations {
-                        load: LoadOp::Clear(wgpu::Color::TRANSPARENT),
-                        store: StoreOp::Store,
-                    },
-                })],
-                ..Default::default()
-            });
-            pass.set_pipeline(&self.composite_pipeline);
-            pass.set_bind_group(0, &group, &[(slot * UNIFORM_SLOT) as u32]);
-            pass.draw(0..3, 0..1);
-        }
-        output
+        let scissor_x = spec.scissor.x - spec.target_area.x;
+        let scissor_y = spec.scissor.y - spec.target_area.y;
+        let mut pass = encoder.begin_render_pass(&RenderPassDescriptor {
+            label: Some("spes.composite"),
+            color_attachments: &[Some(RenderPassColorAttachment {
+                view: output,
+                depth_slice: None,
+                resolve_target: None,
+                ops: Operations {
+                    load: LoadOp::Load,
+                    store: StoreOp::Store,
+                },
+            })],
+            ..Default::default()
+        });
+        pass.set_pipeline(&self.composite_pipeline);
+        pass.set_bind_group(0, &group, &[(slot * UNIFORM_SLOT) as u32]);
+        pass.set_scissor_rect(
+            scissor_x,
+            scissor_y,
+            spec.scissor.width,
+            spec.scissor.height,
+        );
+        pass.draw(0..3, 0..1);
     }
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct PixelRect {
+    x: u32,
+    y: u32,
+    width: u32,
+    height: u32,
+}
+
+impl PixelRect {
+    const EMPTY: Self = Self {
+        x: 0,
+        y: 0,
+        width: 0,
+        height: 0,
+    };
+
+    const fn new(x: u32, y: u32, width: u32, height: u32) -> Self {
+        Self {
+            x,
+            y,
+            width,
+            height,
+        }
+    }
+
+    fn from_logical(rect: Rect, scale: f32, viewport: [u32; 2]) -> Option<Self> {
+        if rect.is_empty() {
+            return None;
+        }
+        let max_x = viewport[0] as f32;
+        let max_y = viewport[1] as f32;
+        let left = (rect.origin.x * scale).floor().clamp(0.0, max_x) as u32;
+        let top = (rect.origin.y * scale).floor().clamp(0.0, max_y) as u32;
+        let right = (rect.right() * scale).ceil().clamp(0.0, max_x) as u32;
+        let bottom = (rect.bottom() * scale).ceil().clamp(0.0, max_y) as u32;
+        (right > left && bottom > top).then(|| Self::new(left, top, right - left, bottom - top))
+    }
+
+    fn is_empty(self) -> bool {
+        self.width == 0 || self.height == 0
+    }
+
+    fn pixels(self) -> u64 {
+        u64::from(self.width) * u64::from(self.height)
+    }
+
+    fn origin_f(self) -> [f32; 2] {
+        [self.x as f32, self.y as f32]
+    }
+
+    fn size_f(self) -> [f32; 2] {
+        [self.width as f32, self.height as f32]
+    }
+
+    fn intersection(self, other: Self) -> Option<Self> {
+        if self.is_empty() || other.is_empty() {
+            return None;
+        }
+        let left = self.x.max(other.x);
+        let top = self.y.max(other.y);
+        let right = (self.x + self.width).min(other.x + other.width);
+        let bottom = (self.y + self.height).min(other.y + other.height);
+        (right > left && bottom > top).then(|| Self::new(left, top, right - left, bottom - top))
+    }
+
+    fn union(self, other: Self) -> Self {
+        if self.is_empty() {
+            return other;
+        }
+        if other.is_empty() {
+            return self;
+        }
+        let left = self.x.min(other.x);
+        let top = self.y.min(other.y);
+        let right = (self.x + self.width).max(other.x + other.width);
+        let bottom = (self.y + self.height).max(other.y + other.height);
+        Self::new(left, top, right - left, bottom - top)
+    }
+
+    fn expand(self, padding: u32) -> Self {
+        if self.is_empty() {
+            return self;
+        }
+        Self::new(
+            self.x.saturating_sub(padding),
+            self.y.saturating_sub(padding),
+            self.width + padding * 2,
+            self.height + padding * 2,
+        )
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+struct LayerAreas {
+    content: PixelRect,
+    effect: PixelRect,
+    blur: PixelRect,
+}
+
+fn layer_areas(scene: &Scene, viewport: [u32; 2], scale: f32) -> Vec<LayerAreas> {
+    let full = PixelRect::new(0, 0, viewport[0], viewport[1]);
+    let mut result = Vec::with_capacity(scene.layers().len());
+    for (index, layer) in scene.layers().iter().enumerate() {
+        if index == 0 {
+            result.push(LayerAreas {
+                content: full,
+                effect: full,
+                blur: full,
+            });
+            continue;
+        }
+        let content = PixelRect::from_logical(layer.content_bounds, scale, viewport)
+            .unwrap_or(PixelRect::EMPTY);
+        let effect =
+            PixelRect::from_logical(layer.bounds, scale, viewport).unwrap_or(PixelRect::EMPTY);
+        let blur = if layer.blur > 0.0 && !layer.content_bounds.is_empty() {
+            let padding = (layer.blur * 3.0).ceil();
+            let expanded = Rect::new(
+                layer.content_bounds.origin.x - padding,
+                layer.content_bounds.origin.y - padding,
+                layer.content_bounds.size.width + padding * 2.0,
+                layer.content_bounds.size.height + padding * 2.0,
+            );
+            let clipped = expanded
+                .intersection(layer.clip_bounds)
+                .unwrap_or(Rect::ZERO);
+            PixelRect::from_logical(clipped, scale, viewport).unwrap_or(content)
+        } else {
+            content
+        };
+        result.push(LayerAreas {
+            content,
+            effect,
+            blur,
+        });
+    }
+    result
+}
+
+fn copy_layer(
+    encoder: &mut CommandEncoder,
+    source: &PooledTexture,
+    target: &PooledTexture,
+    area: PixelRect,
+) {
+    encoder.copy_texture_to_texture(
+        wgpu::TexelCopyTextureInfo {
+            texture: source.texture(),
+            mip_level: 0,
+            origin: Origin3d::ZERO,
+            aspect: TextureAspect::All,
+        },
+        wgpu::TexelCopyTextureInfo {
+            texture: target.texture(),
+            mip_level: 0,
+            origin: Origin3d::ZERO,
+            aspect: TextureAspect::All,
+        },
+        Extent3d {
+            width: area.width,
+            height: area.height,
+            depth_or_array_layers: 1,
+        },
+    );
+}
+
 struct EncodeState<'a> {
-    physical_size: [u32; 2],
+    viewport_px: [u32; 2],
     viewport: Size,
     scale: f32,
+    areas: &'a [LayerAreas],
+    layer_uniforms: &'a mut Vec<LayerUniforms>,
     composite: &'a mut Vec<CompositeUniforms>,
     blur: &'a mut Vec<BlurUniforms>,
+    stats: &'a mut FrameStats,
+}
+
+struct BlurRequest<'a> {
+    source: &'a TextureView,
+    source_area: PixelRect,
+    target_area: PixelRect,
+    sigma: f32,
 }
 
 struct CompositeSpec<'a> {
@@ -1411,6 +1865,11 @@ struct CompositeSpec<'a> {
     blend: BlendMode,
     backdrop: Option<Backdrop>,
     backdrop_blurred: bool,
+    target_area: PixelRect,
+    layer_area: PixelRect,
+    backdrop_area: PixelRect,
+    blur_area: PixelRect,
+    scissor: PixelRect,
 }
 
 fn clear_layer(encoder: &mut CommandEncoder, view: &TextureView) {
@@ -2182,6 +2641,78 @@ mod tests {
             }
             assert!(red > 20, "red span coverage on {backend:?}: {red}");
             assert!(green > 20, "green span coverage on {backend:?}: {green}");
+        }
+    }
+
+    #[test]
+    fn bounds_offscreen_layers_blur_sampling_and_reports_gpu_stats() {
+        let source = r##"
+            [ui]
+            width = 240
+            height = 180
+            background = "#000000"
+
+            [[ui.children]]
+            name = "panel"
+            position = "absolute"
+            left = 180
+            top = 120
+            width = 32
+            height = 24
+            opacity = 0.5
+            blur = 4
+
+            [[ui.children.children]]
+            position = "absolute"
+            left = 0
+            top = 0
+            width = 32
+            height = 24
+            background = "#ffffff"
+            "##;
+        for backend in Backend::ALL {
+            let Some(gpu) = open_backend(backend) else {
+                continue;
+            };
+            let ui = Ui::from_toml(source, Size::new(240.0, 180.0));
+            let target = Offscreen::new(gpu.device(), 240, 180);
+            let mut renderer = Renderer::new(&gpu, Offscreen::format());
+            renderer.render_with_images(
+                &gpu,
+                target.view(),
+                Size::new(240.0, 180.0),
+                1.0,
+                RenderFrame {
+                    scene: ui.scene(),
+                    atlas: ui.atlas(),
+                    images: Some(ui.image_atlas()),
+                },
+            );
+            let stats = renderer.stats();
+            let full = 240u64 * 180u64;
+            assert!(stats.layers == 2, "layer count on {backend:?}: {stats:?}");
+            assert!(stats.active_layers == 2);
+            assert!(
+                stats.layer_pixels < full * 2,
+                "layer bounds reduce offscreen pixels on {backend:?}: {stats:?}"
+            );
+            assert!(
+                stats.composite_pixels > 0 && stats.composite_pixels < full,
+                "composite is scissored on {backend:?}: {stats:?}"
+            );
+            assert!(
+                stats.blur_passes == 2 && stats.blur_pixels > 0,
+                "blur runs on {backend:?}: {stats:?}"
+            );
+            let gpu_stats = renderer.read_gpu_stats(&gpu);
+            assert_eq!(gpu_stats.visible_instances, 2);
+            assert_eq!(gpu_stats.drawn_instances, 2);
+            let pixels = target.read_rgba8(&gpu);
+            let face = pixel(&pixels, 240, 196, 132);
+            assert!(
+                face[0] > 60,
+                "bounded layer content renders on {backend:?}: {face:?}"
+            );
         }
     }
 

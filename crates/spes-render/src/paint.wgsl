@@ -62,6 +62,13 @@ struct GradientStopData {
 @group(0) @binding(8) var image_texture: texture_2d<f32>;
 @group(0) @binding(9) var image_sampler: sampler;
 
+struct LayerUniforms {
+    origin: vec2<f32>,
+    size: vec2<f32>,
+};
+
+@group(0) @binding(10) var<uniform> layer: LayerUniforms;
+
 struct VertexOut {
     @builtin(position) position: vec4<f32>,
     @location(0) @interpolate(flat) index: u32,
@@ -84,12 +91,11 @@ fn vs_main(@builtin(vertex_index) vertex: u32, @builtin(instance_index) instance
     let instance = instances[index];
     let corner = CORNERS[vertex];
     let logical = instance.rect.xy + corner * instance.rect.zw;
-    let physical = logical * uniforms.scale;
-    let viewport = uniforms.viewport * uniforms.scale;
+    let physical = logical * uniforms.scale - layer.origin;
     var out: VertexOut;
     out.position = vec4<f32>(
-        physical.x / viewport.x * 2.0 - 1.0,
-        1.0 - physical.y / viewport.y * 2.0,
+        physical.x / layer.size.x * 2.0 - 1.0,
+        1.0 - physical.y / layer.size.y * 2.0,
         0.0,
         1.0,
     );

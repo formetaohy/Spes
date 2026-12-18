@@ -6,8 +6,8 @@ use crate::style::{
     Align, Background, BlendMode, BoxShadow, Dimension, Direction, Display, Easing, FontFeature,
     FontStretch, FontStyle, FontVariation, Gradient, GradientDirection, GradientStop,
     ImageBackground, ImageFit, Justify, Overflow, Position, Role, STYLE_PROPERTIES, Spring,
-    StateStyles, Style, StyleBinding, StyleLayer, StylePatch, TextAlign, TextWrap, Transition,
-    is_style_property, is_text_style_property,
+    StateStyles, Style, StyleBinding, StyleLayer, StylePatch, TextAlign, TextDecoration, TextWrap,
+    Transition, UnderlineStyle, is_style_property, is_text_style_property,
 };
 use crate::validation::Validation;
 use spes_color::Color;
@@ -487,6 +487,8 @@ const NODE_KEYS: &[&str] = &[
     "font_stretch",
     "font_features",
     "font_variations",
+    "text_decoration",
+    "text_decoration_color",
     "text_align",
     "wrap",
     "pointer",
@@ -900,6 +902,8 @@ pub(crate) fn apply_style_property(patch: &mut StylePatch, key: &str, value: &Va
         "font_stretch" => patch.font_stretch = Some(parse_font_stretch(value)),
         "font_features" => patch.font_features = Some(parse_font_features(value)),
         "font_variations" => patch.font_variations = Some(parse_font_variations(value)),
+        "text_decoration" => patch.text_decoration = Some(parse_text_decoration(value)),
+        "text_decoration_color" => patch.text_decoration_color = Some(parse_color(value)),
         "text_align" => {
             patch.text_align = Some(match parse_name_value(value) {
                 "left" => TextAlign::Left,
@@ -1000,6 +1004,32 @@ fn parse_font_variations(value: &Value) -> Vec<FontVariation> {
         .collect();
     variations.sort_by_key(|variation| variation.tag);
     variations
+}
+
+fn parse_text_decoration(value: &Value) -> TextDecoration {
+    let text = parse_name_value(value);
+    if text == "none" {
+        return TextDecoration::default();
+    }
+    let mut decoration = TextDecoration::default();
+    for token in text
+        .split(|character: char| character.is_whitespace() || character == '|')
+        .filter(|token| !token.is_empty())
+    {
+        match token {
+            "none" => panic!("text_decoration none cannot combine with other decorations"),
+            "underline" => decoration.underline = UnderlineStyle::Single,
+            "double_underline" => decoration.underline = UnderlineStyle::Double,
+            "strikethrough" | "line_through" => decoration.strikethrough = true,
+            "overline" => decoration.overline = true,
+            other => panic!("unknown text decoration {other:?}"),
+        }
+    }
+    assert!(
+        decoration != TextDecoration::default(),
+        "text_decoration declares at least one decoration"
+    );
+    decoration
 }
 
 fn parse_role(name: &str) -> Role {

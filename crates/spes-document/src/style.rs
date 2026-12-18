@@ -265,6 +265,21 @@ pub struct FontVariation {
     pub value: f32,
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum UnderlineStyle {
+    #[default]
+    None,
+    Single,
+    Double,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct TextDecoration {
+    pub underline: UnderlineStyle,
+    pub strikethrough: bool,
+    pub overline: bool,
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct TextStyle {
     pub color: Color,
@@ -276,6 +291,8 @@ pub struct TextStyle {
     pub stretch: FontStretch,
     pub features: Vec<FontFeature>,
     pub variations: Vec<FontVariation>,
+    pub decoration: TextDecoration,
+    pub decoration_color: Option<Color>,
     pub align: TextAlign,
     pub wrap: TextWrap,
 }
@@ -292,6 +309,8 @@ impl Default for TextStyle {
             stretch: FontStretch::Normal,
             features: Vec::new(),
             variations: Vec::new(),
+            decoration: TextDecoration::default(),
+            decoration_color: None,
             align: TextAlign::Left,
             wrap: TextWrap::WordOrGlyph,
         }
@@ -309,6 +328,8 @@ pub struct TextStylePatch {
     pub stretch: Option<FontStretch>,
     pub features: Option<Vec<FontFeature>>,
     pub variations: Option<Vec<FontVariation>>,
+    pub decoration: Option<TextDecoration>,
+    pub decoration_color: Option<Color>,
 }
 
 impl TextStylePatch {
@@ -340,6 +361,12 @@ impl TextStylePatch {
         if let Some(value) = &self.variations {
             text.variations = value.clone();
         }
+        if let Some(value) = self.decoration {
+            text.decoration = value;
+        }
+        if let Some(value) = self.decoration_color {
+            text.decoration_color = Some(value);
+        }
     }
 
     pub fn apply_to_style(&self, style: &mut Style) {
@@ -356,6 +383,8 @@ impl TextStylePatch {
             && self.stretch.is_none()
             && self.features.is_none()
             && self.variations.is_none()
+            && self.decoration.is_none()
+            && self.decoration_color.is_none()
     }
 
     pub fn merge(&mut self, other: Self) {
@@ -385,6 +414,12 @@ impl TextStylePatch {
         }
         if let Some(value) = other.variations {
             self.variations = Some(value);
+        }
+        if let Some(value) = other.decoration {
+            self.decoration = Some(value);
+        }
+        if let Some(value) = other.decoration_color {
+            self.decoration_color = Some(value);
         }
     }
 }
@@ -536,6 +571,8 @@ pub struct StylePatch {
     pub font_stretch: Option<FontStretch>,
     pub font_features: Option<Vec<FontFeature>>,
     pub font_variations: Option<Vec<FontVariation>>,
+    pub text_decoration: Option<TextDecoration>,
+    pub text_decoration_color: Option<Color>,
 }
 
 impl StylePatch {
@@ -669,6 +706,12 @@ impl StylePatch {
         if let Some(value) = &self.font_variations {
             style.text.variations = value.clone();
         }
+        if let Some(value) = self.text_decoration {
+            style.text.decoration = value;
+        }
+        if let Some(value) = self.text_decoration_color {
+            style.text.decoration_color = Some(value);
+        }
     }
 
     pub fn text_patch(&self) -> TextStylePatch {
@@ -682,6 +725,8 @@ impl StylePatch {
             stretch: self.font_stretch,
             features: self.font_features.clone(),
             variations: self.font_variations.clone(),
+            decoration: self.text_decoration,
+            decoration_color: self.text_decoration_color,
         }
     }
 }
@@ -768,6 +813,8 @@ pub const STYLE_PROPERTIES: &[&str] = &[
     "font_stretch",
     "font_features",
     "font_variations",
+    "text_decoration",
+    "text_decoration_color",
     "text_align",
     "wrap",
 ];
@@ -782,6 +829,8 @@ pub const TEXT_STYLE_PROPERTIES: &[&str] = &[
     "font_stretch",
     "font_features",
     "font_variations",
+    "text_decoration",
+    "text_decoration_color",
 ];
 
 pub fn is_style_property(key: &str) -> bool {

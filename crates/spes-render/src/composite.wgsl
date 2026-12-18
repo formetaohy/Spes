@@ -8,6 +8,14 @@ struct Uniforms {
     pad0: u32,
     backdrop_shape: vec4<f32>,
     backdrop_radii: vec4<f32>,
+    target_origin: vec2<f32>,
+    target_size: vec2<f32>,
+    layer_origin: vec2<f32>,
+    layer_size: vec2<f32>,
+    backdrop_origin: vec2<f32>,
+    backdrop_size: vec2<f32>,
+    blur_origin: vec2<f32>,
+    blur_size: vec2<f32>,
 };
 
 struct ClipData {
@@ -231,20 +239,51 @@ fn composite(backdrop: vec4<f32>, source: vec4<f32>, mode: u32) -> vec4<f32> {
     return vec4<f32>(color, alpha);
 }
 
+fn sample_bounded(
+    texture: texture_2d<f32>,
+    origin: vec2<f32>,
+    size: vec2<f32>,
+    global_physical: vec2<f32>,
+) -> vec4<f32> {
+    if (size.x <= 0.0 || size.y <= 0.0) {
+        return vec4<f32>(0.0);
+    }
+    let uv = (global_physical - origin) / size;
+    if (uv.x < 0.0 || uv.y < 0.0 || uv.x > 1.0 || uv.y > 1.0) {
+        return vec4<f32>(0.0);
+    }
+    return textureSampleLevel(texture, tex_sampler, uv, 0.0);
+}
+
 @fragment
 fn fs_main(input: VertexOut) -> @location(0) vec4<f32> {
-    let uv = input.uv;
-    let logical = uv * params.viewport;
-    let backdrop = textureSampleLevel(backdrop_texture, tex_sampler, uv, 0.0);
+    let global_physical = params.target_origin + input.uv * params.target_size;
+    let logical = global_physical / params.scale;
+    let backdrop = sample_bounded(
+        backdrop_texture,
+        params.backdrop_origin,
+        params.backdrop_size,
+        global_physical,
+    );
     let clip_cov = clip_coverage(params.clip_index, logical);
     var base = backdrop;
     if (params.has_backdrop != 0u) {
-        let blurred = textureSampleLevel(blurred_texture, tex_sampler, uv, 0.0);
+        let blurred = sample_bounded(
+            blurred_texture,
+            params.blur_origin,
+            params.blur_size,
+            global_physical,
+        );
         let distance = shape_distance(logical, params.backdrop_shape, params.backdrop_radii);
         let shape_cov = clamp(0.5 - distance * params.scale, 0.0, 1.0);
         base = mix(backdrop, blurred, shape_cov * clip_cov);
     }
-    let layer = textureSampleLevel(layer_texture, tex_sampler, uv, 0.0);
+    let layer = sample_bounded(
+        layer_texture,
+        params.layer_origin,
+        params.layer_size,
+        global_physical,
+    );
     let source = layer * params.opacity * clip_cov;
     return composite(base, source, params.blend_mode);
 }
