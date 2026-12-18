@@ -3,6 +3,7 @@ pub use spes_data as data;
 pub use spes_document as document;
 pub use spes_geometry as geometry;
 pub use spes_gpu as gpu;
+pub use spes_input as input;
 pub use spes_layout as layout;
 pub use spes_paint as paint;
 pub use spes_platform as platform;

@@ -237,6 +237,7 @@ impl<A: Application> Runtime<A> {
         if event.state == ElementState::Pressed
             && self.modifiers.control_key()
             && !self.modifiers.alt_key()
+            && self.application.ui().is_editing()
             && let WinitKey::Character(character) = &event.logical_key
         {
             match character.to_ascii_lowercase().as_str() {

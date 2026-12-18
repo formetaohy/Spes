@@ -1,4 +1,5 @@
 use crate::path::Path;
+use crate::scope::{Scope, concrete_path, resolve_value};
 use crate::store::Store;
 
 #[derive(Clone, Debug, PartialEq)]
@@ -64,22 +65,32 @@ impl Template {
     }
 
     pub fn resolve(&self, store: &Store) -> String {
+        self.resolve_scoped(store, None)
+    }
+
+    pub fn resolve_scoped(&self, store: &Store, scope: Option<&Scope>) -> String {
         let mut output = String::new();
         for part in &self.parts {
             match part {
                 Part::Literal(text) => output.push_str(text),
-                Part::Binding(path) => output.push_str(&store.expect(path).display_text()),
+                Part::Binding(path) => {
+                    output.push_str(&resolve_value(store, path, scope).display_text());
+                }
             }
         }
         output
     }
 
     pub fn dependencies(&self) -> Vec<Path> {
+        self.dependencies_scoped(None)
+    }
+
+    pub fn dependencies_scoped(&self, scope: Option<&Scope>) -> Vec<Path> {
         self.parts
             .iter()
             .filter_map(|part| match part {
                 Part::Literal(_) => None,
-                Part::Binding(path) => Some(path.clone()),
+                Part::Binding(path) => concrete_path(path, scope),
             })
             .collect()
     }

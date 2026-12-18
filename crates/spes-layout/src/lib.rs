@@ -20,7 +20,7 @@ pub struct LayoutEngine {
     styles: HashMap<NodeId, TaffyStyle>,
     rects: HashMap<NodeId, Rect>,
     scroll_offsets: HashMap<NodeId, Point>,
-    scroll_extents: HashMap<NodeId, Size>,
+    scroll_ranges: HashMap<NodeId, Size>,
     built: bool,
 }
 
@@ -38,7 +38,7 @@ impl LayoutEngine {
             styles: HashMap::new(),
             rects: HashMap::new(),
             scroll_offsets: HashMap::new(),
-            scroll_extents: HashMap::new(),
+            scroll_ranges: HashMap::new(),
             built: false,
         }
     }
@@ -104,12 +104,12 @@ impl LayoutEngine {
             self.styles.remove(id);
             self.rects.remove(id);
             self.scroll_offsets.remove(id);
-            self.scroll_extents.remove(id);
+            self.scroll_ranges.remove(id);
         }
         self.sync_children(document, parent);
     }
 
-    fn sync_children(&mut self, document: &Document, parent: NodeId) {
+    pub fn sync_children(&mut self, document: &Document, parent: NodeId) {
         let parent_taffy = self.nodes[&parent];
         let children: Vec<taffy::NodeId> = document
             .node(parent)
@@ -210,7 +210,7 @@ impl LayoutEngine {
                 },
             )
             .expect("the document tree is valid for taffy");
-        let mut scroll_extents = HashMap::new();
+        let mut scroll_ranges = HashMap::new();
         for (id, taffy_id) in &self.nodes {
             let resolved_node = resolved.get(id).expect("every laid out node is resolved");
             if resolved_node.style.overflow == DocumentOverflow::Scroll {
@@ -218,13 +218,13 @@ impl LayoutEngine {
                     .tree
                     .layout(*taffy_id)
                     .expect("every document node has a taffy layout");
-                scroll_extents.insert(
+                scroll_ranges.insert(
                     *id,
                     Size::new(layout.scroll_width(), layout.scroll_height()),
                 );
             }
         }
-        self.scroll_extents = scroll_extents;
+        self.scroll_ranges = scroll_ranges;
         self.refresh_rects(document);
         &self.rects
     }
@@ -266,8 +266,8 @@ impl LayoutEngine {
         self.scroll_offsets.get(&id).copied().unwrap_or(Point::ZERO)
     }
 
-    pub fn scroll_extent(&self, id: NodeId) -> Size {
-        self.scroll_extents.get(&id).copied().unwrap_or(Size::ZERO)
+    pub fn scroll_range(&self, id: NodeId) -> Size {
+        self.scroll_ranges.get(&id).copied().unwrap_or(Size::ZERO)
     }
 
     pub fn rects(&self) -> &HashMap<NodeId, Rect> {

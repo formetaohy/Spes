@@ -1,0 +1,313 @@
+use super::{Ui, UiEvent};
+use crate::input::{Key, KeyInput, KeyState, NamedKey};
+use spes_document::NodeId;
+use spes_text::EditorMotion;
+
+enum EditableOutcome {
+    Consumed(Option<UiEvent>),
+    Unhandled,
+}
+
+impl Ui {
+    pub fn invoke_action(&mut self, name: &str, target: Option<NodeId>) -> bool {
+        let operations = self
+            .document
+            .action(name)
+            .unwrap_or_else(|| panic!("unknown action {name:?}"))
+            .operations()
+            .to_vec();
+        let scope = target.and_then(|id| {
+            assert!(
+                self.document.contains(id),
+                "the action target {id:?} is part of the document"
+            );
+            self.document.node(id).scope().cloned()
+        });
+        let mut changed = false;
+        for operation in &operations {
+            changed |= operation.apply(&mut self.store, scope.as_ref());
+        }
+        self.events.push(UiEvent::Action {
+            name: name.to_string(),
+            target,
+        });
+        self.update();
+        changed
+    }
+
+    fn click_event(&mut self, id: NodeId) -> UiEvent {
+        let mut current = Some(id);
+        let mut action = None;
+        while let Some(candidate) = current {
+            if let Some(name) = self.document.node(candidate).on_click() {
+                action = Some(name.to_string());
+                break;
+            }
+            current = self.document.node(candidate).parent();
+        }
+        if let Some(name) = action {
+            self.invoke_action(&name, Some(id));
+        }
+        UiEvent::Click(id)
+    }
+
+    pub(crate) fn trigger_click(&mut self, id: NodeId) -> UiEvent {
+        self.click_event(id)
+    }
+
+    fn node_binding(&self, input: &KeyInput) -> Option<String> {
+        let mut current = self.focused;
+        while let Some(id) = current {
+            let node = self.document.node(id);
+            for (chord, action) in node.keymap() {
+                if chord.matches(input) {
+                    return Some(action.clone());
+                }
+            }
+            current = node.parent();
+        }
+        None
+    }
+
+    fn global_binding(&self, input: &KeyInput) -> Option<String> {
+        self.document
+            .keymap()
+            .iter()
+            .find(|(chord, _)| chord.matches(input))
+            .map(|(_, action)| action.clone())
+    }
+
+    pub fn key(&mut self, input: KeyInput) -> Option<UiEvent> {
+        self.update();
+        let editable = self.focused.filter(|id| self.is_editable_enabled(*id));
+        if let Some(id) = editable {
+            match input.state {
+                KeyState::Pressed => {
+                    if let EditableOutcome::Consumed(event) = self.key_editable(id, &input) {
+                        return event;
+                    }
+                }
+                KeyState::Released => return None,
+            }
+        }
+        if input.state == KeyState::Released {
+            let active = self.key_pressed.take()?;
+            self.apply_state_change(&[Some(active)]);
+            if self.focused == Some(active)
+                && self
+                    .resolved
+                    .get(&active)
+                    .is_some_and(|resolved| !resolved.disabled)
+            {
+                return Some(self.click_event(active));
+            }
+            return None;
+        }
+        if let Some(action) = self.node_binding(&input) {
+            if !input.repeat {
+                self.invoke_action(&action, self.focused);
+            }
+            return None;
+        }
+        if let Some(action) = self.global_binding(&input) {
+            if !input.repeat {
+                self.invoke_action(&action, self.focused);
+            }
+            return None;
+        }
+        if input.repeat {
+            return Some(UiEvent::UnhandledKey(input));
+        }
+        match (&input.key, input.state) {
+            (Key::Named(NamedKey::Tab), KeyState::Pressed) => {
+                let old = self.focused;
+                let next = self.move_focus(input.modifiers.shift);
+                (next != old)
+                    .then_some(UiEvent::FocusChanged(next))
+                    .or(Some(UiEvent::UnhandledKey(input)))
+            }
+            (Key::Named(NamedKey::Escape), KeyState::Pressed) => {
+                let Some(old) = self.focused.take() else {
+                    return Some(UiEvent::UnhandledKey(input));
+                };
+                self.cancel_preedit_for(Some(old));
+                self.apply_state_change(&[Some(old)]);
+                self.refresh_editor_scene();
+                Some(UiEvent::FocusChanged(None))
+            }
+            (
+                Key::Named(
+                    NamedKey::ArrowLeft
+                    | NamedKey::ArrowRight
+                    | NamedKey::ArrowUp
+                    | NamedKey::ArrowDown,
+                ),
+                KeyState::Pressed,
+            ) => {
+                let Key::Named(key) = input.key else {
+                    return Some(UiEvent::UnhandledKey(input));
+                };
+                let old = self.focused;
+                let Some(next) = self.move_focus_direction(key) else {
+                    return Some(UiEvent::UnhandledKey(input));
+                };
+                (Some(next) != old)
+                    .then_some(UiEvent::FocusChanged(Some(next)))
+                    .or(Some(UiEvent::UnhandledKey(input)))
+            }
+            (Key::Named(NamedKey::Enter | NamedKey::Space), KeyState::Pressed) => {
+                let Some(id) = self.focused else {
+                    return Some(UiEvent::UnhandledKey(input));
+                };
+                let resolved = self
+                    .resolved
+                    .get(&id)
+                    .unwrap_or_else(|| panic!("node {id:?} is resolved"));
+                if resolved.disabled {
+                    return Some(UiEvent::UnhandledKey(input));
+                }
+                let old = self.key_pressed;
+                self.key_pressed = Some(id);
+                if old != Some(id) {
+                    self.apply_state_change(&[old, Some(id)]);
+                }
+                None
+            }
+            _ => Some(UiEvent::UnhandledKey(input)),
+        }
+    }
+
+    fn key_editable(&mut self, id: NodeId, input: &KeyInput) -> EditableOutcome {
+        match &input.key {
+            Key::Named(NamedKey::Tab) => EditableOutcome::Unhandled,
+            Key::Named(NamedKey::Escape) => {
+                let has_preedit = self
+                    .editors
+                    .get(&id)
+                    .is_some_and(|editor| editor.has_preedit());
+                if has_preedit {
+                    self.cancel_preedit_for(Some(id));
+                    self.refresh_editor_scene();
+                    return EditableOutcome::Consumed(None);
+                }
+                let has_selection = self
+                    .editors
+                    .get(&id)
+                    .is_some_and(|editor| editor.has_selection());
+                if has_selection {
+                    if let Some(editor) = self.editors.get_mut(&id) {
+                        editor.clear_selection(&mut self.text);
+                    }
+                    self.refresh_editor_scene();
+                    return EditableOutcome::Consumed(None);
+                }
+                EditableOutcome::Unhandled
+            }
+            Key::Named(NamedKey::Enter) => {
+                self.cancel_preedit_for(Some(id));
+                let changed = self
+                    .editors
+                    .get_mut(&id)
+                    .is_some_and(|editor| editor.enter(&mut self.text));
+                self.finish_edit(id, changed);
+                EditableOutcome::Consumed(None)
+            }
+            Key::Named(NamedKey::Space) => {
+                self.cancel_preedit_for(Some(id));
+                let changed = self
+                    .editors
+                    .get_mut(&id)
+                    .is_some_and(|editor| editor.insert(" "));
+                self.finish_edit(id, changed);
+                EditableOutcome::Consumed(None)
+            }
+            Key::Named(NamedKey::Backspace) => {
+                if input.modifiers.alt || input.modifiers.super_key {
+                    return EditableOutcome::Unhandled;
+                }
+                self.cancel_preedit_for(Some(id));
+                let changed = self
+                    .editors
+                    .get_mut(&id)
+                    .is_some_and(|editor| editor.backspace(&mut self.text));
+                self.finish_edit(id, changed);
+                EditableOutcome::Consumed(None)
+            }
+            Key::Named(NamedKey::Delete) => {
+                if input.modifiers.alt || input.modifiers.super_key {
+                    return EditableOutcome::Unhandled;
+                }
+                self.cancel_preedit_for(Some(id));
+                let changed = self
+                    .editors
+                    .get_mut(&id)
+                    .is_some_and(|editor| editor.delete(&mut self.text));
+                self.finish_edit(id, changed);
+                EditableOutcome::Consumed(None)
+            }
+            Key::Named(
+                NamedKey::Home
+                | NamedKey::End
+                | NamedKey::ArrowLeft
+                | NamedKey::ArrowRight
+                | NamedKey::ArrowUp
+                | NamedKey::ArrowDown,
+            ) => {
+                if input.modifiers.alt || input.modifiers.super_key {
+                    return EditableOutcome::Unhandled;
+                }
+                self.cancel_preedit_for(Some(id));
+                let motion = match input.key {
+                    Key::Named(NamedKey::Home) => EditorMotion::Home,
+                    Key::Named(NamedKey::End) => EditorMotion::End,
+                    Key::Named(NamedKey::ArrowLeft) if input.modifiers.control => {
+                        EditorMotion::WordLeft
+                    }
+                    Key::Named(NamedKey::ArrowRight) if input.modifiers.control => {
+                        EditorMotion::WordRight
+                    }
+                    Key::Named(NamedKey::ArrowLeft) => EditorMotion::Left,
+                    Key::Named(NamedKey::ArrowRight) => EditorMotion::Right,
+                    Key::Named(NamedKey::ArrowUp) => EditorMotion::Up,
+                    Key::Named(NamedKey::ArrowDown) => EditorMotion::Down,
+                    _ => return EditableOutcome::Unhandled,
+                };
+                if let Some(editor) = self.editors.get_mut(&id) {
+                    editor.move_cursor(&mut self.text, motion, input.modifiers.shift);
+                }
+                self.refresh_editor_scene();
+                EditableOutcome::Consumed(None)
+            }
+            Key::Character(text) => {
+                if input.modifiers.control || input.modifiers.alt || input.modifiers.super_key {
+                    if input.modifiers.control
+                        && !input.modifiers.alt
+                        && !input.modifiers.super_key
+                        && text.eq_ignore_ascii_case("a")
+                    {
+                        if let Some(editor) = self.editors.get_mut(&id) {
+                            editor.select_all();
+                        }
+                        self.refresh_editor_scene();
+                        return EditableOutcome::Consumed(None);
+                    }
+                    return EditableOutcome::Unhandled;
+                }
+                if self
+                    .editors
+                    .get(&id)
+                    .is_some_and(|editor| editor.has_preedit())
+                {
+                    self.cancel_preedit_for(Some(id));
+                }
+                let changed = self
+                    .editors
+                    .get_mut(&id)
+                    .is_some_and(|editor| editor.insert(text));
+                self.finish_edit(id, changed);
+                EditableOutcome::Consumed(None)
+            }
+            _ => EditableOutcome::Unhandled,
+        }
+    }
+}

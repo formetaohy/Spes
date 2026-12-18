@@ -42,6 +42,10 @@ impl Path {
         Self { segments }
     }
 
+    pub fn from_segments(segments: Vec<Segment>) -> Self {
+        Self { segments }
+    }
+
     pub fn segments(&self) -> &[Segment] {
         &self.segments
     }

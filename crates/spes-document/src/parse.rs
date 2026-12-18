@@ -1,13 +1,15 @@
+use crate::action::{Action, parse_action};
 use crate::document::Document;
-use crate::node::{Binding, Node, NodeKind};
+use crate::node::{Binding, Node, NodeId, NodeKind, NodeTemplate};
 use crate::style::{
     Align, Background, Dimension, Direction, Display, Easing, GradientDirection, Justify, Overflow,
     Position, Role, Spring, StateStyles, Style, StylePatch, TextAlign, TextWrap, Transition,
 };
 use spes_color::Color;
-use spes_data::{Template, Value};
+use spes_data::{Path, Template, Value};
 use spes_geometry::{Corners, Edges};
-use std::collections::BTreeMap;
+use spes_input::KeyChord;
+use std::collections::{BTreeMap, HashMap};
 use toml::Value as Toml;
 
 pub struct DocumentFile {
@@ -20,6 +22,12 @@ pub fn parse_document(text: &str) -> DocumentFile {
     let root = parsed
         .as_table()
         .expect("the document root is a TOML table");
+    for key in root.keys() {
+        assert!(
+            matches!(key.as_str(), "data" | "ui" | "actions" | "keymap"),
+            "unknown document section {key:?}"
+        );
+    }
     let data = match root.get("data") {
         Some(value) => Value::from_toml(value.clone()),
         None => Value::Table(BTreeMap::new()),
@@ -29,18 +37,52 @@ pub fn parse_document(text: &str) -> DocumentFile {
         .expect("the document defines a [ui] table")
         .as_table()
         .expect("the [ui] entry is a table");
-    let document = build_document(ui);
+    let actions = match root.get("actions") {
+        Some(Toml::Table(table)) => table
+            .iter()
+            .map(|(name, value)| {
+                let action = parse_action(
+                    value
+                        .as_table()
+                        .unwrap_or_else(|| panic!("action {name:?} is a table")),
+                );
+                (name.clone(), action)
+            })
+            .collect(),
+        Some(other) => panic!("actions must be a table, found {other:?}"),
+        None => HashMap::new(),
+    };
+    let keymap = match root.get("keymap") {
+        Some(Toml::Table(table)) => table
+            .iter()
+            .map(|(chord, value)| {
+                let action = value
+                    .as_str()
+                    .unwrap_or_else(|| panic!("keymap entry {chord:?} names an action"))
+                    .to_string();
+                (KeyChord::parse(chord), action)
+            })
+            .collect(),
+        Some(other) => panic!("keymap must be a table, found {other:?}"),
+        None => HashMap::new(),
+    };
+    let document = build_document(ui, actions, keymap);
     DocumentFile { document, data }
 }
 
-fn build_document(ui: &toml::map::Map<String, Toml>) -> Document {
-    let node = parse_node(ui);
-    let children = parse_children(ui);
-    let mut document = Document::new(node);
+fn build_document(
+    ui: &toml::map::Map<String, Toml>,
+    actions: HashMap<String, Action>,
+    keymap: HashMap<KeyChord, String>,
+) -> Document {
+    let tree = parse_tree(ui);
+    let mut document = Document::new(tree.node);
     let root = document.root();
-    for child in children {
+    for child in tree.children {
         insert_child(&mut document, root, child);
     }
+    document.set_interactions(actions, keymap);
+    document.validate_interactions();
     document
 }
 
@@ -49,7 +91,76 @@ struct ParsedNode {
     children: Vec<ParsedNode>,
 }
 
-fn insert_child(document: &mut Document, parent: crate::node::NodeId, parsed: ParsedNode) {
+fn parse_tree(table: &toml::map::Map<String, Toml>) -> ParsedNode {
+    let node = parse_node(table);
+    let mut children = parse_children(table);
+    let node = if let Some(value) = table.get("for_each") {
+        let source = Path::parse(value.as_str().expect("for_each is a data path"));
+        let extent = parse_number(
+            table
+                .get("item_extent")
+                .expect("a for_each list defines item_extent"),
+        );
+        assert_eq!(
+            children.len(),
+            1,
+            "a for_each node declares exactly one item template child"
+        );
+        let child = children.pop().expect("the list template child exists");
+        let template = into_template(child);
+        assert!(
+            !template_contains_list(&template),
+            "a list template cannot nest another list"
+        );
+        let node = node.with_list(source, extent, template);
+        let style = node.style();
+        assert_eq!(
+            style.overflow,
+            Overflow::Scroll,
+            "a for_each list is a scroll container"
+        );
+        assert_eq!(
+            style.display,
+            Display::Flex,
+            "a for_each list uses flex layout"
+        );
+        assert_eq!(
+            style.justify,
+            Justify::Start,
+            "a for_each list starts its content at the origin"
+        );
+        assert_eq!(
+            style.align,
+            Align::Stretch,
+            "a for_each list stretches items across its cross axis"
+        );
+        assert_eq!(
+            style.gap, 0.0,
+            "a for_each list has no gap between children"
+        );
+        node
+    } else {
+        assert!(
+            !table.contains_key("item_extent"),
+            "item_extent requires for_each"
+        );
+        node
+    };
+    ParsedNode { node, children }
+}
+
+fn into_template(parsed: ParsedNode) -> NodeTemplate {
+    NodeTemplate {
+        node: parsed.node,
+        children: parsed.children.into_iter().map(into_template).collect(),
+    }
+}
+
+fn template_contains_list(template: &NodeTemplate) -> bool {
+    template.node.list_source().is_some() || template.children.iter().any(template_contains_list)
+}
+
+fn insert_child(document: &mut Document, parent: NodeId, parsed: ParsedNode) {
     let id = document.add_node(parent, parsed.node);
     for child in parsed.children {
         insert_child(document, id, child);
@@ -65,10 +176,7 @@ fn parse_children(table: &toml::map::Map<String, Toml>) -> Vec<ParsedNode> {
                 let child = item
                     .as_table()
                     .expect("every entry of children is a node table");
-                ParsedNode {
-                    node: parse_node(child),
-                    children: parse_children(child),
-                }
+                parse_tree(child)
             })
             .collect(),
         Some(other) => panic!("children must be an array of tables, found {other:?}"),
@@ -121,6 +229,10 @@ const NODE_KEYS: &[&str] = &[
     "text_align",
     "wrap",
     "pointer",
+    "for_each",
+    "item_extent",
+    "on_click",
+    "keys",
 ];
 
 fn parse_node(table: &toml::map::Map<String, Toml>) -> Node {
@@ -183,6 +295,16 @@ fn parse_node(table: &toml::map::Map<String, Toml>) -> Node {
         Some(value) => parse_transition(value.as_table().expect("transition is a table")),
         None => Transition::Instant,
     };
+    let on_click = table.get("on_click").map(|value| {
+        value
+            .as_str()
+            .expect("on_click is an action name")
+            .to_string()
+    });
+    let keymap = match table.get("keys") {
+        Some(value) => parse_keymap(value.as_table().expect("keys is a table of chords")),
+        None => HashMap::new(),
+    };
     let mut style = Style::default();
     parse_node_style(table).apply(&mut style);
     node.with_style(style)
@@ -193,6 +315,21 @@ fn parse_node(table: &toml::map::Map<String, Toml>) -> Node {
         .with_focusable(focusable)
         .with_role(role)
         .with_label(label)
+        .with_on_click(on_click)
+        .with_keymap(keymap)
+}
+
+fn parse_keymap(table: &toml::map::Map<String, Toml>) -> HashMap<KeyChord, String> {
+    table
+        .iter()
+        .map(|(chord, value)| {
+            let action = value
+                .as_str()
+                .unwrap_or_else(|| panic!("key binding {chord:?} names an action"))
+                .to_string();
+            (KeyChord::parse(chord), action)
+        })
+        .collect()
 }
 
 fn parse_states(table: &toml::map::Map<String, Toml>) -> StateStyles {
@@ -227,7 +364,8 @@ fn parse_node_style(table: &toml::map::Map<String, Toml>) -> StylePatch {
     for (key, value) in table {
         match key.as_str() {
             "name" | "kind" | "text" | "visible" | "disabled" | "focusable" | "role" | "label"
-            | "states" | "transition" | "children" => {}
+            | "states" | "transition" | "children" | "for_each" | "item_extent" | "on_click"
+            | "keys" => {}
             _ => parse_style_property(&mut patch, key, value),
         }
     }

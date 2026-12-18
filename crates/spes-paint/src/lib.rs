@@ -213,8 +213,8 @@ impl<'a> Painter<'a> {
     }
 
     fn paint_scrollbar(&mut self, id: NodeId, rect: Rect, style: &Style, clip: Rect) {
-        let extent = self.layout.scroll_extent(id);
-        if extent.width <= 0.0 && extent.height <= 0.0 {
+        let range = self.layout.scroll_range(id);
+        if range.width <= 0.0 && range.height <= 0.0 {
             return;
         }
         let track = rect.inset(style.border_width);
@@ -235,12 +235,12 @@ impl<'a> Painter<'a> {
             atlas: self.atlas,
             scale: self.scale,
         };
-        if extent.height > 0.0 && track.size.height > 0.0 {
+        if range.height > 0.0 && track.size.height > 0.0 {
             let track_height = (track.size.height - 4.0).max(0.0);
-            let ratio = track.size.height / (track.size.height + extent.height);
+            let ratio = track.size.height / (track.size.height + range.height);
             let thumb_height = (track_height * ratio).max(24.0).min(track_height);
             let travel = track_height - thumb_height;
-            let position = (offset.y / extent.height).clamp(0.0, 1.0);
+            let position = (offset.y / range.height).clamp(0.0, 1.0);
             let thumb = Rect::new(
                 track.right() - thickness - 2.0,
                 track.origin.y + 2.0 + travel * position,
@@ -249,12 +249,12 @@ impl<'a> Painter<'a> {
             );
             brush.solid_rect(thumb, clip, style.scrollbar_color, Corners::all(3.0));
         }
-        if extent.width > 0.0 && track.size.width > 0.0 {
+        if range.width > 0.0 && track.size.width > 0.0 {
             let track_width = (track.size.width - 4.0).max(0.0);
-            let ratio = track.size.width / (track.size.width + extent.width);
+            let ratio = track.size.width / (track.size.width + range.width);
             let thumb_width = (track_width * ratio).max(24.0).min(track_width);
             let travel = track_width - thumb_width;
-            let position = (offset.x / extent.width).clamp(0.0, 1.0);
+            let position = (offset.x / range.width).clamp(0.0, 1.0);
             let thumb = Rect::new(
                 track.origin.x + 2.0 + travel * position,
                 track.bottom() - thickness - 2.0,

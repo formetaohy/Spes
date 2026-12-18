@@ -1,8 +1,10 @@
+mod action;
 mod document;
 mod node;
 mod parse;
 mod style;
 
+pub use action::{Action, ActionOp, ValueExpr};
 pub use document::{Document, DocumentChange};
 pub use node::{Binding, Node, NodeId, NodeKind, ResolvedNode};
 pub use parse::{DocumentFile, parse_document};

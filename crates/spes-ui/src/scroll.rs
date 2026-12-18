@@ -24,6 +24,9 @@ impl ScrollState {
     }
 
     pub fn sync_limit(&mut self, limit: Size) -> bool {
+        if self.limit == limit {
+            return false;
+        }
         self.limit = limit;
         let next = Point::new(
             clamp_axis(self.offset.x, limit.width),

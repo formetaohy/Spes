@@ -2189,6 +2189,7 @@ dependencies = [
  "spes-document",
  "spes-geometry",
  "spes-gpu",
+ "spes-input",
  "spes-layout",
  "spes-paint",
  "spes-platform",
@@ -2216,6 +2217,7 @@ dependencies = [
  "spes-color",
  "spes-data",
  "spes-geometry",
+ "spes-input",
  "toml",
 ]
 
@@ -2230,6 +2232,10 @@ dependencies = [
  "pollster",
  "wgpu",
 ]
+
+[[package]]
+name = "spes-input"
+version = "0.1.0"
 
 [[package]]
 name = "spes-layout"
@@ -2302,6 +2308,7 @@ dependencies = [
  "spes-data",
  "spes-document",
  "spes-geometry",
+ "spes-input",
  "spes-layout",
  "spes-paint",
  "spes-text",

@@ -1,71 +1,7 @@
 use spes_document::NodeId;
 use std::path::PathBuf;
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct Modifiers {
-    pub shift: bool,
-    pub control: bool,
-    pub alt: bool,
-    pub super_key: bool,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum NamedKey {
-    Tab,
-    Enter,
-    Space,
-    Escape,
-    Backspace,
-    Delete,
-    Home,
-    End,
-    ArrowLeft,
-    ArrowRight,
-    ArrowUp,
-    ArrowDown,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum Key {
-    Named(NamedKey),
-    Character(String),
-    Unidentified,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum KeyState {
-    Pressed,
-    Released,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct KeyInput {
-    pub key: Key,
-    pub state: KeyState,
-    pub modifiers: Modifiers,
-    pub repeat: bool,
-}
-
-impl KeyInput {
-    pub fn new(key: Key, state: KeyState) -> Self {
-        Self {
-            key,
-            state,
-            modifiers: Modifiers::default(),
-            repeat: false,
-        }
-    }
-
-    pub fn with_modifiers(mut self, modifiers: Modifiers) -> Self {
-        self.modifiers = modifiers;
-        self
-    }
-
-    pub fn repeat(mut self, repeat: bool) -> Self {
-        self.repeat = repeat;
-        self
-    }
-}
+pub use spes_input::{Key, KeyInput, KeyState, Modifiers, NamedKey};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ImeEvent {
@@ -82,7 +18,15 @@ pub enum ImeEvent {
 pub enum UiEvent {
     Click(NodeId),
     FocusChanged(Option<NodeId>),
-    TextChanged { node: NodeId, text: String },
+    TextChanged {
+        node: NodeId,
+        text: String,
+    },
+    Action {
+        name: String,
+        target: Option<NodeId>,
+    },
+    UnhandledKey(KeyInput),
     Copy,
     Cut,
     Paste(String),

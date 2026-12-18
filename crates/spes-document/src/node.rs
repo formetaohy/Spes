@@ -1,5 +1,8 @@
 use crate::style::{Role, StateFlags, StateStyles, Style, Transition};
-use spes_data::{Path, Store, Template, Value};
+use spes_data::{Path, Scope, Store, Template, Value, concrete_path, resolve_value};
+use spes_input::KeyChord;
+use std::borrow::Cow;
+use std::collections::HashMap;
 
 slotmap::new_key_type! {
     pub struct NodeId;
@@ -51,10 +54,10 @@ impl Binding {
         }
     }
 
-    pub fn resolve<'a>(&'a self, store: &'a Store) -> &'a Value {
+    pub fn resolve_scoped<'a>(&'a self, store: &'a Store, scope: Option<&Scope>) -> Cow<'a, Value> {
         match self {
-            Self::Literal(value) => value,
-            Self::Path(path) => store.expect(path),
+            Self::Literal(value) => Cow::Borrowed(value),
+            Self::Path(path) => resolve_value(store, path, scope),
         }
     }
 
@@ -64,6 +67,26 @@ impl Binding {
             Self::Path(path) => vec![path.clone()],
         }
     }
+
+    pub fn dependencies_scoped(&self, scope: Option<&Scope>) -> Vec<Path> {
+        match self {
+            Self::Literal(_) => Vec::new(),
+            Self::Path(path) => concrete_path(path, scope).into_iter().collect(),
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct NodeTemplate {
+    pub(crate) node: Node,
+    pub(crate) children: Vec<NodeTemplate>,
+}
+
+#[derive(Clone, Debug)]
+struct ListSpec {
+    source: Path,
+    extent: f32,
+    template: Box<NodeTemplate>,
 }
 
 #[derive(Clone, Debug)]
@@ -81,6 +104,10 @@ pub struct Node {
     style: Style,
     states: StateStyles,
     transition: Transition,
+    scope: Option<Scope>,
+    list: Option<ListSpec>,
+    on_click: Option<String>,
+    keymap: HashMap<KeyChord, String>,
 }
 
 impl Node {
@@ -99,6 +126,10 @@ impl Node {
             style: Style::default(),
             states: StateStyles::default(),
             transition: Transition::Instant,
+            scope: None,
+            list: None,
+            on_click: None,
+            keymap: HashMap::new(),
         }
     }
 
@@ -117,6 +148,10 @@ impl Node {
             style: Style::default(),
             states: StateStyles::default(),
             transition: Transition::Instant,
+            scope: None,
+            list: None,
+            on_click: None,
+            keymap: HashMap::new(),
         }
     }
 
@@ -172,12 +207,43 @@ impl Node {
         self
     }
 
+    pub(crate) fn with_list(mut self, source: Path, extent: f32, template: NodeTemplate) -> Self {
+        assert!(
+            self.kind == NodeKind::Container,
+            "only a container node can declare for_each"
+        );
+        assert!(
+            extent > 0.0 && extent.is_finite(),
+            "a list item_extent is a positive finite number"
+        );
+        self.list = Some(ListSpec {
+            source,
+            extent,
+            template: Box::new(template),
+        });
+        self
+    }
+
+    pub(crate) fn with_on_click(mut self, action: Option<String>) -> Self {
+        self.on_click = action;
+        self
+    }
+
+    pub(crate) fn with_keymap(mut self, keymap: HashMap<KeyChord, String>) -> Self {
+        self.keymap = keymap;
+        self
+    }
+
     pub(crate) fn attach(&mut self, parent: NodeId) {
         self.parent = Some(parent);
     }
 
     pub(crate) fn push_child(&mut self, child: NodeId) {
         self.children.push(child);
+    }
+
+    pub(crate) fn set_children(&mut self, children: Vec<NodeId>) {
+        self.children = children;
     }
 
     pub(crate) fn remove_child(&mut self, child: NodeId) {
@@ -244,15 +310,48 @@ impl Node {
         self.transition
     }
 
+    pub fn scope(&self) -> Option<&Scope> {
+        self.scope.as_ref()
+    }
+
+    pub fn list_source(&self) -> Option<&Path> {
+        self.list.as_ref().map(|list| &list.source)
+    }
+
+    pub fn list_extent(&self) -> Option<f32> {
+        self.list.as_ref().map(|list| list.extent)
+    }
+
+    pub(crate) fn list_spec(&self) -> Option<(&Path, f32, &NodeTemplate)> {
+        self.list
+            .as_ref()
+            .map(|list| (&list.source, list.extent, list.template.as_ref()))
+    }
+
+    pub fn on_click(&self) -> Option<&str> {
+        self.on_click.as_deref()
+    }
+
+    pub fn keymap(&self) -> &HashMap<KeyChord, String> {
+        &self.keymap
+    }
+
     pub fn resolve_style(&self, flags: StateFlags) -> Style {
         self.states.apply(&self.style, flags)
     }
 
     pub fn resolve(&self, store: &Store) -> ResolvedNode {
-        let visible = self.visible.resolve(store).as_bool();
-        let disabled = self.disabled.resolve(store).as_bool();
-        let text = self.text.as_ref().map(|template| template.resolve(store));
-        let label = self.label.as_ref().map(|template| template.resolve(store));
+        let scope = self.scope.as_ref();
+        let visible = self.visible.resolve_scoped(store, scope).as_bool();
+        let disabled = self.disabled.resolve_scoped(store, scope).as_bool();
+        let text = self
+            .text
+            .as_ref()
+            .map(|template| template.resolve_scoped(store, scope));
+        let label = self
+            .label
+            .as_ref()
+            .map(|template| template.resolve_scoped(store, scope));
         let style = self.resolve_style(StateFlags {
             disabled,
             ..StateFlags::default()
@@ -267,19 +366,24 @@ impl Node {
     }
 
     pub fn dependencies(&self) -> Vec<Path> {
-        let mut paths = self.visible.dependencies();
-        paths.extend(self.disabled.dependencies());
+        let scope = self.scope.as_ref();
+        let mut paths = self.visible.dependencies_scoped(scope);
+        paths.extend(self.disabled.dependencies_scoped(scope));
         if let Some(template) = &self.text {
-            paths.extend(template.dependencies());
+            paths.extend(template.dependencies_scoped(scope));
         }
         if let Some(template) = &self.label {
-            paths.extend(template.dependencies());
+            paths.extend(template.dependencies_scoped(scope));
         }
         paths
     }
 
     pub(crate) fn set_style(&mut self, style: Style) {
         self.style = style;
+    }
+
+    pub(crate) fn style_mut(&mut self) -> &mut Style {
+        &mut self.style
     }
 
     pub(crate) fn set_states(&mut self, states: StateStyles) {
@@ -304,5 +408,17 @@ impl Node {
 
     pub(crate) fn set_disabled(&mut self, disabled: Binding) {
         self.disabled = disabled;
+    }
+
+    pub(crate) fn set_scope(&mut self, scope: Scope) {
+        self.scope = Some(scope);
+    }
+
+    pub(crate) fn anonymous(mut self, scope: Scope) -> Self {
+        self.name = None;
+        self.parent = None;
+        self.children.clear();
+        self.scope = Some(scope);
+        self
     }
 }

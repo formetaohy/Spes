@@ -1,7 +1,10 @@
-use crate::node::{Binding, Node, NodeId, NodeKind};
-use crate::style::{StateStyles, Style};
+use crate::action::Action;
+use crate::node::{Binding, Node, NodeId, NodeKind, NodeTemplate};
+use crate::style::{Align, Dimension, Direction, Insets, Justify, Position, StateStyles, Style};
 use slotmap::SlotMap;
-use spes_data::Template;
+use spes_data::{Scope, Template};
+use spes_geometry::Edges;
+use spes_input::KeyChord;
 use std::collections::HashMap;
 
 #[derive(Clone, Debug, PartialEq)]
@@ -24,6 +27,9 @@ pub struct Document {
     root: NodeId,
     revision: u64,
     changes: Vec<DocumentChange>,
+    actions: HashMap<String, Action>,
+    keymap: HashMap<KeyChord, String>,
+    list_contents: HashMap<NodeId, NodeId>,
 }
 
 impl Document {
@@ -36,6 +42,9 @@ impl Document {
             root: root_id,
             revision: 0,
             changes: Vec::new(),
+            actions: HashMap::new(),
+            keymap: HashMap::new(),
+            list_contents: HashMap::new(),
         };
         document.register_name(root_id);
         document
@@ -128,6 +137,76 @@ impl Document {
         self.changed(id);
     }
 
+    pub fn set_interactions(
+        &mut self,
+        actions: HashMap<String, Action>,
+        keymap: HashMap<KeyChord, String>,
+    ) {
+        self.actions = actions;
+        self.keymap = keymap;
+    }
+
+    pub fn action(&self, name: &str) -> Option<&Action> {
+        self.actions.get(name)
+    }
+
+    pub fn has_action(&self, name: &str) -> bool {
+        self.actions.contains_key(name)
+    }
+
+    pub fn validate_interactions(&self) {
+        fn check_node(document: &Document, node: &Node) {
+            if let Some(name) = node.on_click() {
+                assert!(
+                    document.has_action(name),
+                    "the click handler {name:?} refers to an unknown action"
+                );
+            }
+            for target in node.keymap().values() {
+                assert!(
+                    document.has_action(target),
+                    "the key binding {target:?} refers to an unknown action"
+                );
+            }
+            if let Some((_, _, template)) = node.list_spec() {
+                check_template(document, template);
+            }
+        }
+        fn check_template(document: &Document, template: &NodeTemplate) {
+            if let Some(name) = template.node.on_click() {
+                assert!(
+                    document.has_action(name),
+                    "the click handler {name:?} refers to an unknown action"
+                );
+            }
+            for target in template.node.keymap().values() {
+                assert!(
+                    document.has_action(target),
+                    "the key binding {target:?} refers to an unknown action"
+                );
+            }
+            if let Some((_, _, nested)) = template.node.list_spec() {
+                check_template(document, nested);
+            }
+            for child in &template.children {
+                check_template(document, child);
+            }
+        }
+        for id in self.preorder() {
+            check_node(self, self.node(id));
+        }
+        for target in self.keymap.values() {
+            assert!(
+                self.has_action(target),
+                "the keymap binding {target:?} refers to an unknown action"
+            );
+        }
+    }
+
+    pub fn keymap(&self) -> &HashMap<KeyChord, String> {
+        &self.keymap
+    }
+
     pub fn take_changes(&mut self) -> Vec<DocumentChange> {
         std::mem::take(&mut self.changes)
     }
@@ -140,6 +219,12 @@ impl Document {
     pub fn preorder(&self) -> Vec<NodeId> {
         let mut order = Vec::new();
         self.collect(self.root, &mut order);
+        order
+    }
+
+    pub fn subtree(&self, id: NodeId) -> Vec<NodeId> {
+        let mut order = Vec::new();
+        collect_subtree(&self.nodes, id, &mut order);
         order
     }
 
@@ -170,7 +255,168 @@ impl Document {
         if let Some(name) = name {
             self.names.remove(&name);
         }
+        self.list_contents.remove(&id);
         self.nodes.remove(id);
+    }
+
+    pub fn list_content(&self, list_id: NodeId) -> Option<NodeId> {
+        self.list_contents.get(&list_id).copied()
+    }
+
+    pub fn ensure_list_content(&mut self, list_id: NodeId, total_extent: f32) -> NodeId {
+        if let Some(content) = self.list_content(list_id) {
+            return content;
+        }
+        let direction = self.node(list_id).style().direction;
+        assert!(
+            self.node(list_id).list_source().is_some(),
+            "node {list_id:?} is a list container"
+        );
+        let content = self.insert_silent(
+            list_id,
+            Node::new_container(None).with_style(list_content_style(
+                direction,
+                total_extent,
+                0,
+                0,
+                0,
+                0.0,
+            )),
+        );
+        self.list_contents.insert(list_id, content);
+        content
+    }
+
+    pub fn set_list_layout(
+        &mut self,
+        list_id: NodeId,
+        total_extent: f32,
+        first: usize,
+        last: usize,
+        count: usize,
+        extent: f32,
+    ) -> bool {
+        let content = self
+            .list_contents
+            .get(&list_id)
+            .copied()
+            .expect("the list content is initialized");
+        let direction = self.node(list_id).style().direction;
+        let style = list_content_style(direction, total_extent, first, last, count, extent);
+        if self.node(content).style() == &style {
+            return false;
+        }
+        self.nodes[content].set_style(style);
+        true
+    }
+
+    pub fn spawn_list_item(&mut self, list_id: NodeId, index: usize) -> NodeId {
+        let content = self
+            .list_contents
+            .get(&list_id)
+            .copied()
+            .expect("the list content is initialized");
+        let (source, extent, template) = self
+            .node(list_id)
+            .list_spec()
+            .map(|(source, extent, template)| (source.clone(), extent, template.clone()))
+            .unwrap_or_else(|| panic!("node {list_id:?} is a list container"));
+        let direction = self.node(list_id).style().direction;
+        let scope = Scope::new(source, index);
+        let mut node = template.node.clone().anonymous(scope.clone());
+        place_list_item(&mut node, direction, extent);
+        let root = self.insert_silent(content, node);
+        for child in &template.children {
+            self.instantiate_template(root, child, &scope);
+        }
+        root
+    }
+
+    pub fn rebind_list_item(&mut self, list_id: NodeId, root: NodeId, index: usize) -> Vec<NodeId> {
+        let content = self
+            .list_contents
+            .get(&list_id)
+            .copied()
+            .expect("the list content is initialized");
+        assert_eq!(
+            self.node(root).parent(),
+            Some(content),
+            "the list item root is attached to the list content"
+        );
+        let source = self
+            .node(list_id)
+            .list_source()
+            .cloned()
+            .unwrap_or_else(|| panic!("node {list_id:?} is a list container"));
+        let extent = self
+            .node(list_id)
+            .list_extent()
+            .expect("the list has an extent");
+        let direction = self.node(list_id).style().direction;
+        let scope = Scope::new(source, index);
+        let ids = self.subtree(root);
+        for id in &ids {
+            self.nodes[*id].set_scope(scope.clone());
+        }
+        place_list_item(&mut self.nodes[root], direction, extent);
+        ids
+    }
+
+    pub fn reorder_children(&mut self, parent: NodeId, order: &[NodeId]) {
+        let children = self.node(parent).children().to_vec();
+        assert_eq!(
+            children.len(),
+            order.len(),
+            "reordering preserves the child count"
+        );
+        let unique: std::collections::HashSet<NodeId> = order.iter().copied().collect();
+        assert_eq!(
+            unique.len(),
+            order.len(),
+            "a reordered child appears only once"
+        );
+        for child in order {
+            assert!(
+                children.contains(child),
+                "a reordered child {child:?} belongs to {parent:?}"
+            );
+        }
+        self.nodes[parent].set_children(order.to_vec());
+    }
+
+    pub fn remove_list_item(&mut self, root: NodeId) -> Vec<NodeId> {
+        let parent = self
+            .node(root)
+            .parent()
+            .expect("a list item root has a parent");
+        let ids = self.subtree(root);
+        self.nodes[parent].remove_child(root);
+        for id in &ids {
+            self.list_contents.remove(id);
+            self.nodes.remove(*id);
+        }
+        ids
+    }
+
+    fn insert_silent(&mut self, parent: NodeId, node: Node) -> NodeId {
+        let id = self.nodes.insert(node);
+        self.nodes[parent].push_child(id);
+        self.nodes[id].attach(parent);
+        id
+    }
+
+    fn instantiate_template(
+        &mut self,
+        parent: NodeId,
+        template: &NodeTemplate,
+        scope: &Scope,
+    ) -> NodeId {
+        let node = template.node.clone().anonymous(scope.clone());
+        let id = self.insert_silent(parent, node);
+        for child in &template.children {
+            self.instantiate_template(id, child, scope);
+        }
+        id
     }
 }
 
@@ -178,6 +424,57 @@ fn collect_subtree(nodes: &SlotMap<NodeId, Node>, id: NodeId, order: &mut Vec<No
     order.push(id);
     for child in nodes[id].children() {
         collect_subtree(nodes, *child, order);
+    }
+}
+
+fn list_content_style(
+    direction: Direction,
+    total_extent: f32,
+    first: usize,
+    last: usize,
+    count: usize,
+    extent: f32,
+) -> Style {
+    let mut style = Style::default();
+    style.display = crate::style::Display::Flex;
+    style.direction = direction;
+    style.justify = Justify::Start;
+    style.align = Align::Stretch;
+    style.position = Position::Relative;
+    style.flex_shrink = 0.0;
+    let leading = first as f32 * extent;
+    let trailing = count.saturating_sub(last) as f32 * extent;
+    match direction {
+        Direction::Column => {
+            style.width = Dimension::Percent(100.0);
+            style.height = Dimension::Length(total_extent);
+            style.padding = Edges::new(leading, 0.0, trailing, 0.0);
+        }
+        Direction::Row => {
+            style.width = Dimension::Length(total_extent);
+            style.height = Dimension::Percent(100.0);
+            style.padding = Edges::new(0.0, trailing, 0.0, leading);
+        }
+    }
+    style
+}
+
+fn place_list_item(node: &mut Node, direction: Direction, extent: f32) {
+    let style = node.style_mut();
+    style.position = Position::Relative;
+    style.margin = Edges::ZERO;
+    style.inset = Insets::default();
+    style.flex_grow = 0.0;
+    style.flex_shrink = 0.0;
+    match direction {
+        Direction::Column => {
+            style.width = Dimension::Percent(100.0);
+            style.height = Dimension::Length(extent);
+        }
+        Direction::Row => {
+            style.width = Dimension::Length(extent);
+            style.height = Dimension::Percent(100.0);
+        }
     }
 }
 

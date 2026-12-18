@@ -26,6 +26,7 @@ spes-data = { version = "0.1.0", path = "crates/spes-data" }
 spes-document = { version = "0.1.0", path = "crates/spes-document" }
 spes-geometry = { version = "0.1.0", path = "crates/spes-geometry" }
 spes-gpu = { version = "0.1.0", path = "crates/spes-gpu" }
+spes-input = { version = "0.1.0", path = "crates/spes-input" }
 spes-layout = { version = "0.1.0", path = "crates/spes-layout" }
 spes-paint = { version = "0.1.0", path = "crates/spes-paint" }
 spes-platform = { version = "0.1.0", path = "crates/spes-platform" }
