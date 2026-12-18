@@ -295,6 +295,9 @@ fn build_node(node: &SemanticsNode, scale: f32) -> (Node, Vec<(AccessNodeId, Nod
     if node.hidden {
         accessibility.set_hidden();
     }
+    if node.modal {
+        accessibility.set_modal();
+    }
     if node.disabled {
         accessibility.set_disabled();
     }

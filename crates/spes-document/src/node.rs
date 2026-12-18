@@ -73,6 +73,7 @@ pub struct ResolvedNode {
     pub live: LiveRegion,
     pub visible: bool,
     pub disabled: bool,
+    pub modal: bool,
     pub validation_error: Option<String>,
     pub style: Style,
 }
@@ -169,6 +170,7 @@ pub struct Node {
     keymap: HashMap<KeyChord, String>,
     window_action: WindowAction,
     drop_target: bool,
+    modal: bool,
     drag_source: Option<DragSourceSpec>,
     menu: Option<String>,
     context_menu: Option<String>,
@@ -214,6 +216,7 @@ impl Node {
             keymap: HashMap::new(),
             window_action: WindowAction::None,
             drop_target: false,
+            modal: false,
             drag_source: None,
             menu: None,
             context_menu: None,
@@ -414,6 +417,11 @@ impl Node {
         self
     }
 
+    pub(crate) fn with_modal(mut self, modal: bool) -> Self {
+        self.modal = modal;
+        self
+    }
+
     pub(crate) fn with_drag_source(mut self, drag_source: Option<DragSourceSpec>) -> Self {
         self.drag_source = drag_source;
         self
@@ -597,6 +605,10 @@ impl Node {
 
     pub fn drop_target(&self) -> bool {
         self.drop_target
+    }
+
+    pub fn modal(&self) -> bool {
+        self.modal
     }
 
     pub fn drag_source(&self) -> Option<&DragSourceSpec> {
@@ -787,6 +799,7 @@ impl Node {
             live: self.live,
             visible,
             disabled,
+            modal: self.modal,
             validation_error,
             style,
         }

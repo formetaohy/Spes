@@ -1,10 +1,11 @@
 use super::{Ui, UiEvent, UiResources};
-use spes_document::NodeId;
+use spes_document::{Display, NodeId, Overflow};
 use spes_geometry::Point;
 use spes_input::{
     GestureKind, GesturePhase, PointerEvent, PointerId, PointerKind, PointerPhase, ScrollInput,
     ScrollPhase, ScrollSource,
 };
+use spes_paint::scrollbar_geometry;
 use std::collections::hash_map::Entry;
 
 const TOUCH_SLOP: f32 = 6.0;
@@ -17,12 +18,30 @@ fn magnitude(point: Point) -> f32 {
     point.x.hypot(point.y)
 }
 
+#[derive(Clone, Copy)]
+pub(crate) struct ScrollbarDrag {
+    scroll: NodeId,
+    horizontal: bool,
+    grab: f32,
+}
+
+#[derive(Clone, Copy)]
+pub(super) enum ScrollbarHit {
+    Thumb(ScrollbarDrag),
+    Track {
+        scroll: NodeId,
+        horizontal: bool,
+        forward: bool,
+    },
+}
+
 pub(crate) struct PointerState {
     pub kind: PointerKind,
     pub position: Point,
     pub active: bool,
     pub hovered: Option<NodeId>,
     pub down: Option<NodeId>,
+    scrollbar: Option<ScrollbarDrag>,
     pub touch_scroll: Option<NodeId>,
     pub touch_start: Point,
     pub touch_last: Point,
@@ -37,6 +56,7 @@ impl PointerState {
             active: false,
             hovered: None,
             down: None,
+            scrollbar: None,
             touch_scroll: None,
             touch_start: position,
             touch_last: position,
@@ -80,6 +100,9 @@ impl Ui {
             if state.down == Some(id) {
                 state.down = None;
             }
+            if state.scrollbar.is_some_and(|drag| drag.scroll == id) {
+                state.scrollbar = None;
+            }
             if state.touch_scroll == Some(id) {
                 state.touch_scroll = None;
             }
@@ -96,6 +119,7 @@ impl Ui {
         for state in self.pointers.values_mut() {
             nodes.push(state.hovered.take());
             nodes.push(state.down.take());
+            state.scrollbar = None;
             state.active = false;
             state.multi_touch = false;
             if let Some(scroll) = state.touch_scroll.take() {
@@ -191,6 +215,206 @@ impl Ui {
         }
     }
 
+    fn pointer_started_scrollbar(
+        &mut self,
+        resources: &mut UiResources,
+        event: PointerEvent,
+        hit: ScrollbarHit,
+    ) -> PointerOutcome {
+        let (scroll, drag) = match hit {
+            ScrollbarHit::Thumb(drag) => (drag.scroll, Some(drag)),
+            ScrollbarHit::Track { scroll, .. } => (scroll, None),
+        };
+        let (old_hovered, old_pressed) = match self.pointers.entry(event.pointer) {
+            Entry::Occupied(mut entry) => {
+                let state = entry.get_mut();
+                assert!(
+                    !state.active,
+                    "a started pointer event targets an inactive pointer"
+                );
+                let old_hovered = state.hovered;
+                let old_pressed = state.down;
+                state.active = true;
+                state.position = event.position;
+                state.down = None;
+                state.scrollbar = drag;
+                state.touch_scroll = None;
+                state.touch_start = event.position;
+                state.touch_last = event.position;
+                state.multi_touch = false;
+                state.hovered = Some(scroll);
+                (old_hovered, old_pressed)
+            }
+            Entry::Vacant(entry) => {
+                let mut state = PointerState::new(event.kind, event.position);
+                state.active = true;
+                state.scrollbar = drag;
+                state.hovered = Some(scroll);
+                entry.insert(state);
+                (None, None)
+            }
+        };
+        if drag.is_some()
+            && let Some(state) = self.scrolls.get_mut(&scroll)
+        {
+            state.cancel_tracking();
+        }
+        if let ScrollbarHit::Track {
+            horizontal,
+            forward,
+            ..
+        } = hit
+        {
+            self.scrollbar_page(resources, scroll, horizontal, forward);
+        }
+        self.apply_state_change(resources, &[old_hovered, Some(scroll), old_pressed]);
+        PointerOutcome {
+            target: Some(scroll),
+            events: vec![UiEvent::Pointer {
+                event,
+                target: Some(scroll),
+            }],
+        }
+    }
+
+    fn scrollbar_page(
+        &mut self,
+        resources: &mut UiResources,
+        scroll: NodeId,
+        horizontal: bool,
+        forward: bool,
+    ) -> bool {
+        let Some(rect) = self.layout.rect(scroll).copied() else {
+            return false;
+        };
+        let Some(resolved) = self.resolved.get(&scroll) else {
+            return false;
+        };
+        let border = resolved.style.border_width;
+        let extent = if horizontal {
+            rect.size.width - border.left - border.right
+        } else {
+            rect.size.height - border.top - border.bottom
+        };
+        let Some(state) = self.scrolls.get_mut(&scroll) else {
+            return false;
+        };
+        let delta = extent.max(1.0) * 0.9;
+        let offset = state.offset;
+        let target = if horizontal {
+            Point::new(offset.x + if forward { delta } else { -delta }, offset.y)
+        } else {
+            Point::new(offset.x, offset.y + if forward { delta } else { -delta })
+        };
+        if !state.scroll_to(target) {
+            return false;
+        }
+        let offset = state.offset;
+        self.layout.set_scroll_offset(scroll, offset);
+        self.settle_scroll(resources);
+        true
+    }
+
+    fn drag_scrollbar(
+        &mut self,
+        resources: &mut UiResources,
+        drag: ScrollbarDrag,
+        point: Point,
+    ) -> Option<NodeId> {
+        let rect = self.layout.rect(drag.scroll).copied()?;
+        let (offset, geometry) = {
+            let resolved = self.resolved.get(&drag.scroll)?;
+            let state = self.scrolls.get(&drag.scroll)?;
+            let geometry = scrollbar_geometry(rect, &resolved.style, state.offset, state.limit);
+            (state.offset, geometry)
+        };
+        let axis = if drag.horizontal {
+            geometry.horizontal
+        } else {
+            geometry.vertical
+        }?;
+        let local = self.layout.transform(drag.scroll).inverse().apply(point);
+        let value = axis.offset_for_leading(axis.leading(local) - drag.grab);
+        let target = if drag.horizontal {
+            Point::new(value, offset.y)
+        } else {
+            Point::new(offset.x, value)
+        };
+        let state = self.scrolls.get_mut(&drag.scroll)?;
+        if state.scroll_to(target) {
+            let offset = state.offset;
+            self.layout.set_scroll_offset(drag.scroll, offset);
+            self.settle_scroll(resources);
+        }
+        Some(drag.scroll)
+    }
+
+    pub(super) fn scrollbar_hit(&self, point: Point) -> Option<ScrollbarHit> {
+        for id in self.document.preorder().into_iter().rev() {
+            if self.menu_overlay.is_some() && !self.overlay_contains(id) {
+                continue;
+            }
+            let Some(resolved) = self.resolved.get(&id) else {
+                continue;
+            };
+            if !self.in_pointer_scope(id) {
+                continue;
+            }
+            if resolved.style.overflow != Overflow::Scroll
+                || !resolved.visible
+                || resolved.style.display == Display::None
+            {
+                continue;
+            }
+            let Some(state) = self.scrolls.get(&id) else {
+                continue;
+            };
+            if state.limit.width <= 0.0 && state.limit.height <= 0.0 {
+                continue;
+            }
+            let Some(rect) = self.layout.rect(id).copied() else {
+                continue;
+            };
+            let local = self.layout.transform(id).inverse().apply(point);
+            if !rect.contains(local) || self.clipped_by_ancestor(id, point) {
+                continue;
+            }
+            let geometry = scrollbar_geometry(rect, &resolved.style, state.offset, state.limit);
+            for axis in [geometry.horizontal, geometry.vertical]
+                .into_iter()
+                .flatten()
+            {
+                if axis.thumb.contains(local) {
+                    return Some(ScrollbarHit::Thumb(ScrollbarDrag {
+                        scroll: id,
+                        horizontal: axis.horizontal,
+                        grab: axis.leading(local) - axis.leading(axis.thumb.origin),
+                    }));
+                }
+            }
+            for axis in [geometry.horizontal, geometry.vertical]
+                .into_iter()
+                .flatten()
+            {
+                if axis.track.contains(local) {
+                    let extent = if axis.horizontal {
+                        axis.thumb.size.width
+                    } else {
+                        axis.thumb.size.height
+                    };
+                    let forward =
+                        axis.leading(local) > axis.leading(axis.thumb.origin) + extent * 0.5;
+                    return Some(ScrollbarHit::Track {
+                        scroll: id,
+                        horizontal: axis.horizontal,
+                        forward,
+                    });
+                }
+            }
+        }
+        None
+    }
+
     fn pointer_started(
         &mut self,
         resources: &mut UiResources,
@@ -199,6 +423,9 @@ impl Ui {
         let hit = self.hit_test_current(event.position);
         let mut events = Vec::new();
         let is_touch = event.kind == PointerKind::Touch;
+        if !is_touch && let Some(scrollbar) = self.scrollbar_hit(event.position) {
+            return self.pointer_started_scrollbar(resources, event, scrollbar);
+        }
         let (old_hovered, old_pressed) = match self.pointers.entry(event.pointer) {
             Entry::Occupied(mut entry) => {
                 let state = entry.get_mut();
@@ -317,6 +544,16 @@ impl Ui {
         }
         let mut events = Vec::new();
 
+        if let Some(drag) = self
+            .pointers
+            .get(&event.pointer)
+            .and_then(|state| state.scrollbar)
+        {
+            let target = self.drag_scrollbar(resources, drag, event.position);
+            events.push(UiEvent::Pointer { event, target });
+            return PointerOutcome { target, events };
+        }
+
         if event.kind != PointerKind::Touch {
             let hit = self.hit_test_current(event.position);
             let captured = self.captures.get(&event.pointer).copied();
@@ -428,6 +665,7 @@ impl Ui {
         };
         let old_hovered = state.hovered;
         let old_down = state.down;
+        let scrollbar = state.scrollbar;
         let touch_scroll = state.touch_scroll;
         let multi_touch = state.multi_touch || self.touch_gesture.is_some();
         let touch_last = state.touch_last;
@@ -446,13 +684,14 @@ impl Ui {
         } else {
             hit
         };
-        let target = effective.or(old_down);
+        let target = scrollbar.map(|drag| drag.scroll).or(effective).or(old_down);
         let mut events = vec![UiEvent::Pointer { event, target }];
 
         if let Some(state) = self.pointers.get_mut(&event.pointer) {
             state.active = false;
             state.position = event.position;
             state.down = None;
+            state.scrollbar = None;
             state.touch_scroll = None;
         }
         if !is_touch {

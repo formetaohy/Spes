@@ -1890,6 +1890,10 @@ impl Ui {
             .is_some_and(|overlay| overlay.contains(id, &self.document))
     }
 
+    pub(crate) fn overlay_root(&self) -> Option<NodeId> {
+        self.menu_overlay.as_ref().map(|overlay| overlay.root)
+    }
+
     pub(crate) fn sync_client_menu_bar(&mut self) {
         if let Some(bar) = self.menu_bar.as_ref()
             && !self.document.contains(bar.root)

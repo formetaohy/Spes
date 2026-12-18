@@ -5,12 +5,13 @@ use crate::machine::Machine;
 use crate::menu::parse_menu;
 use crate::node::{Binding, Node, NodeId, NodeKind, NodeTemplate, TextSpan};
 use crate::style::{
-    Align, Background, BlendMode, BoxShadow, CursorStyle, Dimension, Direction, Display, Easing,
-    FontFeature, FontStretch, FontStyle, FontVariation, Gradient, GradientDirection, GradientStop,
-    ImageBackground, ImageFit, Justify, LiveRegion, Overflow, Position, Role, STYLE_PROPERTIES,
-    Spring, StateStyles, Style, StyleBinding, StyleLayer, StylePatch, TextAlign, TextDecoration,
-    TextDirection, TextStylePatch, TextWrap, Transition, UnderlineStyle, VisualStylePatch,
-    is_style_property, is_text_style_property,
+    Align, AlignContent, AlignSelf, Background, BlendMode, BoxShadow, CursorStyle, Dimension,
+    Direction, Display, Easing, FlexWrap, FontFeature, FontStretch, FontStyle, FontVariation,
+    Gradient, GradientDirection, GradientKind, GradientStop, GridAutoFlow, GridAxisPlacement,
+    GridPlacement, GridTrack, GridTrackBreadth, ImageBackground, ImageFit, Justify, LiveRegion,
+    Overflow, Position, Role, STYLE_PROPERTIES, Spring, StateStyles, Style, StyleBinding,
+    StyleLayer, StylePatch, TextAlign, TextDecoration, TextDirection, TextStylePatch, TextWrap,
+    Transition, UnderlineStyle, VisualStylePatch, is_style_property, is_text_style_property,
 };
 use crate::theme::{ColorScheme, ThemeSet};
 use crate::validation::Validation;
@@ -599,7 +600,23 @@ const NODE_KEYS: &[&str] = &[
     "direction",
     "justify",
     "align",
+    "align_content",
+    "align_self",
+    "justify_items",
+    "justify_self",
+    "flex_wrap",
+    "flex_basis",
+    "aspect_ratio",
     "gap",
+    "row_gap",
+    "column_gap",
+    "grid_template_columns",
+    "grid_template_rows",
+    "grid_auto_columns",
+    "grid_auto_rows",
+    "grid_auto_flow",
+    "grid_column",
+    "grid_row",
     "width",
     "height",
     "min_width",
@@ -657,6 +674,7 @@ const NODE_KEYS: &[&str] = &[
     "on_drop",
     "window_action",
     "drop_target",
+    "modal",
     "drag_source",
     "keys",
     "menu",
@@ -789,6 +807,10 @@ fn parse_node(table: &Table, scope: Option<&Scope>, name: Option<String>) -> Nod
         .get("drop_target")
         .map(|value| value.as_bool().expect("drop_target is a bool"))
         .unwrap_or(false);
+    let modal = table
+        .get("modal")
+        .map(|value| value.as_bool().expect("modal is a bool"))
+        .unwrap_or(false);
     let drag_source = table.get("drag_source").map(|value| {
         crate::drag::parse_drag_source(value.as_table().expect("drag_source is a table"))
     });
@@ -834,6 +856,7 @@ fn parse_node(table: &Table, scope: Option<&Scope>, name: Option<String>) -> Nod
         .with_on_drop(on_drop)
         .with_window_action(window_action)
         .with_drop_target(drop_target)
+        .with_modal(modal)
         .with_drag_source(drag_source)
         .with_keymap(keymap)
         .with_menu(menu)
@@ -935,7 +958,7 @@ fn parse_node_style(table: &Table) -> StyleLayer {
             | "selected" | "expanded" | "multiselectable" | "sort" | "required" | "read_only"
             | "live" | "animation" | "states" | "transition" | "children" | "for_each"
             | "item_extent" | "item_key" | "on_click" | "on_drop" | "window_action"
-            | "drop_target" | "drag_source" | "keys" | "menu" | "context_menu" => {}
+            | "drop_target" | "modal" | "drag_source" | "keys" | "menu" | "context_menu" => {}
             _ => parse_style_entry(&mut layer, key, value, is_style_property),
         }
     }
@@ -1132,6 +1155,7 @@ pub(crate) fn apply_style_property(patch: &mut StylePatch, key: &str, value: &Va
                 "start" => Justify::Start,
                 "center" => Justify::Center,
                 "end" => Justify::End,
+                "stretch" => Justify::Stretch,
                 "space_between" => Justify::SpaceBetween,
                 "space_around" => Justify::SpaceAround,
                 "space_evenly" => Justify::SpaceEvenly,
@@ -1144,10 +1168,110 @@ pub(crate) fn apply_style_property(patch: &mut StylePatch, key: &str, value: &Va
                 "center" => Align::Center,
                 "end" => Align::End,
                 "stretch" => Align::Stretch,
+                "baseline" => Align::Baseline,
                 other => panic!("unknown align {other:?}"),
             })
         }
-        "gap" => patch.gap = Some(parse_number(value)),
+        "align_content" => {
+            patch.align_content = Some(match parse_name_value(value) {
+                "start" => AlignContent::Start,
+                "center" => AlignContent::Center,
+                "end" => AlignContent::End,
+                "stretch" => AlignContent::Stretch,
+                "space_between" => AlignContent::SpaceBetween,
+                "space_around" => AlignContent::SpaceAround,
+                "space_evenly" => AlignContent::SpaceEvenly,
+                other => panic!("unknown align_content {other:?}"),
+            })
+        }
+        "align_self" => {
+            patch.align_self = Some(match parse_name_value(value) {
+                "auto" => AlignSelf::Auto,
+                "start" => AlignSelf::Start,
+                "center" => AlignSelf::Center,
+                "end" => AlignSelf::End,
+                "stretch" => AlignSelf::Stretch,
+                "baseline" => AlignSelf::Baseline,
+                other => panic!("unknown align_self {other:?}"),
+            })
+        }
+        "justify_items" => {
+            patch.justify_items = Some(match parse_name_value(value) {
+                "start" => Align::Start,
+                "center" => Align::Center,
+                "end" => Align::End,
+                "stretch" => Align::Stretch,
+                "baseline" => Align::Baseline,
+                other => panic!("unknown justify_items {other:?}"),
+            })
+        }
+        "justify_self" => {
+            patch.justify_self = Some(match parse_name_value(value) {
+                "auto" => AlignSelf::Auto,
+                "start" => AlignSelf::Start,
+                "center" => AlignSelf::Center,
+                "end" => AlignSelf::End,
+                "stretch" => AlignSelf::Stretch,
+                "baseline" => AlignSelf::Baseline,
+                other => panic!("unknown justify_self {other:?}"),
+            })
+        }
+        "flex_wrap" => {
+            patch.flex_wrap = Some(match parse_name_value(value) {
+                "nowrap" => FlexWrap::NoWrap,
+                "wrap" => FlexWrap::Wrap,
+                "wrap_reverse" => FlexWrap::WrapReverse,
+                other => panic!("unknown flex_wrap {other:?}"),
+            })
+        }
+        "flex_basis" => patch.flex_basis = Some(parse_dimension(value)),
+        "aspect_ratio" => {
+            let ratio = parse_number(value);
+            assert!(
+                ratio.is_finite() && ratio > 0.0,
+                "aspect_ratio is positive and finite"
+            );
+            patch.aspect_ratio = Some(ratio);
+        }
+        "gap" => {
+            let gap = parse_number(value);
+            assert!(
+                gap.is_finite() && gap >= 0.0,
+                "gap is non-negative and finite"
+            );
+            patch.gap = Some(gap);
+        }
+        "row_gap" => {
+            let gap = parse_number(value);
+            assert!(
+                gap.is_finite() && gap >= 0.0,
+                "row_gap is non-negative and finite"
+            );
+            patch.row_gap = Some(gap);
+        }
+        "column_gap" => {
+            let gap = parse_number(value);
+            assert!(
+                gap.is_finite() && gap >= 0.0,
+                "column_gap is non-negative and finite"
+            );
+            patch.column_gap = Some(gap);
+        }
+        "grid_template_columns" => patch.grid_template_columns = Some(parse_grid_tracks(value)),
+        "grid_template_rows" => patch.grid_template_rows = Some(parse_grid_tracks(value)),
+        "grid_auto_columns" => patch.grid_auto_columns = Some(parse_grid_tracks(value)),
+        "grid_auto_rows" => patch.grid_auto_rows = Some(parse_grid_tracks(value)),
+        "grid_auto_flow" => {
+            patch.grid_auto_flow = Some(match parse_name_value(value) {
+                "row" => GridAutoFlow::Row,
+                "column" => GridAutoFlow::Column,
+                "row_dense" | "row dense" => GridAutoFlow::RowDense,
+                "column_dense" | "column dense" => GridAutoFlow::ColumnDense,
+                other => panic!("unknown grid_auto_flow {other:?}"),
+            })
+        }
+        "grid_column" => patch.grid_column = Some(parse_grid_axis(value)),
+        "grid_row" => patch.grid_row = Some(parse_grid_axis(value)),
         "width" => patch.width = Some(parse_dimension(value)),
         "height" => patch.height = Some(parse_dimension(value)),
         "min_width" => patch.min_width = Some(parse_dimension(value)),
@@ -1746,6 +1870,143 @@ fn parse_dimension(value: &Value) -> Dimension {
     }
 }
 
+fn parse_grid_tracks(value: &Value) -> Vec<GridTrack> {
+    match value {
+        Value::List(items) => items.iter().map(parse_grid_track).collect(),
+        other => panic!("grid tracks are an array, found {other:?}"),
+    }
+}
+
+fn parse_grid_track(value: &Value) -> GridTrack {
+    match value {
+        Value::Int(_) | Value::Float(_) => {
+            let length = parse_number(value);
+            assert!(
+                length.is_finite() && length >= 0.0,
+                "a grid track length is non-negative and finite"
+            );
+            GridTrack::Breadth(GridTrackBreadth::Length(length))
+        }
+        Value::Text(text) => {
+            let trimmed = text.trim();
+            if let Some(inner) = trimmed
+                .strip_prefix("minmax(")
+                .and_then(|rest| rest.strip_suffix(')'))
+            {
+                let (minimum, maximum) = inner
+                    .split_once(',')
+                    .unwrap_or_else(|| panic!("a grid minmax track declares two bounds: {text:?}"));
+                let minimum = parse_grid_breadth(minimum.trim());
+                let maximum = parse_grid_breadth(maximum.trim());
+                assert!(
+                    !matches!(minimum, GridTrackBreadth::Fraction(_)),
+                    "a grid minmax lower bound cannot be a fraction: {text:?}"
+                );
+                GridTrack::MinMax(minimum, maximum)
+            } else {
+                GridTrack::Breadth(parse_grid_breadth(trimmed))
+            }
+        }
+        other => panic!("expected a grid track, found {other:?}"),
+    }
+}
+
+fn parse_grid_breadth(text: &str) -> GridTrackBreadth {
+    match text {
+        "auto" => GridTrackBreadth::Auto,
+        "min_content" => GridTrackBreadth::MinContent,
+        "max_content" => GridTrackBreadth::MaxContent,
+        other => {
+            if let Some(number) = other.strip_suffix("fr") {
+                let fraction: f32 = number
+                    .parse()
+                    .unwrap_or_else(|_| panic!("invalid grid fraction {other:?}"));
+                assert!(
+                    fraction.is_finite() && fraction > 0.0,
+                    "a grid fraction is positive and finite"
+                );
+                GridTrackBreadth::Fraction(fraction)
+            } else if let Some(number) = other.strip_suffix('%') {
+                let percent: f32 = number
+                    .parse()
+                    .unwrap_or_else(|_| panic!("invalid grid percentage {other:?}"));
+                assert!(
+                    percent.is_finite() && percent >= 0.0,
+                    "a grid percentage is non-negative and finite"
+                );
+                GridTrackBreadth::Percent(percent)
+            } else if let Some(number) = other.strip_suffix("px") {
+                let length: f32 = number
+                    .parse()
+                    .unwrap_or_else(|_| panic!("invalid grid length {other:?}"));
+                assert!(
+                    length.is_finite() && length >= 0.0,
+                    "a grid length is non-negative and finite"
+                );
+                GridTrackBreadth::Length(length)
+            } else {
+                let length: f32 = other
+                    .parse()
+                    .unwrap_or_else(|_| panic!("unknown grid track {other:?}"));
+                assert!(
+                    length.is_finite() && length >= 0.0,
+                    "a grid track length is non-negative and finite"
+                );
+                GridTrackBreadth::Length(length)
+            }
+        }
+    }
+}
+
+fn parse_grid_axis(value: &Value) -> GridAxisPlacement {
+    match value {
+        Value::Int(line) => GridAxisPlacement {
+            start: grid_line(*line),
+            end: GridPlacement::Auto,
+        },
+        Value::Text(text) => {
+            let trimmed = text.trim();
+            if trimmed == "auto" {
+                return GridAxisPlacement::default();
+            }
+            match trimmed.split_once('/') {
+                Some((start, end)) => GridAxisPlacement {
+                    start: parse_grid_placement(start.trim()),
+                    end: parse_grid_placement(end.trim()),
+                },
+                None => GridAxisPlacement {
+                    start: parse_grid_placement(trimmed),
+                    end: GridPlacement::Auto,
+                },
+            }
+        }
+        other => panic!("expected a grid placement, found {other:?}"),
+    }
+}
+
+fn grid_line(line: i64) -> GridPlacement {
+    assert!(line != 0, "a grid line index is non-zero");
+    GridPlacement::Line(i16::try_from(line).expect("a grid line index fits in i16"))
+}
+
+fn parse_grid_placement(text: &str) -> GridPlacement {
+    if text == "auto" {
+        return GridPlacement::Auto;
+    }
+    if let Some(number) = text.strip_prefix("span") {
+        let span: u16 = number
+            .trim()
+            .parse()
+            .unwrap_or_else(|_| panic!("invalid grid span {text:?}"));
+        assert!(span > 0, "a grid span is positive");
+        return GridPlacement::Span(span);
+    }
+    let line: i64 = text
+        .parse()
+        .unwrap_or_else(|_| panic!("unknown grid placement {text:?}"));
+    grid_line(line)
+}
+
 fn parse_edges(value: &Value) -> Edges {
     match value {
         Value::Int(_) | Value::Float(_) => Edges::all(parse_number(value)),
@@ -1848,11 +2109,83 @@ fn parse_gradient_background(table: &BTreeMap<String, Value>) -> Background {
         assert!(
             matches!(
                 key.as_str(),
-                "stops" | "from" | "to" | "direction" | "angle"
+                "stops"
+                    | "from"
+                    | "to"
+                    | "direction"
+                    | "angle"
+                    | "kind"
+                    | "center"
+                    | "radius"
+                    | "start_angle"
             ),
             "unknown gradient property {key:?}"
         );
     }
+    let kind_name = table.get("kind").map_or("linear", parse_name_value);
+    let kind = match kind_name {
+        "linear" => {
+            assert!(
+                !table.contains_key("center")
+                    && !table.contains_key("radius")
+                    && !table.contains_key("start_angle"),
+                "a linear gradient declares direction or angle only"
+            );
+            let direction = match (table.get("direction"), table.get("angle")) {
+                (Some(_), Some(_)) => panic!("a gradient declares direction or angle, not both"),
+                (Some(direction), None) => match parse_name_value(direction) {
+                    "horizontal" => GradientDirection::Horizontal,
+                    "vertical" => GradientDirection::Vertical,
+                    other => panic!("unknown gradient direction {other:?}"),
+                },
+                (None, Some(angle)) => {
+                    let degrees = parse_number(angle);
+                    assert!(degrees.is_finite(), "a gradient angle is finite");
+                    GradientDirection::Angle(degrees)
+                }
+                (None, None) => GradientDirection::Vertical,
+            };
+            GradientKind::Linear(direction)
+        }
+        "radial" => {
+            assert!(
+                !table.contains_key("direction")
+                    && !table.contains_key("angle")
+                    && !table.contains_key("start_angle"),
+                "a radial gradient declares no direction or angle"
+            );
+            let center = table
+                .get("center")
+                .map_or([0.5, 0.5], parse_gradient_center);
+            let radius = table.get("radius").map_or(0.5, parse_number);
+            assert!(
+                radius.is_finite() && radius > 0.0,
+                "a radial gradient radius is positive and finite"
+            );
+            GradientKind::Radial { center, radius }
+        }
+        "conic" => {
+            assert!(
+                !table.contains_key("direction")
+                    && !table.contains_key("angle")
+                    && !table.contains_key("radius"),
+                "a conic gradient declares no direction or radius"
+            );
+            let center = table
+                .get("center")
+                .map_or([0.5, 0.5], parse_gradient_center);
+            let start_angle = table.get("start_angle").map_or(0.0, parse_number);
+            assert!(
+                start_angle.is_finite(),
+                "a conic gradient start angle is finite"
+            );
+            GradientKind::Conic {
+                center,
+                start_angle,
+            }
+        }
+        other => panic!("unknown gradient kind {other:?}"),
+    };
     let stops = match table.get("stops") {
         Some(value) => {
             assert!(
@@ -1898,10 +2231,6 @@ fn parse_gradient_background(table: &BTreeMap<String, Value>) -> Background {
         None => {
             let from = parse_color(table.get("from").expect("a gradient defines a from color"));
             let to = parse_color(table.get("to").expect("a gradient defines a to color"));
-            assert!(
-                !table.contains_key("angle"),
-                "a from/to gradient uses direction rather than angle"
-            );
             vec![
                 GradientStop {
                     position: 0.0,
@@ -1914,21 +2243,25 @@ fn parse_gradient_background(table: &BTreeMap<String, Value>) -> Background {
             ]
         }
     };
-    let direction = match (table.get("direction"), table.get("angle")) {
-        (Some(_), Some(_)) => panic!("a gradient declares direction or angle, not both"),
-        (Some(direction), None) => match parse_name_value(direction) {
-            "horizontal" => GradientDirection::Horizontal,
-            "vertical" => GradientDirection::Vertical,
-            other => panic!("unknown gradient direction {other:?}"),
-        },
-        (None, Some(angle)) => {
-            let degrees = parse_number(angle);
-            assert!(degrees.is_finite(), "a gradient angle is finite");
-            GradientDirection::Angle(degrees)
-        }
-        (None, None) => GradientDirection::Vertical,
+    Background::Gradient(Gradient { stops, kind })
+}
+
+fn parse_gradient_center(value: &Value) -> [f32; 2] {
+    let items = match value {
+        Value::List(items) => items,
+        other => panic!("a gradient center is an [x, y] pair, found {other:?}"),
     };
-    Background::Gradient(Gradient { stops, direction })
+    assert!(
+        items.len() == 2,
+        "a gradient center declares exactly two coordinates"
+    );
+    let x = parse_number(&items[0]);
+    let y = parse_number(&items[1]);
+    assert!(
+        x.is_finite() && y.is_finite(),
+        "gradient center coordinates are finite"
+    );
+    [x, y]
 }
 
 fn parse_box_shadows(value: &Value) -> Vec<BoxShadow> {

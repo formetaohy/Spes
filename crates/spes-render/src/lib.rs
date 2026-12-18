@@ -3087,6 +3087,64 @@ mod tests {
     }
 
     #[test]
+    fn renders_radial_and_conic_gradients() {
+        let source = r##"
+            [ui]
+            width = 120
+            height = 120
+            direction = "column"
+            background = "#000000"
+
+            [[ui.children]]
+            width = 120
+            height = 60
+            background = { kind = "radial", center = [0.5, 0.5], radius = 0.5, from = "#ffffff", to = "#000000" }
+
+            [[ui.children]]
+            width = 120
+            height = 60
+            background = { kind = "conic", center = [0.5, 0.5], start_angle = 0, stops = [
+                { position = 0, color = "#ff0000" },
+                { position = 0.25, color = "#00ff00" },
+                { position = 0.5, color = "#0000ff" },
+                { position = 1, color = "#ff0000" },
+            ] }
+            "##;
+        for backend in Backend::ALL {
+            let Some(gpu) = open_backend(backend) else {
+                continue;
+            };
+            let mut ui = Ui::from_toml(source, Size::new(120.0, 120.0));
+            let pixels = render_ui(&mut ui, &gpu, 120, 120);
+            let center = pixel(&pixels, 120, 60, 30);
+            assert!(
+                center[0] > 230 && center[1] > 230 && center[2] > 230,
+                "radial center on {backend:?}: {center:?}"
+            );
+            let edge = pixel(&pixels, 120, 2, 30);
+            assert!(
+                edge[0] < 20 && edge[1] < 20 && edge[2] < 20,
+                "radial edge on {backend:?}: {edge:?}"
+            );
+            let top = pixel(&pixels, 120, 60, 70);
+            assert!(
+                top[0] > 220 && top[1] < 40 && top[2] < 40,
+                "conic top on {backend:?}: {top:?}"
+            );
+            let right = pixel(&pixels, 120, 80, 90);
+            assert!(
+                right[1] > 220 && right[0] < 40 && right[2] < 40,
+                "conic right on {backend:?}: {right:?}"
+            );
+            let bottom = pixel(&pixels, 120, 60, 110);
+            assert!(
+                bottom[2] > 220 && bottom[0] < 40,
+                "conic bottom on {backend:?}: {bottom:?}"
+            );
+        }
+    }
+
+    #[test]
     fn renders_shadows_and_rounded_clipping() {
         let source = r##"
             [ui]

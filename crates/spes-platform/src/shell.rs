@@ -160,6 +160,8 @@ fn native_accelerator(shortcut: &KeyChord) -> KeyAccelerator {
             NamedKey::Delete => "delete",
             NamedKey::Home => "home",
             NamedKey::End => "end",
+            NamedKey::PageUp => "page_up",
+            NamedKey::PageDown => "page_down",
             NamedKey::ArrowLeft => "left",
             NamedKey::ArrowRight => "right",
             NamedKey::ArrowUp => "up",

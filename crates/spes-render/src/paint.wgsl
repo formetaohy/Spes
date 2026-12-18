@@ -46,8 +46,11 @@ struct ClipData {
 struct GradientInfo {
     first_stop: u32,
     stop_count: u32,
-    angle: f32,
     kind: u32,
+    angle: f32,
+    center: vec2<f32>,
+    radius: f32,
+    pad: u32,
 };
 
 struct GradientStopData {
@@ -208,10 +211,21 @@ fn erf_approx(value: f32) -> f32 {
 
 fn gradient_color(index: u32, local: vec2<f32>, shape: vec4<f32>) -> vec4<f32> {
     let info = gradients[index];
-    let direction = vec2<f32>(sin(info.angle), -cos(info.angle));
-    let center = shape.xy + shape.zw * 0.5;
-    let span = abs(direction.x) * shape.z + abs(direction.y) * shape.w;
-    let t = clamp(dot(local - center, direction) / max(span, 0.0001) + 0.5, 0.0, 1.0);
+    let center = shape.xy + shape.zw * info.center;
+    var t = 0.0;
+    if (info.kind == 1u) {
+        let extent = max(min(shape.z, shape.w) * info.radius, 0.0001);
+        t = clamp(length(local - center) / extent, 0.0, 1.0);
+    } else if (info.kind == 2u) {
+        let delta = local - center;
+        let turn = atan2(delta.x, -delta.y) / 6.283185307179586;
+        let start = info.angle / 6.283185307179586;
+        t = fract(turn - start);
+    } else {
+        let direction = vec2<f32>(sin(info.angle), -cos(info.angle));
+        let span = abs(direction.x) * shape.z + abs(direction.y) * shape.w;
+        t = clamp(dot(local - center, direction) / max(span, 0.0001) + 0.5, 0.0, 1.0);
+    }
     let first = gradient_stops[info.first_stop];
     if (info.stop_count <= 1u) {
         return first.color;

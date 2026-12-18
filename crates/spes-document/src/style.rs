@@ -22,6 +22,7 @@ pub enum Justify {
     Start,
     Center,
     End,
+    Stretch,
     SpaceBetween,
     SpaceAround,
     SpaceEvenly,
@@ -33,6 +34,73 @@ pub enum Align {
     Center,
     End,
     Stretch,
+    Baseline,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AlignSelf {
+    Auto,
+    Start,
+    Center,
+    End,
+    Stretch,
+    Baseline,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AlignContent {
+    Start,
+    Center,
+    End,
+    Stretch,
+    SpaceBetween,
+    SpaceAround,
+    SpaceEvenly,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FlexWrap {
+    NoWrap,
+    Wrap,
+    WrapReverse,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum GridAutoFlow {
+    Row,
+    Column,
+    RowDense,
+    ColumnDense,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum GridTrackBreadth {
+    Auto,
+    MinContent,
+    MaxContent,
+    Length(f32),
+    Percent(f32),
+    Fraction(f32),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum GridTrack {
+    Breadth(GridTrackBreadth),
+    MinMax(GridTrackBreadth, GridTrackBreadth),
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum GridPlacement {
+    #[default]
+    Auto,
+    Line(i16),
+    Span(u16),
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct GridAxisPlacement {
+    pub start: GridPlacement,
+    pub end: GridPlacement,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -63,6 +131,13 @@ pub enum GradientDirection {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
+pub enum GradientKind {
+    Linear(GradientDirection),
+    Radial { center: [f32; 2], radius: f32 },
+    Conic { center: [f32; 2], start_angle: f32 },
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub struct GradientStop {
     pub position: f32,
     pub color: Color,
@@ -71,7 +146,7 @@ pub struct GradientStop {
 #[derive(Clone, Debug, PartialEq)]
 pub struct Gradient {
     pub stops: Vec<GradientStop>,
-    pub direction: GradientDirection,
+    pub kind: GradientKind,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -637,7 +712,23 @@ pub struct Style {
     pub direction: Direction,
     pub justify: Justify,
     pub align: Align,
+    pub align_content: Option<AlignContent>,
+    pub align_self: Option<AlignSelf>,
+    pub justify_items: Option<Align>,
+    pub justify_self: Option<AlignSelf>,
+    pub flex_wrap: FlexWrap,
+    pub flex_basis: Dimension,
+    pub aspect_ratio: Option<f32>,
     pub gap: f32,
+    pub row_gap: Option<f32>,
+    pub column_gap: Option<f32>,
+    pub grid_template_columns: Vec<GridTrack>,
+    pub grid_template_rows: Vec<GridTrack>,
+    pub grid_auto_columns: Vec<GridTrack>,
+    pub grid_auto_rows: Vec<GridTrack>,
+    pub grid_auto_flow: GridAutoFlow,
+    pub grid_column: GridAxisPlacement,
+    pub grid_row: GridAxisPlacement,
     pub width: Dimension,
     pub height: Dimension,
     pub min_width: Dimension,
@@ -693,7 +784,23 @@ impl Default for Style {
             direction: Direction::Row,
             justify: Justify::Start,
             align: Align::Stretch,
+            align_content: None,
+            align_self: None,
+            justify_items: None,
+            justify_self: None,
+            flex_wrap: FlexWrap::NoWrap,
+            flex_basis: Dimension::Auto,
+            aspect_ratio: None,
             gap: 0.0,
+            row_gap: None,
+            column_gap: None,
+            grid_template_columns: Vec::new(),
+            grid_template_rows: Vec::new(),
+            grid_auto_columns: Vec::new(),
+            grid_auto_rows: Vec::new(),
+            grid_auto_flow: GridAutoFlow::Row,
+            grid_column: GridAxisPlacement::default(),
+            grid_row: GridAxisPlacement::default(),
             width: Dimension::Auto,
             height: Dimension::Auto,
             min_width: Dimension::Auto,
@@ -738,7 +845,23 @@ pub struct StylePatch {
     pub direction: Option<Direction>,
     pub justify: Option<Justify>,
     pub align: Option<Align>,
+    pub align_content: Option<AlignContent>,
+    pub align_self: Option<AlignSelf>,
+    pub justify_items: Option<Align>,
+    pub justify_self: Option<AlignSelf>,
+    pub flex_wrap: Option<FlexWrap>,
+    pub flex_basis: Option<Dimension>,
+    pub aspect_ratio: Option<f32>,
     pub gap: Option<f32>,
+    pub row_gap: Option<f32>,
+    pub column_gap: Option<f32>,
+    pub grid_template_columns: Option<Vec<GridTrack>>,
+    pub grid_template_rows: Option<Vec<GridTrack>>,
+    pub grid_auto_columns: Option<Vec<GridTrack>>,
+    pub grid_auto_rows: Option<Vec<GridTrack>>,
+    pub grid_auto_flow: Option<GridAutoFlow>,
+    pub grid_column: Option<GridAxisPlacement>,
+    pub grid_row: Option<GridAxisPlacement>,
     pub width: Option<Dimension>,
     pub height: Option<Dimension>,
     pub min_width: Option<Dimension>,
@@ -805,8 +928,56 @@ impl StylePatch {
         if let Some(value) = self.align {
             style.align = value;
         }
+        if let Some(value) = self.align_content {
+            style.align_content = Some(value);
+        }
+        if let Some(value) = self.align_self {
+            style.align_self = Some(value);
+        }
+        if let Some(value) = self.justify_items {
+            style.justify_items = Some(value);
+        }
+        if let Some(value) = self.justify_self {
+            style.justify_self = Some(value);
+        }
+        if let Some(value) = self.flex_wrap {
+            style.flex_wrap = value;
+        }
+        if let Some(value) = self.flex_basis {
+            style.flex_basis = value;
+        }
+        if let Some(value) = self.aspect_ratio {
+            style.aspect_ratio = Some(value);
+        }
         if let Some(value) = self.gap {
             style.gap = value;
+        }
+        if let Some(value) = self.row_gap {
+            style.row_gap = Some(value);
+        }
+        if let Some(value) = self.column_gap {
+            style.column_gap = Some(value);
+        }
+        if let Some(value) = &self.grid_template_columns {
+            style.grid_template_columns = value.clone();
+        }
+        if let Some(value) = &self.grid_template_rows {
+            style.grid_template_rows = value.clone();
+        }
+        if let Some(value) = &self.grid_auto_columns {
+            style.grid_auto_columns = value.clone();
+        }
+        if let Some(value) = &self.grid_auto_rows {
+            style.grid_auto_rows = value.clone();
+        }
+        if let Some(value) = self.grid_auto_flow {
+            style.grid_auto_flow = value;
+        }
+        if let Some(value) = self.grid_column {
+            style.grid_column = value;
+        }
+        if let Some(value) = self.grid_row {
+            style.grid_row = value;
         }
         if let Some(value) = self.width {
             style.width = value;
@@ -1022,7 +1193,23 @@ pub const STYLE_PROPERTIES: &[&str] = &[
     "direction",
     "justify",
     "align",
+    "align_content",
+    "align_self",
+    "justify_items",
+    "justify_self",
+    "flex_wrap",
+    "flex_basis",
+    "aspect_ratio",
     "gap",
+    "row_gap",
+    "column_gap",
+    "grid_template_columns",
+    "grid_template_rows",
+    "grid_auto_columns",
+    "grid_auto_rows",
+    "grid_auto_flow",
+    "grid_column",
+    "grid_row",
     "width",
     "height",
     "min_width",
@@ -1368,10 +1555,10 @@ fn lerp_background(a: &Background, b: &Background, t: f32) -> Background {
                 .collect();
             Background::Gradient(Gradient {
                 stops,
-                direction: if a.direction == b.direction || color_t < 0.5 {
-                    a.direction
+                kind: if a.kind == b.kind || color_t < 0.5 {
+                    a.kind
                 } else {
-                    b.direction
+                    b.kind
                 },
             })
         }
@@ -1387,7 +1574,7 @@ fn lerp_background(a: &Background, b: &Background, t: f32) -> Background {
 
 struct GradientView {
     stops: Vec<GradientStop>,
-    direction: GradientDirection,
+    kind: GradientKind,
 }
 
 fn as_gradient(background: &Background) -> GradientView {
@@ -1403,11 +1590,11 @@ fn as_gradient(background: &Background) -> GradientView {
                     color: *color,
                 },
             ],
-            direction: GradientDirection::Vertical,
+            kind: GradientKind::Linear(GradientDirection::Vertical),
         },
         Background::Gradient(gradient) => GradientView {
             stops: gradient.stops.clone(),
-            direction: gradient.direction,
+            kind: gradient.kind,
         },
         _ => panic!("expected a solid or gradient background"),
     }
@@ -1423,7 +1610,7 @@ fn fade_gradient(gradient: &Gradient, alpha: f32) -> Gradient {
                 color: stop.color.with_alpha(stop.color.a * alpha),
             })
             .collect(),
-        direction: gradient.direction,
+        kind: gradient.kind,
     }
 }
 

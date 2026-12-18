@@ -80,6 +80,8 @@ pub struct Ui {
     focused: Option<NodeId>,
     focus_visible: bool,
     focus_ring_dirty: bool,
+    active_modal: Option<NodeId>,
+    modal_focus: Vec<(NodeId, Option<NodeId>)>,
     animations: HashMap<NodeId, NodeAnimation>,
     clock: MotionClock,
     paused: bool,
@@ -155,6 +157,8 @@ impl Ui {
             focused: None,
             focus_visible: false,
             focus_ring_dirty: false,
+            active_modal: None,
+            modal_focus: Vec::new(),
             animations: HashMap::new(),
             clock: MotionClock::default(),
             paused: false,
@@ -307,6 +311,8 @@ impl Ui {
         self.focused = None;
         self.focus_visible = false;
         self.focus_ring_dirty = false;
+        self.active_modal = None;
+        self.modal_focus.clear();
         self.clock.reset();
         self.paused = false;
         self.editors.clear();
@@ -319,6 +325,7 @@ impl Ui {
         self.menu_bar = None;
         self.menu_scroll_restore.clear();
         self.reconcile_layout(resources, false, false);
+        self.sync_modal_focus(resources);
         self.scene_painter.invalidate_all();
         self.paint_scene(resources);
         self.document.take_changes();
@@ -510,7 +517,9 @@ impl Ui {
             }
         }
         scene_changed |= std::mem::take(&mut self.focus_ring_dirty);
-        if self.reconcile_layout(resources, layout_changed, scene_changed) {
+        let reconciled = self.reconcile_layout(resources, layout_changed, scene_changed);
+        let modal_focus_changed = self.sync_modal_focus(resources);
+        if reconciled || modal_focus_changed {
             self.paint_scene(resources);
             self.generation += 1;
         }
@@ -1343,6 +1352,114 @@ impl Ui {
             && resolved.style.display != Display::None
     }
 
+    fn visible_in_tree(&self, id: NodeId) -> bool {
+        let mut current = Some(id);
+        while let Some(candidate) = current {
+            let Some(resolved) = self.resolved.get(&candidate) else {
+                return false;
+            };
+            if !resolved.visible || resolved.style.display == Display::None {
+                return false;
+            }
+            current = self.document.node(candidate).parent();
+        }
+        true
+    }
+
+    fn modal_scope(&self) -> Option<NodeId> {
+        self.document.preorder().into_iter().rev().find(|id| {
+            self.resolved.get(id).is_some_and(|resolved| resolved.modal)
+                && self.visible_in_tree(*id)
+        })
+    }
+
+    fn is_within(&self, ancestor: NodeId, id: NodeId) -> bool {
+        let mut current = Some(id);
+        while let Some(candidate) = current {
+            if candidate == ancestor {
+                return true;
+            }
+            current = self.document.node(candidate).parent();
+        }
+        false
+    }
+
+    fn first_focusable_in_scope(&self, scope: NodeId) -> Option<NodeId> {
+        self.document
+            .preorder()
+            .into_iter()
+            .find(|id| self.is_within(scope, *id) && self.is_focusable_node(*id))
+    }
+
+    fn sync_modal_focus(&mut self, resources: &mut UiResources) -> bool {
+        let top = self.modal_scope();
+        let previous_active = self.active_modal;
+        let mut restored = None;
+        while let Some((modal, saved)) = self.modal_focus.last().copied() {
+            let keep = top.is_some_and(|scope| self.is_within(scope, modal));
+            if keep {
+                break;
+            }
+            self.modal_focus.pop();
+            restored = Some(saved);
+        }
+        let mut target = self.focused;
+        if let Some(saved) = restored {
+            target = saved.filter(|id| {
+                self.is_focusable_node(*id) && top.is_none_or(|scope| self.is_within(scope, *id))
+            });
+        }
+        if let Some(scope) = top
+            && self.modal_focus.last().map(|(modal, _)| *modal) != Some(scope)
+        {
+            self.modal_focus.push((scope, target));
+            target = self.first_focusable_in_scope(scope);
+        }
+        if let Some(scope) = top
+            && target.is_none_or(|id| !self.is_focusable_node(id) || !self.is_within(scope, id))
+        {
+            target = self.first_focusable_in_scope(scope);
+        }
+        target = target.filter(|id| {
+            self.is_focusable_node(*id) && top.is_none_or(|scope| self.is_within(scope, *id))
+        });
+        self.active_modal = top;
+        if target == self.focused
+            && (target.is_none() || self.focus_visible || previous_active == top)
+        {
+            return false;
+        }
+        let old = self.focused;
+        self.cancel_preedit_for(old);
+        self.focused = target;
+        self.focus_visible = target.is_some();
+        if self.focused != old {
+            self.events.push(UiEvent::FocusChanged(target));
+        }
+        self.focus_ring_dirty = true;
+        self.apply_state_change(resources, &[old, target]);
+        true
+    }
+
+    fn in_focus_scope(&self, id: NodeId) -> bool {
+        self.modal_scope()
+            .is_none_or(|modal| self.is_within(modal, id))
+    }
+
+    fn in_pointer_scope(&self, id: NodeId) -> bool {
+        self.modal_scope().is_none_or(|modal| {
+            self.is_within(modal, id) || (self.menu_overlay.is_some() && self.overlay_contains(id))
+        })
+    }
+
+    fn is_modal_background(&self, id: NodeId) -> bool {
+        self.modal_scope().is_some_and(|modal| {
+            !self.is_within(modal, id)
+                && !self.is_within(id, modal)
+                && !(self.menu_overlay.is_some() && self.overlay_contains(id))
+        })
+    }
+
     fn is_actionable_node(&self, id: NodeId) -> bool {
         let Some(resolved) = self.resolved.get(&id) else {
             return false;
@@ -1361,6 +1478,9 @@ impl Ui {
 
     fn hit_test_current(&self, point: Point) -> Option<NodeId> {
         for id in self.document.preorder().into_iter().rev() {
+            if !self.in_pointer_scope(id) {
+                continue;
+            }
             let Some(resolved) = self.resolved.get(&id) else {
                 continue;
             };
@@ -1571,6 +1691,9 @@ impl Ui {
 
     fn hit_node_any(&self, point: Point) -> Option<NodeId> {
         for id in self.document.preorder().into_iter().rev() {
+            if !self.in_pointer_scope(id) {
+                continue;
+            }
             let Some(resolved) = self.resolved.get(&id) else {
                 continue;
             };
@@ -1627,6 +1750,9 @@ impl Ui {
     pub fn cursor_at(&mut self, point: Point) -> CursorStyle {
         self.with_resources(|ui, resources| {
             ui.update_with(resources);
+            if ui.scrollbar_hit(point).is_some() {
+                return CursorStyle::Default;
+            }
             let Some(hit) = ui.hit_node_any(point) else {
                 return CursorStyle::Default;
             };
@@ -1796,7 +1922,7 @@ impl Ui {
     fn focus_target(&self, id: NodeId) -> Option<NodeId> {
         let mut current = Some(id);
         while let Some(candidate) = current {
-            if self.is_focusable_node(candidate) {
+            if self.is_focusable_node(candidate) && self.in_focus_scope(candidate) {
                 return Some(candidate);
             }
             current = self.document.node(candidate).parent();
@@ -1844,8 +1970,8 @@ impl Ui {
         self.update_with(resources);
         if let Some(id) = focus {
             assert!(
-                self.is_focusable_node(id),
-                "only a visible enabled focusable node receives focus"
+                self.is_focusable_node(id) && self.in_focus_scope(id),
+                "only a visible enabled focusable node in the active focus scope receives focus"
             );
         }
         let next_visible = focus.is_some();
@@ -1864,7 +1990,7 @@ impl Ui {
         self.document
             .preorder()
             .into_iter()
-            .filter(|id| self.is_focusable_node(*id))
+            .filter(|id| self.is_focusable_node(*id) && self.in_focus_scope(*id))
             .collect()
     }
 
@@ -2300,7 +2426,7 @@ impl Ui {
 
     fn scroll_target(&self, point: Point) -> Option<NodeId> {
         for id in self.document.preorder().into_iter().rev() {
-            if self.menu_overlay.is_some() && !self.overlay_contains(id) {
+            if !self.in_pointer_scope(id) {
                 continue;
             }
             let Some(resolved) = self.resolved.get(&id) else {
@@ -2386,6 +2512,65 @@ impl Ui {
         }
         self.layout.set_scroll_offset(id, offset);
         self.settle_scroll(resources);
+        true
+    }
+
+    fn scroll_key_with(&mut self, resources: &mut UiResources, input: &KeyInput) -> bool {
+        let Some(focused) = self.focused else {
+            return false;
+        };
+        let mut target = None;
+        let mut current = Some(focused);
+        while let Some(id) = current {
+            if self
+                .scrolls
+                .get(&id)
+                .is_some_and(|state| state.limit.width > 0.0 || state.limit.height > 0.0)
+            {
+                target = Some(id);
+                break;
+            }
+            current = self.document.node(id).parent();
+        }
+        let Some(id) = target else {
+            return false;
+        };
+        let rect = *self
+            .layout
+            .rect(id)
+            .expect("the scroll container has a layout rect");
+        let border = self
+            .resolved
+            .get(&id)
+            .expect("the scroll container is resolved")
+            .style
+            .border_width;
+        let limit = self.scrolls[&id].limit;
+        let offset = self.scrolls[&id].offset;
+        let width = (rect.size.width - border.left - border.right).max(1.0);
+        let height = (rect.size.height - border.top - border.bottom).max(1.0);
+        let horizontal_page = input.modifiers.shift || limit.height <= 0.0;
+        let next = match input.key {
+            Key::Named(NamedKey::PageUp) if horizontal_page => {
+                Point::new(offset.x - width, offset.y)
+            }
+            Key::Named(NamedKey::PageDown) if horizontal_page => {
+                Point::new(offset.x + width, offset.y)
+            }
+            Key::Named(NamedKey::PageUp) => Point::new(offset.x, offset.y - height),
+            Key::Named(NamedKey::PageDown) => Point::new(offset.x, offset.y + height),
+            Key::Named(NamedKey::Home) if input.modifiers.shift => Point::new(0.0, offset.y),
+            Key::Named(NamedKey::End) if input.modifiers.shift => Point::new(limit.width, offset.y),
+            Key::Named(NamedKey::Home) => Point::new(0.0, 0.0),
+            Key::Named(NamedKey::End) => Point::new(limit.width, limit.height),
+            _ => return false,
+        };
+        let state = self.scrolls.get_mut(&id).expect("the scroll state exists");
+        if state.scroll_to(next) {
+            let offset = state.offset;
+            self.layout.set_scroll_offset(id, offset);
+            self.settle_scroll(resources);
+        }
         true
     }
 
@@ -2580,6 +2765,7 @@ impl Ui {
                 scrolls: &self.scrolls,
                 editors: &self.editors,
                 rich_editors: &self.rich_editors,
+                overlay: self.overlay_root(),
             },
             &mut resources.text,
         )
@@ -2678,7 +2864,7 @@ impl Ui {
         let visible = resolved.visible && resolved.style.display != Display::None;
         let disabled = resolved.disabled;
         let role = ui.document.node(id).role();
-        if !visible || disabled {
+        if !visible || disabled || ui.is_modal_background(id) {
             return None;
         }
         match action {
@@ -7118,5 +7304,201 @@ mod tests {
         ui.advance(0.07);
         assert_eq!(menu_roles(&ui, Role::Menu).len(), 2);
         assert_eq!(menu_panel_item(&ui, "Sub").expanded, Some(true));
+    }
+
+    #[test]
+    fn scrollbar_dragging_track_paging_and_keyboard_scrolling() {
+        let source = r##"
+            [ui]
+            width = 120
+            height = 80
+            direction = "column"
+
+            [[ui.children]]
+            name = "viewport"
+            width = 100
+            height = 60
+            direction = "column"
+            overflow = "scroll"
+            pointer = true
+
+            [[ui.children.children]]
+            name = "first"
+            width = 100
+            height = 50
+            flex_shrink = 0
+            focusable = true
+
+            [[ui.children.children]]
+            name = "second"
+            width = 100
+            height = 50
+            flex_shrink = 0
+
+            [[ui.children.children]]
+            name = "third"
+            width = 100
+            height = 50
+            flex_shrink = 0
+
+            [[ui.children.children]]
+            name = "fourth"
+            width = 100
+            height = 50
+            flex_shrink = 0
+            "##;
+        let mut ui = Ui::from_toml(source, Size::new(120.0, 80.0));
+        let viewport = ui.document().find("viewport").unwrap();
+        let first = ui.document().find("first").unwrap();
+        let limit = ui.scroll_limit(viewport).unwrap();
+        assert!(limit.height > 100.0);
+
+        ui.set_focus(Some(first));
+        let page_down = KeyInput::new(Key::Named(NamedKey::PageDown), KeyState::Pressed);
+        assert!(ui.key(page_down.clone()).is_none());
+        assert!((ui.scroll_offset(viewport).unwrap().y - 60.0).abs() < 1.0);
+        ui.key(KeyInput::new(Key::Named(NamedKey::End), KeyState::Pressed));
+        assert!((ui.scroll_offset(viewport).unwrap().y - limit.height).abs() < 1.0);
+        ui.key(KeyInput::new(Key::Named(NamedKey::Home), KeyState::Pressed));
+        assert_eq!(ui.scroll_offset(viewport).unwrap().y, 0.0);
+
+        ui.scroll_to(viewport, Point::new(0.0, 40.0));
+        let rect = *ui.rect(viewport).unwrap();
+        let style = ui.resolved(viewport).unwrap().style.clone();
+        let geometry = spes_paint::scrollbar_geometry(
+            rect,
+            &style,
+            ui.scroll_offset(viewport).unwrap(),
+            limit,
+        );
+        let axis = geometry
+            .vertical
+            .expect("the scrollbar has a vertical axis");
+        let thumb_center = Point::new(
+            axis.thumb.origin.x + axis.thumb.size.width * 0.5,
+            axis.thumb.origin.y + axis.thumb.size.height * 0.5,
+        );
+        assert_eq!(ui.pointer_down(thumb_center), Some(viewport));
+        let moved = Point::new(thumb_center.x, thumb_center.y + 12.0);
+        let events = ui.pointer_event(PointerEvent::mouse(PointerPhase::Moved, moved));
+        assert!(events.iter().any(|event| matches!(
+            event,
+            UiEvent::Pointer {
+                target: Some(target),
+                ..
+            } if *target == viewport
+        )));
+        let dragged = ui.scroll_offset(viewport).unwrap().y;
+        assert!(dragged > 40.0, "dragging the thumb advances {dragged}");
+        let released = ui.pointer_event(PointerEvent::mouse(PointerPhase::Ended, moved));
+        assert!(
+            !released
+                .iter()
+                .any(|event| matches!(event, UiEvent::Click(_))),
+            "releasing a scrollbar drag does not click the content"
+        );
+
+        ui.scroll_to(viewport, Point::ZERO);
+        let geometry = spes_paint::scrollbar_geometry(rect, &style, Point::ZERO, limit);
+        let axis = geometry.vertical.unwrap();
+        let page_point = Point::new(
+            axis.thumb.origin.x + axis.thumb.size.width * 0.5,
+            axis.track.origin.y + axis.track.size.height - 1.0,
+        );
+        assert_eq!(ui.pointer_down(page_point), Some(viewport));
+        let paged = ui.scroll_offset(viewport).unwrap().y;
+        assert!(paged > 0.0, "clicking the track pages the viewport");
+        ui.pointer_up(page_point);
+        assert_eq!(ui.cursor_at(thumb_center), CursorStyle::Default);
+    }
+
+    #[test]
+    fn modal_scopes_pointer_focus_semantics_and_restores_focus() {
+        let source = r##"
+            [data]
+            show = false
+
+            [ui]
+            width = 240
+            height = 120
+
+            [[ui.children]]
+            name = "background"
+            position = "absolute"
+            left = 10
+            top = 10
+            width = 60
+            height = 30
+            pointer = true
+            focusable = true
+
+            [[ui.children]]
+            name = "panel"
+            visible = "{show}"
+            modal = true
+            position = "absolute"
+            left = 120
+            top = 10
+            width = 100
+            height = 90
+            background = "#202020"
+            pointer = true
+
+            [[ui.children.children]]
+            name = "first"
+            width = 100
+            height = 30
+            focusable = true
+            pointer = true
+
+            [[ui.children.children]]
+            name = "second"
+            width = 100
+            height = 30
+            focusable = true
+            pointer = true
+            "##;
+        let mut ui = Ui::from_toml(source, Size::new(240.0, 120.0));
+        let background = ui.document().find("background").unwrap();
+        let panel = ui.document().find("panel").unwrap();
+        let first = ui.document().find("first").unwrap();
+        let second = ui.document().find("second").unwrap();
+        ui.set_focus(Some(background));
+        assert_eq!(ui.focused(), Some(background));
+
+        ui.store_mut().set(&Path::parse("show"), Value::Bool(true));
+        ui.update();
+        assert_eq!(ui.focused(), Some(first));
+        assert_eq!(ui.hit_test(Point::new(20.0, 20.0)), None);
+        assert_eq!(ui.pointer_down(Point::new(20.0, 20.0)), None);
+        assert_eq!(ui.pointer_up(Point::new(20.0, 20.0)), None);
+        let tab = KeyInput::new(Key::Named(NamedKey::Tab), KeyState::Pressed);
+        assert_eq!(ui.key(tab), Some(UiEvent::FocusChanged(Some(second))));
+        assert_eq!(
+            ui.key(KeyInput::new(Key::Named(NamedKey::Tab), KeyState::Pressed)),
+            Some(UiEvent::FocusChanged(Some(first)))
+        );
+        let semantics = ui.semantics();
+        let modal = semantics
+            .nodes
+            .iter()
+            .find(|node| node.id == panel)
+            .expect("the modal dialog is exposed");
+        assert!(modal.modal);
+        assert!(
+            !semantics.nodes.iter().any(|node| node.id == background),
+            "background content is excluded from the modal semantics tree"
+        );
+
+        ui.store_mut().set(&Path::parse("show"), Value::Bool(false));
+        ui.update();
+        assert_eq!(ui.focused(), Some(background));
+        assert_eq!(ui.hit_test(Point::new(20.0, 20.0)), Some(background));
+        assert!(
+            ui.semantics()
+                .nodes
+                .iter()
+                .any(|node| node.id == background)
+        );
     }
 }

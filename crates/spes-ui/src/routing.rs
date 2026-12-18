@@ -198,6 +198,9 @@ impl Ui {
             }
             return None;
         }
+        if input.state == KeyState::Pressed && self.scroll_key_with(resources, &input) {
+            return None;
+        }
         if input.repeat {
             return Some(UiEvent::UnhandledKey(input));
         }

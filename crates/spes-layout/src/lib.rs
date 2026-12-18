@@ -1,17 +1,26 @@
 use spes_document::{
-    Align as DocumentAlign, Dimension as DocumentDimension, Direction as DocumentDirection,
-    Display as DocumentDisplay, Document, FontStretch, FontStyle, Justify as DocumentJustify,
-    NodeId, NodeKind, Overflow as DocumentOverflow, Position as DocumentPosition, ResolvedNode,
-    Style, TextAlign, TextStyle, TextStylePatch, TextWrap, UnderlineStyle,
+    Align as DocumentAlign, AlignContent as DocumentAlignContent, AlignSelf as DocumentAlignSelf,
+    Dimension as DocumentDimension, Direction as DocumentDirection, Display as DocumentDisplay,
+    Document, FlexWrap as DocumentFlexWrap, FontStretch, FontStyle,
+    GridAutoFlow as DocumentGridAutoFlow, GridAxisPlacement as DocumentGridAxisPlacement,
+    GridPlacement as DocumentGridPlacement, GridTrack, GridTrackBreadth,
+    Justify as DocumentJustify, NodeId, NodeKind, Overflow as DocumentOverflow,
+    Position as DocumentPosition, ResolvedNode, Style, TextAlign, TextDirection, TextStyle,
+    TextStylePatch, TextWrap, UnderlineStyle,
 };
 use spes_geometry::{Point, Rect, Size, Transform};
 use spes_text::{TextEngine, TextFormat};
 use std::collections::{HashMap, HashSet};
 use taffy::TaffyTree;
-use taffy::geometry::{Point as TaffyPoint, Rect as TaffyRect, Size as TaffySize};
+use taffy::geometry::{
+    Line as TaffyLine, Point as TaffyPoint, Rect as TaffyRect, Size as TaffySize,
+};
 use taffy::style::{
-    AlignContent, AlignItems, AvailableSpace, Dimension, Display, FlexDirection,
-    LengthPercentageAuto, Overflow, Position, Style as TaffyStyle,
+    AlignContent as TaffyAlignContent, AlignItems as TaffyAlignItems, AvailableSpace, Dimension,
+    Direction as TaffyDirection, Display, FlexDirection, FlexWrap as TaffyFlexWrap,
+    GridAutoFlow as TaffyGridAutoFlow, GridPlacement as TaffyGridPlacement, GridTemplateComponent,
+    LengthPercentageAuto, MaxTrackSizingFunction, MinTrackSizingFunction, Overflow, Position,
+    Style as TaffyStyle, TrackSizingFunction,
 };
 
 pub struct LayoutEngine {
@@ -959,28 +968,36 @@ fn taffy_style(style: &Style, visible: bool) -> TaffyStyle {
                 DocumentDisplay::None => Display::None,
             }
         },
+        direction: match style.text.direction {
+            TextDirection::Rtl => TaffyDirection::Rtl,
+            TextDirection::Auto | TextDirection::Ltr => TaffyDirection::Ltr,
+        },
         flex_direction: match style.direction {
             DocumentDirection::Row => FlexDirection::Row,
             DocumentDirection::Column => FlexDirection::Column,
         },
-        justify_content: match style.justify {
-            DocumentJustify::Start => AlignContent::START,
-            DocumentJustify::Center => AlignContent::CENTER,
-            DocumentJustify::End => AlignContent::END,
-            DocumentJustify::SpaceBetween => AlignContent::SPACE_BETWEEN,
-            DocumentJustify::SpaceAround => AlignContent::SPACE_AROUND,
-            DocumentJustify::SpaceEvenly => AlignContent::SPACE_EVENLY,
+        flex_wrap: match style.flex_wrap {
+            DocumentFlexWrap::NoWrap => TaffyFlexWrap::NoWrap,
+            DocumentFlexWrap::Wrap => TaffyFlexWrap::Wrap,
+            DocumentFlexWrap::WrapReverse => TaffyFlexWrap::WrapReverse,
         },
-        align_items: match style.align {
-            DocumentAlign::Start => AlignItems::START,
-            DocumentAlign::Center => AlignItems::CENTER,
-            DocumentAlign::End => AlignItems::END,
-            DocumentAlign::Stretch => AlignItems::STRETCH,
-        },
+        justify_content: content_align(style.justify),
+        align_content: style
+            .align_content
+            .map(align_content)
+            .unwrap_or(TaffyAlignContent::NORMAL),
+        align_items: align_items(style.align),
+        align_self: align_self(style.align_self),
+        justify_items: style
+            .justify_items
+            .map(align_items)
+            .unwrap_or(TaffyAlignItems::NORMAL),
+        justify_self: align_self(style.justify_self),
         gap: TaffySize {
-            width: taffy::style::LengthPercentage::length(style.gap),
-            height: taffy::style::LengthPercentage::length(style.gap),
+            width: taffy::style::LengthPercentage::length(style.column_gap.unwrap_or(style.gap)),
+            height: taffy::style::LengthPercentage::length(style.row_gap.unwrap_or(style.gap)),
         },
+        aspect_ratio: style.aspect_ratio,
         size: TaffySize {
             width: dimension(style.width),
             height: dimension(style.height),
@@ -1011,6 +1028,7 @@ fn taffy_style(style: &Style, visible: bool) -> TaffyStyle {
             top: taffy::style::LengthPercentageAuto::length(style.margin.top),
             bottom: taffy::style::LengthPercentageAuto::length(style.margin.bottom),
         },
+        flex_basis: dimension(style.flex_basis),
         flex_grow: style.flex_grow,
         flex_shrink: style.flex_shrink,
         position: match style.position {
@@ -1027,7 +1045,133 @@ fn taffy_style(style: &Style, visible: bool) -> TaffyStyle {
             x: overflow(style.overflow),
             y: overflow(style.overflow),
         },
+        grid_template_columns: style
+            .grid_template_columns
+            .iter()
+            .copied()
+            .map(|track| GridTemplateComponent::Single(track_sizing(track)))
+            .collect(),
+        grid_template_rows: style
+            .grid_template_rows
+            .iter()
+            .copied()
+            .map(|track| GridTemplateComponent::Single(track_sizing(track)))
+            .collect(),
+        grid_auto_columns: style
+            .grid_auto_columns
+            .iter()
+            .copied()
+            .map(track_sizing)
+            .collect(),
+        grid_auto_rows: style
+            .grid_auto_rows
+            .iter()
+            .copied()
+            .map(track_sizing)
+            .collect(),
+        grid_auto_flow: match style.grid_auto_flow {
+            DocumentGridAutoFlow::Row => TaffyGridAutoFlow::Row,
+            DocumentGridAutoFlow::Column => TaffyGridAutoFlow::Column,
+            DocumentGridAutoFlow::RowDense => TaffyGridAutoFlow::RowDense,
+            DocumentGridAutoFlow::ColumnDense => TaffyGridAutoFlow::ColumnDense,
+        },
+        grid_column: grid_axis(style.grid_column),
+        grid_row: grid_axis(style.grid_row),
         ..Default::default()
+    }
+}
+
+fn content_align(value: DocumentJustify) -> TaffyAlignContent {
+    match value {
+        DocumentJustify::Start => TaffyAlignContent::START,
+        DocumentJustify::Center => TaffyAlignContent::CENTER,
+        DocumentJustify::End => TaffyAlignContent::END,
+        DocumentJustify::Stretch => TaffyAlignContent::STRETCH,
+        DocumentJustify::SpaceBetween => TaffyAlignContent::SPACE_BETWEEN,
+        DocumentJustify::SpaceAround => TaffyAlignContent::SPACE_AROUND,
+        DocumentJustify::SpaceEvenly => TaffyAlignContent::SPACE_EVENLY,
+    }
+}
+
+fn align_content(value: DocumentAlignContent) -> TaffyAlignContent {
+    match value {
+        DocumentAlignContent::Start => TaffyAlignContent::START,
+        DocumentAlignContent::Center => TaffyAlignContent::CENTER,
+        DocumentAlignContent::End => TaffyAlignContent::END,
+        DocumentAlignContent::Stretch => TaffyAlignContent::STRETCH,
+        DocumentAlignContent::SpaceBetween => TaffyAlignContent::SPACE_BETWEEN,
+        DocumentAlignContent::SpaceAround => TaffyAlignContent::SPACE_AROUND,
+        DocumentAlignContent::SpaceEvenly => TaffyAlignContent::SPACE_EVENLY,
+    }
+}
+
+fn align_items(value: DocumentAlign) -> TaffyAlignItems {
+    match value {
+        DocumentAlign::Start => TaffyAlignItems::START,
+        DocumentAlign::Center => TaffyAlignItems::CENTER,
+        DocumentAlign::End => TaffyAlignItems::END,
+        DocumentAlign::Stretch => TaffyAlignItems::STRETCH,
+        DocumentAlign::Baseline => TaffyAlignItems::BASELINE,
+    }
+}
+
+fn align_self(value: Option<DocumentAlignSelf>) -> Option<TaffyAlignItems> {
+    match value? {
+        DocumentAlignSelf::Auto => None,
+        DocumentAlignSelf::Start => Some(TaffyAlignItems::START),
+        DocumentAlignSelf::Center => Some(TaffyAlignItems::CENTER),
+        DocumentAlignSelf::End => Some(TaffyAlignItems::END),
+        DocumentAlignSelf::Stretch => Some(TaffyAlignItems::STRETCH),
+        DocumentAlignSelf::Baseline => Some(TaffyAlignItems::BASELINE),
+    }
+}
+
+fn track_sizing(track: GridTrack) -> TrackSizingFunction {
+    match track {
+        GridTrack::Breadth(breadth) => TrackSizingFunction {
+            min: track_minimum(breadth),
+            max: track_maximum(breadth),
+        },
+        GridTrack::MinMax(minimum, maximum) => TrackSizingFunction {
+            min: track_minimum(minimum),
+            max: track_maximum(maximum),
+        },
+    }
+}
+
+fn track_minimum(breadth: GridTrackBreadth) -> MinTrackSizingFunction {
+    match breadth {
+        GridTrackBreadth::Auto | GridTrackBreadth::Fraction(_) => MinTrackSizingFunction::auto(),
+        GridTrackBreadth::MinContent => MinTrackSizingFunction::min_content(),
+        GridTrackBreadth::MaxContent => MinTrackSizingFunction::max_content(),
+        GridTrackBreadth::Length(length) => MinTrackSizingFunction::length(length),
+        GridTrackBreadth::Percent(percent) => MinTrackSizingFunction::percent(percent / 100.0),
+    }
+}
+
+fn track_maximum(breadth: GridTrackBreadth) -> MaxTrackSizingFunction {
+    match breadth {
+        GridTrackBreadth::Auto => MaxTrackSizingFunction::auto(),
+        GridTrackBreadth::MinContent => MaxTrackSizingFunction::min_content(),
+        GridTrackBreadth::MaxContent => MaxTrackSizingFunction::max_content(),
+        GridTrackBreadth::Length(length) => MaxTrackSizingFunction::length(length),
+        GridTrackBreadth::Percent(percent) => MaxTrackSizingFunction::percent(percent / 100.0),
+        GridTrackBreadth::Fraction(fraction) => MaxTrackSizingFunction::fr(fraction),
+    }
+}
+
+fn grid_placement(placement: DocumentGridPlacement) -> TaffyGridPlacement {
+    match placement {
+        DocumentGridPlacement::Auto => TaffyGridPlacement::Auto,
+        DocumentGridPlacement::Line(line) => TaffyGridPlacement::Line(line.into()),
+        DocumentGridPlacement::Span(span) => TaffyGridPlacement::Span(span),
+    }
+}
+
+fn grid_axis(axis: DocumentGridAxisPlacement) -> TaffyLine<TaffyGridPlacement> {
+    TaffyLine {
+        start: grid_placement(axis.start),
+        end: grid_placement(axis.end),
     }
 }
 
@@ -1359,5 +1503,149 @@ mod tests {
         );
         let format = text_format(&resolved[&rtl].style.text);
         assert_eq!(format.direction, spes_text::TextDirection::Rtl);
+    }
+
+    #[test]
+    fn lays_out_grid_templates_placements_and_gaps() {
+        let file = parse_document(
+            r##"
+            [ui]
+            name = "root"
+            width = 320
+            height = 200
+            display = "grid"
+            grid_template_columns = ["100", "1fr"]
+            grid_template_rows = ["50", "1fr"]
+            column_gap = 10
+            row_gap = 20
+
+            [[ui.children]]
+            name = "a"
+            grid_column = "1"
+            grid_row = "1"
+
+            [[ui.children]]
+            name = "b"
+            grid_column = "2"
+            grid_row = "1"
+
+            [[ui.children]]
+            name = "wide"
+            grid_column = "1 / 3"
+            grid_row = "2"
+            "##,
+        );
+        let store = Store::new(file.data);
+        let resolved = file.document.resolve(&store);
+        let mut text = TextEngine::new();
+        let mut layout = LayoutEngine::new();
+        let rects = layout.rebuild(
+            &file.document,
+            &resolved,
+            &mut text,
+            Size::new(320.0, 200.0),
+        );
+        let a = rects[&file.document.find("a").unwrap()];
+        let b = rects[&file.document.find("b").unwrap()];
+        let wide = rects[&file.document.find("wide").unwrap()];
+        assert_eq!(a, Rect::new(0.0, 0.0, 100.0, 50.0));
+        assert_eq!(b, Rect::new(110.0, 0.0, 210.0, 50.0));
+        assert_eq!(wide, Rect::new(0.0, 70.0, 320.0, 130.0));
+    }
+
+    #[test]
+    fn wraps_flex_items_with_separate_gaps_and_self_alignment() {
+        let file = parse_document(
+            r##"
+            [ui]
+            name = "root"
+            width = 150
+            height = 120
+            display = "flex"
+            flex_wrap = "wrap"
+            align = "start"
+            align_content = "start"
+            column_gap = 10
+            row_gap = 5
+
+            [[ui.children]]
+            name = "a"
+            width = 60
+            height = 30
+
+            [[ui.children]]
+            name = "b"
+            width = 60
+            height = 30
+
+            [[ui.children]]
+            name = "c"
+            width = 60
+            height = 30
+
+            [[ui.children]]
+            name = "d"
+            width = 60
+            height = 30
+            "##,
+        );
+        let store = Store::new(file.data);
+        let resolved = file.document.resolve(&store);
+        let mut text = TextEngine::new();
+        let mut layout = LayoutEngine::new();
+        let rects = layout.rebuild(
+            &file.document,
+            &resolved,
+            &mut text,
+            Size::new(150.0, 120.0),
+        );
+        let a = rects[&file.document.find("a").unwrap()];
+        let b = rects[&file.document.find("b").unwrap()];
+        let c = rects[&file.document.find("c").unwrap()];
+        let d = rects[&file.document.find("d").unwrap()];
+        assert_eq!(a, Rect::new(0.0, 0.0, 60.0, 30.0));
+        assert_eq!(b, Rect::new(70.0, 0.0, 60.0, 30.0));
+        assert_eq!(c, Rect::new(0.0, 35.0, 60.0, 30.0));
+        assert_eq!(d, Rect::new(70.0, 35.0, 60.0, 30.0));
+    }
+
+    #[test]
+    fn applies_aspect_ratio_and_self_justification() {
+        let file = parse_document(
+            r##"
+            [ui]
+            name = "root"
+            width = 200
+            height = 100
+            justify = "start"
+            align = "start"
+
+            [[ui.children]]
+            name = "ratio"
+            width = 80
+            aspect_ratio = 2
+
+            [[ui.children]]
+            name = "centered"
+            width = 40
+            height = 20
+            align_self = "center"
+            "##,
+        );
+        let store = Store::new(file.data);
+        let resolved = file.document.resolve(&store);
+        let mut text = TextEngine::new();
+        let mut layout = LayoutEngine::new();
+        let rects = layout.rebuild(
+            &file.document,
+            &resolved,
+            &mut text,
+            Size::new(200.0, 100.0),
+        );
+        let ratio = rects[&file.document.find("ratio").unwrap()];
+        assert_eq!(ratio.size, Size::new(80.0, 40.0));
+        let centered = rects[&file.document.find("centered").unwrap()];
+        assert_eq!(centered.origin.x, 80.0);
+        assert_eq!(centered.origin.y, 40.0);
     }
 }

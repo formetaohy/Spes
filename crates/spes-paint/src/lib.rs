@@ -1,8 +1,8 @@
 use bytemuck::{Pod, Zeroable};
 use spes_color::Color;
 use spes_document::{
-    Background, BlendMode, BoxShadow, Document, Gradient, GradientDirection, ImageBackground,
-    ImageFit, NodeId, NodeKind, Overflow, ResolvedNode, ResolvedSpan, Style,
+    Background, BlendMode, BoxShadow, Document, Gradient, GradientDirection, GradientKind,
+    ImageBackground, ImageFit, NodeId, NodeKind, Overflow, ResolvedNode, ResolvedSpan, Style,
 };
 use spes_geometry::{Corners, Edges, Point, Rect, Size, Transform};
 use spes_image::{AtlasImage, ImageAtlas, ImageIntrinsic, ImageStore};
@@ -97,8 +97,11 @@ pub struct ClipData {
 pub struct GradientInfo {
     pub first_stop: u32,
     pub stop_count: u32,
-    pub angle: f32,
     pub kind: u32,
+    pub angle: f32,
+    pub center: [f32; 2],
+    pub radius: f32,
+    pub pad: u32,
 }
 
 #[repr(C)]
@@ -279,17 +282,30 @@ fn push_gradient(scene: &mut Scene, gradient: &Gradient) -> u32 {
             color: stop.color.linear_array(),
         });
     }
-    let degrees = match gradient.direction {
-        GradientDirection::Horizontal => 90.0,
-        GradientDirection::Vertical => 180.0,
-        GradientDirection::Angle(degrees) => degrees,
+    let (kind, angle, center, radius) = match gradient.kind {
+        GradientKind::Linear(direction) => {
+            let degrees = match direction {
+                GradientDirection::Horizontal => 90.0,
+                GradientDirection::Vertical => 180.0,
+                GradientDirection::Angle(degrees) => degrees,
+            };
+            (0, degrees.to_radians(), [0.5, 0.5], 0.0)
+        }
+        GradientKind::Radial { center, radius } => (1, 0.0, center, radius),
+        GradientKind::Conic {
+            center,
+            start_angle,
+        } => (2, start_angle.to_radians(), center, 0.0),
     };
     let index = scene.gradients.len() as u32 + 1;
     scene.gradients.push(GradientInfo {
         first_stop,
         stop_count: gradient.stops.len() as u32,
-        angle: degrees.to_radians(),
-        kind: 0,
+        kind,
+        angle,
+        center,
+        radius,
+        pad: 0,
     });
     index
 }
@@ -1639,6 +1655,118 @@ impl Brush<'_> {
     }
 }
 
+pub const SCROLLBAR_THICKNESS: f32 = 6.0;
+pub const SCROLLBAR_INSET: f32 = 2.0;
+pub const SCROLLBAR_MIN_THUMB: f32 = 24.0;
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ScrollbarAxis {
+    pub thumb: Rect,
+    pub track: Rect,
+    pub start: f32,
+    pub travel: f32,
+    pub range: f32,
+    pub horizontal: bool,
+}
+
+impl ScrollbarAxis {
+    pub fn leading(&self, point: Point) -> f32 {
+        if self.horizontal { point.x } else { point.y }
+    }
+
+    pub fn offset_for_leading(&self, leading: f32) -> f32 {
+        if self.travel <= 0.0 {
+            0.0
+        } else {
+            ((leading - self.start) / self.travel).clamp(0.0, 1.0) * self.range
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct ScrollbarGeometry {
+    pub vertical: Option<ScrollbarAxis>,
+    pub horizontal: Option<ScrollbarAxis>,
+}
+
+pub fn scrollbar_geometry(
+    rect: Rect,
+    style: &Style,
+    scroll_offset: Point,
+    scroll_range: Size,
+) -> ScrollbarGeometry {
+    let mut geometry = ScrollbarGeometry::default();
+    if rect.is_empty() || (scroll_range.width <= 0.0 && scroll_range.height <= 0.0) {
+        return geometry;
+    }
+    let track = rect.inset(style.border_width);
+    let thickness = SCROLLBAR_THICKNESS
+        .min(track.size.width * 0.5)
+        .min(track.size.height * 0.5);
+    if thickness <= 0.0 {
+        return geometry;
+    }
+    if scroll_range.height > 0.0 && track.size.height > 0.0 {
+        let track_extent = (track.size.height - SCROLLBAR_INSET * 2.0).max(0.0);
+        let ratio = track.size.height / (track.size.height + scroll_range.height);
+        let thumb_extent = (track_extent * ratio)
+            .max(SCROLLBAR_MIN_THUMB)
+            .min(track_extent);
+        let travel = track_extent - thumb_extent;
+        let position = (scroll_offset.y / scroll_range.height).clamp(0.0, 1.0);
+        let start = track.origin.y + SCROLLBAR_INSET;
+        let thumb = Rect::new(
+            track.right() - thickness - SCROLLBAR_INSET,
+            start + travel * position,
+            thickness,
+            thumb_extent,
+        );
+        geometry.vertical = Some(ScrollbarAxis {
+            thumb,
+            track: Rect::new(
+                track.right() - thickness - SCROLLBAR_INSET * 2.0,
+                start,
+                thickness + SCROLLBAR_INSET * 2.0,
+                track_extent,
+            ),
+            start,
+            travel,
+            range: scroll_range.height,
+            horizontal: false,
+        });
+    }
+    if scroll_range.width > 0.0 && track.size.width > 0.0 {
+        let track_extent = (track.size.width - SCROLLBAR_INSET * 2.0).max(0.0);
+        let ratio = track.size.width / (track.size.width + scroll_range.width);
+        let thumb_extent = (track_extent * ratio)
+            .max(SCROLLBAR_MIN_THUMB)
+            .min(track_extent);
+        let travel = track_extent - thumb_extent;
+        let position = (scroll_offset.x / scroll_range.width).clamp(0.0, 1.0);
+        let start = track.origin.x + SCROLLBAR_INSET;
+        let thumb = Rect::new(
+            start + travel * position,
+            track.bottom() - thickness - SCROLLBAR_INSET,
+            thumb_extent,
+            thickness,
+        );
+        geometry.horizontal = Some(ScrollbarAxis {
+            thumb,
+            track: Rect::new(
+                start,
+                track.bottom() - thickness - SCROLLBAR_INSET * 2.0,
+                track_extent,
+                thickness + SCROLLBAR_INSET * 2.0,
+            ),
+            start,
+            travel,
+            range: scroll_range.width,
+            horizontal: true,
+        });
+    }
+    geometry
+}
+
 fn paint_scrollbar(
     brush: &mut Brush<'_>,
     rect: Rect,
@@ -1646,43 +1774,12 @@ fn paint_scrollbar(
     scroll_offset: Point,
     scroll_range: Size,
 ) {
-    if scroll_range.width <= 0.0 && scroll_range.height <= 0.0 {
-        return;
-    }
-    let track = rect.inset(style.border_width);
-    let thickness = 6.0_f32
-        .min(track.size.width * 0.5)
-        .min(track.size.height * 0.5);
-    if thickness <= 0.0 {
-        return;
-    }
-    if scroll_range.height > 0.0 && track.size.height > 0.0 {
-        let track_height = (track.size.height - 4.0).max(0.0);
-        let ratio = track.size.height / (track.size.height + scroll_range.height);
-        let thumb_height = (track_height * ratio).max(24.0).min(track_height);
-        let travel = track_height - thumb_height;
-        let position = (scroll_offset.y / scroll_range.height).clamp(0.0, 1.0);
-        let thumb = Rect::new(
-            track.right() - thickness - 2.0,
-            track.origin.y + 2.0 + travel * position,
-            thickness,
-            thumb_height,
-        );
-        brush.solid_rect(thumb, style.scrollbar_color, Corners::all(3.0));
-    }
-    if scroll_range.width > 0.0 && track.size.width > 0.0 {
-        let track_width = (track.size.width - 4.0).max(0.0);
-        let ratio = track.size.width / (track.size.width + scroll_range.width);
-        let thumb_width = (track_width * ratio).max(24.0).min(track_width);
-        let travel = track_width - thumb_width;
-        let position = (scroll_offset.x / scroll_range.width).clamp(0.0, 1.0);
-        let thumb = Rect::new(
-            track.origin.x + 2.0 + travel * position,
-            track.bottom() - thickness - 2.0,
-            thumb_width,
-            thickness,
-        );
-        brush.solid_rect(thumb, style.scrollbar_color, Corners::all(3.0));
+    let geometry = scrollbar_geometry(rect, style, scroll_offset, scroll_range);
+    for axis in [geometry.vertical, geometry.horizontal]
+        .into_iter()
+        .flatten()
+    {
+        brush.solid_rect(axis.thumb, style.scrollbar_color, Corners::all(3.0));
     }
 }
 
@@ -1976,6 +2073,64 @@ mod tests {
                 .filter(|instance| instance.kind == KIND_IMAGE)
                 .count(),
             10
+        );
+    }
+
+    #[test]
+    fn paints_gradient_kinds_and_scrollbar_geometry() {
+        let source = r##"
+            [ui]
+            width = 120
+            height = 90
+            direction = "column"
+
+            [[ui.children]]
+            name = "radial"
+            width = 120
+            height = 30
+            background = { kind = "radial", center = [0.5, 0.5], radius = 0.5, from = "#ffffff", to = "#000000" }
+
+            [[ui.children]]
+            name = "conic"
+            width = 120
+            height = 30
+            background = { kind = "conic", center = [0.5, 0.5], start_angle = 90, from = "#ff0000", to = "#00ff00" }
+            "##;
+        let (scene, _) = paint_document(source, 120.0, 90.0, |_| {});
+        assert_eq!(scene.gradients().len(), 2);
+        let radial = scene.gradients()[0];
+        assert_eq!(radial.kind, 1);
+        assert_eq!(radial.center, [0.5, 0.5]);
+        assert_eq!(radial.radius, 0.5);
+        let conic = scene.gradients()[1];
+        assert_eq!(conic.kind, 2);
+        assert!((conic.angle - std::f32::consts::FRAC_PI_2).abs() < 1.0e-4);
+
+        let file = parse_document(
+            r##"
+            [ui]
+            width = 100
+            height = 60
+            overflow = "scroll"
+
+            [[ui.children]]
+            height = 300
+            "##,
+        );
+        let store = Store::new(file.data);
+        let resolved = file.document.resolve(&store);
+        let root = file.document.root();
+        let geometry = scrollbar_geometry(
+            Rect::new(0.0, 0.0, 100.0, 60.0),
+            &resolved[&root].style,
+            Point::new(0.0, 120.0),
+            Size::new(0.0, 240.0),
+        );
+        let vertical = geometry.vertical.expect("the vertical scrollbar exists");
+        assert!(vertical.thumb.size.height >= 24.0);
+        assert!((vertical.offset_for_leading(vertical.start) - 0.0).abs() < 1.0e-4);
+        assert!(
+            (vertical.offset_for_leading(vertical.start + vertical.travel) - 240.0).abs() < 1.0e-3
         );
     }
 

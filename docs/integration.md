@@ -82,11 +82,15 @@ The runtime provides:
 - DPI migration, monitor-based frame pacing and window state persistence;
 - system theme, backdrop materials, custom titlebar controls and window actions, with runtime window resizing and chrome updates through `RuntimeContext`;
 - native or client menus, tray icons, shortcuts and declarative action dispatch, including native menu rebuilds on structural menu changes and active-view switches;
+- layout through Taffy with flex wrap, independent row and column gaps, aspect ratio, baseline and self alignment, RTL-aware direction, and CSS grid templates, auto tracks, auto flow and line/span placement;
 - structured rich text documents bound through the data store (`Value::RichDocument` or TOML `blocks`), rendered and edited with headings, lists, tables, links, paragraph alignment, inline styles, multi-block block conversion, nested list indentation, container-preserving deletion and merging, contextual table row/column commands, cell Tab navigation, header-row toggling, column alignment, table operation undo, rich clipboard round trips and IME preedit composition with caret placement through `RichCommand`; rich documents also expose their heading levels, paragraphs, lists, table rows/cells, links and canonical text selection to the accessibility tree, with focus and next/previous structure navigation actions;
 - accessibility text runs for plain text and rich editors with visual-line bounds, character positions and advance widths, word starts, line links, 255-cluster segmentation, inline typography/color/decoration attributes, canonical selection mapping across runs and document blocks, and equivalent AccessKit text ranges;
 - asynchronous clipboard and drag payloads with format negotiation;
 - asynchronous native file dialogs for opening files, saving files and picking folders, parented to a view and returning selections or cancellation through `SystemEvent`, plus asynchronous open URL, open path and reveal path operations;
 - declarative `[window]` title templates bound to the data store and icon resources, runtime title and icon overrides, fullscreen and restore controls, configurable node cursor styles with inheritance and text-input defaults, and `WindowStatus` updates carrying title, icon, fullscreen, maximized, focus, scale factor, geometry and monitor details, including windowed geometry persistence across fullscreen;
+- linear, radial and conic gradients on rounded rectangles, with per-stop colors and interpolation across state transitions and animations;
+- physics-based scrolling with draggable scrollbar thumbs, track paging, wheel and touch scrolling, and keyboard Page Up, Page Down, Home and End scrolling for the focused scroll container;
+- modal nodes that confine pointer hit testing, drops, scroll targeting and Tab focus to the topmost visible modal subtree, restore previous focus when dismissed, exclude background content from semantics, and expose the AccessKit modal state;
 - AccessKit semantic tree updates on demand.
 
 Platform capabilities that differ between operating systems are selected automatically by `spes-platform`. No per-machine configuration is required.

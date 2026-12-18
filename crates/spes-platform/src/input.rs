@@ -57,6 +57,8 @@ pub fn key(key: &WinitKey) -> Key {
             WinitNamedKey::Delete => Key::Named(NamedKey::Delete),
             WinitNamedKey::Home => Key::Named(NamedKey::Home),
             WinitNamedKey::End => Key::Named(NamedKey::End),
+            WinitNamedKey::PageUp => Key::Named(NamedKey::PageUp),
+            WinitNamedKey::PageDown => Key::Named(NamedKey::PageDown),
             WinitNamedKey::ArrowLeft => Key::Named(NamedKey::ArrowLeft),
             WinitNamedKey::ArrowRight => Key::Named(NamedKey::ArrowRight),
             WinitNamedKey::ArrowUp => Key::Named(NamedKey::ArrowUp),

@@ -565,6 +565,7 @@ impl Ui {
         if !self.document.contains(editor)
             || !self.is_editable_enabled(editor)
             || !self.is_rich_node(editor)
+            || self.is_modal_background(editor)
         {
             return None;
         }

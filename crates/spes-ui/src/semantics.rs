@@ -116,6 +116,7 @@ pub struct SemanticsNode {
     pub text_runs: Vec<SemanticsTextRun>,
     pub bounds: Rect,
     pub hidden: bool,
+    pub modal: bool,
     pub disabled: bool,
     pub invalid: bool,
     pub validation_error: Option<String>,
@@ -167,6 +168,8 @@ struct Builder<'a> {
     rich_editors: &'a HashMap<NodeId, RichTextEditor>,
     text: &'a mut TextEngine,
     focused: Option<NodeId>,
+    modal: Option<NodeId>,
+    overlay: Option<NodeId>,
     nodes: Vec<SemanticsNode>,
 }
 
@@ -178,6 +181,43 @@ pub struct SemanticsInput<'a> {
     pub scrolls: &'a HashMap<NodeId, ScrollState>,
     pub editors: &'a HashMap<NodeId, TextEditor>,
     pub rich_editors: &'a HashMap<NodeId, RichTextEditor>,
+    pub overlay: Option<NodeId>,
+}
+
+fn visible_in_tree(
+    document: &Document,
+    resolved: &HashMap<NodeId, ResolvedNode>,
+    id: NodeId,
+) -> bool {
+    let mut current = Some(id);
+    while let Some(candidate) = current {
+        let Some(value) = resolved.get(&candidate) else {
+            return false;
+        };
+        if !value.visible || value.style.display == Display::None {
+            return false;
+        }
+        current = document.node(candidate).parent();
+    }
+    true
+}
+
+fn active_modal(document: &Document, resolved: &HashMap<NodeId, ResolvedNode>) -> Option<NodeId> {
+    document.preorder().into_iter().rev().find(|id| {
+        resolved.get(id).is_some_and(|value| value.modal)
+            && visible_in_tree(document, resolved, *id)
+    })
+}
+
+fn is_within(document: &Document, ancestor: NodeId, id: NodeId) -> bool {
+    let mut current = Some(id);
+    while let Some(candidate) = current {
+        if candidate == ancestor {
+            return true;
+        }
+        current = document.node(candidate).parent();
+    }
+    false
 }
 
 pub fn build(input: SemanticsInput<'_>, text: &mut TextEngine) -> Semantics {
@@ -189,7 +229,9 @@ pub fn build(input: SemanticsInput<'_>, text: &mut TextEngine) -> Semantics {
         scrolls,
         editors,
         rich_editors,
+        overlay,
     } = input;
+    let modal = active_modal(document, resolved);
     let mut builder = Builder {
         document,
         resolved,
@@ -199,6 +241,8 @@ pub fn build(input: SemanticsInput<'_>, text: &mut TextEngine) -> Semantics {
         rich_editors,
         text,
         focused,
+        modal,
+        overlay,
         nodes: Vec::new(),
     };
     let root = builder
@@ -529,6 +573,16 @@ impl Builder<'_> {
             .resolved
             .get(&id)
             .unwrap_or_else(|| panic!("semantic node {id:?} is resolved"));
+        let background = self.modal.is_some_and(|modal| {
+            !is_within(self.document, modal, id)
+                && !is_within(self.document, id, modal)
+                && !self
+                    .overlay
+                    .is_some_and(|overlay| is_within(self.document, overlay, id))
+        });
+        if background && !is_root {
+            return None;
+        }
         let hidden = !value.visible || value.style.display == Display::None;
         if hidden && !is_root {
             return None;
@@ -707,6 +761,7 @@ impl Builder<'_> {
                     text_runs: Vec::new(),
                     bounds,
                     hidden: false,
+                    modal: false,
                     disabled: value.disabled,
                     invalid: false,
                     validation_error: None,
@@ -792,6 +847,7 @@ impl Builder<'_> {
             text_runs,
             bounds,
             hidden,
+            modal: value.modal && self.modal == Some(id),
             disabled: value.disabled,
             invalid: value.validation_error.is_some(),
             validation_error: value.validation_error.clone(),
