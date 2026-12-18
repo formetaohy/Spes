@@ -7,6 +7,7 @@ mod pointer;
 mod resources;
 mod routing;
 mod scroll;
+mod selection;
 mod semantics;
 
 pub use input::{
@@ -90,6 +91,7 @@ pub struct Ui {
     menu_overlay: Option<menu::MenuOverlay>,
     client_menu_bar_enabled: bool,
     menu_bar: Option<menu::ClientMenuBar>,
+    menu_scroll_restore: Vec<(NodeId, Point)>,
 }
 
 impl Ui {
@@ -163,6 +165,7 @@ impl Ui {
             menu_overlay: None,
             client_menu_bar_enabled: false,
             menu_bar: None,
+            menu_scroll_restore: Vec::new(),
         };
         ui.initialize_lists();
         let handle = Arc::clone(&ui.resources);
@@ -306,6 +309,7 @@ impl Ui {
         self.ime_preedit = None;
         self.menu_overlay = None;
         self.menu_bar = None;
+        self.menu_scroll_restore.clear();
         self.reconcile_layout(resources, false, false);
         self.scene_painter.invalidate_all();
         self.paint_scene(resources);
@@ -503,6 +507,11 @@ impl Ui {
         }
         self.built_viewport = self.viewport;
         self.built_scale = self.scale;
+        if self.apply_menu_scroll_restore() {
+            self.reconcile_layout(resources, false, true);
+            self.paint_scene(resources);
+            self.generation += 1;
+        }
     }
 
     fn sync_auxiliary(&mut self, resources: &mut UiResources) -> bool {
@@ -1280,14 +1289,20 @@ impl Ui {
             && resolved.style.display != Display::None
     }
 
-    fn is_clickable_node(&self, id: NodeId) -> bool {
+    fn is_actionable_node(&self, id: NodeId) -> bool {
         let Some(resolved) = self.resolved.get(&id) else {
             return false;
         };
-        (resolved.style.pointer || self.is_editable(id))
-            && resolved.visible
-            && !resolved.disabled
-            && resolved.style.display != Display::None
+        if !resolved.visible || resolved.disabled || resolved.style.display == Display::None {
+            return false;
+        }
+        let node = self.document.node(id);
+        let role = node.role();
+        resolved.style.pointer
+            || self.is_editable(id)
+            || role.is_selectable()
+            || role.is_header()
+            || (role == spes_document::Role::TreeItem && resolved.expanded.is_some())
     }
 
     fn hit_test_current(&self, point: Point) -> Option<NodeId> {
@@ -1960,8 +1975,44 @@ impl Ui {
         &mut self,
         data: &TransferData,
     ) -> Result<bool, spes_transfer::TransferError> {
-        let text = data.paste_text()?;
-        Ok(self.paste_text(&text))
+        let plain = data.paste_text()?;
+        self.with_resources(|ui, resources| {
+            ui.update_with(resources);
+            let Some(id) = ui.focused.filter(|id| ui.is_editable_enabled(*id)) else {
+                return Ok(false);
+            };
+            let rich = if data.raw_html().is_some()
+                || data.raw_rtf().is_some()
+                || data.raw_markdown().is_some()
+            {
+                data.rich_text().map(|rich| normalize_rich_text(&rich))
+            } else {
+                None
+            };
+            let changed = if let Some(rich) = rich.filter(|rich| !rich.text().is_empty()) {
+                let Some(base) = ui.editors.get(&id).map(|editor| editor.format().clone()) else {
+                    return Ok(false);
+                };
+                let spans = rich_text_to_editor_spans(&rich, &base);
+                ui.ime_preedit = None;
+                ui.editors.get_mut(&id).is_some_and(|editor| {
+                    editor.cancel_preedit();
+                    editor.insert_rich(&spans)
+                })
+            } else {
+                ui.ime_preedit = None;
+                ui.editors.get_mut(&id).is_some_and(|editor| {
+                    editor.cancel_preedit();
+                    editor.insert(&plain)
+                })
+            };
+            if changed {
+                ui.commit_editor(resources, id);
+            } else {
+                ui.refresh_editor_scene(resources);
+            }
+            Ok(changed)
+        })
     }
 
     pub fn selection_transfer(&self) -> Option<TransferData> {
@@ -2405,12 +2456,13 @@ impl Ui {
                 .unwrap_or_else(|| panic!("node {id:?} is resolved"));
             let visible = resolved.visible && resolved.style.display != Display::None;
             let disabled = resolved.disabled;
+            let role = ui.document.node(id).role();
             if !visible || disabled {
                 return None;
             }
             match action {
                 SemanticAction::Click => {
-                    if !ui.is_clickable_node(id) {
+                    if !ui.is_actionable_node(id) {
                         return None;
                     }
                     if ui.menu_click_with(resources, id) {
@@ -2419,19 +2471,31 @@ impl Ui {
                     if ui.is_focusable_node(id) {
                         ui.set_focus_with(resources, Some(id));
                     }
-                    Some(ui.trigger_click_with(resources, id))
+                    Some(ui.trigger_click_with(resources, id, crate::input::Modifiers::default()))
                 }
                 SemanticAction::Expand => {
                     if ui.menu_expand_with(resources, id) {
                         return Some(UiEvent::Click(id));
                     }
-                    None
+                    ui.expand_item_with(resources, id, true)
                 }
                 SemanticAction::Collapse => {
                     if ui.menu_collapse_with(resources, id) {
                         return Some(UiEvent::Click(id));
                     }
-                    None
+                    ui.expand_item_with(resources, id, false)
+                }
+                SemanticAction::Select => ui
+                    .select_item_with(resources, id, false)
+                    .map(|(node, selected)| UiEvent::SelectionChanged { node, selected }),
+                SemanticAction::ToggleSelected => ui
+                    .select_item_with(resources, id, true)
+                    .map(|(node, selected)| UiEvent::SelectionChanged { node, selected }),
+                SemanticAction::Sort => {
+                    if !role.is_header() {
+                        return None;
+                    }
+                    Some(ui.sort_event_with(resources, id))
                 }
                 SemanticAction::ShowContextMenu => {
                     if ui.context_menu_for_node_with(resources, id) {
@@ -2542,6 +2606,87 @@ impl Ui {
             }
         })
     }
+}
+
+fn rich_text_to_editor_spans(
+    rich: &RichText,
+    base: &spes_text::TextFormat,
+) -> Vec<(String, spes_text::TextFormat)> {
+    let chars: Vec<char> = rich.text().chars().collect();
+    let mut spans = Vec::new();
+    let mut cursor = 0usize;
+    while cursor < chars.len() {
+        let active = rich
+            .spans()
+            .iter()
+            .find(|span| span.start <= cursor && cursor < span.end);
+        let end = active.map_or_else(
+            || {
+                rich.spans()
+                    .iter()
+                    .filter(|span| span.start > cursor)
+                    .map(|span| span.start)
+                    .min()
+                    .unwrap_or(chars.len())
+            },
+            |span| span.end,
+        );
+        let text: String = chars[cursor..end].iter().collect();
+        let format = match active {
+            Some(span) => {
+                let patch = spes_document::text_style_patch_from_properties(&span.style);
+                let mut format = base.clone();
+                text_format_patch(&patch).apply(&mut format);
+                format
+            }
+            None => base.clone(),
+        };
+        spans.push((text, format));
+        cursor = end;
+    }
+    spans
+}
+
+fn normalize_rich_text(rich: &RichText) -> RichText {
+    if !rich.text().contains('\r') {
+        return rich.clone();
+    }
+    let chars: Vec<char> = rich.text().chars().collect();
+    let mut mapping = vec![0usize; chars.len() + 1];
+    let mut text = String::with_capacity(rich.text().len());
+    let mut new_index = 0usize;
+    let mut index = 0usize;
+    while index < chars.len() {
+        mapping[index] = new_index;
+        let character = chars[index];
+        if character == '\r' {
+            if chars.get(index + 1) == Some(&'\n') {
+                mapping[index + 1] = new_index;
+                index += 2;
+            } else {
+                index += 1;
+            }
+            text.push('\n');
+            new_index += 1;
+            if index < chars.len() {
+                mapping[index] = new_index;
+            }
+            continue;
+        }
+        text.push(character);
+        index += 1;
+        new_index += 1;
+    }
+    mapping[chars.len()] = new_index;
+    let mut spans = Vec::new();
+    for span in rich.spans() {
+        let start = mapping[span.start.min(chars.len())];
+        let end = mapping[span.end.min(chars.len())];
+        if start < end {
+            spans.push(RichTextSpan::new(start, end, span.style.clone()));
+        }
+    }
+    RichText::new(text, spans)
 }
 
 fn grapheme_byte_offset(text: &str, index: usize) -> usize {
@@ -6185,5 +6330,513 @@ mod tests {
             Some(spes_transfer::TransferFormat::Html)
         );
         assert_eq!(dropped.validate(), Ok(()));
+    }
+
+    #[test]
+    fn rich_paste_applies_inline_styles_from_html_and_markdown() {
+        let source = r##"
+            [data]
+            text = "Hi"
+
+            [ui]
+            width = 200
+            height = 60
+
+            [[ui.children]]
+            name = "field"
+            role = "text_input"
+            position = "absolute"
+            left = 0
+            top = 0
+            width = 200
+            height = 60
+            text = "{text}"
+            pointer = true
+            "##;
+        let mut ui = Ui::from_toml(source, Size::new(200.0, 60.0));
+        let field = ui.document().find("field").expect("the field exists");
+        ui.set_focus(Some(field));
+        assert!(ui.select_all());
+        let html = r##"<p><strong>Bold</strong> <span style="color:#ff0000">red</span></p>"##;
+        let data = TransferData::from_html(html, None);
+        assert_eq!(ui.paste_transfer(&data), Ok(true));
+        let resolved = ui.resolved(field).unwrap();
+        assert_eq!(resolved.text.as_deref(), Some("Bold red"));
+        let bold = resolved
+            .spans
+            .iter()
+            .find(|span| span.style.weight == Some(700))
+            .expect("HTML paste preserves bold weight");
+        assert_eq!(bold.text, "Bold");
+        let red = resolved
+            .spans
+            .iter()
+            .find(|span| span.text == "red")
+            .expect("HTML paste preserves the colored run");
+        assert!(red.style.color.is_some());
+        assert!(ui.select_all());
+        let markdown = TransferData::from_markdown("**Bold** *soft*", None);
+        assert_eq!(ui.paste_transfer(&markdown), Ok(true));
+        let resolved = ui.resolved(field).unwrap();
+        assert_eq!(resolved.text.as_deref(), Some("Bold soft"));
+        assert!(
+            resolved
+                .spans
+                .iter()
+                .any(|span| span.text == "Bold" && span.style.weight == Some(700))
+        );
+        assert!(resolved.spans.iter().any(|span| {
+            span.text == "soft" && span.style.style == Some(spes_document::FontStyle::Italic)
+        }));
+        assert!(ui.select_all());
+        let rich = TransferData::from_rich(&RichText::new(
+            "Keep",
+            vec![RichTextSpan::new(
+                0,
+                4,
+                std::collections::BTreeMap::from([("font_weight".to_string(), Value::Int(700))]),
+            )],
+        ));
+        assert_eq!(ui.paste_transfer(&rich), Ok(true));
+        let resolved = ui.resolved(field).unwrap();
+        assert_eq!(resolved.text.as_deref(), Some("Keep"));
+        assert_eq!(resolved.spans[0].style.weight, Some(700));
+    }
+
+    #[test]
+    fn structural_semantics_and_keyboard_actions_work_for_tabs_lists_trees_and_tables() {
+        let source = r##"
+            [data]
+            tab_one = true
+            tab_two = false
+            sel_a = true
+            sel_b = false
+            sel_c = false
+            tree_open = true
+            tree_selected = false
+            child_selected = true
+            sort_col = "ascending"
+            sorted_by = ""
+
+            [actions]
+            mark_sort = { set = { path = "sorted_by", value = "name" } }
+
+            [ui]
+            width = 500
+            height = 520
+
+            [[ui.children]]
+            name = "tabs"
+            role = "tab_list"
+            position = "absolute"
+            left = 0
+            top = 0
+            width = 300
+            height = 40
+
+            [[ui.children.children]]
+            name = "tab1"
+            role = "tab"
+            label = "One"
+            pointer = true
+            focusable = true
+            selected = "{tab_one}"
+            width = 100
+            height = 30
+
+            [[ui.children.children]]
+            name = "tab2"
+            role = "tab"
+            label = "Two"
+            pointer = true
+            focusable = true
+            selected = "{tab_two}"
+            width = 100
+            height = 30
+
+            [[ui.children]]
+            name = "list"
+            role = "list"
+            multiselectable = true
+            position = "absolute"
+            left = 0
+            top = 50
+            width = 300
+            height = 120
+
+            [[ui.children.children]]
+            name = "item_a"
+            role = "list_item"
+            label = "Alpha"
+            pointer = true
+            focusable = true
+            selected = "{sel_a}"
+            width = 100
+            height = 30
+
+            [[ui.children.children]]
+            name = "item_b"
+            role = "list_item"
+            label = "Beta"
+            focusable = true
+            selected = "{sel_b}"
+            width = 100
+            height = 30
+
+            [[ui.children.children]]
+            name = "item_c"
+            role = "list_item"
+            label = "Gamma"
+            pointer = true
+            focusable = true
+            selected = "{sel_c}"
+            width = 100
+            height = 30
+
+            [[ui.children]]
+            name = "tree"
+            role = "tree"
+            position = "absolute"
+            left = 0
+            top = 180
+            width = 300
+            height = 100
+
+            [[ui.children.children]]
+            name = "tree_root"
+            role = "tree_item"
+            label = "Root"
+            expanded = "{tree_open}"
+            focusable = true
+            selected = "{tree_selected}"
+            width = 200
+            height = 30
+
+            [[ui.children.children.children]]
+            name = "tree_child"
+            role = "tree_item"
+            label = "Child"
+            focusable = true
+            selected = "{child_selected}"
+            width = 180
+            height = 30
+
+            [[ui.children]]
+            name = "table"
+            role = "table"
+            position = "absolute"
+            left = 0
+            top = 290
+            width = 400
+            height = 140
+
+            [[ui.children.children]]
+            name = "header_row"
+            role = "row"
+            width = 400
+            height = 30
+
+            [[ui.children.children.children]]
+            name = "name_header"
+            role = "column_header"
+            label = "Name"
+            focusable = true
+            sort = "{sort_col}"
+            on_click = "mark_sort"
+            width = 200
+            height = 30
+
+            [[ui.children.children.children]]
+            name = "score_header"
+            role = "column_header"
+            label = "Score"
+            focusable = true
+            width = 200
+            height = 30
+
+            [[ui.children.children]]
+            name = "data_row"
+            role = "row"
+            width = 400
+            height = 30
+
+            [[ui.children.children.children]]
+            name = "name_cell"
+            role = "cell"
+            label = "Alice"
+            focusable = true
+            width = 200
+            height = 30
+
+            [[ui.children.children.children]]
+            name = "score_cell"
+            role = "cell"
+            label = "10"
+            focusable = true
+            width = 200
+            height = 30
+            "##;
+        let mut ui = Ui::from_toml(source, Size::new(500.0, 520.0));
+        let tab1 = ui.document().find("tab1").unwrap();
+        let tab2 = ui.document().find("tab2").unwrap();
+        let item_a = ui.document().find("item_a").unwrap();
+        let item_b = ui.document().find("item_b").unwrap();
+        let item_c = ui.document().find("item_c").unwrap();
+        let tree_root = ui.document().find("tree_root").unwrap();
+        let tree_child = ui.document().find("tree_child").unwrap();
+        let name_header = ui.document().find("name_header").unwrap();
+        let score_cell = ui.document().find("score_cell").unwrap();
+        let semantics = ui.semantics();
+        let node = |id| {
+            semantics
+                .nodes
+                .iter()
+                .find(|node| node.id == id)
+                .expect("the semantic node exists")
+                .clone()
+        };
+        assert_eq!(node(tab1).position_in_set, Some(0));
+        assert_eq!(node(tab2).position_in_set, Some(1));
+        assert_eq!(node(tab1).size_of_set, None);
+        let tabs_id = node(tab1).parent.unwrap();
+        assert_eq!(node(tabs_id).size_of_set, Some(2));
+        let list_id = node(item_a).parent.unwrap();
+        assert_eq!(node(list_id).size_of_set, Some(3));
+        assert!(node(list_id).multiselectable);
+        assert_eq!(node(item_b).position_in_set, Some(1));
+        assert!(node(item_b).selectable);
+        assert!(node(item_b).clickable);
+        assert_eq!(node(tree_root).level, Some(0));
+        assert_eq!(node(tree_root).size_of_set, Some(1));
+        assert_eq!(node(tree_child).level, Some(1));
+        assert_eq!(node(tree_child).position_in_set, Some(0));
+        assert_eq!(node(tabs_id).row_count, None);
+        let table_id = ui.document().find("table").expect("the table exists");
+        assert_eq!(node(table_id).row_count, Some(2));
+        assert_eq!(node(table_id).column_count, Some(2));
+        assert_eq!(node(name_header).row_index, Some(0));
+        assert_eq!(node(name_header).column_index, Some(0));
+        assert_eq!(node(score_cell).row_index, Some(1));
+        assert_eq!(node(score_cell).column_index, Some(1));
+        assert_eq!(
+            node(name_header).sort_direction,
+            Some(spes_document::SortDirection::Ascending)
+        );
+
+        ui.set_focus(Some(tab1));
+        let right = KeyInput::new(Key::Named(NamedKey::ArrowRight), KeyState::Pressed);
+        assert_eq!(ui.key(right), Some(UiEvent::FocusChanged(Some(tab2))));
+        assert_eq!(ui.focused(), Some(tab2));
+        assert!(ui.store().expect(&Path::parse("tab_two")).as_bool());
+        assert!(!ui.store().expect(&Path::parse("tab_one")).as_bool());
+
+        ui.set_focus(Some(item_b));
+        let ctrl_space = KeyInput::new(Key::Named(NamedKey::Space), KeyState::Pressed)
+            .with_modifiers(Modifiers {
+                control: true,
+                ..Modifiers::default()
+            });
+        assert_eq!(
+            ui.key(ctrl_space),
+            Some(UiEvent::SelectionChanged {
+                node: item_b,
+                selected: true
+            })
+        );
+        assert!(ui.store().expect(&Path::parse("sel_a")).as_bool());
+        assert!(ui.store().expect(&Path::parse("sel_b")).as_bool());
+        let right = KeyInput::new(Key::Named(NamedKey::ArrowRight), KeyState::Pressed);
+        assert_eq!(ui.key(right), Some(UiEvent::FocusChanged(Some(item_c))));
+        let ctrl_click = PointerEvent::mouse(PointerPhase::Started, Point::new(210.0, 65.0))
+            .with_modifiers(Modifiers {
+                control: true,
+                ..Modifiers::default()
+            });
+        ui.pointer_event(ctrl_click);
+        let ctrl_up = PointerEvent::mouse(PointerPhase::Ended, Point::new(210.0, 65.0))
+            .with_modifiers(Modifiers {
+                control: true,
+                ..Modifiers::default()
+            });
+        ui.pointer_event(ctrl_up);
+        assert!(ui.store().expect(&Path::parse("sel_c")).as_bool());
+        assert!(ui.store().expect(&Path::parse("sel_b")).as_bool());
+        let semantic = ui.semantic_action(item_b, SemanticAction::ToggleSelected);
+        assert_eq!(
+            semantic,
+            Some(UiEvent::SelectionChanged {
+                node: item_b,
+                selected: false
+            })
+        );
+        assert!(!ui.store().expect(&Path::parse("sel_b")).as_bool());
+
+        ui.set_focus(Some(tree_root));
+        let left = KeyInput::new(Key::Named(NamedKey::ArrowLeft), KeyState::Pressed);
+        assert_eq!(
+            ui.key(left),
+            Some(UiEvent::ExpandChanged {
+                node: tree_root,
+                expanded: false
+            })
+        );
+        assert!(
+            !ui.semantics()
+                .nodes
+                .iter()
+                .any(|node| node.id == tree_child)
+        );
+        assert!(!ui.store().expect(&Path::parse("tree_open")).as_bool());
+        assert_eq!(
+            ui.key(KeyInput::new(
+                Key::Named(NamedKey::ArrowRight),
+                KeyState::Pressed
+            )),
+            Some(UiEvent::ExpandChanged {
+                node: tree_root,
+                expanded: true
+            })
+        );
+        assert!(
+            ui.semantics()
+                .nodes
+                .iter()
+                .any(|node| node.id == tree_child)
+        );
+        assert_eq!(
+            ui.key(KeyInput::new(
+                Key::Named(NamedKey::ArrowRight),
+                KeyState::Pressed
+            )),
+            Some(UiEvent::FocusChanged(Some(tree_child)))
+        );
+
+        ui.set_focus(Some(name_header));
+        ui.key(KeyInput::new(
+            Key::Named(NamedKey::Enter),
+            KeyState::Pressed,
+        ));
+        assert_eq!(
+            ui.key(KeyInput::new(
+                Key::Named(NamedKey::Enter),
+                KeyState::Released
+            )),
+            Some(UiEvent::SortRequested {
+                node: name_header,
+                direction: spes_document::SortDirection::Descending
+            })
+        );
+        assert_eq!(
+            ui.store().expect(&Path::parse("sorted_by")).as_text(),
+            "name"
+        );
+        assert_eq!(
+            ui.key(KeyInput::new(
+                Key::Named(NamedKey::ArrowRight),
+                KeyState::Pressed
+            )),
+            Some(UiEvent::FocusChanged(Some(
+                ui.document().find("score_header").unwrap()
+            )))
+        );
+        ui.store_mut()
+            .set(&Path::parse("sort_col"), Value::Text("descending".into()));
+        ui.update();
+        let semantic = ui.semantic_action(name_header, SemanticAction::Sort);
+        assert_eq!(
+            semantic,
+            Some(UiEvent::SortRequested {
+                node: name_header,
+                direction: spes_document::SortDirection::Ascending
+            })
+        );
+    }
+
+    #[test]
+    fn menu_refresh_preserves_scroll_and_pending_hover_delay() {
+        let source = r##"
+            [data]
+            title = "Alpha"
+            fired = false
+
+            [actions]
+            fire = { set = { path = "fired", value = true } }
+
+            [menus.long]
+            items = [
+              { label = "{title}", action = "fire" },
+              { label = "Bravo", action = "fire" },
+              { label = "Charlie", action = "fire" },
+              { label = "Delta", action = "fire" },
+              { label = "Echo", action = "fire" },
+              { label = "Foxtrot", action = "fire" },
+              { label = "Golf", action = "fire" },
+              { label = "Hotel", action = "fire" },
+              { label = "India", action = "fire" },
+              { label = "Juliet", action = "fire" },
+              { label = "Kilo", action = "fire" },
+              { label = "Lima", action = "fire" },
+            ]
+
+            [menus.nested]
+            items = [
+              { label = "Sub", items = [
+                { label = "Deep", action = "fire" },
+              ] },
+            ]
+
+            [ui]
+            width = 300
+            height = 180
+            "##;
+        let mut ui = Ui::from_toml(source, Size::new(300.0, 180.0));
+        assert!(ui.open_menu("long", Point::new(40.0, 30.0)));
+        let scroll_menu = ui
+            .semantics()
+            .nodes
+            .into_iter()
+            .find(|node| node.scrollable && node.scroll_limit.height > 0.0)
+            .expect("the long menu scrolls");
+        let scroll_id = scroll_menu.id;
+        ui.key(KeyInput::new(Key::Named(NamedKey::End), KeyState::Pressed));
+        let offset = ui.scroll_offset(scroll_id).expect("the menu scroll exists");
+        assert!(offset.y > 0.0);
+        ui.store_mut()
+            .set(&Path::parse("title"), Value::Text("Updated".to_string()));
+        ui.update();
+        assert!(ui.menu_open());
+        let refreshed = ui
+            .semantics()
+            .nodes
+            .into_iter()
+            .find(|node| node.scrollable && node.scroll_limit.height > 0.0)
+            .expect("the refreshed menu scrolls");
+        assert_eq!(
+            ui.scroll_offset(refreshed.id)
+                .expect("the refreshed scroll exists"),
+            offset
+        );
+        assert_eq!(
+            ui.focused().and_then(|id| semantic_label(&ui, id)),
+            Some("Lima".to_string())
+        );
+        ui.close_menu();
+        assert!(ui.open_menu("nested", Point::new(40.0, 30.0)));
+        let sub = menu_panel_item(&ui, "Sub");
+        let center = Point::new(
+            sub.bounds.origin.x + sub.bounds.size.width / 2.0,
+            sub.bounds.origin.y + sub.bounds.size.height / 2.0,
+        );
+        ui.pointer_move(center);
+        assert!(ui.is_animating());
+        ui.advance(0.06);
+        assert_eq!(menu_roles(&ui, Role::Menu).len(), 1);
+        ui.store_mut()
+            .set(&Path::parse("title"), Value::Text("Final".to_string()));
+        ui.update();
+        assert!(ui.is_animating());
+        ui.advance(0.07);
+        assert_eq!(menu_roles(&ui, Role::Menu).len(), 2);
+        assert_eq!(menu_panel_item(&ui, "Sub").expanded, Some(true));
     }
 }

@@ -170,6 +170,8 @@ pub enum Role {
     Table,
     Row,
     Cell,
+    ColumnHeader,
+    RowHeader,
     Tree,
     TreeItem,
     ComboBox,
@@ -187,6 +189,43 @@ impl Role {
 
     pub fn is_toggle(self) -> bool {
         matches!(self, Self::Checkbox | Self::Radio | Self::Switch)
+    }
+
+    pub fn is_selectable(self) -> bool {
+        matches!(
+            self,
+            Self::ListItem | Self::TreeItem | Self::Tab | Self::Row | Self::Cell
+        )
+    }
+
+    pub fn is_header(self) -> bool {
+        matches!(self, Self::ColumnHeader | Self::RowHeader)
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SortDirection {
+    Ascending,
+    Descending,
+    Other,
+}
+
+impl SortDirection {
+    pub fn parse(name: &str) -> Option<Self> {
+        match name.trim().to_ascii_lowercase().as_str() {
+            "ascending" | "asc" => Some(Self::Ascending),
+            "descending" | "desc" => Some(Self::Descending),
+            "other" => Some(Self::Other),
+            "none" | "" => None,
+            other => panic!("unknown sort direction {other:?}"),
+        }
+    }
+
+    pub fn toggled(self) -> Self {
+        match self {
+            Self::Ascending => Self::Descending,
+            Self::Descending | Self::Other => Self::Ascending,
+        }
     }
 }
 

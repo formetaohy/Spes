@@ -250,6 +250,15 @@ impl LayoutEngine {
             self.built,
             "the layout tree is built before incremental updates"
         );
+        let detached_out_of_flow = subtree.iter().any(|id| {
+            self.styles.get(id).is_some_and(|style| {
+                matches!(
+                    style.position,
+                    taffy::style::Position::Absolute | taffy::style::Position::Fixed
+                )
+            })
+        });
+        let parent_is_leaf = document.node(parent).children().is_empty();
         for id in subtree.iter().rev() {
             if let Some(taffy_id) = self.nodes.remove(id) {
                 self.tree
@@ -274,8 +283,33 @@ impl LayoutEngine {
             self.changed_rects.remove(id);
             self.scroll_range_changed.remove(id);
         }
-        self.transform_dirty.insert(parent);
-        self.sync_children(document, parent);
+        if detached_out_of_flow && parent_is_leaf {
+            self.rebuild_tree(document);
+        } else {
+            self.transform_dirty.insert(parent);
+            self.sync_children(document, parent);
+        }
+    }
+
+    fn rebuild_tree(&mut self, document: &Document) {
+        self.tree = TaffyTree::new();
+        self.nodes.clear();
+        for id in document.preorder() {
+            let style = self
+                .styles
+                .get(&id)
+                .unwrap_or_else(|| panic!("node {id:?} carries a taffy style"))
+                .clone();
+            let taffy_id = self
+                .tree
+                .new_leaf_with_context(style, id)
+                .expect("taffy accepts a node during rebuild");
+            self.nodes.insert(id, taffy_id);
+        }
+        for id in document.preorder() {
+            self.sync_children(document, id);
+        }
+        self.dirty_roots.insert(document.root());
     }
 
     pub fn sync_children(&mut self, document: &Document, parent: NodeId) {

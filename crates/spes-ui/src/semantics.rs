@@ -1,6 +1,7 @@
 use crate::scroll::ScrollState;
 use spes_document::{
-    Display, Document, LiveRegion, NodeId, NodeKind, Overflow, ResolvedNode, Role, TextDirection,
+    Display, Document, LiveRegion, NodeId, NodeKind, Overflow, ResolvedNode, Role, SortDirection,
+    TextDirection,
 };
 use spes_geometry::{Point, Rect, Size};
 use spes_layout::LayoutEngine;
@@ -30,6 +31,9 @@ pub enum SemanticAction {
     SetValue(String),
     SetTextSelection { anchor: usize, focus: usize },
     ReplaceSelectedText(String),
+    Select,
+    ToggleSelected,
+    Sort,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -53,6 +57,16 @@ pub struct SemanticsNode {
     pub checked: Option<bool>,
     pub selected: Option<bool>,
     pub expanded: Option<bool>,
+    pub multiselectable: bool,
+    pub selectable: bool,
+    pub position_in_set: Option<u32>,
+    pub size_of_set: Option<u32>,
+    pub level: Option<u32>,
+    pub row_index: Option<u32>,
+    pub column_index: Option<u32>,
+    pub row_count: Option<u32>,
+    pub column_count: Option<u32>,
+    pub sort_direction: Option<SortDirection>,
     pub has_popup: bool,
     pub popup_for: Option<NodeId>,
     pub access_key: Option<String>,
@@ -106,10 +120,110 @@ pub fn build(
     let root = builder
         .visit(document.root(), None, true)
         .expect("the root is always part of the semantics tree");
+    annotate(&mut builder.nodes);
     Semantics {
         root,
         focus: focused,
         nodes: builder.nodes,
+    }
+}
+
+fn annotate(nodes: &mut [SemanticsNode]) {
+    let index: HashMap<NodeId, usize> = nodes
+        .iter()
+        .enumerate()
+        .map(|(position, node)| (node.id, position))
+        .collect();
+    for position in 0..nodes.len() {
+        if nodes[position].role == Role::TreeItem {
+            let mut level = 0u32;
+            let mut parent = nodes[position].parent;
+            while let Some(id) = parent {
+                let parent_position = index[&id];
+                let parent_node = &nodes[parent_position];
+                if parent_node.role == Role::TreeItem {
+                    level += 1;
+                }
+                parent = parent_node.parent;
+            }
+            nodes[position].level = Some(level);
+        }
+    }
+    let mut positions: Vec<(usize, u32)> = Vec::new();
+    let mut sizes: Vec<(usize, u32)> = Vec::new();
+    for position in 0..nodes.len() {
+        let node = &nodes[position];
+        let item_role = match node.role {
+            Role::List => Some(Role::ListItem),
+            Role::Tree | Role::TreeItem => Some(Role::TreeItem),
+            Role::TabList => Some(Role::Tab),
+            _ => None,
+        };
+        if let Some(item_role) = item_role {
+            let items: Vec<usize> = node
+                .children
+                .iter()
+                .filter_map(|child| index.get(child).copied())
+                .filter(|child| nodes[*child].role == item_role)
+                .collect();
+            if !items.is_empty() {
+                sizes.push((position, items.len() as u32));
+                for (item_position, child_position) in items.into_iter().enumerate() {
+                    positions.push((child_position, item_position as u32));
+                }
+            }
+        }
+    }
+    for (position, size) in sizes {
+        nodes[position].size_of_set = Some(size);
+    }
+    for (position, item_position) in positions {
+        nodes[position].position_in_set = Some(item_position);
+    }
+    let mut row_updates: Vec<(usize, u32)> = Vec::new();
+    let mut cell_updates: Vec<(usize, u32, u32)> = Vec::new();
+    let mut table_updates: Vec<(usize, u32, u32)> = Vec::new();
+    for position in 0..nodes.len() {
+        if nodes[position].role != Role::Table {
+            continue;
+        }
+        let rows: Vec<usize> = nodes[position]
+            .children
+            .iter()
+            .filter_map(|child| index.get(child).copied())
+            .filter(|child| nodes[*child].role == Role::Row)
+            .collect();
+        let mut column_count = 0u32;
+        for (row_index, row_position) in rows.iter().enumerate() {
+            row_updates.push((*row_position, row_index as u32));
+            let cells: Vec<usize> = nodes[*row_position]
+                .children
+                .iter()
+                .filter_map(|child| index.get(child).copied())
+                .filter(|child| {
+                    matches!(
+                        nodes[*child].role,
+                        Role::Cell | Role::ColumnHeader | Role::RowHeader
+                    )
+                })
+                .collect();
+            column_count = column_count.max(cells.len() as u32);
+            for (column_index, cell_position) in cells.into_iter().enumerate() {
+                cell_updates.push((cell_position, row_index as u32, column_index as u32));
+            }
+        }
+        table_updates.push((position, rows.len() as u32, column_count));
+    }
+    for (position, row_index) in row_updates {
+        nodes[position].row_index = Some(row_index);
+    }
+    for (position, row_index, column_index) in cell_updates {
+        nodes[position].row_index = Some(row_index);
+        nodes[position].column_index = Some(column_index);
+    }
+    for (position, row_count, column_count) in table_updates {
+        nodes[position].row_count = Some(row_count);
+        nodes[position].column_count = Some(column_count);
     }
 }
 
@@ -124,15 +238,16 @@ impl Builder<'_> {
         if hidden && !is_root {
             return None;
         }
+        let role = node.role();
         let mut children = Vec::new();
-        if !hidden {
+        let collapsed = role == Role::TreeItem && value.expanded == Some(false);
+        if !hidden && !collapsed {
             for child in node.children() {
                 if let Some(child_id) = self.visit(*child, Some(id), false) {
                     children.push(child_id);
                 }
             }
         }
-        let role = node.role();
         let editable = role.is_text_input();
         let value_bearing = matches!(
             role,
@@ -188,6 +303,13 @@ impl Builder<'_> {
         let scrollable = value.style.overflow == Overflow::Scroll
             && scroll_state
                 .is_some_and(|state| state.limit.width > 0.0 || state.limit.height > 0.0);
+        let selectable = role.is_selectable() && !value.disabled;
+        let actionable = !value.disabled
+            && (value.style.pointer
+                || editable
+                || role.is_selectable()
+                || role.is_header()
+                || (role == Role::TreeItem && value.expanded.is_some()));
         self.nodes.push(SemanticsNode {
             id,
             parent,
@@ -208,6 +330,16 @@ impl Builder<'_> {
             checked: value.checked,
             selected: value.selected,
             expanded: value.expanded,
+            multiselectable: value.multiselectable,
+            selectable,
+            position_in_set: None,
+            size_of_set: None,
+            level: None,
+            row_index: None,
+            column_index: None,
+            row_count: None,
+            column_count: None,
+            sort_direction: value.sort_direction,
             has_popup: node.has_popup(),
             popup_for: node.popup_for(),
             access_key: node.access_key().map(str::to_string),
@@ -216,7 +348,7 @@ impl Builder<'_> {
             live: value.live,
             focusable: node.focusable() || editable,
             focused: self.focused == Some(id),
-            clickable: (value.style.pointer || editable) && !value.disabled,
+            clickable: actionable,
             editable,
             scrollable,
             scroll: scroll_state.map_or(Point::ZERO, |state| state.offset),

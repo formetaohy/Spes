@@ -1,4 +1,4 @@
-use spes_document::NodeId;
+use spes_document::{NodeId, SortDirection};
 use spes_geometry::Point;
 use spes_transfer::{DropEffect, TransferData};
 
@@ -66,6 +66,18 @@ pub enum UiEvent {
     DragEnded {
         target: NodeId,
         effect: DropEffect,
+    },
+    SelectionChanged {
+        node: NodeId,
+        selected: bool,
+    },
+    SortRequested {
+        node: NodeId,
+        direction: SortDirection,
+    },
+    ExpandChanged {
+        node: NodeId,
+        expanded: bool,
     },
 }
 

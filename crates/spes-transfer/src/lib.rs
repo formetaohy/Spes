@@ -1,9 +1,12 @@
 mod convert;
 
 pub use convert::{
-    html_to_markdown, html_to_plain, html_to_rich, markdown_to_html, markdown_to_plain,
-    markdown_to_rich, rich_to_html, rich_to_markdown, rich_to_rtf, rtf_from_bytes, rtf_to_plain,
-    rtf_to_rich,
+    RichBlock, RichCell, RichDocument, RichList, RichParagraph, RichRow, RichRun, RichStyle,
+    RichTable, TextAlign, document_to_html, document_to_markdown, document_to_plain,
+    document_to_rich_text, document_to_rtf, html_to_document, html_to_markdown, html_to_plain,
+    html_to_rich, markdown_to_document, markdown_to_html, markdown_to_plain, markdown_to_rich,
+    rich_to_document, rich_to_html, rich_to_markdown, rich_to_rtf, rtf_from_bytes, rtf_to_document,
+    rtf_to_html, rtf_to_markdown, rtf_to_plain, rtf_to_rich,
 };
 
 use spes_data::RichText;
@@ -327,6 +330,24 @@ impl TransferData {
         }
     }
 
+    pub fn from_document(document: &RichDocument) -> Self {
+        let text = document_to_plain(document);
+        let html = document_to_html(document);
+        let markdown = document_to_markdown(document);
+        assert!(
+            !text.is_empty() || !html.is_empty(),
+            "rich transfer content carries text"
+        );
+        Self {
+            text: (!text.is_empty()).then_some(text),
+            html: (!html.is_empty()).then_some(html),
+            markdown: (!markdown.is_empty()).then_some(markdown),
+            rtf: Some(document_to_rtf(document)),
+            files: Vec::new(),
+            image: None,
+        }
+    }
+
     pub fn from_files(paths: impl IntoIterator<Item = PathBuf>) -> Self {
         let files: Vec<PathBuf> = paths.into_iter().collect();
         assert!(!files.is_empty(), "file transfer carries at least one path");
@@ -506,7 +527,7 @@ impl TransferData {
             return Some(markdown_to_html(markdown));
         }
         if let Some(rtf) = &self.rtf {
-            return Some(rich_to_html(&rtf_to_rich(rtf)));
+            return Some(rtf_to_html(rtf));
         }
         self.text.as_ref().map(|text| escape_text_html(text))
     }
@@ -519,7 +540,7 @@ impl TransferData {
             return Some(html_to_markdown(html));
         }
         if let Some(rtf) = &self.rtf {
-            return Some(rich_to_markdown(&rtf_to_rich(rtf)));
+            return Some(rtf_to_markdown(rtf));
         }
         self.text
             .as_ref()
@@ -530,7 +551,28 @@ impl TransferData {
         if let Some(rtf) = &self.rtf {
             return Some(rtf.clone());
         }
+        if let Some(html) = &self.html {
+            return Some(document_to_rtf(&html_to_document(html)));
+        }
+        if let Some(markdown) = &self.markdown {
+            return Some(document_to_rtf(&markdown_to_document(markdown)));
+        }
         self.rich_text().map(|rich| rich_to_rtf(&rich))
+    }
+
+    pub fn document(&self) -> Option<RichDocument> {
+        if let Some(html) = &self.html {
+            return Some(html_to_document(html));
+        }
+        if let Some(rtf) = &self.rtf {
+            return Some(rtf_to_document(rtf));
+        }
+        if let Some(markdown) = &self.markdown {
+            return Some(markdown_to_document(markdown));
+        }
+        self.text
+            .as_ref()
+            .map(|text| rich_to_document(&RichText::plain(text.clone())))
     }
 
     pub fn rich_text(&self) -> Option<RichText> {
@@ -687,7 +729,10 @@ mod tests {
         assert!(plain.contains("bold and soft text"));
         assert!(!plain.contains('<'));
         let converted = html_to_markdown(&html);
-        assert!(converted.contains("# Title"), "{converted}");
+        assert!(
+            converted.contains("# Title"),
+            "html={html}\nmarkdown={converted}"
+        );
         assert!(converted.contains("**bold**"), "{converted}");
         assert!(converted.contains("- one"), "{converted}");
     }

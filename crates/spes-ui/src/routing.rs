@@ -1,5 +1,5 @@
 use super::{Ui, UiEvent, UiResources};
-use crate::input::{Key, KeyInput, KeyState, NamedKey};
+use crate::input::{Key, KeyInput, KeyState, Modifiers, NamedKey};
 use spes_data::{Path, Value};
 use spes_document::{ActionOp, NodeId};
 use spes_text::EditorMotion;
@@ -75,7 +75,7 @@ impl Ui {
         changed
     }
 
-    fn click_event_with(&mut self, resources: &mut UiResources, id: NodeId) -> UiEvent {
+    pub(crate) fn invoke_click_action_with(&mut self, resources: &mut UiResources, id: NodeId) {
         let mut current = Some(id);
         let mut action = None;
         while let Some(candidate) = current {
@@ -88,6 +88,26 @@ impl Ui {
         if let Some(name) = action {
             self.invoke_action_with(resources, &name, Some(id));
         }
+    }
+
+    fn click_event_with(
+        &mut self,
+        resources: &mut UiResources,
+        id: NodeId,
+        modifiers: Modifiers,
+    ) -> UiEvent {
+        let role = self.document.node(id).role();
+        if role.is_header() {
+            return self.sort_event_with(resources, id);
+        }
+        if role.is_selectable() {
+            let additive = modifiers.control || modifiers.super_key;
+            if let Some((node, selected)) = self.select_item_with(resources, id, additive) {
+                self.events
+                    .push(UiEvent::SelectionChanged { node, selected });
+            }
+        }
+        self.invoke_click_action_with(resources, id);
         UiEvent::Click(id)
     }
 
@@ -95,8 +115,9 @@ impl Ui {
         &mut self,
         resources: &mut UiResources,
         id: NodeId,
+        modifiers: Modifiers,
     ) -> UiEvent {
-        self.click_event_with(resources, id)
+        self.click_event_with(resources, id, modifiers)
     }
 
     fn node_binding(&self, input: &KeyInput) -> Option<String> {
@@ -155,7 +176,7 @@ impl Ui {
                     .get(&active)
                     .is_some_and(|resolved| !resolved.disabled)
             {
-                return Some(self.click_event_with(resources, active));
+                return Some(self.click_event_with(resources, active, Modifiers::default()));
             }
             return None;
         }
@@ -179,6 +200,9 @@ impl Ui {
         }
         if input.repeat {
             return Some(UiEvent::UnhandledKey(input));
+        }
+        if let Some(event) = self.structural_key_with(resources, &input) {
+            return event;
         }
         match (&input.key, input.state) {
             (Key::Named(NamedKey::Tab), KeyState::Pressed) => {
@@ -223,7 +247,7 @@ impl Ui {
                 let Some(id) = self.focused else {
                     return Some(UiEvent::UnhandledKey(input));
                 };
-                if !self.is_clickable_node(id) {
+                if !self.is_actionable_node(id) {
                     return Some(UiEvent::UnhandledKey(input));
                 }
                 let resolved = self

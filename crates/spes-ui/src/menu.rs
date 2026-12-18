@@ -34,6 +34,7 @@ struct MenuRow {
 
 struct MenuPanel {
     panel: NodeId,
+    scroll: NodeId,
     path: Vec<usize>,
     origin: Point,
     x: f32,
@@ -91,6 +92,7 @@ struct OverlaySpec {
     anchor: MenuAnchor,
     paths: Vec<Vec<usize>>,
     positions: Vec<Point>,
+    scrolls: Vec<Point>,
     previous_focus: Option<NodeId>,
     focus_path: Option<Vec<usize>>,
     hover_path: Option<Vec<usize>>,
@@ -549,6 +551,7 @@ fn build_panel(
     }
     MenuPanel {
         panel: panel_id,
+        scroll: scroll_id,
         path,
         origin: position,
         x,
@@ -682,6 +685,7 @@ impl Ui {
             anchor,
             paths: vec![path],
             positions: Vec::new(),
+            scrolls: Vec::new(),
             previous_focus,
             focus_path: None,
             hover_path: None,
@@ -750,6 +754,7 @@ impl Ui {
             self.set_expanded_binding(entry, true);
         }
         let mut panels: Vec<MenuPanel> = Vec::new();
+        let mut pending_scrolls = Vec::new();
         for (depth, path) in spec.paths.iter().enumerate() {
             let Some(entries) = resolve_menu_entries(&spec.resolved, path) else {
                 break;
@@ -806,6 +811,11 @@ impl Ui {
                     owner,
                 },
             );
+            if let Some(offset) = spec.scrolls.get(depth).copied()
+                && offset != Point::ZERO
+            {
+                pending_scrolls.push((panel.scroll, offset));
+            }
             if let Some(row) = parent_row {
                 self.set_expanded_binding(row, true);
             }
@@ -815,6 +825,7 @@ impl Ui {
             self.document.remove_node(overlay_root);
             return false;
         }
+        self.menu_scroll_restore = pending_scrolls;
         let mut overlay = MenuOverlay {
             root: overlay_root,
             backdrop,
@@ -913,6 +924,15 @@ impl Ui {
             .map(|panel| panel.path.clone())
             .collect();
         let positions = overlay.panels.iter().map(|panel| panel.origin).collect();
+        let scrolls = overlay
+            .panels
+            .iter()
+            .map(|panel| {
+                self.scrolls
+                    .get(&panel.scroll)
+                    .map_or(Point::ZERO, |state| state.offset)
+            })
+            .collect();
         let previous_focus = overlay.previous_focus;
         let source = overlay.source;
         let anchor = overlay.anchor;
@@ -925,6 +945,7 @@ impl Ui {
             anchor,
             paths,
             positions,
+            scrolls,
             previous_focus,
             focus_path,
             hover_path,
@@ -1629,6 +1650,32 @@ impl Ui {
         self.menu_overlay
             .as_ref()
             .is_some_and(|overlay| overlay.pending_submenu.is_some())
+    }
+
+    pub(crate) fn apply_menu_scroll_restore(&mut self) -> bool {
+        if self.menu_scroll_restore.is_empty() {
+            return false;
+        }
+        let pending = std::mem::take(&mut self.menu_scroll_restore);
+        let mut changed = false;
+        for (scroll_id, offset) in pending {
+            if !self.document.contains(scroll_id) {
+                continue;
+            }
+            let Some(state) = self.scrolls.get_mut(&scroll_id) else {
+                continue;
+            };
+            if state.scroll_to(offset) {
+                let target = state.offset;
+                if self.layout.set_scroll_offset(scroll_id, target) {
+                    changed = true;
+                }
+            }
+        }
+        if changed {
+            self.layout.refresh_scrolled(&self.document);
+        }
+        changed
     }
 
     pub(crate) fn handle_menu_pointer(

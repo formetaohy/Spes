@@ -379,6 +379,81 @@ impl TextEditor {
         true
     }
 
+    pub fn insert_rich(&mut self, spans: &[(String, TextFormat)]) -> bool {
+        let content: String = spans.iter().map(|(text, _)| text.as_str()).collect();
+        if content.is_empty() {
+            return false;
+        }
+        let range = self.selection_range().unwrap_or(self.focus..self.focus);
+        let start = range.start;
+        let end = range.end;
+        let inherited = self.patch_at(start);
+        self.preedit = None;
+        self.record();
+        let removed = end - start;
+        let inserted = content.len();
+        let new_len = self.content.len() - removed + inserted;
+        self.content.replace_range(range, &content);
+        let mut next = Vec::new();
+        for run in self.runs.drain(..) {
+            if run.end <= start {
+                next.push(run);
+                continue;
+            }
+            if run.start >= end {
+                next.push(StyledRange {
+                    start: run.start - removed + inserted,
+                    end: run.end - removed + inserted,
+                    patch: run.patch,
+                });
+                continue;
+            }
+            if run.start < start {
+                next.push(StyledRange {
+                    start: run.start,
+                    end: start,
+                    patch: run.patch.clone(),
+                });
+            }
+            if run.end > end {
+                next.push(StyledRange {
+                    start: start + inserted,
+                    end: run.end - removed + inserted,
+                    patch: run.patch,
+                });
+            }
+        }
+        let mut offset = start;
+        if spans.is_empty() {
+            next.push(StyledRange {
+                start,
+                end: start + inserted,
+                patch: inherited,
+            });
+        } else {
+            for (text, format) in spans {
+                let span_end = offset + text.len();
+                if span_end > offset {
+                    next.push(StyledRange {
+                        start: offset,
+                        end: span_end,
+                        patch: TextFormatPatch::diff(&self.format, format),
+                    });
+                }
+                offset = span_end;
+            }
+        }
+        next.sort_by_key(|run| run.start);
+        self.runs = normalize_runs(next, new_len);
+        self.layout_dirty = true;
+        self.anchor = start + inserted;
+        self.anchor_affinity = Affinity::Downstream;
+        self.focus = self.anchor;
+        self.focus_affinity = Affinity::Downstream;
+        self.touch();
+        true
+    }
+
     pub fn backspace(&mut self, engine: &mut TextEngine) -> bool {
         if let Some(range) = self.selection_range() {
             self.preedit = None;

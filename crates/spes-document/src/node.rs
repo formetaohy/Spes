@@ -1,6 +1,7 @@
 use crate::drag::DragSourceSpec;
 use crate::style::{
-    LiveRegion, Role, StateFlags, StateStyles, Style, StyleBinding, TextStylePatch, Transition,
+    LiveRegion, Role, SortDirection, StateFlags, StateStyles, Style, StyleBinding, TextStylePatch,
+    Transition,
 };
 use crate::validation::Validation;
 use crate::window::WindowAction;
@@ -62,6 +63,8 @@ pub struct ResolvedNode {
     pub checked: Option<bool>,
     pub selected: Option<bool>,
     pub expanded: Option<bool>,
+    pub multiselectable: bool,
+    pub sort_direction: Option<SortDirection>,
     pub required: bool,
     pub read_only: bool,
     pub live: LiveRegion,
@@ -143,6 +146,8 @@ pub struct Node {
     checked: Option<Binding>,
     selected: Option<Binding>,
     expanded: Option<Binding>,
+    multiselectable: bool,
+    sort: Option<Template>,
     required: bool,
     read_only: bool,
     live: LiveRegion,
@@ -186,6 +191,8 @@ impl Node {
             checked: None,
             selected: None,
             expanded: None,
+            multiselectable: false,
+            sort: None,
             required: false,
             read_only: false,
             live: LiveRegion::Off,
@@ -269,6 +276,16 @@ impl Node {
 
     pub fn with_expanded(mut self, expanded: Option<Binding>) -> Self {
         self.expanded = expanded;
+        self
+    }
+
+    pub fn with_multiselectable(mut self, multiselectable: bool) -> Self {
+        self.multiselectable = multiselectable;
+        self
+    }
+
+    pub fn with_sort(mut self, sort: Option<Template>) -> Self {
+        self.sort = sort;
         self
     }
 
@@ -611,6 +628,22 @@ impl Node {
         self.keyboard_shortcut.as_deref()
     }
 
+    pub fn multiselectable(&self) -> bool {
+        self.multiselectable
+    }
+
+    pub fn selected_binding(&self) -> Option<&Binding> {
+        self.selected.as_ref()
+    }
+
+    pub fn expanded_binding(&self) -> Option<&Binding> {
+        self.expanded.as_ref()
+    }
+
+    pub fn sort(&self) -> Option<&Template> {
+        self.sort.as_ref()
+    }
+
     pub fn resolve_style(&self, store: &Store, scope: Option<&Scope>, flags: StateFlags) -> Style {
         let mut style = self.style.clone();
         crate::parse::apply_style_bindings(&mut style, &self.style_bindings, store, scope);
@@ -710,6 +743,11 @@ impl Node {
             .expanded
             .as_ref()
             .map(|binding| binding.resolve_scoped(store, scope).as_bool());
+        let sort_direction = self.sort.as_ref().map(|template| {
+            let text = template.resolve_scoped(store, scope);
+            SortDirection::parse(&text)
+                .unwrap_or_else(|| panic!("sort direction {text:?} names a sorted state"))
+        });
         let validation_error = self.validate(text.as_deref().unwrap_or(""));
         flags.disabled = disabled;
         flags.invalid = validation_error.is_some();
@@ -723,6 +761,8 @@ impl Node {
             checked,
             selected,
             expanded,
+            multiselectable: self.multiselectable,
+            sort_direction,
             required: self.required,
             read_only: self.read_only,
             live: self.live,
@@ -748,6 +788,9 @@ impl Node {
             .flatten()
         {
             paths.extend(binding.dependencies_scoped(scope));
+        }
+        if let Some(sort) = &self.sort {
+            paths.extend(sort.dependencies_scoped(scope));
         }
         for span in &self.text {
             paths.extend(span.text.dependencies_scoped(scope));

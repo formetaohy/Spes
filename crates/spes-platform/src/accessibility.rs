@@ -1,13 +1,17 @@
 use accesskit::{
-    Action, ActionData, HasPopup, Live, Node, NodeId as AccessNodeId, Rect as AccessRect,
-    Role as AccessRole, TextDirection as AccessTextDirection, TextPosition, TextSelection, Toggled,
-    TreeId, TreeInfo, TreeUpdate,
+    Action, ActionData, CustomAction, HasPopup, Live, Node, NodeId as AccessNodeId,
+    Rect as AccessRect, Role as AccessRole, SortDirection as AccessSortDirection,
+    TextDirection as AccessTextDirection, TextPosition, TextSelection, Toggled, TreeId, TreeInfo,
+    TreeUpdate,
 };
-use spes_document::{LiveRegion, NodeId, Role, TextDirection};
+use spes_document::{LiveRegion, NodeId, Role, SortDirection, TextDirection};
 use spes_geometry::Point;
 use spes_ui::{SemanticAction, Semantics, SemanticsNode};
 use std::collections::HashMap;
 use unicode_segmentation::UnicodeSegmentation;
+
+const CUSTOM_ACTION_TOGGLE_SELECTION: i32 = 1;
+const CUSTOM_ACTION_SORT: i32 = 2;
 
 #[derive(Clone, Debug)]
 pub struct Snapshot {
@@ -70,6 +74,8 @@ fn role(role: Role) -> AccessRole {
         Role::Table => AccessRole::Table,
         Role::Row => AccessRole::Row,
         Role::Cell => AccessRole::Cell,
+        Role::ColumnHeader => AccessRole::ColumnHeader,
+        Role::RowHeader => AccessRole::RowHeader,
         Role::Tree => AccessRole::Tree,
         Role::TreeItem => AccessRole::TreeItem,
         Role::ComboBox => AccessRole::ComboBox,
@@ -150,6 +156,37 @@ fn build_node(node: &SemanticsNode, scale: f32) -> (Node, Option<(AccessNodeId, 
     if let Some(expanded) = node.expanded {
         accessibility.set_expanded(expanded);
     }
+    if node.multiselectable {
+        accessibility.set_multiselectable();
+    }
+    if let Some(position) = node.position_in_set {
+        accessibility.set_position_in_set(position as usize);
+    }
+    if let Some(size) = node.size_of_set {
+        accessibility.set_size_of_set(size as usize);
+    }
+    if let Some(level) = node.level {
+        accessibility.set_level(level as usize);
+    }
+    if let Some(row) = node.row_index {
+        accessibility.set_row_index(row as usize);
+    }
+    if let Some(column) = node.column_index {
+        accessibility.set_column_index(column as usize);
+    }
+    if let Some(rows) = node.row_count {
+        accessibility.set_row_count(rows as usize);
+    }
+    if let Some(columns) = node.column_count {
+        accessibility.set_column_count(columns as usize);
+    }
+    if let Some(direction) = node.sort_direction {
+        accessibility.set_sort_direction(match direction {
+            SortDirection::Ascending => AccessSortDirection::Ascending,
+            SortDirection::Descending => AccessSortDirection::Descending,
+            SortDirection::Other => AccessSortDirection::Other,
+        });
+    }
     if node.has_popup {
         accessibility.set_has_popup(HasPopup::Menu);
     }
@@ -216,12 +253,24 @@ fn build_node(node: &SemanticsNode, scale: f32) -> (Node, Option<(AccessNodeId, 
     if node.focusable && !node.disabled {
         accessibility.add_action(Action::Focus);
     }
-    if node.has_popup {
+    if node.expanded.is_some() {
         match node.expanded {
             Some(true) => accessibility.add_action(Action::Collapse),
             Some(false) => accessibility.add_action(Action::Expand),
             None => {}
         }
+    }
+    if node.selectable && !node.disabled {
+        accessibility.push_custom_action(CustomAction {
+            id: CUSTOM_ACTION_TOGGLE_SELECTION,
+            description: "Toggle selection".to_string(),
+        });
+    }
+    if node.role.is_header() && !node.disabled {
+        accessibility.push_custom_action(CustomAction {
+            id: CUSTOM_ACTION_SORT,
+            description: "Sort".to_string(),
+        });
     }
     if node.context_menu {
         accessibility.add_action(Action::ShowContextMenu);
@@ -319,6 +368,13 @@ pub fn action(action: Action, data: Option<&ActionData>) -> Option<SemanticActio
         Action::Expand => Some(SemanticAction::Expand),
         Action::Collapse => Some(SemanticAction::Collapse),
         Action::ShowContextMenu => Some(SemanticAction::ShowContextMenu),
+        Action::CustomAction => match data {
+            Some(ActionData::CustomAction(CUSTOM_ACTION_TOGGLE_SELECTION)) => {
+                Some(SemanticAction::ToggleSelected)
+            }
+            Some(ActionData::CustomAction(CUSTOM_ACTION_SORT)) => Some(SemanticAction::Sort),
+            _ => None,
+        },
         Action::Focus => Some(SemanticAction::Focus),
         Action::Blur => Some(SemanticAction::Blur),
         Action::ScrollUp => Some(SemanticAction::ScrollUp),
@@ -805,5 +861,213 @@ mod tests {
         );
         let key = crate::input::key(&winit::keyboard::Key::Named(winit::keyboard::NamedKey::Tab));
         assert_eq!(key, spes_ui::Key::Named(spes_ui::NamedKey::Tab));
+    }
+
+    #[test]
+    fn maps_structural_collections_selection_sort_and_custom_actions() {
+        let mut ui = Ui::from_toml(
+            r##"
+            [data]
+            sel_a = false
+            sel_b = false
+            tree_open = true
+            sort_col = "ascending"
+            sorted = false
+
+            [actions]
+            fire = { set = { path = "sorted", value = true } }
+
+            [ui]
+            width = 360
+            height = 320
+
+            [[ui.children]]
+            name = "list"
+            role = "list"
+            multiselectable = true
+            width = 180
+            height = 60
+
+            [[ui.children.children]]
+            name = "item_a"
+            role = "list_item"
+            label = "A"
+            selected = "{sel_a}"
+            focusable = true
+            width = 80
+            height = 24
+
+            [[ui.children.children]]
+            name = "item_b"
+            role = "list_item"
+            label = "B"
+            selected = "{sel_b}"
+            focusable = true
+            width = 80
+            height = 24
+
+            [[ui.children]]
+            name = "tree"
+            role = "tree"
+            width = 180
+            height = 80
+
+            [[ui.children.children]]
+            name = "tree_root"
+            role = "tree_item"
+            label = "Root"
+            expanded = "{tree_open}"
+            focusable = true
+            width = 120
+            height = 24
+
+            [[ui.children.children.children]]
+            name = "tree_child"
+            role = "tree_item"
+            label = "Child"
+            focusable = true
+            width = 100
+            height = 24
+
+            [[ui.children]]
+            name = "table"
+            role = "table"
+            width = 320
+            height = 80
+
+            [[ui.children.children]]
+            name = "row"
+            role = "row"
+            width = 320
+            height = 24
+
+            [[ui.children.children.children]]
+            name = "name_header"
+            role = "column_header"
+            label = "Name"
+            sort = "{sort_col}"
+            on_click = "fire"
+            focusable = true
+            width = 160
+            height = 24
+
+            [[ui.children.children.children]]
+            name = "name_cell"
+            role = "cell"
+            label = "Alice"
+            focusable = true
+            width = 160
+            height = 24
+            "##,
+            Size::new(360.0, 320.0),
+        );
+        let list = ui.document().find("list").unwrap();
+        let item_b = ui.document().find("item_b").unwrap();
+        let tree_root = ui.document().find("tree_root").unwrap();
+        let tree_child = ui.document().find("tree_child").unwrap();
+        let table = ui.document().find("table").unwrap();
+        let name_header = ui.document().find("name_header").unwrap();
+        let name_cell = ui.document().find("name_cell").unwrap();
+        let (update, _) = full_update(&ui);
+        let list_node = find(&update, list);
+        assert_eq!(list_node.role(), AccessRole::List);
+        assert!(list_node.is_multiselectable());
+        assert_eq!(list_node.size_of_set(), Some(2));
+        let item_node = find(&update, item_b);
+        assert_eq!(item_node.role(), AccessRole::ListItem);
+        assert_eq!(item_node.position_in_set(), Some(1));
+        assert_eq!(item_node.is_selected(), Some(false));
+        assert!(item_node.supports_action(Action::Click));
+        assert!(
+            item_node
+                .custom_actions()
+                .iter()
+                .any(|custom| custom.id == CUSTOM_ACTION_TOGGLE_SELECTION)
+        );
+        let root_node = find(&update, tree_root);
+        assert_eq!(root_node.role(), AccessRole::TreeItem);
+        assert_eq!(root_node.level(), Some(0));
+        assert_eq!(root_node.size_of_set(), Some(1));
+        assert_eq!(root_node.is_expanded(), Some(true));
+        assert!(root_node.supports_action(Action::Collapse));
+        let child_node = find(&update, tree_child);
+        assert_eq!(child_node.level(), Some(1));
+        assert_eq!(child_node.position_in_set(), Some(0));
+        let table_node = find(&update, table);
+        assert_eq!(table_node.role(), AccessRole::Table);
+        assert_eq!(table_node.row_count(), Some(1));
+        assert_eq!(table_node.column_count(), Some(2));
+        let header_node = find(&update, name_header);
+        assert_eq!(header_node.role(), AccessRole::ColumnHeader);
+        assert_eq!(header_node.row_index(), Some(0));
+        assert_eq!(header_node.column_index(), Some(0));
+        assert_eq!(
+            header_node.sort_direction(),
+            Some(AccessSortDirection::Ascending)
+        );
+        assert_eq!(
+            header_node.sort_direction(),
+            Some(AccessSortDirection::Ascending)
+        );
+        assert!(
+            header_node
+                .custom_actions()
+                .iter()
+                .any(|custom| custom.id == CUSTOM_ACTION_SORT)
+        );
+        let cell_node = find(&update, name_cell);
+        assert_eq!(cell_node.role(), AccessRole::Cell);
+        assert_eq!(cell_node.row_index(), Some(0));
+        assert_eq!(cell_node.column_index(), Some(1));
+        assert_eq!(
+            action(
+                Action::CustomAction,
+                Some(&ActionData::CustomAction(CUSTOM_ACTION_TOGGLE_SELECTION))
+            ),
+            Some(SemanticAction::ToggleSelected)
+        );
+        assert_eq!(
+            action(
+                Action::CustomAction,
+                Some(&ActionData::CustomAction(CUSTOM_ACTION_SORT))
+            ),
+            Some(SemanticAction::Sort)
+        );
+        assert_eq!(
+            ui.semantic_action(item_b, SemanticAction::ToggleSelected),
+            Some(spes_ui::UiEvent::SelectionChanged {
+                node: item_b,
+                selected: true
+            })
+        );
+        assert!(
+            ui.store()
+                .expect(&spes_data::Path::parse("sel_b"))
+                .as_bool()
+        );
+        assert_eq!(
+            ui.semantic_action(tree_root, SemanticAction::Collapse),
+            Some(spes_ui::UiEvent::ExpandChanged {
+                node: tree_root,
+                expanded: false
+            })
+        );
+        assert!(
+            !ui.store()
+                .expect(&spes_data::Path::parse("tree_open"))
+                .as_bool()
+        );
+        assert_eq!(
+            ui.semantic_action(name_header, SemanticAction::Sort),
+            Some(spes_ui::UiEvent::SortRequested {
+                node: name_header,
+                direction: SortDirection::Descending
+            })
+        );
+        assert!(
+            ui.store()
+                .expect(&spes_data::Path::parse("sorted"))
+                .as_bool()
+        );
     }
 }

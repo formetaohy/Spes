@@ -28,10 +28,10 @@ pub use parse::{
 pub use style::{
     Align, Background, BlendMode, BoxShadow, Dimension, Direction, Display, Easing, FontFeature,
     FontStretch, FontStyle, FontVariation, Gradient, GradientDirection, GradientStop,
-    ImageBackground, ImageFit, Insets, Justify, LiveRegion, Overflow, Position, Role, Spring,
-    StateFlags, StateStyles, Style, StyleBinding, StyleLayer, StylePatch, TextAlign,
-    TextDecoration, TextDirection, TextStyle, TextStylePatch, TextWrap, Transition, UnderlineStyle,
-    VisualStyle, VisualStylePatch,
+    ImageBackground, ImageFit, Insets, Justify, LiveRegion, Overflow, Position, Role,
+    SortDirection, Spring, StateFlags, StateStyles, Style, StyleBinding, StyleLayer, StylePatch,
+    TextAlign, TextDecoration, TextDirection, TextStyle, TextStylePatch, TextWrap, Transition,
+    UnderlineStyle, VisualStyle, VisualStylePatch,
 };
 pub use theme::{ColorScheme, ThemeSet};
 pub use validation::Validation;

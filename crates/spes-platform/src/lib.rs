@@ -708,10 +708,12 @@ impl<A: Application> Runtime<A> {
                 }
                 "v" => {
                     if self.application.ui(id).is_editing() {
-                        let request = self
-                            .context
-                            .clipboard()
-                            .read(TransferFormats::TEXT | TransferFormats::HTML);
+                        let request = self.context.clipboard().read(
+                            TransferFormats::TEXT
+                                | TransferFormats::HTML
+                                | TransferFormats::RTF
+                                | TransferFormats::MARKDOWN,
+                        );
                         self.pending_paste = Some((id, request));
                     }
                     return;
@@ -1110,7 +1112,10 @@ impl<A: Application> Runtime<A> {
                 match data.as_ref() {
                     Some(data) => match data.paste_text() {
                         Ok(text) => {
-                            self.application.ui(view).paste_text(&text);
+                            self.application
+                                .ui(view)
+                                .paste_transfer(data)
+                                .expect("validated clipboard data pastes");
                             self.emit(view, Some(UiEvent::Paste(text)));
                         }
                         Err(error) => {
@@ -1322,10 +1327,14 @@ impl<A: Application> ApplicationHandler<RuntimeEvent> for Runtime<A> {
                 self.sync_monitor(id);
                 self.sync_surface_display(id);
                 let point = self.cursor_point(id);
-                let produced = self
-                    .application
-                    .ui(id)
-                    .pointer_event(PointerEvent::mouse(PointerPhase::Moved, point));
+                let modifiers = self
+                    .views
+                    .get(&id)
+                    .map_or_else(ModifiersState::empty, |entry| entry.modifiers);
+                let produced = self.application.ui(id).pointer_event(
+                    PointerEvent::mouse(PointerPhase::Moved, point)
+                        .with_modifiers(input::modifiers(modifiers)),
+                );
                 self.emit_many(id, produced);
                 window.request_redraw();
             }
@@ -1397,10 +1406,14 @@ impl<A: Application> ApplicationHandler<RuntimeEvent> for Runtime<A> {
                     window.set_cursor(CursorIcon::Default);
                 }
                 let point = self.cursor_point(id);
-                let produced = self
-                    .application
-                    .ui(id)
-                    .pointer_event(PointerEvent::mouse(PointerPhase::Moved, point));
+                let modifiers = self
+                    .views
+                    .get(&id)
+                    .map_or_else(ModifiersState::empty, |entry| entry.modifiers);
+                let produced = self.application.ui(id).pointer_event(
+                    PointerEvent::mouse(PointerPhase::Moved, point)
+                        .with_modifiers(input::modifiers(modifiers)),
+                );
                 self.emit_many(id, produced);
             }
             WindowEvent::CursorLeft { .. } => {
@@ -1494,10 +1507,13 @@ impl<A: Application> ApplicationHandler<RuntimeEvent> for Runtime<A> {
                         data,
                     });
                 }
-                let produced = self
-                    .application
-                    .ui(id)
-                    .pointer_event(PointerEvent::mouse(phase, cursor));
+                let modifiers = self
+                    .views
+                    .get(&id)
+                    .map_or_else(ModifiersState::empty, |entry| entry.modifiers);
+                let produced = self.application.ui(id).pointer_event(
+                    PointerEvent::mouse(phase, cursor).with_modifiers(input::modifiers(modifiers)),
+                );
                 self.emit_many(id, produced);
             }
             WindowEvent::Touch(touch) => {

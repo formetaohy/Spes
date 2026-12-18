@@ -37,6 +37,7 @@ pub struct PointerEvent {
     pub position: Point,
     pub pressure: Option<f32>,
     pub primary: bool,
+    pub modifiers: Modifiers,
 }
 
 impl PointerEvent {
@@ -48,6 +49,7 @@ impl PointerEvent {
             position,
             pressure: None,
             primary: true,
+            modifiers: Modifiers::default(),
         }
     }
 
@@ -65,7 +67,13 @@ impl PointerEvent {
             position,
             pressure,
             primary,
+            modifiers: Modifiers::default(),
         }
+    }
+
+    pub fn with_modifiers(mut self, modifiers: Modifiers) -> Self {
+        self.modifiers = modifiers;
+        self
     }
 }
 

@@ -555,6 +555,8 @@ const NODE_KEYS: &[&str] = &[
     "checked",
     "selected",
     "expanded",
+    "multiselectable",
+    "sort",
     "required",
     "read_only",
     "live",
@@ -708,6 +710,13 @@ fn parse_node(table: &Table, scope: Option<&Scope>, name: Option<String>) -> Nod
     let checked = table.get("checked").map(Binding::parse_toml);
     let selected = table.get("selected").map(Binding::parse_toml);
     let expanded = table.get("expanded").map(Binding::parse_toml);
+    let multiselectable = table
+        .get("multiselectable")
+        .map(|value| value.as_bool().expect("multiselectable is a bool"))
+        .unwrap_or(false);
+    let sort = table
+        .get("sort")
+        .map(|value| Template::parse(value.as_str().expect("sort is a string template")));
     let required = table
         .get("required")
         .map(|value| value.as_bool().expect("required is a bool"))
@@ -783,6 +792,8 @@ fn parse_node(table: &Table, scope: Option<&Scope>, name: Option<String>) -> Nod
         .with_checked(checked)
         .with_selected(selected)
         .with_expanded(expanded)
+        .with_multiselectable(multiselectable)
+        .with_sort(sort)
         .with_required(required)
         .with_read_only(read_only)
         .with_live(live)
@@ -889,10 +900,10 @@ fn parse_node_style(table: &Table) -> StyleLayer {
         match key.as_str() {
             "name" | "kind" | "text" | "spans" | "visible" | "disabled" | "validate"
             | "focusable" | "role" | "label" | "description" | "placeholder" | "checked"
-            | "selected" | "expanded" | "required" | "read_only" | "live" | "animation"
-            | "states" | "transition" | "children" | "for_each" | "item_extent" | "item_key"
-            | "on_click" | "on_drop" | "window_action" | "drop_target" | "drag_source" | "keys"
-            | "menu" | "context_menu" => {}
+            | "selected" | "expanded" | "multiselectable" | "sort" | "required" | "read_only"
+            | "live" | "animation" | "states" | "transition" | "children" | "for_each"
+            | "item_extent" | "item_key" | "on_click" | "on_drop" | "window_action"
+            | "drop_target" | "drag_source" | "keys" | "menu" | "context_menu" => {}
             _ => parse_style_entry(&mut layer, key, value, is_style_property),
         }
     }
@@ -1425,6 +1436,8 @@ fn parse_role(name: &str) -> Role {
         "table" => Role::Table,
         "row" => Role::Row,
         "cell" => Role::Cell,
+        "column_header" | "columnheader" => Role::ColumnHeader,
+        "row_header" | "rowheader" => Role::RowHeader,
         "tree" => Role::Tree,
         "tree_item" => Role::TreeItem,
         "combo_box" => Role::ComboBox,

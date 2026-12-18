@@ -508,7 +508,7 @@ impl Ui {
             && let (Some(pressed), Some(touched)) = (old_down, effective)
             && pressed == touched
         {
-            events.push(self.trigger_click_with(resources, pressed));
+            events.push(self.trigger_click_with(resources, pressed, event.modifiers));
         }
         PointerOutcome { target, events }
     }
