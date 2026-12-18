@@ -113,7 +113,8 @@ pub(crate) struct NodeTemplate {
 #[derive(Clone, Debug)]
 struct ListSpec {
     source: Path,
-    extent: f32,
+    extent: Option<f32>,
+    key: Option<String>,
     template: Box<NodeTemplate>,
 }
 
@@ -251,18 +252,30 @@ impl Node {
         self
     }
 
-    pub(crate) fn with_list(mut self, source: Path, extent: f32, template: NodeTemplate) -> Self {
+    pub(crate) fn with_list(
+        mut self,
+        source: Path,
+        extent: Option<f32>,
+        key: Option<String>,
+        template: NodeTemplate,
+    ) -> Self {
         assert!(
             self.kind == NodeKind::Container,
             "only a container node can declare for_each"
         );
-        assert!(
-            extent > 0.0 && extent.is_finite(),
-            "a list item_extent is a positive finite number"
-        );
+        if let Some(extent) = extent {
+            assert!(
+                extent > 0.0 && extent.is_finite(),
+                "a list item_extent is a positive finite number"
+            );
+        }
+        if let Some(key) = &key {
+            assert!(!key.is_empty(), "a list item_key names a non-empty field");
+        }
         self.list = Some(ListSpec {
             source,
             extent,
+            key,
             template: Box::new(template),
         });
         self
@@ -279,7 +292,13 @@ impl Node {
     }
 
     pub(crate) fn attach(&mut self, parent: NodeId) {
+        assert!(self.parent.is_none(), "a detached node receives a parent");
         self.parent = Some(parent);
+    }
+
+    pub(crate) fn detach(&mut self) {
+        assert!(self.parent.is_some(), "a detached node has a parent");
+        self.parent = None;
     }
 
     pub(crate) fn push_child(&mut self, child: NodeId) {
@@ -375,13 +394,22 @@ impl Node {
     }
 
     pub fn list_extent(&self) -> Option<f32> {
-        self.list.as_ref().map(|list| list.extent)
+        self.list.as_ref().and_then(|list| list.extent)
     }
 
-    pub(crate) fn list_spec(&self) -> Option<(&Path, f32, &NodeTemplate)> {
-        self.list
-            .as_ref()
-            .map(|list| (&list.source, list.extent, list.template.as_ref()))
+    pub fn list_key(&self) -> Option<&str> {
+        self.list.as_ref().and_then(|list| list.key.as_deref())
+    }
+
+    pub(crate) fn list_spec(&self) -> Option<(&Path, Option<f32>, Option<&str>, &NodeTemplate)> {
+        self.list.as_ref().map(|list| {
+            (
+                &list.source,
+                list.extent,
+                list.key.as_deref(),
+                list.template.as_ref(),
+            )
+        })
     }
 
     pub fn on_click(&self) -> Option<&str> {

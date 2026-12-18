@@ -201,12 +201,20 @@ impl Expander<'_> {
         let children = self.children(table, scope, slots, naming, stack);
         if let Some(value) = table.get("for_each") {
             let source = Path::parse(value.as_str().expect("for_each is a data path"));
-            let extent = parse_number(&Value::from_toml(
-                table
-                    .get("item_extent")
-                    .expect("a for_each list defines item_extent")
-                    .clone(),
-            ));
+            let extent = table.get("item_extent").map(|value| {
+                let extent = parse_number(&Value::from_toml(value.clone()));
+                assert!(
+                    extent > 0.0 && extent.is_finite(),
+                    "item_extent is a positive finite number"
+                );
+                extent
+            });
+            let key = table.get("item_key").map(|value| {
+                value
+                    .as_str()
+                    .expect("item_key is a string field name")
+                    .to_string()
+            });
             assert_eq!(
                 children.len(),
                 1,
@@ -221,7 +229,7 @@ impl Expander<'_> {
                 !template_contains_list(&template),
                 "a list template cannot nest another list"
             );
-            let node = node.with_list(source, extent, template);
+            let node = node.with_list(source, extent, key, template);
             let style = node.style();
             assert_eq!(
                 style.overflow,
@@ -255,6 +263,10 @@ impl Expander<'_> {
             assert!(
                 !table.contains_key("item_extent"),
                 "item_extent requires for_each"
+            );
+            assert!(
+                !table.contains_key("item_key"),
+                "item_key requires for_each"
             );
             ParsedNode { node, children }
         }
@@ -494,6 +506,7 @@ const NODE_KEYS: &[&str] = &[
     "pointer",
     "for_each",
     "item_extent",
+    "item_key",
     "on_click",
     "keys",
 ];
@@ -688,7 +701,7 @@ fn parse_node_style(table: &Table) -> StyleLayer {
         match key.as_str() {
             "name" | "kind" | "text" | "spans" | "visible" | "disabled" | "validate"
             | "focusable" | "role" | "label" | "states" | "transition" | "children"
-            | "for_each" | "item_extent" | "on_click" | "keys" => {}
+            | "for_each" | "item_extent" | "item_key" | "on_click" | "keys" => {}
             _ => parse_style_entry(&mut layer, key, value, is_style_property),
         }
     }
@@ -992,10 +1005,6 @@ fn parse_font_variations(value: &Value) -> Vec<FontVariation> {
         .iter()
         .map(|(tag, value)| {
             let tag = parse_tag(tag);
-            assert!(
-                matches!(&tag, b"wght" | b"wdth" | b"ital" | b"slnt"),
-                "the variable font axis {tag:?} is not supported"
-            );
             FontVariation {
                 tag,
                 value: parse_number(value),

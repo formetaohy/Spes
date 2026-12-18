@@ -1,5 +1,5 @@
+use crate::engine::GlyphKey;
 use crate::engine::{GlyphContent, TextEngine};
-use cosmic_text::CacheKey;
 use std::collections::HashMap;
 
 pub const ATLAS_SIZE: u32 = 2048;
@@ -102,7 +102,7 @@ pub struct GlyphAtlas {
     size: u32,
     max_pages: u32,
     pages: Vec<Page>,
-    entries: HashMap<CacheKey, Entry>,
+    entries: HashMap<GlyphKey, Entry>,
     revision: u64,
     frame: u64,
 }
@@ -167,12 +167,12 @@ impl GlyphAtlas {
         self.revision
     }
 
-    pub fn glyph(&mut self, engine: &mut TextEngine, key: CacheKey) -> AtlasGlyph {
+    pub fn glyph(&mut self, engine: &mut TextEngine, key: GlyphKey) -> AtlasGlyph {
         if let Some(entry) = self.entries.get_mut(&key) {
             entry.last_used = self.frame;
             return entry.glyph;
         }
-        let raster = engine.rasterize(key);
+        let raster = engine.rasterize(&key);
         if raster.width == 0 || raster.height == 0 {
             let empty = AtlasGlyph {
                 uv: [0.0; 4],
@@ -261,7 +261,7 @@ impl GlyphAtlas {
             .iter()
             .filter(|(_, entry)| entry.last_used < self.frame && entry.alloc[2] > 0)
             .min_by_key(|(_, entry)| entry.last_used)
-            .map(|(key, _)| *key);
+            .map(|(key, _)| key.clone());
         let Some(key) = victim else {
             return false;
         };
@@ -273,11 +273,11 @@ impl GlyphAtlas {
     fn compact(&mut self, index: usize) {
         let old_pixels = std::mem::take(&mut self.pages[index].pixels);
         let stride = self.size as usize * 4;
-        let mut keys: Vec<(CacheKey, u32, u32)> = self
+        let mut keys: Vec<(GlyphKey, u32, u32)> = self
             .entries
             .iter()
             .filter(|(_, entry)| entry.alloc[2] > 0 && entry.glyph.page == index as u32)
-            .map(|(key, entry)| (*key, entry.alloc[2], entry.alloc[3]))
+            .map(|(key, entry)| (key.clone(), entry.alloc[2], entry.alloc[3]))
             .collect();
         keys.sort_by(|left, right| right.2.cmp(&left.2).then_with(|| right.1.cmp(&left.1)));
         self.pages[index].reset();
@@ -347,7 +347,7 @@ impl GlyphAtlas {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{TextEngine, TextFormat};
+    use crate::{EditorMotion, TextEditor, TextFormat};
 
     fn format(size: f32) -> TextFormat {
         TextFormat {
@@ -363,16 +363,15 @@ mod tests {
         assert!(shaped.size.width > 0.0);
         assert!(shaped.size.height > 0.0);
         assert!(!shaped.glyphs.is_empty());
-        let first = shaped.glyphs[0].glyph.clone();
-        let physical = first.physical((0.0, shaped.glyphs[0].line_y), 1.0);
+        let physical = shaped.glyphs[0].physical(1.0);
         let mut atlas = GlyphAtlas::new(512);
         let before = atlas.revision();
-        let entry = atlas.glyph(&mut engine, physical.cache_key);
+        let entry = atlas.glyph(&mut engine, physical.key.clone());
         assert!(entry.width > 0 && entry.height > 0);
         assert!(entry.uv[0] >= 0.0 && entry.uv[2] <= atlas.size() as f32);
         assert!(atlas.revision() > before);
         let after = atlas.revision();
-        let again = atlas.glyph(&mut engine, physical.cache_key);
+        let again = atlas.glyph(&mut engine, physical.key);
         assert_eq!(entry, again);
         assert_eq!(atlas.revision(), after);
     }
@@ -395,8 +394,8 @@ mod tests {
         let text: String = ('a'..='z').chain('A'..='Z').collect();
         let shaped = engine.shape(&text, &small, None);
         for glyph in &shaped.glyphs {
-            let physical = glyph.glyph.physical((0.0, glyph.line_y), 1.0);
-            let entry = atlas.glyph(&mut engine, physical.cache_key);
+            let physical = glyph.physical(1.0);
+            let entry = atlas.glyph(&mut engine, physical.key);
             if entry.width > 0 {
                 assert!(entry.page < atlas.page_count());
                 assert!(entry.uv[2] <= atlas.size() as f32);
@@ -414,8 +413,8 @@ mod tests {
             let text = format!("{first}{second}");
             let shaped = engine.shape(&text, &small, None);
             for glyph in &shaped.glyphs {
-                let physical = glyph.glyph.physical((0.0, glyph.line_y), 1.0);
-                let entry = atlas.glyph(&mut engine, physical.cache_key);
+                let physical = glyph.physical(1.0);
+                let entry = atlas.glyph(&mut engine, physical.key);
                 if entry.width > 0 {
                     assert!(entry.page < atlas.page_count());
                     assert!(entry.uv[2] <= atlas.size() as f32);
@@ -427,5 +426,80 @@ mod tests {
         assert!(seen > 0);
         assert!(atlas.revision() > revision);
         assert!(atlas.page_count() <= atlas.max_pages);
+    }
+
+    #[test]
+    fn rich_editor_applies_selection_patch_and_preserves_styles_while_editing() {
+        let mut engine = TextEngine::new();
+        let format = format(20.0);
+        let mut editor = TextEditor::new(&mut engine, "Hello world", &format, Some(200.0));
+        editor.select(0..5);
+        let patch = crate::TextFormatPatch {
+            color: Some(spes_color::Color::from_hex("#ff0000")),
+            weight: Some(700),
+            ..crate::TextFormatPatch::default()
+        };
+        assert!(editor.apply_patch(&patch));
+        let spans = editor.formatted_spans();
+        assert_eq!(spans.len(), 2);
+        assert_eq!(spans[0].0, "Hello");
+        assert_eq!(spans[0].1.weight, 700);
+        assert_eq!(
+            spans[0].1.color,
+            Some(spes_color::Color::from_hex("#ff0000"))
+        );
+        assert_eq!(spans[1].0, " world");
+        assert_eq!(spans[1].1.weight, 400);
+        let layout = editor.layout(&mut engine, "Hello world", &format, Some(200.0));
+        assert!(!layout.glyphs.is_empty());
+        assert!(layout.glyphs.iter().any(|glyph| {
+            glyph.metadata == 0 && glyph.color == Some(spes_color::Color::from_hex("#ff0000"))
+        }));
+        assert!(layout.caret.is_some());
+        editor.select(5..5);
+        assert!(editor.insert("!"));
+        assert_eq!(editor.content(), "Hello! world");
+        let spans = editor.formatted_spans();
+        assert_eq!(spans.len(), 2);
+        assert_eq!(spans[0].0, "Hello!");
+        assert_eq!(spans[0].1.weight, 700);
+        assert_eq!(spans[1].0, " world");
+        assert_eq!(spans[1].1.weight, 400);
+        editor.select(0..5);
+        assert!(editor.apply_patch(&crate::TextFormatPatch {
+            decoration: Some(crate::TextDecoration {
+                underline: crate::UnderlineStyle::Single,
+                ..crate::TextDecoration::default()
+            }),
+            ..crate::TextFormatPatch::default()
+        }));
+        editor.select(3..8);
+        assert_eq!(editor.cut_selection().as_deref(), Some("lo! w"));
+        assert_eq!(editor.content(), "Helorld");
+        let layout = editor.layout(&mut engine, "Helorld", &format, Some(200.0));
+        assert!(!layout.glyphs.is_empty());
+        assert!(!layout.decorations.is_empty());
+    }
+
+    #[test]
+    fn rich_editor_supports_cursor_motion_hit_testing_and_preedit() {
+        let mut engine = TextEngine::new();
+        let format = format(18.0);
+        let mut editor = TextEditor::new(&mut engine, "alpha beta", &format, Some(120.0));
+        editor.click(&mut engine, 200.0, 10.0, 120.0);
+        assert_eq!(editor.selection_range(), None);
+        editor.select_all();
+        assert_eq!(editor.copy_selection().as_deref(), Some("alpha beta"));
+        editor.move_cursor(&mut engine, EditorMotion::BufferStart, false);
+        editor.move_cursor(&mut engine, EditorMotion::Right, true);
+        editor.move_cursor(&mut engine, EditorMotion::Right, true);
+        assert_eq!(editor.copy_selection().as_deref(), Some("al"));
+        editor.set_preedit("ni");
+        let layout = editor.layout(&mut engine, "alpha beta", &format, Some(120.0));
+        assert!(editor.has_preedit());
+        assert!(!layout.preedit.is_empty());
+        assert_eq!(editor.content(), "nipha beta");
+        assert!(editor.cancel_preedit());
+        assert_eq!(editor.content(), "pha beta");
     }
 }

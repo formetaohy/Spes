@@ -127,9 +127,12 @@ impl GpuDevice {
             adapter.features().contains(required_features),
             "the adapter supports indirect first-instance draws"
         );
+        let available = adapter.features();
+        let optional = available
+            & (wgpu::Features::TIMESTAMP_QUERY | wgpu::Features::TIMESTAMP_QUERY_INSIDE_ENCODERS);
         let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
             label: Some("spes"),
-            required_features,
+            required_features: required_features | optional,
             required_limits: adapter.limits(),
             ..Default::default()
         }))
@@ -167,6 +170,12 @@ impl GpuDevice {
 
     pub fn info(&self) -> &wgpu::AdapterInfo {
         &self.info
+    }
+
+    pub fn supports_timestamp_profiling(&self) -> bool {
+        self.device.features().contains(
+            wgpu::Features::TIMESTAMP_QUERY | wgpu::Features::TIMESTAMP_QUERY_INSIDE_ENCODERS,
+        )
     }
 
     pub fn backend(&self) -> Backend {

@@ -314,13 +314,27 @@ impl Ui {
                     if input.modifiers.control
                         && !input.modifiers.alt
                         && !input.modifiers.super_key
-                        && text.eq_ignore_ascii_case("a")
+                        && text.chars().count() == 1
                     {
-                        if let Some(editor) = self.editors.get_mut(&id) {
-                            editor.select_all();
+                        let shortcut = text
+                            .chars()
+                            .next()
+                            .expect("the character exists")
+                            .to_ascii_lowercase();
+                        match shortcut {
+                            'a' => {
+                                if let Some(editor) = self.editors.get_mut(&id) {
+                                    editor.select_all();
+                                }
+                                self.refresh_editor_scene();
+                                return EditableOutcome::Consumed(None);
+                            }
+                            'b' | 'i' | 'u' => {
+                                self.toggle_selection_style(id, shortcut);
+                                return EditableOutcome::Consumed(None);
+                            }
+                            _ => {}
                         }
-                        self.refresh_editor_scene();
-                        return EditableOutcome::Consumed(None);
                     }
                     return EditableOutcome::Unhandled;
                 }

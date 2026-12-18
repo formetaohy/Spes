@@ -13,21 +13,24 @@ use spes_paint::{
     Backdrop, ClipData, GradientInfo, GradientStopData, Instance, KIND_IMAGE, LayerItem, Scene,
 };
 use spes_text::GlyphAtlas;
+use std::collections::VecDeque;
 use std::mem::size_of;
 use std::num::NonZeroU64;
+use std::sync::mpsc::{Receiver, TryRecvError, channel};
 use std::time::Instant;
 use wgpu::{
     BindGroup, BindGroupDescriptor, BindGroupEntry, BindGroupLayout, BindGroupLayoutDescriptor,
     BindGroupLayoutEntry, BindingResource, BindingType, BlendComponent, BlendFactor,
-    BlendOperation, BlendState, Buffer, BufferBinding, BufferBindingType, BufferDescriptor,
-    BufferUsages, ColorTargetState, ColorWrites, CommandEncoder, CommandEncoderDescriptor,
-    ComputePassDescriptor, ComputePipeline, ComputePipelineDescriptor, Device, Extent3d,
-    FragmentState, LoadOp, MultisampleState, Operations, Origin3d, PipelineLayout,
-    PipelineLayoutDescriptor, PrimitiveState, PrimitiveTopology, RenderPassColorAttachment,
-    RenderPassDescriptor, RenderPipeline, RenderPipelineDescriptor, SamplerBindingType,
-    SamplerDescriptor, ShaderModuleDescriptor, ShaderSource, ShaderStages, StoreOp, TextureAspect,
-    TextureDescriptor, TextureDimension, TextureFormat, TextureSampleType, TextureUsages,
-    TextureView, TextureViewDescriptor, TextureViewDimension, VertexState,
+    BlendOperation, BlendState, Buffer, BufferAsyncError, BufferBinding, BufferBindingType,
+    BufferDescriptor, BufferUsages, ColorTargetState, ColorWrites, CommandEncoder,
+    CommandEncoderDescriptor, ComputePassDescriptor, ComputePipeline, ComputePipelineDescriptor,
+    Device, Extent3d, FragmentState, LoadOp, MapMode, MultisampleState, Operations, Origin3d,
+    PipelineLayout, PipelineLayoutDescriptor, PollType, PrimitiveState, PrimitiveTopology,
+    QuerySet, QuerySetDescriptor, QueryType, RenderPassColorAttachment, RenderPassDescriptor,
+    RenderPipeline, RenderPipelineDescriptor, SamplerBindingType, SamplerDescriptor,
+    ShaderModuleDescriptor, ShaderSource, ShaderStages, StoreOp, TextureAspect, TextureDescriptor,
+    TextureDimension, TextureFormat, TextureSampleType, TextureUsages, TextureView,
+    TextureViewDescriptor, TextureViewDimension, VertexState,
 };
 
 const INITIAL_CAPACITY: usize = 256;
@@ -39,6 +42,11 @@ const WORKGROUP_SIZE: u32 = 64;
 const UNIFORM_SLOT: usize = 256;
 const INITIAL_COMPOSITE_SLOTS: usize = 16;
 const INITIAL_BLUR_SLOTS: usize = 64;
+const GPU_READBACK_SLOTS: usize = 3;
+const STATS_BUFFER_BYTES: usize = 32;
+const TIMESTAMP_QUERY_COUNT: u32 = 4;
+const TIMESTAMP_BYTES: usize = 32;
+const READBACK_BYTES: usize = 64;
 
 const PREMULTIPLIED: BlendState = BlendState {
     color: BlendComponent {
@@ -110,6 +118,11 @@ struct BlurUniforms {
 pub struct GpuStats {
     pub visible_instances: u32,
     pub drawn_instances: u32,
+    pub compute_nanos: u64,
+    pub layer_nanos: u64,
+    pub present_nanos: u64,
+    pub total_nanos: u64,
+    pub timestamp_valid: bool,
 }
 
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -125,6 +138,18 @@ pub struct FrameStats {
     pub composite_pixels: u64,
     pub blur_pixels: u64,
     pub cpu_encode_nanos: u64,
+    pub frame_nanos: u64,
+    pub smoothed_frame_nanos: f64,
+    pub gpu: GpuStats,
+}
+
+struct ReadbackSlot {
+    readback: Buffer,
+    resolve: Option<Buffer>,
+    query_set: Option<QuerySet>,
+    receiver: Option<Receiver<Result<(), BufferAsyncError>>>,
+    timestamp_period: f32,
+    has_timestamps: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -509,6 +534,9 @@ pub struct Renderer {
     layer_uniforms: Buffer,
     layer_uniform_slots: usize,
     last_stats: FrameStats,
+    gpu_stats: GpuStats,
+    readback_free: Vec<ReadbackSlot>,
+    readback_pending: VecDeque<ReadbackSlot>,
     pool: TexturePool,
     image_revision: u64,
     image_size: u32,
@@ -790,6 +818,41 @@ impl Renderer {
             dynamic_uniform_buffer(device, "spes.composite_uniforms", INITIAL_COMPOSITE_SLOTS);
         let blur_uniforms =
             dynamic_uniform_buffer(device, "spes.blur_uniforms", INITIAL_BLUR_SLOTS);
+        let timestamps = gpu.supports_timestamp_profiling();
+        let readback_free = (0..GPU_READBACK_SLOTS)
+            .map(|_| {
+                let readback = device.create_buffer(&BufferDescriptor {
+                    label: Some("spes.frame.readback"),
+                    size: READBACK_BYTES as u64,
+                    usage: BufferUsages::COPY_DST | BufferUsages::MAP_READ,
+                    mapped_at_creation: false,
+                });
+                let (query_set, resolve) = if timestamps {
+                    let query_set = device.create_query_set(&QuerySetDescriptor {
+                        label: Some("spes.frame.timestamps"),
+                        ty: QueryType::Timestamp,
+                        count: TIMESTAMP_QUERY_COUNT,
+                    });
+                    let resolve = device.create_buffer(&BufferDescriptor {
+                        label: Some("spes.frame.resolve"),
+                        size: TIMESTAMP_BYTES as u64,
+                        usage: BufferUsages::QUERY_RESOLVE | BufferUsages::COPY_SRC,
+                        mapped_at_creation: false,
+                    });
+                    (Some(query_set), Some(resolve))
+                } else {
+                    (None, None)
+                };
+                ReadbackSlot {
+                    readback,
+                    resolve,
+                    query_set,
+                    receiver: None,
+                    timestamp_period: 0.0,
+                    has_timestamps: false,
+                }
+            })
+            .collect();
         Self {
             format,
             compute_layout,
@@ -822,6 +885,9 @@ impl Renderer {
             layer_uniforms,
             layer_uniform_slots: INITIAL_COMPOSITE_SLOTS,
             last_stats: FrameStats::default(),
+            gpu_stats: GpuStats::default(),
+            readback_free,
+            readback_pending: VecDeque::new(),
             pool: TexturePool::default(),
             image_revision: 0,
             image_size: 1,
@@ -836,26 +902,119 @@ impl Renderer {
         &self.last_stats
     }
 
+    pub fn gpu_stats(&self) -> &GpuStats {
+        &self.gpu_stats
+    }
+
+    pub fn poll_gpu_stats(&mut self, gpu: &GpuDevice) -> GpuStats {
+        self.poll_stats(gpu);
+        self.gpu_stats
+    }
+
+    fn poll_stats(&mut self, gpu: &GpuDevice) {
+        if self.readback_pending.is_empty() {
+            return;
+        }
+        gpu.device()
+            .poll(PollType::Poll)
+            .expect("the device polls for completed readbacks");
+        let mut updated: Option<GpuStats> = None;
+        let mut completed = Vec::new();
+        for (index, slot) in self.readback_pending.iter_mut().enumerate() {
+            let mut outcome = None;
+            if let Some(receiver) = slot.receiver.as_ref() {
+                match receiver.try_recv() {
+                    Ok(result) => outcome = Some(result),
+                    Err(TryRecvError::Empty) => continue,
+                    Err(TryRecvError::Disconnected) => {
+                        panic!("the frame readback callback channel disconnects");
+                    }
+                }
+            }
+            let Some(result) = outcome else {
+                continue;
+            };
+            result.expect("the frame readback buffer maps");
+            slot.receiver = None;
+            let mapped = slot
+                .readback
+                .slice(..)
+                .get_mapped_range()
+                .expect("the mapped readback range is readable");
+            let mut stats = GpuStats {
+                visible_instances: u32::from_ne_bytes(
+                    mapped[0..4].try_into().expect("a four-byte counter"),
+                ),
+                drawn_instances: u32::from_ne_bytes(
+                    mapped[4..8].try_into().expect("a four-byte counter"),
+                ),
+                ..GpuStats::default()
+            };
+            if slot.has_timestamps {
+                let read = |offset: usize| {
+                    u64::from_ne_bytes(
+                        mapped[offset..offset + 8]
+                            .try_into()
+                            .expect("an eight-byte timestamp"),
+                    )
+                };
+                let start = read(STATS_BUFFER_BYTES);
+                let compute_end = read(STATS_BUFFER_BYTES + 8);
+                let layer_end = read(STATS_BUFFER_BYTES + 16);
+                let end = read(STATS_BUFFER_BYTES + 24);
+                if end > start {
+                    let period = f64::from(slot.timestamp_period);
+                    let nanos = |ticks: u64| (ticks as f64 * period).round() as u64;
+                    stats.compute_nanos = nanos(compute_end.saturating_sub(start));
+                    stats.layer_nanos = nanos(layer_end.saturating_sub(compute_end));
+                    stats.present_nanos = nanos(end.saturating_sub(layer_end));
+                    stats.total_nanos = nanos(end.saturating_sub(start));
+                    stats.timestamp_valid = true;
+                }
+            }
+            drop(mapped);
+            updated = Some(stats);
+            completed.push(index);
+        }
+        if let Some(stats) = updated {
+            self.gpu_stats = stats;
+        }
+        for index in completed.into_iter().rev() {
+            let slot = self
+                .readback_pending
+                .remove(index)
+                .expect("the completed readback slot exists");
+            slot.readback.unmap();
+            self.readback_free.push(slot);
+        }
+    }
+
     pub fn read_gpu_stats(&self, gpu: &GpuDevice) -> GpuStats {
         let device = gpu.device();
         let buffer = device.create_buffer(&BufferDescriptor {
             label: Some("spes.stats.readback"),
-            size: 32,
+            size: STATS_BUFFER_BYTES as u64,
             usage: BufferUsages::COPY_DST | BufferUsages::MAP_READ,
             mapped_at_creation: false,
         });
         let mut encoder = device.create_command_encoder(&CommandEncoderDescriptor {
             label: Some("spes.stats.readback"),
         });
-        encoder.copy_buffer_to_buffer(&self.resources.buffers.stats, 0, &buffer, 0, 32);
+        encoder.copy_buffer_to_buffer(
+            &self.resources.buffers.stats,
+            0,
+            &buffer,
+            0,
+            STATS_BUFFER_BYTES as u64,
+        );
         gpu.queue().submit([encoder.finish()]);
         let slice = buffer.slice(..8);
         let (sender, receiver) = std::sync::mpsc::channel();
-        slice.map_async(wgpu::MapMode::Read, move |result| {
+        slice.map_async(MapMode::Read, move |result| {
             let _ = sender.send(result);
         });
         device
-            .poll(wgpu::PollType::wait_indefinitely())
+            .poll(PollType::wait_indefinitely())
             .expect("the device completes the stats readback");
         receiver
             .recv()
@@ -864,13 +1023,16 @@ impl Renderer {
         let mapped = slice
             .get_mapped_range()
             .expect("the mapped stats range is readable");
-        let visible_instances = u32::from_ne_bytes(mapped[0..4].try_into().unwrap());
-        let drawn_instances = u32::from_ne_bytes(mapped[4..8].try_into().unwrap());
+        let visible_instances =
+            u32::from_ne_bytes(mapped[0..4].try_into().expect("a four-byte counter"));
+        let drawn_instances =
+            u32::from_ne_bytes(mapped[4..8].try_into().expect("a four-byte counter"));
         drop(mapped);
         buffer.unmap();
         GpuStats {
             visible_instances,
             drawn_instances,
+            ..GpuStats::default()
         }
     }
 
@@ -915,6 +1077,7 @@ impl Renderer {
         scale: f32,
         frame: RenderFrame<'_>,
     ) {
+        self.poll_stats(gpu);
         let started = Instant::now();
         assert!(
             viewport.width > 0.0 && viewport.height > 0.0,
@@ -1142,6 +1305,7 @@ impl Renderer {
             instances: count,
             batches: scene.batches().len(),
             layers: layer_count,
+            gpu: self.gpu_stats,
             ..FrameStats::default()
         };
         let mut composite_data = Vec::with_capacity(composite_needed);
@@ -1156,6 +1320,12 @@ impl Renderer {
         let mut encoder = device.create_command_encoder(&CommandEncoderDescriptor {
             label: Some("spes.frame"),
         });
+        let mut readback_slot = self.readback_free.pop();
+        if let Some(slot) = readback_slot.as_ref()
+            && let Some(query_set) = slot.query_set.as_ref()
+        {
+            encoder.write_timestamp(query_set, 0);
+        }
         {
             let mut pass = encoder.begin_compute_pass(&ComputePassDescriptor {
                 label: Some("spes.gpu_driven"),
@@ -1179,6 +1349,11 @@ impl Renderer {
                 pass.dispatch_workgroups(blocks, 1, 1);
             }
         }
+        if let Some(slot) = readback_slot.as_ref()
+            && let Some(query_set) = slot.query_set.as_ref()
+        {
+            encoder.write_timestamp(query_set, 1);
+        }
         let root = if layer_count == 0 {
             let texture = self.pool.acquire(device, physical_width, physical_height);
             clear_layer(&mut encoder, texture.view());
@@ -1196,6 +1371,11 @@ impl Renderer {
             };
             self.encode_layer(&mut encoder, device, scene, 0, &mut state)
         };
+        if let Some(slot) = readback_slot.as_ref()
+            && let Some(query_set) = slot.query_set.as_ref()
+        {
+            encoder.write_timestamp(query_set, 2);
+        }
         let blit_group = device.create_bind_group(&BindGroupDescriptor {
             label: Some("spes.blit.group"),
             layout: &self.blit_layout,
@@ -1228,6 +1408,11 @@ impl Renderer {
             pass.set_bind_group(0, &blit_group, &[]);
             pass.draw(0..3, 0..1);
         }
+        if let Some(slot) = readback_slot.as_ref()
+            && let Some(query_set) = slot.query_set.as_ref()
+        {
+            encoder.write_timestamp(query_set, 3);
+        }
         self.pool.release(root);
         for (slot, uniform) in layer_uniform_data.iter().enumerate() {
             queue.write_buffer(
@@ -1250,9 +1435,41 @@ impl Renderer {
                 bytemuck::bytes_of(uniform),
             );
         }
+        if let Some(slot) = readback_slot.as_mut() {
+            encoder.copy_buffer_to_buffer(
+                &self.resources.buffers.stats,
+                0,
+                &slot.readback,
+                0,
+                STATS_BUFFER_BYTES as u64,
+            );
+            if let (Some(query_set), Some(resolve)) =
+                (slot.query_set.as_ref(), slot.resolve.as_ref())
+            {
+                encoder.resolve_query_set(query_set, 0..TIMESTAMP_QUERY_COUNT, resolve, 0);
+                encoder.copy_buffer_to_buffer(
+                    resolve,
+                    0,
+                    &slot.readback,
+                    STATS_BUFFER_BYTES as u64,
+                    TIMESTAMP_BYTES as u64,
+                );
+            }
+        }
         queue.submit([encoder.finish()]);
-        self.pool.end_frame();
         stats.cpu_encode_nanos = started.elapsed().as_nanos() as u64;
+        if let Some(mut slot) = readback_slot {
+            let slice = slot.readback.slice(..);
+            let (sender, receiver) = channel();
+            slice.map_async(MapMode::Read, move |result| {
+                let _ = sender.send(result);
+            });
+            slot.receiver = Some(receiver);
+            slot.timestamp_period = queue.get_timestamp_period();
+            slot.has_timestamps = slot.query_set.is_some();
+            self.readback_pending.push_back(slot);
+        }
+        self.pool.end_frame();
         self.last_stats = stats;
     }
 
@@ -2713,6 +2930,73 @@ mod tests {
                 face[0] > 60,
                 "bounded layer content renders on {backend:?}: {face:?}"
             );
+        }
+    }
+
+    #[test]
+    fn reports_nonblocking_gpu_timings_and_polls_without_blocking() {
+        let document = r##"
+            [ui]
+            width = 64
+            height = 64
+            background = "#000000"
+
+            [[ui.children]]
+            width = 32
+            height = 32
+            background = "#ff0000"
+
+            [[ui.children]]
+            width = 16
+            height = 16
+            left = 16
+            top = 16
+            background = "#00ff00"
+            "##;
+        let (scene, atlas) = paint(document, 64.0, 64.0, 1.0);
+        for backend in Backend::ALL {
+            let Some(gpu) = open_backend(backend) else {
+                continue;
+            };
+            let target = Offscreen::new(gpu.device(), 64, 64);
+            let mut renderer = Renderer::new(&gpu, Offscreen::format());
+            renderer.render(
+                &gpu,
+                target.view(),
+                Size::new(64.0, 64.0),
+                1.0,
+                &scene,
+                &atlas,
+            );
+            let mut stats = GpuStats::default();
+            for _ in 0..200 {
+                stats = renderer.poll_gpu_stats(&gpu);
+                if stats.visible_instances == 3 && stats.drawn_instances == 3 {
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(1));
+            }
+            assert_eq!(stats.visible_instances, 3, "backend {backend:?}");
+            assert_eq!(stats.drawn_instances, 3, "backend {backend:?}");
+            if gpu.supports_timestamp_profiling() {
+                assert!(stats.timestamp_valid, "timestamps on {backend:?}");
+                assert!(stats.total_nanos > 0, "gpu frame timing on {backend:?}");
+                assert!(
+                    stats.compute_nanos + stats.layer_nanos + stats.present_nanos
+                        <= stats.total_nanos + 4,
+                    "stage timings on {backend:?}: {stats:?}"
+                );
+            }
+            renderer.render(
+                &gpu,
+                target.view(),
+                Size::new(64.0, 64.0),
+                1.0,
+                &scene,
+                &atlas,
+            );
+            assert_eq!(renderer.stats().gpu.visible_instances, 3);
+            assert!(renderer.stats().cpu_encode_nanos > 0);
         }
     }
 

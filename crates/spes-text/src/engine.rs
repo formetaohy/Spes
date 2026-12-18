@@ -1,13 +1,25 @@
-use cosmic_text::{
-    Align, Attrs, Buffer, CacheKey, Family, FeatureTag, FontFeatures, FontSystem, LayoutGlyph,
-    LayoutRun, Metrics, Shaping, Stretch, Style, SwashCache, SwashContent, Weight, Wrap,
+use fontique::{Collection, CollectionOptions, SourceCache};
+use parley::setting::{FontFeature as ParleyFeature, FontVariation as ParleyVariation, Tag};
+use parley::style::{
+    FontFamily, FontFeatures, FontStyle as ParleyStyle, FontVariations, FontWeight, FontWidth,
+    OverflowWrap, TextWrapMode, WordBreak,
+};
+use parley::{
+    Alignment, AlignmentOptions, FontContext, Layout, LayoutContext, LineHeight,
+    PositionedLayoutItem, StyleProperty,
 };
 use spes_color::Color;
 use spes_geometry::{Rect, Size};
+use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::sync::mpsc::{self, Sender};
 use std::thread::{self, JoinHandle};
+use swash::scale::image::Content as SwashContent;
+use swash::scale::{Render, ScaleContext, Source, StrikeWith};
+use swash::zeno::{Angle, Format, Transform, Vector};
+
+const SHAPE_CACHE_LIMIT: usize = 4096;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum TextWrap {
@@ -71,6 +83,20 @@ impl FontStretch {
             .expect("font stretch candidates exist")
             .1
     }
+
+    pub fn percent(self) -> f32 {
+        match self {
+            Self::UltraCondensed => 50.0,
+            Self::ExtraCondensed => 62.5,
+            Self::Condensed => 75.0,
+            Self::SemiCondensed => 87.5,
+            Self::Normal => 100.0,
+            Self::SemiExpanded => 112.5,
+            Self::Expanded => 125.0,
+            Self::ExtraExpanded => 150.0,
+            Self::UltraExpanded => 200.0,
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -133,6 +159,7 @@ pub struct TextFormat {
     pub variations: Vec<FontVariation>,
     pub decoration: TextDecoration,
     pub decoration_color: Option<Color>,
+    pub color: Option<Color>,
     pub wrap: TextWrap,
     pub align: TextAlign,
 }
@@ -150,16 +177,262 @@ impl Default for TextFormat {
             variations: Vec::new(),
             decoration: TextDecoration::default(),
             decoration_color: None,
+            color: None,
             wrap: TextWrap::WordOrGlyph,
             align: TextAlign::Left,
         }
     }
 }
 
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct TextFormatPatch {
+    pub family: Option<String>,
+    pub size: Option<f32>,
+    pub line_height: Option<f32>,
+    pub weight: Option<u16>,
+    pub style: Option<FontStyle>,
+    pub stretch: Option<FontStretch>,
+    pub features: Option<Vec<FontFeature>>,
+    pub variations: Option<Vec<FontVariation>>,
+    pub decoration: Option<TextDecoration>,
+    pub decoration_color: Option<Color>,
+    pub color: Option<Color>,
+}
+
+impl TextFormatPatch {
+    pub fn apply(&self, format: &mut TextFormat) {
+        if let Some(value) = &self.family {
+            format.family = Some(value.clone());
+        }
+        if let Some(value) = self.size {
+            format.size = value;
+        }
+        if let Some(value) = self.line_height {
+            format.line_height = Some(value);
+        }
+        if let Some(value) = self.weight {
+            format.weight = value;
+        }
+        if let Some(value) = self.style {
+            format.style = value;
+        }
+        if let Some(value) = self.stretch {
+            format.stretch = value;
+        }
+        if let Some(value) = &self.features {
+            format.features = value.clone();
+        }
+        if let Some(value) = &self.variations {
+            format.variations = value.clone();
+        }
+        if let Some(value) = self.decoration {
+            format.decoration = value;
+        }
+        if let Some(value) = self.decoration_color {
+            format.decoration_color = Some(value);
+        }
+        if let Some(value) = self.color {
+            format.color = Some(value);
+        }
+    }
+
+    pub fn merge(&mut self, other: &Self) {
+        if let Some(value) = &other.family {
+            self.family = Some(value.clone());
+        }
+        if let Some(value) = other.size {
+            self.size = Some(value);
+        }
+        if let Some(value) = other.line_height {
+            self.line_height = Some(value);
+        }
+        if let Some(value) = other.weight {
+            self.weight = Some(value);
+        }
+        if let Some(value) = other.style {
+            self.style = Some(value);
+        }
+        if let Some(value) = other.stretch {
+            self.stretch = Some(value);
+        }
+        if let Some(value) = &other.features {
+            self.features = Some(value.clone());
+        }
+        if let Some(value) = &other.variations {
+            self.variations = Some(value.clone());
+        }
+        if let Some(value) = other.decoration {
+            self.decoration = Some(value);
+        }
+        if let Some(value) = other.decoration_color {
+            self.decoration_color = Some(value);
+        }
+        if let Some(value) = other.color {
+            self.color = Some(value);
+        }
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.family.is_none()
+            && self.size.is_none()
+            && self.line_height.is_none()
+            && self.weight.is_none()
+            && self.style.is_none()
+            && self.stretch.is_none()
+            && self.features.is_none()
+            && self.variations.is_none()
+            && self.decoration.is_none()
+            && self.decoration_color.is_none()
+            && self.color.is_none()
+    }
+
+    pub fn diff(base: &TextFormat, format: &TextFormat) -> Self {
+        let mut patch = Self::default();
+        if base.family != format.family {
+            patch.family = format.family.clone();
+        }
+        if base.size.to_bits() != format.size.to_bits() {
+            patch.size = Some(format.size);
+        }
+        if base.line_height.map(f32::to_bits) != format.line_height.map(f32::to_bits) {
+            patch.line_height = format.line_height;
+        }
+        if base.weight != format.weight {
+            patch.weight = Some(format.weight);
+        }
+        if base.style != format.style {
+            patch.style = Some(format.style);
+        }
+        if base.stretch != format.stretch {
+            patch.stretch = Some(format.stretch);
+        }
+        if base.features != format.features {
+            patch.features = Some(format.features.clone());
+        }
+        if base.variations != format.variations {
+            patch.variations = Some(format.variations.clone());
+        }
+        if base.decoration != format.decoration {
+            patch.decoration = Some(format.decoration);
+        }
+        if base.decoration_color != format.decoration_color {
+            patch.decoration_color = format.decoration_color;
+        }
+        if base.color != format.color {
+            patch.color = format.color;
+        }
+        patch
+    }
+}
+
+#[derive(Clone, Debug, Default, PartialEq)]
+pub(crate) struct ShapeBrush {
+    pub metadata: usize,
+    pub color: Option<Color>,
+    pub decoration: TextDecoration,
+    pub decoration_color: Option<Color>,
+}
+
+#[derive(Clone, Debug)]
+pub struct GlyphKey {
+    font: parley::FontData,
+    font_size_bits: u32,
+    glyph_id: u32,
+    coords: Arc<[i16]>,
+    flags: u8,
+    skew: i8,
+    x_bin: u8,
+    y_bin: u8,
+}
+
+impl PartialEq for GlyphKey {
+    fn eq(&self, other: &Self) -> bool {
+        self.font.data.id() == other.font.data.id()
+            && self.font.index == other.font.index
+            && self.font_size_bits == other.font_size_bits
+            && self.glyph_id == other.glyph_id
+            && self.coords == other.coords
+            && self.flags == other.flags
+            && self.skew == other.skew
+            && self.x_bin == other.x_bin
+            && self.y_bin == other.y_bin
+    }
+}
+
+impl Eq for GlyphKey {}
+
+impl std::hash::Hash for GlyphKey {
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        self.font.data.id().hash(state);
+        self.font.index.hash(state);
+        self.font_size_bits.hash(state);
+        self.glyph_id.hash(state);
+        self.coords.hash(state);
+        self.flags.hash(state);
+        self.skew.hash(state);
+        self.x_bin.hash(state);
+        self.y_bin.hash(state);
+    }
+}
+
+impl GlyphKey {
+    pub fn font_id(&self) -> u64 {
+        self.font.data.id()
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct PhysicalGlyph {
+    pub key: GlyphKey,
+    pub x: f32,
+    pub y: f32,
+}
+
 #[derive(Clone, Debug)]
 pub struct ShapedGlyph {
-    pub glyph: LayoutGlyph,
-    pub line_y: f32,
+    pub glyph_id: u32,
+    pub x: f32,
+    pub y: f32,
+    pub advance: f32,
+    pub metadata: usize,
+    pub color: Option<Color>,
+    font: parley::FontData,
+    font_size: f32,
+    coords: Arc<[i16]>,
+    flags: u8,
+    skew: i8,
+}
+
+impl ShapedGlyph {
+    pub fn physical(&self, scale: f32) -> PhysicalGlyph {
+        let px = self.x * scale;
+        let mut base_x = px.floor();
+        let frac = px - base_x;
+        let mut bin_x = (frac * 4.0).round() as i32;
+        if bin_x == 4 {
+            base_x += 1.0;
+            bin_x = 0;
+        }
+        let py = self.y * scale;
+        let base_y = py.floor();
+        let bin_y = ((py - base_y) * 4.0).round() as i32;
+        let y_bin = if bin_y == 4 { 0 } else { bin_y as u8 };
+        let base_y = if bin_y == 4 { base_y + 1.0 } else { base_y };
+        PhysicalGlyph {
+            key: GlyphKey {
+                font: self.font.clone(),
+                font_size_bits: (self.font_size * scale).to_bits(),
+                glyph_id: self.glyph_id,
+                coords: self.coords.clone(),
+                flags: self.flags,
+                skew: self.skew,
+                x_bin: bin_x as u8,
+                y_bin,
+            },
+            x: base_x,
+            y: base_y,
+        }
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -210,6 +483,7 @@ struct FormatKey {
     variations: Vec<FontVariation>,
     decoration: TextDecoration,
     decoration_color: Option<[u32; 4]>,
+    color: Option<[u32; 4]>,
     wrap: TextWrap,
     align: TextAlign,
 }
@@ -226,18 +500,21 @@ impl FormatKey {
             features: format.features.clone(),
             variations: format.variations.clone(),
             decoration: format.decoration,
-            decoration_color: format.decoration_color.map(|color| {
-                [
-                    color.r.to_bits(),
-                    color.g.to_bits(),
-                    color.b.to_bits(),
-                    color.a.to_bits(),
-                ]
-            }),
+            decoration_color: format.decoration_color.map(color_bits),
+            color: format.color.map(color_bits),
             wrap: format.wrap,
             align: format.align,
         }
     }
+}
+
+fn color_bits(color: Color) -> [u32; 4] {
+    [
+        color.r.to_bits(),
+        color.g.to_bits(),
+        color.b.to_bits(),
+        color.a.to_bits(),
+    ]
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
@@ -246,18 +523,10 @@ struct ShapeKey {
     max_width_bits: Option<u32>,
 }
 
-pub(crate) enum FamilyChoice {
-    SansSerif,
-    Serif,
-    Monospace,
-    Cursive,
-    Fantasy,
-    Name(String),
-}
-
 pub struct TextEngine {
-    pub(crate) font_system: FontSystem,
-    swash: SwashCache,
+    font: FontContext,
+    layout_context: LayoutContext<ShapeBrush>,
+    scale_context: ScaleContext,
     cache: HashMap<ShapeKey, Arc<ShapedText>>,
     pool: Option<ShaperPool>,
 }
@@ -270,9 +539,19 @@ impl Default for TextEngine {
 
 impl TextEngine {
     pub fn new() -> Self {
+        let collection = Collection::new(CollectionOptions {
+            shared: true,
+            system_fonts: true,
+        });
+        let source_cache = SourceCache::new_shared();
+        let font = FontContext {
+            collection,
+            source_cache,
+        };
         Self {
-            font_system: FontSystem::new(),
-            swash: SwashCache::new(),
+            font,
+            layout_context: LayoutContext::new(),
+            scale_context: ScaleContext::new(),
             cache: HashMap::new(),
             pool: None,
         }
@@ -303,7 +582,7 @@ impl TextEngine {
         if payloads.is_empty() {
             return;
         }
-        if self.cache.len() + keys.len() >= 4096 {
+        if self.cache.len() + keys.len() >= SHAPE_CACHE_LIMIT {
             self.cache.clear();
         }
         let parallelism = thread::available_parallelism()
@@ -313,7 +592,7 @@ impl TextEngine {
         let worker_count = parallelism.min(payloads.len());
         let shaped = if worker_count > 1 {
             let pool = self.pool.get_or_insert_with(ShaperPool::default);
-            pool.grow(&self.font_system, worker_count);
+            pool.grow(&self.font, worker_count);
             pool.shape(payloads)
         } else {
             payloads
@@ -324,7 +603,12 @@ impl TextEngine {
                         .iter()
                         .map(|(text, format)| (text.as_str(), format))
                         .collect();
-                    shape_with_font_system(&mut self.font_system, &borrowed, payload.max_width)
+                    shape_with(
+                        &mut self.font,
+                        &mut self.layout_context,
+                        &borrowed,
+                        payload.max_width,
+                    )
                 })
                 .collect()
         };
@@ -358,35 +642,62 @@ impl TextEngine {
         if let Some(shaped) = self.cache.get(&key) {
             return shaped.clone();
         }
-        if self.cache.len() >= 4096 {
+        if self.cache.len() >= SHAPE_CACHE_LIMIT {
             self.cache.clear();
         }
-        let shaped = Arc::new(self.shape_uncached(spans, max_width));
+        let shaped = Arc::new(shape_with(
+            &mut self.font,
+            &mut self.layout_context,
+            spans,
+            max_width,
+        ));
         self.cache.insert(key, shaped.clone());
         shaped
     }
 
-    pub(crate) fn resolve_family(&self, spec: Option<&str>) -> FamilyChoice {
-        resolve_family_in(&self.font_system, spec)
-    }
-
-    pub(crate) fn attrs<'a>(&self, format: &TextFormat, family: &'a FamilyChoice) -> Attrs<'a> {
-        attrs_for(format, family)
-    }
-
-    fn shape_uncached(
+    pub(crate) fn build_layout(
         &mut self,
         spans: &[(&str, &TextFormat)],
         max_width: Option<f32>,
-    ) -> ShapedText {
-        shape_with_font_system(&mut self.font_system, spans, max_width)
+    ) -> Layout<ShapeBrush> {
+        build_layout(&mut self.font, &mut self.layout_context, spans, max_width)
     }
 
-    pub fn rasterize(&mut self, key: CacheKey) -> GlyphRaster {
-        let image = self
-            .swash
-            .get_image(&mut self.font_system, key)
-            .as_ref()
+    pub fn rasterize(&mut self, key: &GlyphKey) -> GlyphRaster {
+        let data = key.font.data.data();
+        let font_ref = swash::FontRef::from_index(data, key.font.index as usize)
+            .expect("the glyph font data is valid");
+        let coords: Vec<i16> = key.coords.iter().copied().collect();
+        let mut builder = self
+            .scale_context
+            .builder(font_ref)
+            .size(f32::from_bits(key.font_size_bits))
+            .hint(true);
+        if !coords.is_empty() {
+            builder = builder.normalized_coords(coords);
+        }
+        let mut scaler = builder.build();
+        let mut render = Render::new(&[
+            Source::ColorOutline(0),
+            Source::ColorBitmap(StrikeWith::BestFit),
+            Source::Outline,
+        ]);
+        render.format(Format::Alpha).offset(Vector::new(
+            f32::from(key.x_bin) * 0.25,
+            f32::from(key.y_bin) * 0.25,
+        ));
+        if key.flags & FLAG_SKEW != 0 {
+            render.transform(Some(Transform::skew(
+                Angle::from_degrees(f32::from(key.skew)),
+                Angle::from_degrees(0.0),
+            )));
+        }
+        if key.flags & FLAG_EMBOLDEN != 0 {
+            render.embolden(0.75);
+        }
+        let glyph_id = u16::try_from(key.glyph_id).expect("glyph identifiers fit in 16 bits");
+        let image = render
+            .render(&mut scaler, glyph_id)
             .expect("the glyph rasterizes from an available font");
         let content = match image.content {
             SwashContent::Mask => GlyphContent::Mask,
@@ -399,141 +710,13 @@ impl TextEngine {
             left: image.placement.left,
             top: image.placement.top,
             content,
-            pixels: image.data.clone(),
+            pixels: image.data,
         }
     }
 }
 
-fn resolve_family_in(font_system: &FontSystem, spec: Option<&str>) -> FamilyChoice {
-    let Some(spec) = spec else {
-        return FamilyChoice::SansSerif;
-    };
-    for candidate in spec
-        .split(',')
-        .map(str::trim)
-        .filter(|name| !name.is_empty())
-    {
-        match candidate.to_ascii_lowercase().as_str() {
-            "sans-serif" | "system-ui" | "ui-sans-serif" => return FamilyChoice::SansSerif,
-            "serif" | "ui-serif" => return FamilyChoice::Serif,
-            "monospace" | "ui-monospace" => return FamilyChoice::Monospace,
-            "cursive" => return FamilyChoice::Cursive,
-            "fantasy" => return FamilyChoice::Fantasy,
-            _ => {}
-        }
-        let available = font_system.db().faces().any(|face| {
-            face.families
-                .iter()
-                .any(|(name, _)| name.eq_ignore_ascii_case(candidate))
-        });
-        if available {
-            return FamilyChoice::Name(candidate.to_string());
-        }
-    }
-    FamilyChoice::SansSerif
-}
-
-fn attrs_for<'a>(format: &TextFormat, family: &'a FamilyChoice) -> Attrs<'a> {
-    let family = family_attr(family);
-    let (weight, style, stretch) = effective_attributes(format);
-    let mut attrs = Attrs::new()
-        .weight(Weight(weight))
-        .family(family)
-        .style(cosmic_style(style))
-        .stretch(cosmic_stretch(stretch))
-        .metrics(Metrics::new(
-            format.size,
-            format.line_height.unwrap_or(format.size * 1.25),
-        ));
-    if !format.features.is_empty() {
-        let mut features = FontFeatures::new();
-        for feature in &format.features {
-            features.set(FeatureTag::new(&feature.tag), feature.value);
-        }
-        attrs = attrs.font_features(features);
-    }
-    attrs = attrs.underline(match format.decoration.underline {
-        UnderlineStyle::None => cosmic_text::UnderlineStyle::None,
-        UnderlineStyle::Single => cosmic_text::UnderlineStyle::Single,
-        UnderlineStyle::Double => cosmic_text::UnderlineStyle::Double,
-    });
-    if format.decoration.strikethrough {
-        attrs = attrs.strikethrough();
-    }
-    if format.decoration.overline {
-        attrs = attrs.overline();
-    }
-    if let Some(color) = format.decoration_color {
-        let [red, green, blue, alpha] = color.to_rgba8();
-        let color = cosmic_text::Color::rgba(red, green, blue, alpha);
-        attrs = attrs
-            .underline_color(color)
-            .strikethrough_color(color)
-            .overline_color(color);
-    }
-    attrs
-}
-
-fn shape_with_font_system(
-    font_system: &mut FontSystem,
-    spans: &[(&str, &TextFormat)],
-    max_width: Option<f32>,
-) -> ShapedText {
-    if spans.iter().all(|(text, _)| text.is_empty()) {
-        return ShapedText {
-            size: Size::ZERO,
-            glyphs: Vec::new(),
-            decorations: Vec::new(),
-        };
-    }
-    let base = spans[0].1;
-    let line_height = base.line_height.unwrap_or(base.size * 1.25);
-    let metrics = Metrics::new(base.size, line_height);
-    let alignment = alignment(base.align);
-    let wrap_mode = wrap(base.wrap);
-    let families: Vec<FamilyChoice> = spans
-        .iter()
-        .map(|(_, format)| resolve_family_in(font_system, format.family.as_deref()))
-        .collect();
-    let attrs: Vec<Attrs<'_>> = spans
-        .iter()
-        .enumerate()
-        .map(|(index, (_, format))| attrs_for(format, &families[index]).metadata(index))
-        .collect();
-    let default_attrs = Attrs::new()
-        .weight(Weight(effective_attributes(base).0))
-        .family(family_attr(&families[0]))
-        .style(cosmic_style(effective_attributes(base).1))
-        .stretch(cosmic_stretch(effective_attributes(base).2))
-        .metrics(metrics);
-    let mut buffer = Buffer::new(font_system, metrics);
-    let mut buffer = buffer.borrow_with(font_system);
-    buffer.set_size(max_width, None);
-    buffer.set_wrap(wrap_mode);
-    let styled = spans.iter().map(|(text, _)| *text).zip(attrs);
-    buffer.set_rich_text(styled, &default_attrs, Shaping::Advanced, alignment);
-    let mut glyphs = Vec::new();
-    let mut decorations = Vec::new();
-    let mut width = 0.0_f32;
-    let mut height = 0.0_f32;
-    let formats: Vec<&TextFormat> = spans.iter().map(|(_, format)| *format).collect();
-    for run in buffer.layout_runs() {
-        width = width.max(run.line_w);
-        height = height.max(run.line_top + run.line_height);
-        for glyph in run.glyphs {
-            glyphs.push(ShapedGlyph {
-                glyph: glyph.clone(),
-                line_y: run.line_y,
-            });
-        }
-        decorations.extend(collect_decorations(&run, &formats));
-    }
-    ShapedText {
-        size: Size::new(width, height),
-        glyphs,
-        decorations,
-    }
-}
+const FLAG_SKEW: u8 = 1;
+const FLAG_EMBOLDEN: u8 = 2;
 
 struct ShapePayload {
     spans: Vec<(String, TextFormat)>,
@@ -561,15 +744,14 @@ struct ShaperPool {
 }
 
 impl ShaperPool {
-    fn grow(&mut self, font_system: &FontSystem, count: usize) {
+    fn grow(&mut self, font: &FontContext, count: usize) {
         while self.workers.len() < count {
-            let locale = font_system.locale().to_string();
-            let db = font_system.db().clone();
+            let mut worker_font = font.clone();
             let (sender, receiver) = mpsc::channel::<ShaperJob>();
             let handle = thread::Builder::new()
                 .name("spes-text-shaper".to_string())
                 .spawn(move || {
-                    let mut system = FontSystem::new_with_locale_and_db(locale, db);
+                    let mut layout_context = LayoutContext::new();
                     while let Ok(job) = receiver.recv() {
                         match job {
                             ShaperJob::Shape {
@@ -582,8 +764,12 @@ impl ShaperPool {
                                     .iter()
                                     .map(|(text, format)| (text.as_str(), format))
                                     .collect();
-                                let shaped =
-                                    shape_with_font_system(&mut system, &borrowed, max_width);
+                                let shaped = shape_with(
+                                    &mut worker_font,
+                                    &mut layout_context,
+                                    &borrowed,
+                                    max_width,
+                                );
                                 let _ = reply.send((index, shaped));
                             }
                             ShaperJob::Stop => break,
@@ -640,156 +826,288 @@ impl Drop for ShaperPool {
     }
 }
 
-pub(crate) fn collect_decorations(
-    run: &LayoutRun<'_>,
-    formats: &[&TextFormat],
-) -> Vec<ShapedDecoration> {
-    let mut output = Vec::new();
-    for span in run.decorations {
-        let Some(first) = run.glyphs.get(span.glyph_range.start) else {
-            continue;
-        };
-        let Some(format) = formats.get(first.metadata) else {
-            continue;
-        };
-        let decoration = format.decoration;
-        if decoration == TextDecoration::default() {
-            continue;
-        }
-        let glyphs = &run.glyphs[span.glyph_range.clone()];
-        let mut x_min = f32::INFINITY;
-        let mut x_max = f32::NEG_INFINITY;
-        for glyph in glyphs {
-            x_min = x_min.min(glyph.x);
-            x_max = x_max.max(glyph.x + glyph.w);
-        }
-        let width = x_max - x_min;
-        if width <= 0.0 {
-            continue;
-        }
-        let font_size = span.font_size;
-        let data = &span.data;
-        let mut push = |rect: Rect| {
-            output.push(ShapedDecoration {
-                rect,
-                color: format.decoration_color,
-                metadata: first.metadata,
-            });
-        };
-        let underline_thickness = (data.underline_metrics.thickness * font_size)
-            .max(1.0)
-            .ceil();
-        match decoration.underline {
-            UnderlineStyle::None => {}
-            UnderlineStyle::Single => {
-                let y = run.line_y - data.underline_metrics.offset * font_size;
-                push(Rect::new(x_min, y, width, underline_thickness));
-            }
-            UnderlineStyle::Double => {
-                let y = run.line_y - data.underline_metrics.offset * font_size;
-                push(Rect::new(x_min, y, width, underline_thickness));
-                push(Rect::new(
-                    x_min,
-                    y + underline_thickness * 2.0,
-                    width,
-                    underline_thickness,
-                ));
-            }
-        }
-        if decoration.strikethrough {
-            let thickness = (data.strikethrough_metrics.thickness * font_size)
-                .max(1.0)
-                .ceil();
-            let y = run.line_y - data.strikethrough_metrics.offset * font_size;
-            push(Rect::new(x_min, y, width, thickness));
-        }
-        if decoration.overline {
-            let y = (run.line_y - data.ascent * font_size).max(run.line_top);
-            push(Rect::new(x_min, y, width, underline_thickness));
-        }
+pub(crate) fn build_layout(
+    font: &mut FontContext,
+    layout_context: &mut LayoutContext<ShapeBrush>,
+    spans: &[(&str, &TextFormat)],
+    max_width: Option<f32>,
+) -> Layout<ShapeBrush> {
+    assert!(!spans.is_empty(), "text layout carries at least one span");
+    let base = spans[0].1;
+    let mut text = String::new();
+    for (span_text, _) in spans {
+        text.push_str(span_text);
     }
-    output
+    let mut builder = layout_context.ranged_builder(font, &text, 1.0, true);
+    push_defaults(&mut builder, base);
+    let mut offset = 0;
+    for (index, (span_text, format)) in spans.iter().enumerate() {
+        let end = offset + span_text.len();
+        if end > offset {
+            push_span(&mut builder, format, index, offset..end);
+        }
+        offset = end;
+    }
+    let mut layout = builder.build(&text);
+    layout.set_alignment(alignment(base.align), AlignmentOptions::default());
+    layout.break_all_lines(max_width);
+    layout
 }
 
-fn family_attr(family: &FamilyChoice) -> Family<'_> {
-    match family {
-        FamilyChoice::SansSerif => Family::SansSerif,
-        FamilyChoice::Serif => Family::Serif,
-        FamilyChoice::Monospace => Family::Monospace,
-        FamilyChoice::Cursive => Family::Cursive,
-        FamilyChoice::Fantasy => Family::Fantasy,
-        FamilyChoice::Name(name) => Family::Name(name.as_str()),
-    }
+fn push_defaults(builder: &mut parley::RangedBuilder<'_, ShapeBrush>, format: &TextFormat) {
+    builder.push_default(StyleProperty::FontFamily(family_source(format)));
+    builder.push_default(StyleProperty::FontSize(format.size));
+    builder.push_default(StyleProperty::FontWeight(FontWeight::new(f32::from(
+        format.weight,
+    ))));
+    builder.push_default(StyleProperty::FontWidth(FontWidth::from_percentage(
+        format.stretch.percent(),
+    )));
+    builder.push_default(StyleProperty::FontStyle(parley_style(format.style)));
+    builder.push_default(StyleProperty::LineHeight(line_height(format)));
+    push_wrap_defaults(builder, format.wrap);
+    builder.push_default(StyleProperty::FontVariations(font_variations(format)));
+    builder.push_default(StyleProperty::FontFeatures(font_features(format)));
+    builder.push_default(StyleProperty::Brush(shape_brush(format, 0)));
 }
 
-fn effective_attributes(format: &TextFormat) -> (u16, FontStyle, FontStretch) {
-    let mut weight = format.weight;
-    let mut style = format.style;
-    let mut stretch = format.stretch;
-    for variation in &format.variations {
-        let value = variation.value();
-        match &variation.tag {
-            b"wght" => weight = value.round().clamp(1.0, 1000.0) as u16,
-            b"wdth" => stretch = FontStretch::from_percent(value),
-            b"ital" => {
-                if value >= 0.5 {
-                    style = FontStyle::Italic;
-                } else if style == FontStyle::Italic {
-                    style = FontStyle::Normal;
-                }
-            }
-            b"slnt" => {
-                if value != 0.0 {
-                    style = FontStyle::Oblique;
-                } else if style == FontStyle::Oblique {
-                    style = FontStyle::Normal;
-                }
-            }
-            tag => panic!(
-                "the variable font axis {:?} is not supported by the text engine",
-                String::from_utf8_lossy(tag)
-            ),
-        }
-    }
-    (weight, style, stretch)
+fn push_wrap_defaults(builder: &mut parley::RangedBuilder<'_, ShapeBrush>, wrap: TextWrap) {
+    let (mode, word_break, overflow) = match wrap {
+        TextWrap::None => (
+            TextWrapMode::NoWrap,
+            WordBreak::Normal,
+            OverflowWrap::Normal,
+        ),
+        TextWrap::Word => (TextWrapMode::Wrap, WordBreak::Normal, OverflowWrap::Normal),
+        TextWrap::Glyph => (
+            TextWrapMode::Wrap,
+            WordBreak::BreakAll,
+            OverflowWrap::Normal,
+        ),
+        TextWrap::WordOrGlyph => (
+            TextWrapMode::Wrap,
+            WordBreak::Normal,
+            OverflowWrap::BreakWord,
+        ),
+    };
+    builder.push_default(StyleProperty::TextWrapMode(mode));
+    builder.push_default(StyleProperty::WordBreak(word_break));
+    builder.push_default(StyleProperty::OverflowWrap(overflow));
 }
 
-fn cosmic_style(style: FontStyle) -> Style {
+fn push_span(
+    builder: &mut parley::RangedBuilder<'_, ShapeBrush>,
+    format: &TextFormat,
+    metadata: usize,
+    range: std::ops::Range<usize>,
+) {
+    builder.push(
+        StyleProperty::FontFamily(family_source(format)),
+        range.clone(),
+    );
+    builder.push(StyleProperty::FontSize(format.size), range.clone());
+    builder.push(
+        StyleProperty::FontWeight(FontWeight::new(f32::from(format.weight))),
+        range.clone(),
+    );
+    builder.push(
+        StyleProperty::FontWidth(FontWidth::from_percentage(format.stretch.percent())),
+        range.clone(),
+    );
+    builder.push(
+        StyleProperty::FontStyle(parley_style(format.style)),
+        range.clone(),
+    );
+    builder.push(
+        StyleProperty::LineHeight(line_height(format)),
+        range.clone(),
+    );
+    builder.push(
+        StyleProperty::FontVariations(font_variations(format)),
+        range.clone(),
+    );
+    builder.push(
+        StyleProperty::FontFeatures(font_features(format)),
+        range.clone(),
+    );
+    builder.push(StyleProperty::Brush(shape_brush(format, metadata)), range);
+}
+
+fn family_source(format: &TextFormat) -> FontFamily<'static> {
+    let source = format
+        .family
+        .clone()
+        .unwrap_or_else(|| "sans-serif".to_string());
+    FontFamily::Source(Cow::Owned(source))
+}
+
+fn parley_style(style: FontStyle) -> ParleyStyle {
     match style {
-        FontStyle::Normal => Style::Normal,
-        FontStyle::Italic => Style::Italic,
-        FontStyle::Oblique => Style::Oblique,
+        FontStyle::Normal => ParleyStyle::Normal,
+        FontStyle::Italic => ParleyStyle::Italic,
+        FontStyle::Oblique => ParleyStyle::Oblique(None),
     }
 }
 
-fn cosmic_stretch(stretch: FontStretch) -> Stretch {
-    match stretch {
-        FontStretch::UltraCondensed => Stretch::UltraCondensed,
-        FontStretch::ExtraCondensed => Stretch::ExtraCondensed,
-        FontStretch::Condensed => Stretch::Condensed,
-        FontStretch::SemiCondensed => Stretch::SemiCondensed,
-        FontStretch::Normal => Stretch::Normal,
-        FontStretch::SemiExpanded => Stretch::SemiExpanded,
-        FontStretch::Expanded => Stretch::Expanded,
-        FontStretch::ExtraExpanded => Stretch::ExtraExpanded,
-        FontStretch::UltraExpanded => Stretch::UltraExpanded,
+fn line_height(format: &TextFormat) -> LineHeight {
+    match format.line_height {
+        Some(value) => LineHeight::Absolute(value),
+        None => LineHeight::FontSizeRelative(1.25),
     }
 }
 
-pub(crate) fn wrap(value: TextWrap) -> Wrap {
+fn font_variations(format: &TextFormat) -> FontVariations<'static> {
+    let list: Vec<ParleyVariation> = format
+        .variations
+        .iter()
+        .map(|variation| ParleyVariation {
+            tag: Tag::from_bytes(variation.tag()),
+            value: variation.value(),
+        })
+        .collect();
+    FontVariations::List(Cow::Owned(list))
+}
+
+fn font_features(format: &TextFormat) -> FontFeatures<'static> {
+    let list: Vec<ParleyFeature> = format
+        .features
+        .iter()
+        .map(|feature| ParleyFeature {
+            tag: Tag::from_bytes(feature.tag),
+            value: u16::try_from(feature.value).expect("OpenType feature values fit in 16 bits"),
+        })
+        .collect();
+    FontFeatures::List(Cow::Owned(list))
+}
+
+fn shape_brush(format: &TextFormat, metadata: usize) -> ShapeBrush {
+    ShapeBrush {
+        metadata,
+        color: format.color,
+        decoration: format.decoration,
+        decoration_color: format.decoration_color,
+    }
+}
+
+fn alignment(value: TextAlign) -> Alignment {
     match value {
-        TextWrap::None => Wrap::None,
-        TextWrap::Word => Wrap::Word,
-        TextWrap::Glyph => Wrap::Glyph,
-        TextWrap::WordOrGlyph => Wrap::WordOrGlyph,
+        TextAlign::Left => Alignment::Start,
+        TextAlign::Center => Alignment::Center,
+        TextAlign::Right => Alignment::End,
     }
 }
 
-pub(crate) fn alignment(value: TextAlign) -> Option<Align> {
-    match value {
-        TextAlign::Left => None,
-        TextAlign::Center => Some(Align::Center),
-        TextAlign::Right => Some(Align::Right),
+fn shape_with(
+    font: &mut FontContext,
+    layout_context: &mut LayoutContext<ShapeBrush>,
+    spans: &[(&str, &TextFormat)],
+    max_width: Option<f32>,
+) -> ShapedText {
+    if spans.iter().all(|(text, _)| text.is_empty()) {
+        return ShapedText {
+            size: Size::ZERO,
+            glyphs: Vec::new(),
+            decorations: Vec::new(),
+        };
+    }
+    let layout = build_layout(font, layout_context, spans, max_width);
+    convert_layout(&layout)
+}
+
+pub(crate) fn convert_layout(layout: &Layout<ShapeBrush>) -> ShapedText {
+    let mut glyphs = Vec::new();
+    let mut decorations = Vec::new();
+    for line in layout.lines() {
+        for item in line.items() {
+            let PositionedLayoutItem::GlyphRun(run) = item else {
+                continue;
+            };
+            let brush = run.style().brush.clone();
+            let font = run.run().font().clone();
+            let coords: Arc<[i16]> = run
+                .run()
+                .normalized_coords()
+                .iter()
+                .map(|coord| coord.to_bits())
+                .collect::<Vec<_>>()
+                .into();
+            let font_size = run.run().font_size();
+            let synthesis = run.run().synthesis();
+            let mut flags = 0;
+            let mut skew = 0_i8;
+            if let Some(degrees) = synthesis.skew() {
+                flags |= FLAG_SKEW;
+                skew = degrees.round() as i8;
+            }
+            if synthesis.embolden() {
+                flags |= FLAG_EMBOLDEN;
+            }
+            let mut min_x = f32::INFINITY;
+            let mut max_x = f32::NEG_INFINITY;
+            let mut baseline = run.baseline();
+            let mut first = true;
+            for positioned in run.positioned_glyphs() {
+                if first {
+                    baseline = positioned.y;
+                    first = false;
+                }
+                min_x = min_x.min(positioned.x);
+                max_x = max_x.max(positioned.x + positioned.advance);
+                glyphs.push(ShapedGlyph {
+                    glyph_id: positioned.id,
+                    x: positioned.x,
+                    y: positioned.y,
+                    advance: positioned.advance,
+                    metadata: brush.metadata,
+                    color: brush.color,
+                    font: font.clone(),
+                    font_size,
+                    coords: coords.clone(),
+                    flags,
+                    skew,
+                });
+            }
+            let width = max_x - min_x;
+            if width > 0.0 && brush.decoration != TextDecoration::default() {
+                let color = brush.decoration_color.or(brush.color);
+                let ascent = run.span_metrics().ascent.max(font_size * 0.75);
+                let thickness = (font_size * 0.06).max(1.0).ceil();
+                let mut push = |rect: Rect| {
+                    decorations.push(ShapedDecoration {
+                        rect,
+                        color,
+                        metadata: brush.metadata,
+                    });
+                };
+                let underline_y = baseline + (font_size * 0.08).max(1.0);
+                match brush.decoration.underline {
+                    UnderlineStyle::None => {}
+                    UnderlineStyle::Single => {
+                        push(Rect::new(min_x, underline_y, width, thickness));
+                    }
+                    UnderlineStyle::Double => {
+                        push(Rect::new(min_x, underline_y, width, thickness));
+                        push(Rect::new(
+                            min_x,
+                            underline_y + thickness * 2.0,
+                            width,
+                            thickness,
+                        ));
+                    }
+                }
+                if brush.decoration.strikethrough {
+                    push(Rect::new(min_x, baseline - ascent * 0.35, width, thickness));
+                }
+                if brush.decoration.overline {
+                    push(Rect::new(min_x, baseline - ascent, width, thickness));
+                }
+            }
+        }
+    }
+    ShapedText {
+        size: Size::new(layout.width(), layout.height()),
+        glyphs,
+        decorations,
     }
 }
 
@@ -820,7 +1138,7 @@ mod tests {
         };
         let shaped = engine.shape_spans(&[("Hello ", &regular), ("world", &bold)], None);
         assert!(shaped.size.width > 0.0);
-        assert!(shaped.glyphs.iter().all(|glyph| glyph.glyph.metadata < 2));
+        assert!(shaped.glyphs.iter().all(|glyph| glyph.metadata < 2));
     }
 
     #[test]
@@ -850,11 +1168,15 @@ mod tests {
     }
 
     #[test]
-    fn variable_time_axes_apply_standard_coordinates() {
+    fn variable_axes_accept_custom_tags_and_standard_coordinates() {
         let mut engine = TextEngine::new();
         let base = format(24.0);
         let bold = TextFormat {
-            variations: vec![FontVariation::new(*b"wght", 700.0)],
+            variations: vec![
+                FontVariation::new(*b"wght", 700.0),
+                FontVariation::new(*b"opsz", 48.0),
+                FontVariation::new(*b"GRAD", 50.0),
+            ],
             ..base.clone()
         };
         let regular = engine.shape("Variable", &base, None);

@@ -796,6 +796,7 @@ pub fn text_format(style: &TextStyle) -> TextFormat {
             .iter()
             .map(|variation| spes_text::FontVariation::new(variation.tag, variation.value))
             .collect(),
+        color: Some(style.color),
         decoration: spes_text::TextDecoration {
             underline: match style.decoration.underline {
                 UnderlineStyle::None => spes_text::UnderlineStyle::None,

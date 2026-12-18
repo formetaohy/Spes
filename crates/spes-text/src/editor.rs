@@ -1,10 +1,8 @@
-use crate::engine::{
-    ShapedDecoration, ShapedGlyph, TextEngine, TextFormat, alignment, collect_decorations, wrap,
-};
-use cosmic_text::{
-    Action, Buffer, Cursor, Edit, Editor, LayoutRun, Metrics, Motion, Selection, Shaping,
-};
+use crate::engine::{ShapeBrush, TextEngine, TextFormat, TextFormatPatch, convert_layout};
+use parley::editing::{Cursor, Selection};
+use parley::{Affinity, Layout};
 use spes_geometry::{Rect, Size};
+use std::ops::Range;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum EditorMotion {
@@ -23,40 +21,77 @@ pub enum EditorMotion {
 #[derive(Clone, Debug)]
 pub struct EditorLayout {
     pub size: Size,
-    pub glyphs: Vec<ShapedGlyph>,
-    pub decorations: Vec<ShapedDecoration>,
+    pub glyphs: Vec<crate::engine::ShapedGlyph>,
+    pub decorations: Vec<crate::engine::ShapedDecoration>,
     pub selection: Vec<Rect>,
     pub preedit: Vec<Rect>,
     pub caret: Option<Rect>,
 }
 
+#[derive(Clone, Debug, PartialEq)]
+struct StyledRange {
+    start: usize,
+    end: usize,
+    patch: TextFormatPatch,
+}
+
 pub struct TextEditor {
-    editor: Editor<'static>,
-    content: String,
     format: TextFormat,
+    content: String,
     width: Option<f32>,
-    preedit: Option<(Cursor, Cursor)>,
+    runs: Vec<StyledRange>,
+    layout: Option<Layout<ShapeBrush>>,
+    layout_dirty: bool,
+    anchor: usize,
+    focus: usize,
+    preedit: Option<Range<usize>>,
 }
 
 impl TextEditor {
     pub fn new(
-        engine: &mut TextEngine,
+        _engine: &mut TextEngine,
         text: &str,
         format: &TextFormat,
         width: Option<f32>,
     ) -> Self {
-        let editor = Editor::new(Buffer::new_empty(metrics(format)));
-        let mut editor_state = Self {
-            editor,
-            content: String::new(),
+        let content = text.to_string();
+        let runs = initial_runs(content.len());
+        let end = content.len();
+        Self {
             format: format.clone(),
+            content,
             width,
+            runs,
+            layout: None,
+            layout_dirty: true,
+            anchor: end,
+            focus: end,
+            preedit: None,
+        }
+    }
+
+    pub fn new_rich(
+        _engine: &mut TextEngine,
+        spans: &[(String, TextFormat)],
+        format: &TextFormat,
+        width: Option<f32>,
+    ) -> Self {
+        let content: String = spans.iter().map(|(text, _)| text.as_str()).collect();
+        let mut editor = Self {
+            format: format.clone(),
+            runs: initial_runs(content.len()),
+            content,
+            width,
+            layout: None,
+            layout_dirty: true,
+            anchor: 0,
+            focus: 0,
             preedit: None,
         };
-        editor_state.configure(engine, text);
-        editor_state.set_cursor_to_end();
-        editor_state.content = text.to_string();
-        editor_state
+        editor.set_rich_text(spans, format);
+        editor.anchor = editor.content.len();
+        editor.focus = editor.content.len();
+        editor
     }
 
     pub fn format(&self) -> &TextFormat {
@@ -72,177 +107,324 @@ impl TextEditor {
     }
 
     pub fn has_selection(&self) -> bool {
-        self.editor.selection_bounds().is_some()
+        self.anchor != self.focus
     }
 
-    pub fn set_text(&mut self, engine: &mut TextEngine, text: &str) -> bool {
+    pub fn selection_range(&self) -> Option<Range<usize>> {
+        (self.anchor != self.focus)
+            .then(|| self.anchor.min(self.focus)..self.anchor.max(self.focus))
+    }
+
+    pub fn formatted_spans(&self) -> Vec<(String, TextFormat)> {
+        self.runs
+            .iter()
+            .map(|run| {
+                let mut format = self.format.clone();
+                run.patch.apply(&mut format);
+                (self.content[run.start..run.end].to_string(), format)
+            })
+            .collect()
+    }
+
+    pub fn format_at(&self, index: usize) -> TextFormat {
+        let mut format = self.format.clone();
+        self.patch_at(index).apply(&mut format);
+        format
+    }
+
+    pub fn set_text(&mut self, _engine: &mut TextEngine, text: &str) -> bool {
         if self.content == text {
             return false;
         }
         self.preedit = None;
-        self.configure(engine, text);
-        self.set_cursor_to_end();
         self.content = text.to_string();
+        self.runs = initial_runs(self.content.len());
+        self.anchor = self.content.len();
+        self.focus = self.content.len();
+        self.layout_dirty = true;
         true
     }
 
-    pub fn set_format(&mut self, engine: &mut TextEngine, format: &TextFormat) {
+    pub fn set_rich_text(&mut self, spans: &[(String, TextFormat)], format: &TextFormat) -> bool {
+        let content: String = spans.iter().map(|(text, _)| text.as_str()).collect();
+        let mut runs = Vec::new();
+        let mut offset = 0;
+        for (text, span_format) in spans {
+            let end = offset + text.len();
+            if end > offset {
+                runs.push(StyledRange {
+                    start: offset,
+                    end,
+                    patch: TextFormatPatch::diff(format, span_format),
+                });
+            }
+            offset = end;
+        }
+        let runs = normalize_runs(runs, content.len());
+        let changed = self.content != content || self.runs != runs || self.format != *format;
+        let content_changed = self.content != content;
+        self.content = content;
+        self.runs = runs;
+        self.format = format.clone();
+        self.preedit = None;
+        if content_changed {
+            self.anchor = self.content.len();
+            self.focus = self.content.len();
+        } else {
+            self.anchor = self.anchor.min(self.content.len());
+            self.focus = self.focus.min(self.content.len());
+        }
+        self.layout_dirty = true;
+        changed
+    }
+
+    pub fn set_format(&mut self, _engine: &mut TextEngine, format: &TextFormat) {
         if &self.format == format {
             return;
         }
-        if self.preedit.is_some() {
-            self.cancel_preedit();
-        }
-        let cursor = self.editor.cursor();
-        let text = self.content.clone();
         self.format = format.clone();
-        self.configure(engine, &text);
-        self.restore_cursor(cursor);
-        self.content = text;
+        self.layout_dirty = true;
+    }
+
+    pub fn apply_patch(&mut self, patch: &TextFormatPatch) -> bool {
+        let Some(range) = self.selection_range() else {
+            return false;
+        };
+        let mut next = Vec::new();
+        for run in self.runs.drain(..) {
+            if run.end <= range.start || run.start >= range.end {
+                next.push(run);
+                continue;
+            }
+            if run.start < range.start {
+                next.push(StyledRange {
+                    start: run.start,
+                    end: range.start,
+                    patch: run.patch.clone(),
+                });
+            }
+            let mut merged = run.patch.clone();
+            merged.merge(patch);
+            next.push(StyledRange {
+                start: run.start.max(range.start),
+                end: run.end.min(range.end),
+                patch: merged,
+            });
+            if run.end > range.end {
+                next.push(StyledRange {
+                    start: range.end,
+                    end: run.end,
+                    patch: run.patch,
+                });
+            }
+        }
+        next.sort_by_key(|run| run.start);
+        self.runs = normalize_runs(next, self.content.len());
+        self.layout_dirty = true;
+        true
     }
 
     pub fn insert(&mut self, text: &str) -> bool {
         if text.is_empty() {
             return false;
         }
-        let before = self.content.clone();
-        self.editor.insert_string(text, None);
-        self.refresh();
-        self.content != before
+        let range = self.selection_range().unwrap_or(self.focus..self.focus);
+        self.preedit = None;
+        let start = range.start;
+        self.replace(start, range.end, text);
+        self.anchor = start + text.len();
+        self.focus = self.anchor;
+        true
     }
 
     pub fn backspace(&mut self, engine: &mut TextEngine) -> bool {
-        let before = self.content.clone();
-        self.editor
-            .action(&mut engine.font_system, Action::Backspace);
-        self.refresh();
-        self.content != before
+        if let Some(range) = self.selection_range() {
+            self.preedit = None;
+            self.replace(range.start, range.end, "");
+            self.anchor = range.start;
+            self.focus = range.start;
+            return true;
+        }
+        if self.focus == 0 {
+            return false;
+        }
+        self.ensure_layout(engine);
+        let previous = {
+            let layout = self.layout.as_ref().expect("the editor layout exists");
+            Cursor::from_byte_index(layout, self.focus, Affinity::Downstream)
+                .previous_visual(layout)
+                .index()
+        };
+        if previous == self.focus {
+            return false;
+        }
+        self.preedit = None;
+        self.replace(previous, self.focus, "");
+        self.anchor = previous;
+        self.focus = previous;
+        true
     }
 
     pub fn delete(&mut self, engine: &mut TextEngine) -> bool {
-        let before = self.content.clone();
-        self.editor.action(&mut engine.font_system, Action::Delete);
-        self.refresh();
-        self.content != before
+        if let Some(range) = self.selection_range() {
+            self.preedit = None;
+            self.replace(range.start, range.end, "");
+            self.anchor = range.start;
+            self.focus = range.start;
+            return true;
+        }
+        if self.focus >= self.content.len() {
+            return false;
+        }
+        self.ensure_layout(engine);
+        let next = {
+            let layout = self.layout.as_ref().expect("the editor layout exists");
+            Cursor::from_byte_index(layout, self.focus, Affinity::Downstream)
+                .next_visual(layout)
+                .index()
+        };
+        if next == self.focus {
+            return false;
+        }
+        self.preedit = None;
+        self.replace(self.focus, next, "");
+        true
     }
 
-    pub fn enter(&mut self, engine: &mut TextEngine) -> bool {
-        let before = self.content.clone();
-        self.editor.action(&mut engine.font_system, Action::Enter);
-        self.refresh();
-        self.content != before
+    pub fn enter(&mut self, _engine: &mut TextEngine) -> bool {
+        self.insert("\n")
     }
 
     pub fn move_cursor(&mut self, engine: &mut TextEngine, motion: EditorMotion, extend: bool) {
-        if extend {
-            if self.editor.selection() == Selection::None {
-                let anchor = self.editor.cursor();
-                self.editor.set_selection(Selection::Normal(anchor));
+        self.ensure_layout(engine);
+        let layout = self.layout.as_ref().expect("the editor layout exists");
+        let selection = Selection::new(
+            Cursor::from_byte_index(layout, self.anchor, Affinity::Downstream),
+            Cursor::from_byte_index(layout, self.focus, Affinity::Downstream),
+        );
+        let next = match motion {
+            EditorMotion::Left => selection.previous_visual(layout, extend),
+            EditorMotion::Right => selection.next_visual(layout, extend),
+            EditorMotion::Up => selection.previous_line(layout, extend),
+            EditorMotion::Down => selection.next_line(layout, extend),
+            EditorMotion::Home => selection.line_start(layout, extend),
+            EditorMotion::End => selection.line_end(layout, extend),
+            EditorMotion::WordLeft => selection.previous_visual_word(layout, extend),
+            EditorMotion::WordRight => selection.next_visual_word(layout, extend),
+            EditorMotion::BufferStart => {
+                let cursor = Cursor::from_byte_index(layout, 0, Affinity::Downstream);
+                if extend {
+                    selection.extend(cursor)
+                } else {
+                    Selection::new(cursor, cursor)
+                }
             }
-        } else {
-            self.editor.set_selection(Selection::None);
-        }
-        let motion = match motion {
-            EditorMotion::Left => Motion::Left,
-            EditorMotion::Right => Motion::Right,
-            EditorMotion::Up => Motion::Up,
-            EditorMotion::Down => Motion::Down,
-            EditorMotion::Home => Motion::Home,
-            EditorMotion::End => Motion::End,
-            EditorMotion::WordLeft => Motion::LeftWord,
-            EditorMotion::WordRight => Motion::RightWord,
-            EditorMotion::BufferStart => Motion::BufferStart,
-            EditorMotion::BufferEnd => Motion::BufferEnd,
+            EditorMotion::BufferEnd => {
+                let cursor =
+                    Cursor::from_byte_index(layout, self.content.len(), Affinity::Downstream);
+                if extend {
+                    selection.extend(cursor)
+                } else {
+                    Selection::new(cursor, cursor)
+                }
+            }
         };
-        self.editor
-            .action(&mut engine.font_system, Action::Motion(motion));
+        self.anchor = next.anchor().index();
+        self.focus = next.focus().index();
     }
 
     pub fn click(&mut self, engine: &mut TextEngine, x: f32, y: f32, width: f32) {
         self.set_width(width);
-        self.editor.action(
-            &mut engine.font_system,
-            Action::Click {
-                x: x.round() as i32,
-                y: y.round() as i32,
-            },
-        );
+        self.ensure_layout(engine);
+        let index = {
+            let layout = self.layout.as_ref().expect("the editor layout exists");
+            Cursor::from_point(layout, x, y).index()
+        };
+        self.anchor = index;
+        self.focus = index;
     }
 
     pub fn drag(&mut self, engine: &mut TextEngine, x: f32, y: f32, width: f32) {
         self.set_width(width);
-        self.editor.action(
-            &mut engine.font_system,
-            Action::Drag {
-                x: x.round() as i32,
-                y: y.round() as i32,
-            },
-        );
+        self.ensure_layout(engine);
+        let index = {
+            let layout = self.layout.as_ref().expect("the editor layout exists");
+            Cursor::from_point(layout, x, y).index()
+        };
+        self.focus = index;
     }
 
-    pub fn clear_selection(&mut self, engine: &mut TextEngine) {
-        self.editor.action(&mut engine.font_system, Action::Escape);
+    pub fn clear_selection(&mut self, _engine: &mut TextEngine) {
+        self.focus = self.anchor;
     }
 
     pub fn select_all(&mut self) {
-        let end = self.editor.with_buffer(|buffer| {
-            let line = buffer.lines.len().saturating_sub(1);
-            let index = buffer.lines.get(line).map_or(0, |line| line.text().len());
-            Cursor::new(line, index)
-        });
-        self.editor
-            .set_selection(Selection::Normal(Cursor::new(0, 0)));
-        self.editor.set_cursor(end);
+        self.anchor = 0;
+        self.focus = self.content.len();
+    }
+
+    pub fn select(&mut self, range: Range<usize>) {
+        assert!(
+            range.start <= range.end
+                && range.end <= self.content.len()
+                && self.content.is_char_boundary(range.start)
+                && self.content.is_char_boundary(range.end),
+            "the selection range lies on text boundaries"
+        );
+        self.anchor = range.start;
+        self.focus = range.end;
     }
 
     pub fn copy_selection(&self) -> Option<String> {
-        self.editor.copy_selection().filter(|text| !text.is_empty())
+        let range = self.selection_range()?;
+        self.content
+            .get(range)
+            .filter(|text| !text.is_empty())
+            .map(str::to_string)
     }
 
     pub fn cut_selection(&mut self) -> Option<String> {
         let selected = self.copy_selection()?;
-        self.editor.delete_selection();
-        self.refresh();
+        let range = self.selection_range().expect("the selection is non-empty");
+        self.preedit = None;
+        self.replace(range.start, range.end, "");
+        self.anchor = range.start;
+        self.focus = range.start;
         Some(selected)
     }
 
     pub fn set_preedit(&mut self, text: &str) {
-        if let Some((start, end)) = self.preedit {
-            self.editor.set_selection(Selection::None);
-            self.editor.delete_range(start, end);
-            self.editor.set_cursor(start);
-        } else if self.editor.selection_bounds().is_some() {
-            self.editor.delete_selection();
+        if let Some(range) = self.preedit.take() {
+            self.replace(range.start, range.end, "");
+            self.anchor = range.start;
+            self.focus = range.start;
+        } else if let Some(range) = self.selection_range() {
+            self.replace(range.start, range.end, "");
+            self.anchor = range.start;
+            self.focus = range.start;
         }
-        let start = self.editor.cursor();
+        let start = self.focus;
         if text.is_empty() {
-            self.preedit = None;
-            self.refresh();
             return;
         }
-        let end = self.editor.insert_at(start, text, None);
-        self.editor.set_cursor(end);
-        self.preedit = Some((start, end));
-        self.refresh();
+        self.replace(start, start, text);
+        self.focus = start + text.len();
+        self.anchor = self.focus;
+        self.preedit = Some(start..self.focus);
     }
 
     pub fn cancel_preedit(&mut self) -> bool {
-        let Some((start, end)) = self.preedit.take() else {
+        let Some(range) = self.preedit.take() else {
             return false;
         };
-        self.editor.set_selection(Selection::None);
-        self.editor.delete_range(start, end);
-        self.editor.set_cursor(start);
-        self.refresh();
+        self.replace(range.start, range.end, "");
+        self.anchor = range.start;
+        self.focus = range.start;
         true
     }
 
     pub fn finish_preedit(&mut self) -> bool {
-        let had = self.preedit.take().is_some();
-        if had {
-            self.refresh();
-        }
-        had
+        self.preedit.take().is_some()
     }
 
     pub fn layout(
@@ -257,153 +439,190 @@ impl TextEditor {
             self.set_text(engine, expected);
         }
         if self.width != width {
-            self.set_width_option(width);
+            self.width = width;
+            self.layout_dirty = true;
         }
-        self.editor.shape_as_needed(&mut engine.font_system, false);
-        let cursor = self.editor.cursor();
-        let selection = self.editor.selection_bounds();
-        let preedit = self.preedit;
-        let mut result = EditorLayout {
-            size: Size::ZERO,
-            glyphs: Vec::new(),
-            decorations: Vec::new(),
-            selection: Vec::new(),
-            preedit: Vec::new(),
-            caret: None,
-        };
-        let format = self.format.clone();
-        let formats = [&format];
-        self.editor.with_buffer(|buffer| {
-            let fallback_width = buffer.size().0.unwrap_or(0.0);
-            for run in buffer.layout_runs() {
-                result.size.width = result.size.width.max(run.line_w);
-                result.size.height = result.size.height.max(run.line_top + run.line_height);
-                for glyph in run.glyphs {
-                    result.glyphs.push(ShapedGlyph {
-                        glyph: glyph.clone(),
-                        line_y: run.line_y,
-                    });
-                }
-                result
-                    .decorations
-                    .extend(collect_decorations(&run, &formats));
-                if let Some((start, end)) = selection {
-                    append_highlights(&mut result.selection, &run, start, end, fallback_width);
-                }
-                if let Some((start, end)) = preedit {
-                    append_highlights(&mut result.preedit, &run, start, end, fallback_width);
-                }
-                if run.line_i == cursor.line
-                    && result.caret.is_none()
-                    && let Some(x) = run.cursor_position(&cursor)
-                {
-                    result.caret = Some(Rect::new(x, run.line_top, 1.0, run.line_height));
-                }
-            }
+        self.ensure_layout(engine);
+        let layout = self.layout.as_ref().expect("the editor layout exists");
+        let shaped = convert_layout(layout);
+        let selection = Selection::new(
+            Cursor::from_byte_index(layout, self.anchor, Affinity::Downstream),
+            Cursor::from_byte_index(layout, self.focus, Affinity::Downstream),
+        );
+        let mut selection_rects = Vec::new();
+        selection.geometry_with(layout, |rect, _| {
+            selection_rects.push(rect_from_bbox(rect));
         });
-        result
+        let mut preedit_rects = Vec::new();
+        if let Some(range) = self.preedit.clone() {
+            let preedit = Selection::new(
+                Cursor::from_byte_index(layout, range.start, Affinity::Downstream),
+                Cursor::from_byte_index(layout, range.end, Affinity::Downstream),
+            );
+            preedit.geometry_with(layout, |rect, _| {
+                preedit_rects.push(rect_from_bbox(rect));
+            });
+        }
+        let caret = rect_from_bbox(selection.focus().geometry(layout, 1.0));
+        EditorLayout {
+            size: shaped.size,
+            glyphs: shaped.glyphs,
+            decorations: shaped.decorations,
+            selection: selection_rects,
+            preedit: preedit_rects,
+            caret: Some(caret),
+        }
     }
 
-    fn configure(&mut self, engine: &mut TextEngine, text: &str) {
-        let metrics = metrics(&self.format);
-        let family = engine.resolve_family(self.format.family.as_deref());
-        let attrs = engine.attrs(&self.format, &family);
-        let wrap = wrap(self.format.wrap);
-        let alignment = alignment(self.format.align);
-        let width = self.width;
-        self.editor.with_buffer_mut(|buffer| {
-            buffer.set_metrics(metrics);
-            buffer.set_size(width, None);
-            buffer.set_wrap(wrap);
-            buffer.set_text(text, &attrs, Shaping::Advanced, alignment);
-        });
+    fn ensure_layout(&mut self, engine: &mut TextEngine) {
+        if !self.layout_dirty && self.layout.is_some() {
+            return;
+        }
+        self.layout_dirty = false;
+        let spans: Vec<(String, TextFormat)> = if self.content.is_empty() {
+            vec![(String::new(), self.format.clone())]
+        } else {
+            self.runs
+                .iter()
+                .map(|run| {
+                    let mut format = self.format.clone();
+                    run.patch.apply(&mut format);
+                    (self.content[run.start..run.end].to_string(), format)
+                })
+                .collect()
+        };
+        let borrowed: Vec<(&str, &TextFormat)> = spans
+            .iter()
+            .map(|(text, format)| (text.as_str(), format))
+            .collect();
+        self.layout = Some(engine.build_layout(&borrowed, self.width));
     }
 
     fn set_width(&mut self, width: f32) {
-        self.set_width_option(Some(width));
-    }
-
-    fn set_width_option(&mut self, width: Option<f32>) {
-        if self.width == width {
-            return;
+        let next = Some(width);
+        if self.width != next {
+            self.width = next;
+            self.layout_dirty = true;
         }
-        self.width = width;
-        self.editor
-            .with_buffer_mut(|buffer| buffer.set_size(width, None));
     }
 
-    fn refresh(&mut self) {
-        self.content = self.editor.with_buffer(|buffer| {
-            let mut text = String::new();
-            for (index, line) in buffer.lines.iter().enumerate() {
-                if index > 0 {
-                    text.push('\n');
-                }
-                text.push_str(line.text());
+    fn patch_at(&self, index: usize) -> TextFormatPatch {
+        if self.runs.is_empty() {
+            return TextFormatPatch::default();
+        }
+        let index = index.min(self.content.len());
+        if index == 0 {
+            return self.runs[0].patch.clone();
+        }
+        let target = index;
+        for run in &self.runs {
+            if run.start < target && target <= run.end {
+                return run.patch.clone();
             }
-            text
-        });
+        }
+        self.runs
+            .last()
+            .expect("the editor has style runs")
+            .patch
+            .clone()
     }
 
-    fn set_cursor_to_end(&mut self) {
-        let end = self.editor.with_buffer(|buffer| {
-            let line = buffer.lines.len().saturating_sub(1);
-            let index = buffer.lines.get(line).map_or(0, |line| line.text().len());
-            Cursor::new(line, index)
-        });
-        self.editor.set_cursor(end);
-        self.editor.set_selection(Selection::None);
-    }
-
-    fn restore_cursor(&mut self, cursor: Cursor) {
-        let cursor = self.editor.with_buffer(|buffer| {
-            if buffer.lines.is_empty() {
-                return Cursor::default();
+    fn replace(&mut self, start: usize, end: usize, text: &str) {
+        assert!(
+            start <= end && end <= self.content.len(),
+            "the replaced range lies within the text"
+        );
+        let inherited = self.patch_at(start);
+        let removed = end - start;
+        let inserted = text.len();
+        let new_len = self.content.len() - removed + inserted;
+        self.content.replace_range(start..end, text);
+        let mut next = Vec::new();
+        for run in self.runs.drain(..) {
+            if run.end <= start {
+                next.push(run);
+                continue;
             }
-            let line = cursor.line.min(buffer.lines.len() - 1);
-            let text = buffer.lines[line].text();
-            let mut index = cursor.index.min(text.len());
-            while !text.is_char_boundary(index) {
-                index -= 1;
+            if run.start >= end {
+                next.push(StyledRange {
+                    start: run.start - removed + inserted,
+                    end: run.end - removed + inserted,
+                    patch: run.patch,
+                });
+                continue;
             }
-            Cursor::new(line, index)
-        });
-        self.editor.set_cursor(cursor);
-        self.editor.set_selection(Selection::None);
+            if run.start < start {
+                next.push(StyledRange {
+                    start: run.start,
+                    end: start,
+                    patch: run.patch.clone(),
+                });
+            }
+            if run.end > end {
+                next.push(StyledRange {
+                    start: start + inserted,
+                    end: run.end - removed + inserted,
+                    patch: run.patch,
+                });
+            }
+        }
+        if inserted > 0 {
+            next.push(StyledRange {
+                start,
+                end: start + inserted,
+                patch: inherited,
+            });
+        }
+        next.sort_by_key(|run| run.start);
+        self.runs = normalize_runs(next, new_len);
+        self.layout_dirty = true;
     }
 }
 
-fn metrics(format: &TextFormat) -> Metrics {
-    Metrics::new(
-        format.size,
-        format.line_height.unwrap_or(format.size * 1.25),
-    )
+fn initial_runs(len: usize) -> Vec<StyledRange> {
+    if len == 0 {
+        Vec::new()
+    } else {
+        vec![StyledRange {
+            start: 0,
+            end: len,
+            patch: TextFormatPatch::default(),
+        }]
+    }
 }
 
-fn append_highlights(
-    output: &mut Vec<Rect>,
-    run: &LayoutRun<'_>,
-    start: Cursor,
-    end: Cursor,
-    fallback_width: f32,
-) {
-    let highlights: Vec<(f32, f32)> = run.highlight(start, end).collect();
-    if highlights.is_empty() {
-        if run.glyphs.is_empty()
-            && run.line_i >= start.line
-            && run.line_i <= end.line
-            && (start.line != end.line || start.index != end.index)
+fn normalize_runs(mut runs: Vec<StyledRange>, len: usize) -> Vec<StyledRange> {
+    runs.retain(|run| run.start < run.end);
+    if len == 0 {
+        assert!(runs.is_empty(), "empty text carries no style runs");
+        return runs;
+    }
+    runs.sort_by_key(|run| run.start);
+    let mut out: Vec<StyledRange> = Vec::new();
+    let mut cursor = 0;
+    for run in runs {
+        assert_eq!(
+            run.start, cursor,
+            "style runs cover the text without gaps or overlaps"
+        );
+        if let Some(last) = out.last_mut()
+            && last.patch == run.patch
         {
-            output.push(Rect::new(
-                0.0,
-                run.line_top,
-                fallback_width.max(run.line_w).max(1.0),
-                run.line_height,
-            ));
+            last.end = run.end;
+        } else {
+            out.push(run);
         }
-        return;
+        cursor = out.last().expect("a run was pushed").end;
     }
-    for (x, width) in highlights {
-        output.push(Rect::new(x, run.line_top, width, run.line_height));
-    }
+    assert_eq!(cursor, len, "style runs cover the whole text");
+    out
+}
+
+fn rect_from_bbox(bbox: parley::BoundingBox) -> Rect {
+    Rect::new(
+        bbox.x0 as f32,
+        bbox.y0 as f32,
+        (bbox.x1 - bbox.x0) as f32,
+        (bbox.y1 - bbox.y0) as f32,
+    )
 }

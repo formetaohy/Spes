@@ -32,6 +32,7 @@ pub struct WindowOptions {
     pub title: String,
     pub width: u32,
     pub height: u32,
+    pub debug_stats: bool,
 }
 
 impl Default for WindowOptions {
@@ -40,6 +41,7 @@ impl Default for WindowOptions {
             title: "Spes".to_string(),
             width: 800,
             height: 600,
+            debug_stats: false,
         }
     }
 }
@@ -77,6 +79,7 @@ struct Runtime<A: Application> {
     modifiers: ModifiersState,
     cursor: Point,
     last_frame: Instant,
+    smoothed_frame_nanos: f64,
     ime_allowed: bool,
 }
 
@@ -104,6 +107,7 @@ pub fn run(application: impl Application, options: WindowOptions) {
         modifiers: ModifiersState::empty(),
         cursor: Point::ZERO,
         last_frame: Instant::now(),
+        smoothed_frame_nanos: 0.0,
         ime_allowed: false,
     };
     event_loop
@@ -282,16 +286,18 @@ impl<A: Application> Runtime<A> {
         self.emit(produced);
     }
 
-    fn render_frame(&mut self, window: &Window) -> FrameOutcome {
+    fn render_frame(&mut self, window: &Window, frame_nanos: u64) -> FrameOutcome {
         let physical = window.inner_size();
         if physical.width == 0 || physical.height == 0 {
             return FrameOutcome::Skipped;
         }
         let Self {
             application,
+            options,
             gpu,
             surface,
             renderer,
+            smoothed_frame_nanos,
             ..
         } = self;
         let gpu = gpu.as_ref().expect("the gpu is initialized");
@@ -303,6 +309,35 @@ impl<A: Application> Runtime<A> {
                     .texture
                     .create_view(&wgpu::TextureViewDescriptor::default());
                 let ui = application.ui();
+                if options.debug_stats {
+                    let stats = renderer.stats();
+                    let gpu = stats.gpu;
+                    let gpu_timing = if gpu.timestamp_valid {
+                        format!(
+                            "gpu {:.3} ms  compute {:.3}  layers {:.3}  present {:.3}",
+                            gpu.total_nanos as f64 / 1e6,
+                            gpu.compute_nanos as f64 / 1e6,
+                            gpu.layer_nanos as f64 / 1e6,
+                            gpu.present_nanos as f64 / 1e6,
+                        )
+                    } else {
+                        "gpu timing unavailable".to_string()
+                    };
+                    let text = format!(
+                        "frame {:.2} ms  smooth {:.2} ms  cpu encode {:.3} ms\n{}\ninstances {}  batches {}  layers {}  draw calls {}\ngpu visible {}  drawn {}",
+                        frame_nanos as f64 / 1e6,
+                        *smoothed_frame_nanos / 1e6,
+                        stats.cpu_encode_nanos as f64 / 1e6,
+                        gpu_timing,
+                        stats.instances,
+                        stats.batches,
+                        stats.layers,
+                        stats.draw_calls,
+                        gpu.visible_instances,
+                        gpu.drawn_instances,
+                    );
+                    ui.debug_overlay(Some(&text));
+                }
                 renderer.render_with_images(
                     gpu,
                     &view,
@@ -314,7 +349,10 @@ impl<A: Application> Runtime<A> {
                         images: Some(ui.image_atlas()),
                     },
                 );
-                application.frame(renderer.stats());
+                let mut stats = renderer.stats().clone();
+                stats.frame_nanos = frame_nanos;
+                stats.smoothed_frame_nanos = *smoothed_frame_nanos;
+                application.frame(&stats);
                 gpu.queue().present(frame);
                 FrameOutcome::Rendered
             }
@@ -334,12 +372,18 @@ impl<A: Application> Runtime<A> {
         let now = Instant::now();
         let seconds = now.duration_since(self.last_frame).as_secs_f32();
         self.last_frame = now;
+        let frame_nanos = (f64::from(seconds) * 1e9).round() as u64;
+        if self.smoothed_frame_nanos == 0.0 {
+            self.smoothed_frame_nanos = frame_nanos as f64;
+        } else {
+            self.smoothed_frame_nanos = self.smoothed_frame_nanos * 0.9 + frame_nanos as f64 * 0.1;
+        }
         let animating = {
             let ui = self.application.ui();
             ui.update();
             ui.advance(seconds)
         };
-        match self.render_frame(&window) {
+        match self.render_frame(&window, frame_nanos) {
             FrameOutcome::Rendered => {}
             FrameOutcome::Outdated => {
                 if let (Some(surface), Some(gpu)) = (self.surface.as_mut(), self.gpu.as_ref()) {

@@ -865,23 +865,11 @@ impl Brush<'_> {
             .map(|(span, format)| (span.text.as_str(), format))
             .collect();
         let shaped = self.text.shape_spans(&runs, Some(content_rect.size.width));
-        let colors: Vec<Color> = draw
-            .spans
-            .iter()
-            .map(|span| span.style.color.unwrap_or(draw.color))
-            .collect();
         for glyph in &shaped.glyphs {
-            let color = colors
-                .get(glyph.glyph.metadata)
-                .copied()
-                .unwrap_or(draw.color);
-            self.glyph(glyph, color, content_rect.origin, draw.clip);
+            self.glyph(glyph, draw.color, content_rect.origin, draw.clip);
         }
         for decoration in &shaped.decorations {
-            let color = decoration
-                .color
-                .or_else(|| colors.get(decoration.metadata).copied())
-                .unwrap_or(draw.color);
+            let color = decoration.color.unwrap_or(draw.color);
             self.decoration(decoration, color, content_rect.origin, draw.clip);
         }
     }
@@ -963,14 +951,15 @@ impl Brush<'_> {
         }
     }
 
-    fn glyph(&mut self, glyph: &ShapedGlyph, color: Color, origin: Point, clip: ClipState) {
-        let physical = glyph.glyph.physical((0.0, glyph.line_y), self.scale);
-        let entry = self.atlas.glyph(self.text, physical.cache_key);
+    fn glyph(&mut self, glyph: &ShapedGlyph, fallback: Color, origin: Point, clip: ClipState) {
+        let physical = glyph.physical(self.scale);
+        let entry = self.atlas.glyph(self.text, physical.key);
         if entry.width == 0 || entry.height == 0 {
             return;
         }
-        let x = origin.x + (physical.x + entry.left) as f32 / self.scale;
-        let y = origin.y + (physical.y - entry.top) as f32 / self.scale;
+        let color = glyph.color.unwrap_or(fallback);
+        let x = origin.x + (physical.x + entry.left as f32) / self.scale;
+        let y = origin.y + (physical.y - entry.top as f32) / self.scale;
         let width = entry.width as f32 / self.scale;
         let height = entry.height as f32 / self.scale;
         let rect = [x, y, width, height];

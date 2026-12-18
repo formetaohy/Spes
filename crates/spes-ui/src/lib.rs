@@ -14,14 +14,14 @@ use animation::VisualAnimation;
 use dependencies::DependencyIndex;
 use lists::ListView;
 use scroll::ScrollState;
-use spes_data::{Path, Store, Value, resolve_path};
+use spes_data::{Path, Store, Template, Value, resolve_path};
 use spes_document::{
     Display, Document, DocumentChange, NodeId, Overflow, ResolvedNode, Role, StateFlags,
     Transition, VisualStyle,
 };
-use spes_geometry::{Point, Rect, Size};
+use spes_geometry::{Corners, Edges, Point, Rect, Size};
 use spes_image::{ImageAtlas, ImageSource, ImageStore};
-use spes_layout::{LayoutEngine, text_format};
+use spes_layout::{LayoutEngine, text_format, text_format_with_patch};
 use spes_paint::{PaintInput, Painter, Scene};
 use spes_text::{GlyphAtlas, TextEditor, TextEngine};
 use std::collections::{HashMap, HashSet};
@@ -70,6 +70,7 @@ pub struct Ui {
     lists: HashMap<NodeId, ListView>,
     events: Vec<UiEvent>,
     ime_preedit: Option<(String, Option<(usize, usize)>)>,
+    debug_overlay: Option<NodeId>,
 }
 
 impl Ui {
@@ -114,6 +115,7 @@ impl Ui {
             lists: HashMap::new(),
             events: Vec::new(),
             ime_preedit: None,
+            debug_overlay: None,
         };
         ui.initialize_lists();
         ui.rebuild();
@@ -223,7 +225,13 @@ impl Ui {
                         self.animations.remove(id);
                         self.editors.remove(id);
                         self.scrolls.remove(id);
-                        self.lists.remove(id);
+                        if let Some(mut view) = self.lists.remove(id) {
+                            for root in view.take_recycled() {
+                                if self.document.contains(root) {
+                                    self.document.discard_list_item(root);
+                                }
+                            }
+                        }
                         if self.hovered == Some(*id) {
                             self.hovered = None;
                         }
@@ -280,22 +288,35 @@ impl Ui {
         let ids = self.document.preorder();
         let mut scroll_updated = false;
         for id in &ids {
-            let Some((editable, text, format, scroll)) = self.resolved.get(id).map(|resolved| {
-                (
-                    self.document.node(*id).role() == Role::TextInput,
-                    resolved.text.clone().unwrap_or_default(),
-                    text_format(&resolved.style.text),
-                    resolved.style.overflow == Overflow::Scroll,
-                )
-            }) else {
+            let Some((editable, text, rich, format, scroll)) =
+                self.resolved.get(id).map(|resolved| {
+                    let base = &resolved.style.text;
+                    let rich = resolved
+                        .spans
+                        .iter()
+                        .map(|span| (span.text.clone(), text_format_with_patch(base, &span.style)))
+                        .collect::<Vec<_>>();
+                    (
+                        self.document.node(*id).role() == Role::TextInput,
+                        resolved.text.clone().unwrap_or_default(),
+                        rich,
+                        text_format(base),
+                        resolved.style.overflow == Overflow::Scroll,
+                    )
+                })
+            else {
                 continue;
             };
             if editable {
                 if !self.editors.contains_key(id) {
-                    let editor = TextEditor::new(&mut self.text, &text, &format, None);
+                    let editor = if rich.is_empty() {
+                        TextEditor::new(&mut self.text, &text, &format, None)
+                    } else {
+                        TextEditor::new_rich(&mut self.text, &rich, &format, None)
+                    };
                     self.editors.insert(*id, editor);
                 } else {
-                    self.sync_editor(*id, &text, &format, false);
+                    self.sync_editor(*id, &text, &rich, &format, false);
                 }
             }
             if scroll {
@@ -333,11 +354,16 @@ impl Ui {
         &mut self,
         id: NodeId,
         text: &str,
+        rich: &[(String, spes_text::TextFormat)],
         format: &spes_text::TextFormat,
         external: bool,
     ) {
         let Some(editor) = self.editors.get_mut(&id) else {
-            let editor = TextEditor::new(&mut self.text, text, format, None);
+            let editor = if rich.is_empty() {
+                TextEditor::new(&mut self.text, text, format, None)
+            } else {
+                TextEditor::new_rich(&mut self.text, rich, format, None)
+            };
             self.editors.insert(id, editor);
             return;
         };
@@ -345,8 +371,12 @@ impl Ui {
             if editor.cancel_preedit() {
                 self.ime_preedit = None;
             }
-            editor.set_format(&mut self.text, format);
-            editor.set_text(&mut self.text, text);
+            if rich.is_empty() {
+                editor.set_format(&mut self.text, format);
+                editor.set_text(&mut self.text, text);
+            } else {
+                editor.set_rich_text(rich, format);
+            }
             return;
         }
         editor.set_format(&mut self.text, format);
@@ -354,7 +384,11 @@ impl Ui {
             return;
         }
         if editor.content() != text {
-            editor.set_text(&mut self.text, text);
+            if rich.is_empty() {
+                editor.set_text(&mut self.text, text);
+            } else {
+                editor.set_rich_text(rich, format);
+            }
         }
     }
 
@@ -493,6 +527,16 @@ impl Ui {
         let validation_changed = old.validation_error != resolved.validation_error;
         let scene_changed = old != resolved;
         let text_value = resolved.text.clone().unwrap_or_default();
+        let rich = resolved
+            .spans
+            .iter()
+            .map(|span| {
+                (
+                    span.text.clone(),
+                    text_format_with_patch(&resolved.style.text, &span.style),
+                )
+            })
+            .collect::<Vec<_>>();
         let format = text_format(&resolved.style.text);
         let validation_event = validation_changed.then(|| UiEvent::ValidationChanged {
             node: id,
@@ -502,7 +546,7 @@ impl Ui {
         self.resolved.insert(id, resolved);
         self.dependencies.replace(id, dependencies);
         if is_text_input {
-            self.sync_editor(id, &text_value, &format, text_changed);
+            self.sync_editor(id, &text_value, &rich, &format, text_changed);
         }
         if let Some(event) = validation_event {
             self.events.push(event);
@@ -1137,6 +1181,71 @@ impl Ui {
         true
     }
 
+    pub fn style_selection(&mut self, patch: spes_document::TextStylePatch) -> bool {
+        self.update();
+        let Some(id) = self.focused.filter(|id| self.is_editable_enabled(*id)) else {
+            return false;
+        };
+        self.apply_editor_patch(id, &patch)
+    }
+
+    pub fn selected_spans(&self) -> Option<Vec<(String, spes_text::TextFormat)>> {
+        self.focused
+            .and_then(|id| self.editors.get(&id))
+            .map(TextEditor::formatted_spans)
+    }
+
+    pub(crate) fn apply_editor_patch(
+        &mut self,
+        id: NodeId,
+        patch: &spes_document::TextStylePatch,
+    ) -> bool {
+        let converted = text_format_patch(patch);
+        let Some(editor) = self.editors.get_mut(&id) else {
+            return false;
+        };
+        if !editor.apply_patch(&converted) {
+            return false;
+        }
+        self.refresh_editor_scene();
+        true
+    }
+
+    pub(crate) fn toggle_selection_style(&mut self, id: NodeId, shortcut: char) -> bool {
+        let Some(editor) = self.editors.get(&id) else {
+            return false;
+        };
+        let index = editor
+            .selection_range()
+            .map_or(editor.format_at(0), |range| editor.format_at(range.start));
+        let patch = match shortcut {
+            'b' => spes_document::TextStylePatch {
+                weight: Some(if index.weight >= 700 { 400 } else { 700 }),
+                ..spes_document::TextStylePatch::default()
+            },
+            'i' => spes_document::TextStylePatch {
+                style: Some(match index.style {
+                    spes_text::FontStyle::Italic => spes_document::FontStyle::Normal,
+                    _ => spes_document::FontStyle::Italic,
+                }),
+                ..spes_document::TextStylePatch::default()
+            },
+            'u' => spes_document::TextStylePatch {
+                decoration: Some(spes_document::TextDecoration {
+                    underline: match index.decoration.underline {
+                        spes_text::UnderlineStyle::None => spes_document::UnderlineStyle::Single,
+                        _ => spes_document::UnderlineStyle::None,
+                    },
+                    strikethrough: index.decoration.strikethrough,
+                    overline: index.decoration.overline,
+                }),
+                ..spes_document::TextStylePatch::default()
+            },
+            _ => return false,
+        };
+        self.apply_editor_patch(id, &patch)
+    }
+
     pub fn take_events(&mut self) -> Vec<UiEvent> {
         std::mem::take(&mut self.events)
     }
@@ -1335,6 +1444,61 @@ impl Ui {
         )
     }
 
+    pub fn debug_overlay(&mut self, text: Option<&str>) {
+        if let Some(text) = text {
+            let template = Template::literal(text);
+            if let Some(id) = self.debug_overlay {
+                if !self.document.contains(id) {
+                    self.debug_overlay = None;
+                } else if self.document.node(id).text() != Some(&template) {
+                    self.document.set_text(id, template.clone());
+                } else {
+                    return;
+                }
+            }
+            if self.debug_overlay.is_none() {
+                let style = spes_document::Style {
+                    position: spes_document::Position::Absolute,
+                    inset: spes_document::Insets {
+                        left: spes_document::Dimension::Length(8.0),
+                        top: spes_document::Dimension::Length(8.0),
+                        ..spes_document::Insets::default()
+                    },
+                    padding: Edges::new(6.0, 10.0, 6.0, 10.0),
+                    background: spes_document::Background::Solid(spes_color::Color::from_rgba8(
+                        0, 0, 0, 180,
+                    )),
+                    radius: Corners {
+                        top_left: 4.0,
+                        top_right: 4.0,
+                        bottom_right: 4.0,
+                        bottom_left: 4.0,
+                    },
+                    text: spes_document::TextStyle {
+                        color: spes_color::Color::from_rgba8(255, 255, 255, 255),
+                        size: 12.0,
+                        line_height: Some(16.0),
+                        family: Some("monospace".to_string()),
+                        ..spes_document::TextStyle::default()
+                    },
+                    width: spes_document::Dimension::Auto,
+                    height: spes_document::Dimension::Auto,
+                    ..spes_document::Style::default()
+                };
+                let node = spes_document::Node::new_text(None, template).with_style(style);
+                let root = self.document.root();
+                let id = self.document.add_node(root, node);
+                self.debug_overlay = Some(id);
+            }
+            self.update();
+        } else if let Some(id) = self.debug_overlay.take()
+            && self.document.contains(id)
+        {
+            self.document.remove_node(id);
+            self.update();
+        }
+    }
+
     pub fn semantic_action(&mut self, id: NodeId, action: SemanticAction) -> Option<UiEvent> {
         self.update();
         let resolved = self
@@ -1407,6 +1571,59 @@ impl Ui {
     }
 }
 
+fn text_format_patch(patch: &spes_document::TextStylePatch) -> spes_text::TextFormatPatch {
+    spes_text::TextFormatPatch {
+        family: patch.family.clone(),
+        size: patch.size,
+        line_height: patch.line_height,
+        weight: patch.weight,
+        style: patch.style.map(|style| match style {
+            spes_document::FontStyle::Normal => spes_text::FontStyle::Normal,
+            spes_document::FontStyle::Italic => spes_text::FontStyle::Italic,
+            spes_document::FontStyle::Oblique => spes_text::FontStyle::Oblique,
+        }),
+        stretch: patch.stretch.map(|stretch| match stretch {
+            spes_document::FontStretch::UltraCondensed => spes_text::FontStretch::UltraCondensed,
+            spes_document::FontStretch::ExtraCondensed => spes_text::FontStretch::ExtraCondensed,
+            spes_document::FontStretch::Condensed => spes_text::FontStretch::Condensed,
+            spes_document::FontStretch::SemiCondensed => spes_text::FontStretch::SemiCondensed,
+            spes_document::FontStretch::Normal => spes_text::FontStretch::Normal,
+            spes_document::FontStretch::SemiExpanded => spes_text::FontStretch::SemiExpanded,
+            spes_document::FontStretch::Expanded => spes_text::FontStretch::Expanded,
+            spes_document::FontStretch::ExtraExpanded => spes_text::FontStretch::ExtraExpanded,
+            spes_document::FontStretch::UltraExpanded => spes_text::FontStretch::UltraExpanded,
+        }),
+        features: patch.features.as_ref().map(|features| {
+            features
+                .iter()
+                .map(|feature| spes_text::FontFeature {
+                    tag: feature.tag,
+                    value: feature.value,
+                })
+                .collect()
+        }),
+        variations: patch.variations.as_ref().map(|variations| {
+            variations
+                .iter()
+                .map(|variation| spes_text::FontVariation::new(variation.tag, variation.value))
+                .collect()
+        }),
+        decoration: patch
+            .decoration
+            .map(|decoration| spes_text::TextDecoration {
+                underline: match decoration.underline {
+                    spes_document::UnderlineStyle::None => spes_text::UnderlineStyle::None,
+                    spes_document::UnderlineStyle::Single => spes_text::UnderlineStyle::Single,
+                    spes_document::UnderlineStyle::Double => spes_text::UnderlineStyle::Double,
+                },
+                strikethrough: decoration.strikethrough,
+                overline: decoration.overline,
+            }),
+        decoration_color: patch.decoration_color,
+        color: patch.color,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1474,6 +1691,25 @@ mod tests {
         top = 80
         background = "#333333"
         "##;
+
+    #[test]
+    fn debug_overlay_renders_updates_and_removes_stats_view() {
+        let mut ui = Ui::from_toml(DOCUMENT, Size::new(200.0, 100.0));
+        let generation = ui.generation();
+        ui.debug_overlay(Some("frame 1.00 ms"));
+        assert!(ui.generation() > generation);
+        assert!(!ui.scene().is_empty());
+        let generation = ui.generation();
+        ui.debug_overlay(Some("frame 1.00 ms"));
+        assert_eq!(ui.generation(), generation);
+        let generation = ui.generation();
+        ui.debug_overlay(Some("frame 2.00 ms"));
+        assert!(ui.generation() > generation);
+        ui.debug_overlay(None);
+        let generation = ui.generation();
+        ui.debug_overlay(None);
+        assert_eq!(ui.generation(), generation);
+    }
 
     #[test]
     fn resolves_data_and_lays_out() {
@@ -2007,6 +2243,81 @@ mod tests {
     }
 
     #[test]
+    fn text_input_styles_selection_ranges_and_preserves_rich_spans() {
+        let source = r##"
+            [data]
+            name = "Hello world"
+
+            [ui]
+            width = 240
+            height = 120
+
+            [[ui.children]]
+            name = "field"
+            role = "text_input"
+            text = "{name}"
+            width = 180
+            height = 30
+            position = "absolute"
+            left = 10
+            top = 10
+            color = "#ffffff"
+            font_size = 18
+            background = "#000000"
+            pointer = true
+            focusable = true
+            "##;
+        let mut ui = Ui::from_toml(source, Size::new(240.0, 120.0));
+        let field = ui.document().find("field").unwrap();
+        ui.set_focus(Some(field));
+        assert!(ui.select_all());
+        let accent = spes_color::Color::from_hex("#ff0000");
+        assert!(ui.style_selection(spes_document::TextStylePatch {
+            color: Some(accent),
+            weight: Some(700),
+            variations: Some(vec![spes_document::FontVariation {
+                tag: *b"GRAD",
+                value: 40.0,
+            }]),
+            ..spes_document::TextStylePatch::default()
+        }));
+        let spans = ui.selected_spans().unwrap();
+        assert_eq!(spans.len(), 1);
+        assert_eq!(spans[0].0, "Hello world");
+        assert_eq!(spans[0].1.weight, 700);
+        assert_eq!(spans[0].1.color, Some(accent));
+        assert_eq!(
+            spans[0].1.variations,
+            vec![spes_text::FontVariation::new(*b"GRAD", 40.0)]
+        );
+        assert!(!ui.scene().is_empty());
+        assert!(ui.select_all());
+        let ctrl_b = KeyInput::new(Key::Character("b".into()), KeyState::Pressed).with_modifiers(
+            Modifiers {
+                control: true,
+                ..Modifiers::default()
+            },
+        );
+        assert_eq!(ui.key(ctrl_b), None);
+        let spans = ui.selected_spans().unwrap();
+        assert_eq!(spans[0].1.weight, 400);
+        ui.select_all();
+        let ctrl_u = KeyInput::new(Key::Character("u".into()), KeyState::Pressed).with_modifiers(
+            Modifiers {
+                control: true,
+                ..Modifiers::default()
+            },
+        );
+        assert_eq!(ui.key(ctrl_u), None);
+        let spans = ui.selected_spans().unwrap();
+        assert_eq!(
+            spans[0].1.decoration.underline,
+            spes_text::UnderlineStyle::Single
+        );
+        assert!(!ui.scene().is_empty());
+    }
+
+    #[test]
     fn text_input_edits_store_with_selection_ime_and_clipboard() {
         let source = r##"
             [data]
@@ -2363,6 +2674,176 @@ mod tests {
     }
 
     #[test]
+    fn variable_height_list_measures_keys_anchors_and_recycles() {
+        let mut source = String::from(
+            r##"
+            [data]
+            items = []
+
+            [ui]
+            width = 140
+            height = 100
+
+            [[ui.children]]
+            name = "list"
+            direction = "column"
+            width = 140
+            height = 100
+            overflow = "scroll"
+            for_each = "items"
+            item_key = "id"
+
+            [[ui.children.children]]
+            width = "100%"
+            direction = "column"
+            padding = 2
+
+            [[ui.children.children.children]]
+            width = "100%"
+            text = "{item.title}"
+            font_size = 16
+            line_height = 20
+            color = "#ffffff"
+            "##,
+        );
+        source = source.replace(
+            "items = []",
+            &format!(
+                "items = [{}]",
+                (0..30)
+                    .map(|index| {
+                        let title = if index % 3 == 0 {
+                            "A fairly long title that wraps across multiple lines inside the list row"
+                        } else {
+                            "Short"
+                        };
+                        format!("{{ id = {}, title = \"{title}\" }}", 100 + index)
+                    })
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            ),
+        );
+        let mut ui = Ui::from_toml(&source, Size::new(140.0, 100.0));
+        let list = ui.document().find("list").unwrap();
+        let content = ui.document().list_content(list).unwrap();
+        let initial_slots = ui.document().node(content).children().to_vec();
+        assert!(
+            initial_slots.len() >= 2,
+            "initial slots {}",
+            initial_slots.len()
+        );
+        let heights: Vec<f32> = initial_slots
+            .iter()
+            .map(|root| ui.rect(*root).unwrap().size.height)
+            .collect();
+        assert!(
+            heights.iter().any(|height| *height > 40.0),
+            "heights {heights:?}"
+        );
+        assert!(
+            heights.iter().any(|height| *height < 36.0),
+            "heights {heights:?}"
+        );
+        assert!(ui.document().preorder().len() < 30);
+        assert!(ui.scroll_to(list, Point::new(0.0, 160.0)));
+        let slots = ui.document().node(content).children().to_vec();
+        assert!(slots.iter().any(|root| {
+            ui.resolved(*root).is_some() && ui.document().node(*root).scope().unwrap().index() >= 3
+        }));
+        let anchor_root = slots
+            .iter()
+            .copied()
+            .find(|root| {
+                let rect = ui.rect(*root).unwrap();
+                let list_rect = ui.rect(list).unwrap();
+                rect.bottom() > list_rect.origin.y && rect.origin.y >= list_rect.origin.y
+            })
+            .expect("a visible anchor row exists");
+        let anchor_index = ui.document().node(anchor_root).scope().unwrap().index();
+        let anchor_text = ui
+            .document()
+            .subtree(anchor_root)
+            .into_iter()
+            .find_map(|id| ui.resolved(id).and_then(|node| node.text.clone()));
+        let anchor_y = ui.rect(anchor_root).unwrap().origin.y;
+        let offset_before = ui.scroll_offset(list).unwrap().y;
+        let existing = ui.store().expect(&Path::parse("items")).clone();
+        let mut list_values = existing.as_list().to_vec();
+        list_values.insert(
+            0,
+            Value::Table(
+                [
+                    ("id".to_string(), Value::Int(1)),
+                    (
+                        "title".to_string(),
+                        Value::Text("Inserted before the anchor".into()),
+                    ),
+                ]
+                .into_iter()
+                .collect(),
+            ),
+        );
+        ui.store_mut()
+            .set(&Path::parse("items"), Value::List(list_values));
+        ui.update();
+        let offset_after_insert = ui.scroll_offset(list).unwrap().y;
+        assert!(offset_after_insert > offset_before);
+        let shifted_root = (0..4)
+            .filter_map(|offset| {
+                let root = *ui.document().node(content).children().get(offset)?;
+                let index = ui.document().node(root).scope().unwrap().index();
+                (index == anchor_index + 1).then_some(root)
+            })
+            .next()
+            .expect("the anchor row remains mounted after insertion");
+        assert_eq!(
+            ui.document()
+                .subtree(shifted_root)
+                .into_iter()
+                .find_map(|id| ui.resolved(id).and_then(|node| node.text.clone())),
+            anchor_text
+        );
+        assert!(
+            (ui.rect(shifted_root).unwrap().origin.y - anchor_y).abs() < 1.0,
+            "anchor moved from {anchor_y} to {}",
+            ui.rect(shifted_root).unwrap().origin.y
+        );
+        let mut list_values = ui.store().expect(&Path::parse("items")).as_list().to_vec();
+        list_values.remove(0);
+        ui.store_mut()
+            .set(&Path::parse("items"), Value::List(list_values));
+        ui.update();
+        assert!(
+            (ui.scroll_offset(list).unwrap().y - offset_before).abs() < 1.0,
+            "offset returns to the anchored position"
+        );
+        let small: Value = Value::parse_toml("items = [{ id = 1, title = \"Only\" }]")
+            .as_table()
+            .get("items")
+            .unwrap()
+            .clone();
+        ui.store_mut().set(&Path::parse("items"), small.clone());
+        ui.update();
+        assert_eq!(ui.document().node(content).children().len(), 1);
+        assert_eq!(ui.scroll_offset(list).unwrap().y, 0.0);
+        ui.store_mut().set(&Path::parse("items"), existing);
+        ui.update();
+        let slots = ui.document().node(content).children().to_vec();
+        assert!(slots.len() >= 2);
+        assert!(ui.document().preorder().len() < 30);
+        assert!(!ui.scene().is_empty());
+        let tall = slots[0];
+        assert!(ui.rect(tall).unwrap().size.height > 40.0);
+        ui.store_mut()
+            .set(&Path::parse("items.0.title"), Value::Text("Short".into()));
+        ui.update();
+        let slots = ui.document().node(content).children().to_vec();
+        assert!(ui.rect(slots[0]).unwrap().size.height < 36.0);
+        assert_eq!(ui.rect(slots[1]).unwrap().origin.y, 24.0);
+        assert!(ui.document().preorder().len() < 30);
+    }
+
+    #[test]
     fn rich_text_spans_resolve_style_and_reflow_on_updates() {
         let source = r##"
             [data]
@@ -2376,7 +2857,7 @@ mod tests {
             name = "rich"
             spans = [
                 { text = "Hello ", color = "#ff0000", font_size = 18 },
-                { text = "{name}", color = "#00ff00", font_style = "italic", font_weight = 700, font_stretch = "condensed", font_features = { liga = false }, font_variations = { wght = 650 }, font_size = 22 },
+                { text = "{name}", color = "#00ff00", font_style = "italic", font_weight = 700, font_stretch = "condensed", font_features = { liga = false }, font_variations = { wght = 650, opsz = 48, GRAD = 20 }, font_size = 22 },
             ]
             "##;
         let mut ui = Ui::from_toml(source, Size::new(160.0, 80.0));
@@ -2407,10 +2888,20 @@ mod tests {
         assert_eq!(
             resolved.spans[1].style.variations.as_deref(),
             Some(
-                [spes_document::FontVariation {
-                    tag: *b"wght",
-                    value: 650.0
-                }]
+                [
+                    spes_document::FontVariation {
+                        tag: *b"GRAD",
+                        value: 20.0
+                    },
+                    spes_document::FontVariation {
+                        tag: *b"opsz",
+                        value: 48.0
+                    },
+                    spes_document::FontVariation {
+                        tag: *b"wght",
+                        value: 650.0
+                    },
+                ]
                 .as_slice()
             )
         );

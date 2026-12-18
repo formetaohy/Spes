@@ -179,7 +179,7 @@ impl Document {
                     "the key binding {target:?} refers to an unknown action"
                 );
             }
-            if let Some((_, _, template)) = node.list_spec() {
+            if let Some((_, _, _, template)) = node.list_spec() {
                 check_template(document, template);
             }
         }
@@ -196,7 +196,7 @@ impl Document {
                     "the key binding {target:?} refers to an unknown action"
                 );
             }
-            if let Some((_, _, nested)) = template.node.list_spec() {
+            if let Some((_, _, _, nested)) = template.node.list_spec() {
                 check_template(document, nested);
             }
             for child in &template.children {
@@ -301,9 +301,7 @@ impl Document {
             Node::new_container(None).with_style(list_content_style(
                 direction,
                 total_extent,
-                0,
-                0,
-                0,
+                0.0,
                 0.0,
             )),
         );
@@ -315,18 +313,20 @@ impl Document {
         &mut self,
         list_id: NodeId,
         total_extent: f32,
-        first: usize,
-        last: usize,
-        count: usize,
-        extent: f32,
+        leading: f32,
+        trailing: f32,
     ) -> bool {
+        assert!(
+            total_extent >= 0.0 && leading >= 0.0 && trailing >= 0.0,
+            "list layout dimensions are non-negative"
+        );
         let content = self
             .list_contents
             .get(&list_id)
             .copied()
             .expect("the list content is initialized");
         let direction = self.node(list_id).style().direction;
-        let style = list_content_style(direction, total_extent, first, last, count, extent);
+        let style = list_content_style(direction, total_extent, leading, trailing);
         if self.node(content).style() == &style {
             return false;
         }
@@ -343,7 +343,7 @@ impl Document {
         let (source, extent, template) = self
             .node(list_id)
             .list_spec()
-            .map(|(source, extent, template)| (source.clone(), extent, template.clone()))
+            .map(|(source, extent, _, template)| (source.clone(), extent, template.clone()))
             .unwrap_or_else(|| panic!("node {list_id:?} is a list container"));
         let direction = self.node(list_id).style().direction;
         let concrete = resolve_path(&source, self.node(list_id).scope());
@@ -372,10 +372,7 @@ impl Document {
             self.node(list_id).list_source().is_some(),
             "node {list_id:?} is a list container"
         );
-        let extent = self
-            .node(list_id)
-            .list_extent()
-            .expect("the list has an extent");
+        let extent = self.node(list_id).list_extent();
         let direction = self.node(list_id).style().direction;
         let ids = self.subtree(root);
         let old_index = self.nodes[root]
@@ -390,6 +387,63 @@ impl Document {
             self.nodes[*id].set_scope(Some(scope));
         }
         place_list_item(&mut self.nodes[root], direction, extent);
+        ids
+    }
+
+    pub fn detach_list_item(&mut self, root: NodeId) -> Vec<NodeId> {
+        let parent = self
+            .node(root)
+            .parent()
+            .expect("a list item root has a parent");
+        self.nodes[parent].remove_child(root);
+        self.nodes[root].detach();
+        self.subtree(root)
+    }
+
+    pub fn discard_list_item(&mut self, root: NodeId) -> Vec<NodeId> {
+        assert!(
+            self.node(root).parent().is_none(),
+            "a discarded list item is detached"
+        );
+        let ids = self.subtree(root);
+        for id in &ids {
+            self.list_contents.remove(id);
+            self.nodes.remove(*id);
+        }
+        ids
+    }
+
+    pub fn attach_list_item(&mut self, list_id: NodeId, root: NodeId, index: usize) -> Vec<NodeId> {
+        let content = self
+            .list_contents
+            .get(&list_id)
+            .copied()
+            .expect("the list content is initialized");
+        assert!(
+            self.node(root).parent().is_none(),
+            "a detached list item root has no parent"
+        );
+        assert!(
+            self.node(list_id).list_source().is_some(),
+            "node {list_id:?} is a list container"
+        );
+        let extent = self.node(list_id).list_extent();
+        let direction = self.node(list_id).style().direction;
+        let ids = self.subtree(root);
+        let old_index = self.nodes[root]
+            .scope()
+            .expect("a list item carries a list scope")
+            .index();
+        for id in &ids {
+            let scope = self.nodes[*id]
+                .scope()
+                .expect("a list item node carries a list scope")
+                .rebind_index(old_index, index);
+            self.nodes[*id].set_scope(Some(scope));
+        }
+        place_list_item(&mut self.nodes[root], direction, extent);
+        self.nodes[root].attach(content);
+        self.nodes[content].push_child(root);
         ids
     }
 
@@ -461,10 +515,8 @@ fn collect_subtree(nodes: &SlotMap<NodeId, Node>, id: NodeId, order: &mut Vec<No
 fn list_content_style(
     direction: Direction,
     total_extent: f32,
-    first: usize,
-    last: usize,
-    count: usize,
-    extent: f32,
+    leading: f32,
+    trailing: f32,
 ) -> Style {
     let mut style = Style::default();
     style.display = crate::style::Display::Flex;
@@ -473,8 +525,6 @@ fn list_content_style(
     style.align = Align::Stretch;
     style.position = Position::Relative;
     style.flex_shrink = 0.0;
-    let leading = first as f32 * extent;
-    let trailing = count.saturating_sub(last) as f32 * extent;
     match direction {
         Direction::Column => {
             style.width = Dimension::Percent(100.0);
@@ -490,20 +540,24 @@ fn list_content_style(
     style
 }
 
-fn place_list_item(node: &mut Node, direction: Direction, extent: f32) {
+fn place_list_item(node: &mut Node, direction: Direction, extent: Option<f32>) {
     let style = node.style_mut();
     style.position = Position::Relative;
     style.margin = Edges::ZERO;
     style.inset = Insets::default();
     style.flex_grow = 0.0;
     style.flex_shrink = 0.0;
+    let length = |extent: Option<f32>| match extent {
+        Some(value) => Dimension::Length(value),
+        None => Dimension::Auto,
+    };
     match direction {
         Direction::Column => {
             style.width = Dimension::Percent(100.0);
-            style.height = Dimension::Length(extent);
+            style.height = length(extent);
         }
         Direction::Row => {
-            style.width = Dimension::Length(extent);
+            style.width = length(extent);
             style.height = Dimension::Percent(100.0);
         }
     }
