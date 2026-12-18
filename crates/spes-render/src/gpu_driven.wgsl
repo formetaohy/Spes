@@ -1,0 +1,112 @@
+struct Uniforms {
+    viewport: vec2<f32>,
+    scale: f32,
+    count: u32,
+};
+
+struct Instance {
+    rect: vec4<f32>,
+    clip: vec4<f32>,
+    radii: vec4<f32>,
+    color: vec4<f32>,
+    color2: vec4<f32>,
+    border_color: vec4<f32>,
+    uv: vec4<f32>,
+    border_width: f32,
+    kind: u32,
+    gradient: u32,
+    flags: u32,
+};
+
+struct DrawArgs {
+    vertex_count: u32,
+    instance_count: u32,
+    first_vertex: u32,
+    first_instance: u32,
+};
+
+@group(0) @binding(0) var<uniform> uniforms: Uniforms;
+@group(0) @binding(1) var<storage, read> instances: array<Instance>;
+@group(0) @binding(2) var<storage, read_write> visible_indices: array<u32>;
+@group(0) @binding(3) var<storage, read_write> block_ranks: array<u32>;
+@group(0) @binding(4) var<storage, read_write> block_sums: array<u32>;
+@group(0) @binding(5) var<storage, read_write> block_offsets: array<u32>;
+@group(0) @binding(6) var<storage, read_write> draw_args: DrawArgs;
+
+var<workgroup> scan: array<u32, 64>;
+
+fn is_visible(index: u32) -> bool {
+    if (index >= uniforms.count) {
+        return false;
+    }
+    let instance = instances[index];
+    if (instance.rect.z <= 0.0 || instance.rect.w <= 0.0) {
+        return false;
+    }
+    if (instance.color.a <= 0.0 && instance.color2.a <= 0.0 && instance.border_color.a <= 0.0) {
+        return false;
+    }
+    let left = max(instance.rect.x, instance.clip.x);
+    let top = max(instance.rect.y, instance.clip.y);
+    let right = min(instance.rect.x + instance.rect.z, instance.clip.x + instance.clip.z);
+    let bottom = min(instance.rect.y + instance.rect.w, instance.clip.y + instance.clip.w);
+    return right > left && bottom > top;
+}
+
+@compute @workgroup_size(64)
+fn cull(@builtin(workgroup_id) group: vec3<u32>, @builtin(local_invocation_id) local: vec3<u32>) {
+    let lane = local.x;
+    let index = group.x * 64u + lane;
+    let visible = is_visible(index);
+    scan[lane] = select(0u, 1u, visible);
+    workgroupBarrier();
+    var offset = 1u;
+    loop {
+        if (offset >= 64u) {
+            break;
+        }
+        var value = 0u;
+        if (lane >= offset) {
+            value = scan[lane - offset];
+        }
+        workgroupBarrier();
+        scan[lane] = scan[lane] + value;
+        workgroupBarrier();
+        offset = offset * 2u;
+    }
+    let rank = scan[lane] - select(0u, 1u, visible);
+    if (index < uniforms.count) {
+        block_ranks[index] = rank;
+    }
+    if (lane == 63u) {
+        block_sums[group.x] = scan[lane];
+    }
+}
+
+@compute @workgroup_size(1)
+fn scan_blocks() {
+    let block_count = (uniforms.count + 63u) / 64u;
+    var total = 0u;
+    var block = 0u;
+    loop {
+        if (block >= block_count) {
+            break;
+        }
+        block_offsets[block] = total;
+        total = total + block_sums[block];
+        block = block + 1u;
+    }
+    draw_args.vertex_count = 6u;
+    draw_args.instance_count = total;
+    draw_args.first_vertex = 0u;
+    draw_args.first_instance = 0u;
+}
+
+@compute @workgroup_size(64)
+fn scatter(@builtin(workgroup_id) group: vec3<u32>, @builtin(local_invocation_id) local: vec3<u32>) {
+    let index = group.x * 64u + local.x;
+    if (is_visible(index)) {
+        let slot = block_offsets[group.x] + block_ranks[index];
+        visible_indices[slot] = index;
+    }
+}

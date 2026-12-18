@@ -1,0 +1,19 @@
+[package]
+name = "spes-layout"
+version.workspace = true
+edition.workspace = true
+description.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+spes-document = { workspace = true }
+spes-geometry = { workspace = true }
+spes-text = { workspace = true }
+taffy = { workspace = true }
+
+[dev-dependencies]
+spes-data = { workspace = true }

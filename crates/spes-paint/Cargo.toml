@@ -1,0 +1,21 @@
+[package]
+name = "spes-paint"
+version.workspace = true
+edition.workspace = true
+description.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+bytemuck = { workspace = true }
+spes-color = { workspace = true }
+spes-document = { workspace = true }
+spes-geometry = { workspace = true }
+spes-layout = { workspace = true }
+spes-text = { workspace = true }
+
+[dev-dependencies]
+spes-data = { workspace = true }

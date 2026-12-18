@@ -1,0 +1,24 @@
+[package]
+name = "spes-render"
+version.workspace = true
+edition.workspace = true
+description.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+bytemuck = { workspace = true }
+spes-geometry = { workspace = true }
+spes-gpu = { workspace = true }
+spes-paint = { workspace = true }
+spes-text = { workspace = true }
+wgpu = { workspace = true }
+
+[dev-dependencies]
+pollster = { workspace = true }
+spes-data = { workspace = true }
+spes-document = { workspace = true }
+spes-layout = { workspace = true }

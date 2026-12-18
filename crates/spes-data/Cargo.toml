@@ -1,0 +1,13 @@
+[package]
+name = "spes-data"
+version.workspace = true
+edition.workspace = true
+description.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+toml = { workspace = true }

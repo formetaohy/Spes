@@ -1,0 +1,43 @@
+[workspace]
+resolver = "3"
+members = ["crates/*"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+description = "Next-generation data- and GPU-driven UI framework"
+license = "MIT"
+repository = "https://github.com/formetaohy/Spes"
+
+[workspace.dependencies]
+bytemuck = { version = "1", features = ["derive"] }
+cosmic-text = { version = "0.19", default-features = false, features = ["std", "swash"] }
+pollster = "0.4"
+slotmap = "1"
+taffy = { version = "0.17", default-features = false, features = ["std", "taffy_tree", "flexbox", "grid", "block_layout", "content_size"] }
+toml = "1"
+wgpu = { version = "30", default-features = false, features = ["std", "dx12", "vulkan", "metal", "wgsl"] }
+spes-color = { version = "0.1.0", path = "crates/spes-color" }
+spes-data = { version = "0.1.0", path = "crates/spes-data" }
+spes-document = { version = "0.1.0", path = "crates/spes-document" }
+spes-geometry = { version = "0.1.0", path = "crates/spes-geometry" }
+spes-gpu = { version = "0.1.0", path = "crates/spes-gpu" }
+spes-layout = { version = "0.1.0", path = "crates/spes-layout" }
+spes-paint = { version = "0.1.0", path = "crates/spes-paint" }
+spes-render = { version = "0.1.0", path = "crates/spes-render" }
+spes-text = { version = "0.1.0", path = "crates/spes-text" }
+spes-ui = { version = "0.1.0", path = "crates/spes-ui" }
+
+[workspace.lints.rust]
+unsafe_op_in_unsafe_fn = "deny"
+warnings = "deny"
+
+[workspace.lints.clippy]
+all = { level = "warn", priority = -1 }
+
+[profile.dev]
+debug = 1
+
+[profile.dev.package."*"]
+opt-level = 3
+debug-assertions = false

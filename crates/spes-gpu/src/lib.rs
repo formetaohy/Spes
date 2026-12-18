@@ -1,0 +1,244 @@
+use std::fmt::{self, Display, Formatter};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Backend {
+    Dx12,
+    Vulkan,
+    Metal,
+}
+
+impl Backend {
+    pub const ALL: [Self; 3] = [Self::Dx12, Self::Vulkan, Self::Metal];
+
+    pub fn wgpu(self) -> wgpu::Backends {
+        match self {
+            Self::Dx12 => wgpu::Backends::DX12,
+            Self::Vulkan => wgpu::Backends::VULKAN,
+            Self::Metal => wgpu::Backends::METAL,
+        }
+    }
+
+    pub fn from_wgpu(backend: wgpu::Backend) -> Option<Self> {
+        match backend {
+            wgpu::Backend::Dx12 => Some(Self::Dx12),
+            wgpu::Backend::Vulkan => Some(Self::Vulkan),
+            wgpu::Backend::Metal => Some(Self::Metal),
+            _ => None,
+        }
+    }
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Dx12 => "dx12",
+            Self::Vulkan => "vulkan",
+            Self::Metal => "metal",
+        }
+    }
+}
+
+pub const MODERN_BACKENDS: wgpu::Backends = wgpu::Backends::DX12
+    .union(wgpu::Backends::VULKAN)
+    .union(wgpu::Backends::METAL);
+
+#[derive(Debug)]
+pub enum GpuError {
+    NoAdapter(String),
+    NoDevice(String),
+    NoSurface(String),
+}
+
+impl Display for GpuError {
+    fn fmt(&self, out: &mut Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::NoAdapter(detail) => write!(out, "no graphics adapter: {detail}"),
+            Self::NoDevice(detail) => write!(out, "no graphics device: {detail}"),
+            Self::NoSurface(detail) => write!(out, "no present surface: {detail}"),
+        }
+    }
+}
+
+impl std::error::Error for GpuError {}
+
+pub struct GpuDevice {
+    instance: wgpu::Instance,
+    adapter: wgpu::Adapter,
+    device: wgpu::Device,
+    queue: wgpu::Queue,
+    info: wgpu::AdapterInfo,
+}
+
+impl GpuDevice {
+    pub fn open() -> Self {
+        Self::open_with(
+            MODERN_BACKENDS,
+            wgpu::PowerPreference::HighPerformance,
+            false,
+        )
+        .expect("a modern graphics backend is available")
+    }
+
+    pub fn open_backend(backend: Backend) -> Result<Self, GpuError> {
+        Self::open_with(
+            backend.wgpu(),
+            wgpu::PowerPreference::HighPerformance,
+            false,
+        )
+    }
+
+    pub fn open_fallback(backend: Backend) -> Result<Self, GpuError> {
+        Self::open_with(backend.wgpu(), wgpu::PowerPreference::HighPerformance, true)
+    }
+
+    pub fn open_with(
+        backends: wgpu::Backends,
+        power: wgpu::PowerPreference,
+        fallback: bool,
+    ) -> Result<Self, GpuError> {
+        let backends = backends & MODERN_BACKENDS;
+        assert!(
+            !backends.is_empty(),
+            "at least one of dx12, vulkan or metal is requested"
+        );
+        let instance = wgpu::Instance::new(wgpu::InstanceDescriptor {
+            backends,
+            flags: wgpu::InstanceFlags::default(),
+            memory_budget_thresholds: Default::default(),
+            backend_options: Default::default(),
+            display: None,
+        });
+        let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
+            power_preference: power,
+            force_fallback_adapter: fallback,
+            compatible_surface: None,
+            apply_limit_buckets: false,
+        }))
+        .map_err(|error| GpuError::NoAdapter(error.to_string()))?;
+        let info = adapter.get_info();
+        assert!(
+            Backend::from_wgpu(info.backend).is_some(),
+            "the adapter uses a modern backend: {:?}",
+            info.backend
+        );
+        let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
+            label: Some("spes"),
+            required_features: wgpu::Features::empty(),
+            required_limits: adapter.limits(),
+            ..Default::default()
+        }))
+        .map_err(|error| GpuError::NoDevice(error.to_string()))?;
+        Ok(Self {
+            instance,
+            adapter,
+            device,
+            queue,
+            info,
+        })
+    }
+
+    pub fn device(&self) -> &wgpu::Device {
+        &self.device
+    }
+
+    pub fn queue(&self) -> &wgpu::Queue {
+        &self.queue
+    }
+
+    pub fn adapter(&self) -> &wgpu::Adapter {
+        &self.adapter
+    }
+
+    pub fn info(&self) -> &wgpu::AdapterInfo {
+        &self.info
+    }
+
+    pub fn backend(&self) -> Backend {
+        Backend::from_wgpu(self.info.backend).expect("the device uses a modern backend")
+    }
+
+    pub fn create_surface(
+        &self,
+        target: impl Into<wgpu::SurfaceTarget<'static>>,
+        width: u32,
+        height: u32,
+    ) -> Surface {
+        let surface = self
+            .instance
+            .create_surface(target)
+            .expect("the window provides a present surface");
+        let capabilities = surface.get_capabilities(&self.adapter);
+        let format = capabilities
+            .formats
+            .iter()
+            .copied()
+            .find(wgpu::TextureFormat::is_srgb)
+            .or_else(|| capabilities.formats.first().copied())
+            .expect("the surface supports at least one texture format");
+        let config = wgpu::SurfaceConfiguration {
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+            format,
+            color_space: wgpu::SurfaceColorSpace::Auto,
+            width,
+            height,
+            present_mode: wgpu::PresentMode::Fifo,
+            desired_maximum_frame_latency: 2,
+            alpha_mode: wgpu::CompositeAlphaMode::Auto,
+            view_formats: Vec::new(),
+        };
+        surface.configure(&self.device, &config);
+        Surface {
+            surface,
+            config,
+            format,
+        }
+    }
+}
+
+pub struct Surface {
+    surface: wgpu::Surface<'static>,
+    config: wgpu::SurfaceConfiguration,
+    format: wgpu::TextureFormat,
+}
+
+impl Surface {
+    pub fn format(&self) -> wgpu::TextureFormat {
+        self.format
+    }
+
+    pub fn size(&self) -> (u32, u32) {
+        (self.config.width, self.config.height)
+    }
+
+    pub fn resize(&mut self, device: &wgpu::Device, width: u32, height: u32) {
+        assert!(width > 0 && height > 0, "a surface has a non-zero size");
+        self.config.width = width;
+        self.config.height = height;
+        self.surface.configure(device, &self.config);
+    }
+
+    pub fn acquire(&mut self, device: &wgpu::Device) -> Option<wgpu::SurfaceTexture> {
+        let mut reconfigured = false;
+        loop {
+            match self.surface.get_current_texture() {
+                wgpu::CurrentSurfaceTexture::Success(frame)
+                | wgpu::CurrentSurfaceTexture::Suboptimal(frame) => return Some(frame),
+                wgpu::CurrentSurfaceTexture::Timeout | wgpu::CurrentSurfaceTexture::Occluded => {
+                    return None;
+                }
+                wgpu::CurrentSurfaceTexture::Outdated => {
+                    assert!(
+                        !reconfigured,
+                        "the surface stays outdated after reconfiguration"
+                    );
+                    reconfigured = true;
+                    self.surface.configure(device, &self.config);
+                }
+                wgpu::CurrentSurfaceTexture::Lost => {
+                    panic!("the present surface was lost");
+                }
+                wgpu::CurrentSurfaceTexture::Validation => {
+                    panic!("the present surface failed validation");
+                }
+            }
+        }
+    }
+}

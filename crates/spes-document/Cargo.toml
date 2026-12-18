@@ -1,0 +1,17 @@
+[package]
+name = "spes-document"
+version.workspace = true
+edition.workspace = true
+description.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+slotmap = { workspace = true }
+spes-color = { workspace = true }
+spes-data = { workspace = true }
+spes-geometry = { workspace = true }
+toml = { workspace = true }
