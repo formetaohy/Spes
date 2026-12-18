@@ -1,6 +1,6 @@
 use spes_document::NodeId;
 use spes_geometry::Point;
-use std::path::PathBuf;
+use spes_transfer::{DropEffect, TransferData};
 
 pub use spes_input::{
     GestureInput, GestureKind, GesturePhase, Key, KeyInput, KeyState, Modifiers, NamedKey,
@@ -51,9 +51,18 @@ pub enum UiEvent {
     Copy,
     Cut,
     Paste(String),
+    PasteRejected(spes_transfer::TransferError),
     Ime(ImeEvent),
-    DragHover(Option<PathBuf>),
-    DropFile(PathBuf),
+    DragOver {
+        target: Option<NodeId>,
+        effect: DropEffect,
+    },
+    DragLeave,
+    Drop {
+        target: Option<NodeId>,
+        data: TransferData,
+        effect: DropEffect,
+    },
 }
 
 impl UiEvent {

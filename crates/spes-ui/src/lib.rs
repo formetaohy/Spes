@@ -24,14 +24,15 @@ use pointer::{PointerState, TouchGesture};
 use scroll::ScrollState;
 use spes_data::{Path, RichText, RichTextSpan, Store, Template, Value, resolve_path};
 use spes_document::{
-    Display, Document, DocumentChange, NodeId, Overflow, ResolvedNode, StateFlags, Transition,
-    VisualStyle,
+    ColorScheme, Display, Document, DocumentChange, NodeId, Overflow, ResolvedNode, StateFlags,
+    Transition, VisualStyle, WindowAction,
 };
 use spes_geometry::{Corners, Edges, Point, Rect, Size};
 use spes_image::{ImageSource, ImageStore};
 use spes_layout::{LayoutEngine, text_format, text_format_with_patch};
 use spes_paint::{PaintInput, Scene, ScenePainter};
 use spes_text::TextEditor;
+use spes_transfer::{DropEffect, TransferData};
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex, MutexGuard};
 use unicode_segmentation::UnicodeSegmentation;
@@ -81,6 +82,9 @@ pub struct Ui {
     events: Vec<UiEvent>,
     ime_preedit: Option<(String, Option<(usize, usize)>)>,
     debug_overlay: Option<NodeId>,
+    color_scheme: ColorScheme,
+    drag_target: Option<NodeId>,
+    diagnostic_markers: bool,
 }
 
 impl Ui {
@@ -98,6 +102,16 @@ impl Ui {
             viewport.width > 0.0 && viewport.height > 0.0,
             "the viewport has a non-zero area"
         );
+        let mut data = data;
+        if !document.theme().is_empty() {
+            let Value::Table(table) = &mut data else {
+                panic!("a themed document data root is a table");
+            };
+            table.insert(
+                "theme".to_string(),
+                document.theme().resolve(ColorScheme::Light),
+            );
+        }
         let mut ui = Self {
             document,
             store: Store::new(data),
@@ -138,6 +152,9 @@ impl Ui {
             events: Vec::new(),
             ime_preedit: None,
             debug_overlay: None,
+            color_scheme: ColorScheme::Light,
+            drag_target: None,
+            diagnostic_markers: false,
         };
         ui.initialize_lists();
         let handle = Arc::clone(&ui.resources);
@@ -980,6 +997,7 @@ impl Ui {
             scene_painter,
             scale,
             viewport,
+            diagnostic_markers,
             ..
         } = self;
         let UiResources {
@@ -1003,6 +1021,36 @@ impl Ui {
             scale: *scale,
             viewport: *viewport,
         });
+        if *diagnostic_markers {
+            let mut markers = Vec::new();
+            for id in document.preorder() {
+                let resolved_node = resolved
+                    .get(&id)
+                    .unwrap_or_else(|| panic!("diagnostic node {id:?} is resolved"));
+                if !resolved_node.visible || resolved_node.style.display == Display::None {
+                    continue;
+                }
+                let node = document.node(id);
+                let label = node
+                    .name()
+                    .map(str::to_string)
+                    .or_else(|| resolved_node.label.clone());
+                let Some(label) = label else {
+                    continue;
+                };
+                let Some(rect) = layout.visual_bounds(id) else {
+                    continue;
+                };
+                markers.push(spes_paint::SceneMarker {
+                    label,
+                    rect: *rect,
+                    color: [0.25, 0.75, 1.0, 0.6],
+                });
+            }
+            scene.set_markers(markers);
+        } else {
+            scene.set_markers(Vec::new());
+        }
         resources.enforce_image_budget();
         self.atlas_placement = resources.atlas.placement();
         self.image_placement = resources.image_atlas.placement();
@@ -1422,6 +1470,150 @@ impl Ui {
         });
     }
 
+    fn hit_node_any(&self, point: Point) -> Option<NodeId> {
+        for id in self.document.preorder().into_iter().rev() {
+            let Some(resolved) = self.resolved.get(&id) else {
+                continue;
+            };
+            if !resolved.visible || resolved.disabled || resolved.style.display == Display::None {
+                continue;
+            }
+            let Some(rect) = self.layout.rect(id) else {
+                continue;
+            };
+            let local = self.layout.transform(id).inverse().apply(point);
+            if !rect.rounded_contains(local, resolved.style.radius) {
+                continue;
+            }
+            if self.clipped_by_ancestor(id, point) {
+                continue;
+            }
+            return Some(id);
+        }
+        None
+    }
+
+    pub fn window_action_at(&mut self, point: Point) -> WindowAction {
+        self.with_resources(|ui, resources| {
+            ui.update_with(resources);
+            let Some(hit) = ui.hit_node_any(point) else {
+                return WindowAction::None;
+            };
+            let mut current = Some(hit);
+            while let Some(candidate) = current {
+                let node = ui.document.node(candidate);
+                let action = node.window_action();
+                match action {
+                    WindowAction::NoDrag => return WindowAction::None,
+                    WindowAction::None => {}
+                    other => return other,
+                }
+                let resolved = ui
+                    .resolved
+                    .get(&candidate)
+                    .unwrap_or_else(|| panic!("window hit node {candidate:?} is resolved"));
+                if resolved.style.pointer
+                    || node.on_click().is_some()
+                    || node.focusable()
+                    || node.role().is_text_input()
+                {
+                    return WindowAction::None;
+                }
+                current = node.parent();
+            }
+            WindowAction::None
+        })
+    }
+
+    fn drop_target_current(&self, point: Point) -> Option<NodeId> {
+        let hit = self.hit_node_any(point)?;
+        let mut current = Some(hit);
+        while let Some(candidate) = current {
+            let node = self.document.node(candidate);
+            let resolved = self
+                .resolved
+                .get(&candidate)
+                .unwrap_or_else(|| panic!("drop hit node {candidate:?} is resolved"));
+            if !resolved.visible || resolved.style.display == Display::None {
+                return None;
+            }
+            if node.drop_target() && !resolved.disabled {
+                return Some(candidate);
+            }
+            current = node.parent();
+        }
+        None
+    }
+
+    pub fn drag_hover(
+        &mut self,
+        point: Point,
+        data: &TransferData,
+        allowed: DropEffect,
+    ) -> DropEffect {
+        self.with_resources(|ui, resources| {
+            ui.update_with(resources);
+            let target = ui.drop_target_current(point);
+            let effect = if data.validate().is_ok() && target.is_some() {
+                allowed.preferred()
+            } else {
+                DropEffect::NONE
+            };
+            ui.drag_target = target.filter(|_| !effect.is_none());
+            ui.events.push(UiEvent::DragOver { target, effect });
+            effect
+        })
+    }
+
+    pub fn drag_leave(&mut self) {
+        self.with_resources(|ui, resources| {
+            ui.update_with(resources);
+            ui.drag_target = None;
+            ui.events.push(UiEvent::DragLeave);
+        });
+    }
+
+    pub fn drop_data(
+        &mut self,
+        point: Point,
+        data: TransferData,
+        allowed: DropEffect,
+    ) -> DropEffect {
+        self.with_resources(|ui, resources| {
+            ui.update_with(resources);
+            let target = ui.drop_target_current(point);
+            let effect = if data.validate().is_ok() && target.is_some() {
+                allowed.preferred()
+            } else {
+                DropEffect::NONE
+            };
+            ui.drag_target = None;
+            let action = if !effect.is_none() {
+                let mut current = target;
+                let mut action = None;
+                while let Some(candidate) = current {
+                    if let Some(name) = ui.document.node(candidate).on_drop() {
+                        action = Some(name.to_string());
+                        break;
+                    }
+                    current = ui.document.node(candidate).parent();
+                }
+                action
+            } else {
+                None
+            };
+            ui.events.push(UiEvent::Drop {
+                target,
+                data,
+                effect,
+            });
+            if let (Some(name), Some(target)) = (action, target) {
+                ui.invoke_action_with(resources, &name, Some(target));
+            }
+            effect
+        })
+    }
+
     fn focus_target(&self, id: NodeId) -> Option<NodeId> {
         let mut current = Some(id);
         while let Some(candidate) = current {
@@ -1686,6 +1878,87 @@ impl Ui {
                 ui.commit_editor(resources, id);
             }
             changed
+        })
+    }
+
+    pub fn paste_transfer(
+        &mut self,
+        data: &TransferData,
+    ) -> Result<bool, spes_transfer::TransferError> {
+        let text = data.paste_text()?;
+        Ok(self.paste_text(&text))
+    }
+
+    pub fn selection_transfer(&self) -> Option<TransferData> {
+        let id = self.focused?;
+        let editor = self.editors.get(&id)?;
+        let range = editor.selection_range()?;
+        let selected = editor.copy_selection()?;
+        let mut spans = Vec::new();
+        let mut byte_cursor = 0usize;
+        let mut char_cursor = 0usize;
+        for (text, format) in editor.formatted_spans() {
+            let run_start = byte_cursor;
+            let run_end = run_start + text.len();
+            byte_cursor = run_end;
+            let chars = text.chars().count();
+            let char_start = char_cursor;
+            char_cursor += chars;
+            let clipped_start = run_start.max(range.start);
+            let clipped_end = run_end.min(range.end);
+            if clipped_start >= clipped_end {
+                continue;
+            }
+            let local_start = text[..clipped_start - run_start].chars().count();
+            let local_end = text[..clipped_end - run_start].chars().count();
+            let patch =
+                spes_text::TextFormatPatch::diff(&spes_text::TextFormat::default(), &format);
+            let properties =
+                spes_document::text_style_patch_to_properties(&text_style_patch_from_text(&patch));
+            if !properties.is_empty() {
+                spans.push(RichTextSpan::new(
+                    char_start + local_start,
+                    char_start + local_end,
+                    properties,
+                ));
+            }
+        }
+        let rich = RichText::new(selected, spans);
+        Some(TransferData::from_rich(&rich))
+    }
+
+    pub fn color_scheme(&self) -> ColorScheme {
+        self.color_scheme
+    }
+
+    pub fn set_diagnostic_markers(&mut self, enabled: bool) {
+        if self.diagnostic_markers == enabled {
+            return;
+        }
+        self.diagnostic_markers = enabled;
+        self.with_resources(|ui, resources| {
+            ui.scene_painter.invalidate_all();
+            ui.paint_scene(resources);
+            ui.generation += 1;
+        });
+    }
+
+    pub fn diagnostic_markers(&self) -> bool {
+        self.diagnostic_markers
+    }
+
+    pub fn set_color_scheme(&mut self, scheme: ColorScheme) -> bool {
+        self.with_resources(|ui, resources| {
+            if ui.color_scheme == scheme {
+                return false;
+            }
+            ui.color_scheme = scheme;
+            if !ui.document.theme().is_empty() {
+                let resolved = ui.document.theme().resolve(scheme);
+                ui.store.set_exact(&Path::parse("theme"), resolved);
+            }
+            ui.update_with(resources);
+            true
         })
     }
 
@@ -4940,5 +5213,180 @@ mod tests {
                 .iter()
                 .any(|instance| instance.border_width == 3.0)
         );
+    }
+
+    #[test]
+    fn color_scheme_switches_theme_tokens() {
+        let source = r##"
+            [theme]
+            accent = "#112233"
+
+            [themes.dark]
+            accent = "#ffffff"
+
+            [ui]
+            width = 40
+            height = 40
+            background = "$accent"
+            "##;
+        let mut ui = Ui::from_toml(source, Size::new(40.0, 40.0));
+        let root = ui.document().root();
+        assert_eq!(ui.color_scheme(), ColorScheme::Light);
+        let spes_document::Background::Solid(color) = ui.resolved(root).unwrap().style.background
+        else {
+            panic!("the root theme background is solid");
+        };
+        assert_eq!(color.to_rgba8(), [0x11, 0x22, 0x33, 0xff]);
+        let generation = ui.generation();
+        assert!(ui.set_color_scheme(ColorScheme::Dark));
+        assert!(ui.generation() > generation);
+        let spes_document::Background::Solid(color) = ui.resolved(root).unwrap().style.background
+        else {
+            panic!("the dark theme background is solid");
+        };
+        assert_eq!(color.to_rgba8(), [0xff, 0xff, 0xff, 0xff]);
+        assert!(!ui.set_color_scheme(ColorScheme::Dark));
+    }
+
+    #[test]
+    fn window_actions_and_drop_targets_route_through_hit_testing() {
+        let source = r##"
+            [data]
+            dropped = false
+
+            [actions.mark_dropped]
+            set = { path = "dropped", value = true }
+
+            [ui]
+            width = 200
+            height = 100
+            background = "#000000"
+
+            [[ui.children]]
+            name = "titlebar"
+            position = "absolute"
+            left = 0
+            top = 0
+            width = 200
+            height = 24
+            window_action = "drag"
+
+            [[ui.children]]
+            name = "close"
+            position = "absolute"
+            left = 170
+            top = 0
+            width = 30
+            height = 24
+            pointer = true
+            window_action = "close"
+
+            [[ui.children]]
+            name = "zone"
+            position = "absolute"
+            left = 40
+            top = 40
+            width = 80
+            height = 40
+            background = "#123456"
+            drop_target = true
+            on_drop = "mark_dropped"
+            "##;
+        let mut ui = Ui::from_toml(source, Size::new(200.0, 100.0));
+        assert_eq!(
+            ui.window_action_at(Point::new(10.0, 10.0)),
+            WindowAction::Drag
+        );
+        assert_eq!(
+            ui.window_action_at(Point::new(180.0, 10.0)),
+            WindowAction::Close
+        );
+        assert_eq!(
+            ui.window_action_at(Point::new(60.0, 60.0)),
+            WindowAction::None
+        );
+        let data = TransferData::from_text("hello");
+        let allowed = DropEffect::COPY | DropEffect::MOVE;
+        let effect = ui.drag_hover(Point::new(60.0, 60.0), &data, allowed);
+        assert_eq!(effect, DropEffect::COPY);
+        let events = ui.take_events();
+        assert!(events.iter().any(|event| matches!(
+            event,
+            UiEvent::DragOver {
+                target: Some(_),
+                effect: DropEffect::COPY
+            }
+        )));
+        let effect = ui.drop_data(Point::new(60.0, 60.0), data, allowed);
+        assert_eq!(effect, DropEffect::COPY);
+        assert!(ui.store().expect(&Path::parse("dropped")).as_bool());
+        let events = ui.take_events();
+        assert!(events.iter().any(|event| matches!(
+            event,
+            UiEvent::Drop {
+                target: Some(_),
+                effect: DropEffect::COPY,
+                ..
+            }
+        )));
+        let invalid = TransferData::from_text("bad\0content");
+        assert_eq!(
+            ui.drop_data(Point::new(60.0, 60.0), invalid, allowed),
+            DropEffect::NONE
+        );
+    }
+
+    #[test]
+    fn paste_validation_and_rich_selection_transfer() {
+        let source = r##"
+            [data]
+            text = "Hello"
+
+            [ui]
+            width = 120
+            height = 40
+
+            [[ui.children]]
+            name = "field"
+            role = "text_input"
+            position = "absolute"
+            left = 0
+            top = 0
+            width = 120
+            height = 40
+            text = "{text}"
+            pointer = true
+            "##;
+        let mut ui = Ui::from_toml(source, Size::new(120.0, 40.0));
+        let field = ui.document().find("field").expect("the field exists");
+        ui.set_focus(Some(field));
+        assert_eq!(
+            ui.paste_transfer(&TransferData::from_text("A\r\nB")),
+            Ok(true)
+        );
+        assert_eq!(
+            ui.resolved(field).unwrap().text.as_deref(),
+            Some("HelloA\nB")
+        );
+        assert_eq!(
+            ui.paste_transfer(&TransferData::from_text("bad\0content")),
+            Err(spes_transfer::TransferError::NulByte)
+        );
+        assert_eq!(
+            ui.resolved(field).unwrap().text.as_deref(),
+            Some("HelloA\nB")
+        );
+        assert!(ui.select_all());
+        assert!(ui.style_selection(spes_document::TextStylePatch {
+            weight: Some(700),
+            ..spes_document::TextStylePatch::default()
+        }));
+        let transfer = ui
+            .selection_transfer()
+            .expect("the selected rich text transfers");
+        let html = transfer.html().expect("rich transfer has HTML");
+        assert!(html.contains("font-weight:700"), "{html}");
+        let markdown = transfer.markdown().expect("rich transfer has Markdown");
+        assert!(markdown.contains("**HelloA"), "{markdown}");
     }
 }

@@ -3,6 +3,7 @@ use crate::animation::Animation;
 use crate::machine::Machine;
 use crate::node::{Binding, Node, NodeId, NodeKind, NodeTemplate};
 use crate::style::{Align, Dimension, Direction, Insets, Justify, Position, StateStyles, Style};
+use crate::theme::ThemeSet;
 use slotmap::SlotMap;
 use spes_data::{Scope, Template, resolve_path};
 use spes_geometry::Edges;
@@ -34,6 +35,7 @@ pub struct Document {
     machines: HashMap<String, Machine>,
     animations: HashMap<String, Animation>,
     list_contents: HashMap<NodeId, NodeId>,
+    theme: ThemeSet,
 }
 
 impl Document {
@@ -51,9 +53,18 @@ impl Document {
             machines: HashMap::new(),
             animations: HashMap::new(),
             list_contents: HashMap::new(),
+            theme: ThemeSet::default(),
         };
         document.register_name(root_id);
         document
+    }
+
+    pub fn theme(&self) -> &ThemeSet {
+        &self.theme
+    }
+
+    pub fn set_theme(&mut self, theme: ThemeSet) {
+        self.theme = theme;
     }
 
     pub fn root(&self) -> NodeId {

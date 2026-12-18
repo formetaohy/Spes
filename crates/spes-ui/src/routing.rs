@@ -14,7 +14,7 @@ impl Ui {
         self.with_resources(|ui, resources| ui.invoke_action_with(resources, name, target))
     }
 
-    fn invoke_action_with(
+    pub(crate) fn invoke_action_with(
         &mut self,
         resources: &mut UiResources,
         name: &str,

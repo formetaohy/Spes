@@ -1,30 +1,33 @@
 mod accessibility;
+mod chrome;
 mod clipboard;
 mod input;
 mod motion;
 pub mod schedule;
 pub mod state;
 
-pub use clipboard::{Clipboard, RuntimeContext};
+pub use chrome::{BackdropMaterial, ThemePreference, WindowChrome};
+pub use clipboard::{Clipboard, ClipboardEvent, ClipboardRequestId, RuntimeContext};
 pub use schedule::FramePacer;
 use schedule::earliest_deadline;
 pub use state::{MonitorRect, WindowState, clamp_position};
 
-use spes_document::NodeId;
+use spes_document::{NodeId, WindowAction};
 use spes_geometry::{Point, Size};
 use spes_gpu::{AcquiredSurface, ColorSpacePreference, GpuDevice, SurfaceOptions};
-use spes_render::{RenderFrame, RenderTarget, Renderer};
+use spes_render::{FrameTiming, RenderDiagnosticsConfig, RenderFrame, RenderTarget, Renderer};
+use spes_transfer::{DropEffect, TransferData};
 use spes_ui::{GestureInput, KeyInput, PointerEvent, PointerPhase, Ui, UiEvent};
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 use winit::application::ApplicationHandler;
 use winit::dpi::{LogicalSize, PhysicalPosition, PhysicalSize};
 use winit::event::{ElementState, MouseButton, TouchPhase, WindowEvent};
 use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop, EventLoopProxy};
 use winit::keyboard::{Key as WinitKey, ModifiersState};
-use winit::window::{Window, WindowId};
+use winit::window::{CursorIcon, ResizeDirection, Window, WindowId};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct ViewId(u32);
@@ -39,6 +42,9 @@ pub enum RuntimeEvent {
     AccessKit(accesskit_winit::Event),
     OpenWindow(WindowOptions),
     CloseWindow(ViewId),
+    Clipboard(ClipboardEvent),
+    RequestCapture(ViewId),
+    SetDiagnostics(RenderDiagnosticsConfig),
     Wake,
 }
 
@@ -56,6 +62,7 @@ pub struct WindowOptions {
     pub color_space: ColorSpacePreference,
     pub state_file: Option<PathBuf>,
     pub reduce_motion: Option<bool>,
+    pub chrome: WindowChrome,
 }
 
 impl Default for WindowOptions {
@@ -68,6 +75,7 @@ impl Default for WindowOptions {
             color_space: ColorSpacePreference::Auto,
             state_file: None,
             reduce_motion: None,
+            chrome: WindowChrome::default(),
         }
     }
 }
@@ -83,6 +91,14 @@ pub trait Application: 'static {
 
     fn frame(&mut self, view: ViewId, stats: &spes_render::FrameStats) {
         let _ = (view, stats);
+    }
+
+    fn clipboard(&mut self, event: ClipboardEvent) {
+        let _ = event;
+    }
+
+    fn capture(&mut self, view: ViewId, capture: &spes_render::CapturedFrame) {
+        let _ = (view, capture);
     }
 
     fn close(&mut self, view: ViewId) {
@@ -114,6 +130,8 @@ struct ViewEntry {
     debug_stats: bool,
     pacer: FramePacer,
     occluded: bool,
+    chrome: WindowChrome,
+    last_title_click: Option<Instant>,
 }
 
 struct Runtime<A: Application> {
@@ -126,6 +144,8 @@ struct Runtime<A: Application> {
     next_view: u32,
     gpu: Option<GpuDevice>,
     renderer: Option<Renderer>,
+    diagnostics: RenderDiagnosticsConfig,
+    pending_paste: Option<(ViewId, ClipboardRequestId)>,
 }
 
 pub fn run(application: impl Application, windows: Vec<WindowOptions>) {
@@ -140,6 +160,7 @@ pub fn run(application: impl Application, windows: Vec<WindowOptions>) {
     let proxy = event_loop.create_proxy();
     let mut context = RuntimeContext::new();
     context.attach(proxy.clone());
+    context.clipboard().watch();
     let mut runtime = Runtime {
         application,
         context,
@@ -150,6 +171,8 @@ pub fn run(application: impl Application, windows: Vec<WindowOptions>) {
         next_view: 0,
         gpu: None,
         renderer: None,
+        diagnostics: RenderDiagnosticsConfig::off(),
+        pending_paste: None,
     };
     event_loop
         .run_app(&mut runtime)
@@ -235,15 +258,19 @@ impl<A: Application> Runtime<A> {
             || LogicalSize::new(f64::from(options.width), f64::from(options.height)),
             |state| state.logical_size,
         );
-        let attributes = Window::default_attributes()
-            .with_title(options.title.clone())
-            .with_inner_size(logical)
-            .with_visible(false);
+        let attributes = chrome::configure_attributes(
+            Window::default_attributes()
+                .with_title(options.title.clone())
+                .with_inner_size(logical)
+                .with_visible(false),
+            &options.chrome,
+        );
         let window = Arc::new(
             event_loop
                 .create_window(attributes)
                 .expect("the operating system creates a window"),
         );
+        chrome::apply_chrome(&window, &options.chrome);
         if let Some(position) = saved.as_ref().and_then(|state| state.position) {
             let scale = window.scale_factor();
             let physical = window.inner_size();
@@ -265,7 +292,9 @@ impl<A: Application> Runtime<A> {
         );
         let id = ViewId(self.next_view);
         self.next_view += 1;
+        let color_scheme = chrome::effective_scheme(options.chrome.theme, &window);
         self.application.open(id, &options);
+        self.application.ui(id).set_color_scheme(color_scheme);
         let reduce_motion = options
             .reduce_motion
             .unwrap_or_else(motion::system_reduce_motion);
@@ -317,9 +346,16 @@ impl<A: Application> Runtime<A> {
             debug_stats: options.debug_stats,
             pacer,
             occluded: false,
+            chrome: options.chrome.clone(),
+            last_title_click: None,
         };
         self.windows.insert(window_id, id);
         self.views.insert(id, entry);
+        if options.debug_stats && !self.diagnostics.enabled {
+            self.diagnostics = RenderDiagnosticsConfig::enabled();
+            self.apply_renderer_diagnostics();
+        }
+        self.sync_diagnostic_markers();
         window.set_visible(true);
         if saved.as_ref().is_some_and(|state| state.maximized) {
             window.set_maximized(true);
@@ -336,9 +372,36 @@ impl<A: Application> Runtime<A> {
         persist_state(&entry);
         self.windows.remove(&entry.window.id());
         drop(entry);
+        if self
+            .pending_paste
+            .as_ref()
+            .is_some_and(|(view, _)| *view == id)
+        {
+            self.pending_paste = None;
+        }
         self.application.close(id);
         if self.views.is_empty() {
             event_loop.exit();
+        }
+    }
+
+    fn apply_renderer_diagnostics(&mut self) {
+        let Self {
+            gpu,
+            renderer,
+            diagnostics,
+            ..
+        } = self;
+        if let (Some(gpu), Some(renderer)) = (gpu.as_ref(), renderer.as_mut()) {
+            renderer.set_diagnostics(gpu, *diagnostics);
+        }
+    }
+
+    fn sync_diagnostic_markers(&mut self) {
+        let markers = self.diagnostics.enabled && self.diagnostics.markers;
+        let ids: Vec<ViewId> = self.views.keys().copied().collect();
+        for id in ids {
+            self.application.ui(id).set_diagnostic_markers(markers);
         }
     }
 
@@ -372,6 +435,7 @@ impl<A: Application> Runtime<A> {
         let renderer = Renderer::new(&gpu);
         self.gpu = Some(gpu);
         self.renderer = Some(renderer);
+        self.apply_renderer_diagnostics();
         let ids: Vec<ViewId> = self.views.keys().copied().collect();
         for id in ids {
             self.ensure_surface(id);
@@ -539,27 +603,33 @@ impl<A: Application> Runtime<A> {
         {
             match character.to_ascii_lowercase().as_str() {
                 "c" => {
-                    let copied = self.application.ui(id).copy_selection();
-                    if let Some(text) = copied {
-                        self.context.clipboard().write_text(&text);
+                    let data = self.application.ui(id).selection_transfer();
+                    if let Some(data) = data {
+                        self.context
+                            .clipboard()
+                            .write(data)
+                            .expect("the copied selection is valid clipboard content");
                     }
                     self.emit(id, Some(UiEvent::Copy));
                     return;
                 }
                 "x" => {
-                    let cut = self.application.ui(id).cut_selection();
-                    if let Some(text) = cut {
-                        self.context.clipboard().write_text(&text);
+                    let data = self.application.ui(id).selection_transfer();
+                    self.application.ui(id).cut_selection();
+                    if let Some(data) = data {
+                        self.context
+                            .clipboard()
+                            .write(data)
+                            .expect("the cut selection is valid clipboard content");
                     }
                     self.emit(id, Some(UiEvent::Cut));
                     return;
                 }
                 "v" => {
-                    let text = self.context.clipboard().read_text();
-                    if let Some(text) = &text {
-                        self.application.ui(id).paste_text(text);
+                    if self.application.ui(id).is_editing() {
+                        let request = self.context.clipboard().read();
+                        self.pending_paste = Some((id, request));
                     }
-                    self.emit(id, text.map(UiEvent::Paste));
                     return;
                 }
                 _ => {}
@@ -588,6 +658,8 @@ impl<A: Application> Runtime<A> {
         };
         let format = surface.format();
         let encoding = surface.encoding();
+        let target_nanos = u64::try_from(entry.pacer.period().as_nanos())
+            .expect("the refresh period fits in nanoseconds");
         let acquired = {
             let entry = self.views.get_mut(&id).expect("the view exists");
             let surface = entry.surface.as_mut().expect("the surface exists");
@@ -622,12 +694,25 @@ impl<A: Application> Runtime<A> {
                     } else {
                         "gpu timing unavailable".to_string()
                     };
+                    let budget = stats.budget.as_ref().map_or_else(
+                        || "budget unavailable".to_string(),
+                        |budget| {
+                            format!(
+                                "budget target {:.2} ms  over {:.2} ms  dropped {}  dominant {}",
+                                budget.target_nanos as f64 / 1e6,
+                                budget.over_budget_nanos as f64 / 1e6,
+                                budget.consecutive_dropped_frames,
+                                budget.dominant_stage.map_or("none", |stage| stage.name()),
+                            )
+                        },
+                    );
                     let text = format!(
-                        "frame {:.2} ms  smooth {:.2} ms  cpu encode {:.3} ms\n{}\ninstances {}  batches {}  layers {}  draw calls {}\ngpu visible {}  drawn {}",
+                        "frame {:.2} ms  smooth {:.2} ms  cpu encode {:.3} ms\n{}\n{}\ninstances {}  batches {}  layers {}  draw calls {}\ngpu visible {}  drawn {}",
                         frame_nanos as f64 / 1e6,
                         entry.smoothed_frame_nanos / 1e6,
                         stats.cpu_encode_nanos as f64 / 1e6,
                         gpu_timing,
+                        budget,
                         stats.instances,
                         stats.batches,
                         stats.layers,
@@ -651,6 +736,10 @@ impl<A: Application> Runtime<A> {
                         scene: ui.scene(),
                         atlas: resources.atlas(),
                         images: Some(resources.image_atlas()),
+                        timing: FrameTiming {
+                            frame_nanos,
+                            target_nanos: Some(target_nanos),
+                        },
                     },
                 );
                 let mut stats = renderer.stats().clone();
@@ -659,6 +748,9 @@ impl<A: Application> Runtime<A> {
                 drop(resources);
                 application.frame(id, &stats);
                 gpu.queue().present(frame);
+                if let Some(capture) = renderer.take_capture(gpu) {
+                    application.capture(id, &capture);
+                }
                 FrameOutcome::Rendered
             }
             AcquiredSurface::Outdated => FrameOutcome::Outdated,
@@ -784,6 +876,71 @@ impl<A: Application> Runtime<A> {
             }
         }
     }
+
+    fn handle_clipboard_event(&mut self, event: ClipboardEvent) {
+        if let ClipboardEvent::Read { request, data } = &event
+            && self
+                .pending_paste
+                .as_ref()
+                .is_some_and(|(_, pending)| *pending == *request)
+        {
+            let (view, _) = self.pending_paste.take().expect("the pending paste exists");
+            if self.views.contains_key(&view) {
+                match data.as_ref() {
+                    Some(data) => match data.paste_text() {
+                        Ok(text) => {
+                            self.application.ui(view).paste_text(&text);
+                            self.emit(view, Some(UiEvent::Paste(text)));
+                        }
+                        Err(error) => {
+                            self.emit(view, Some(UiEvent::PasteRejected(error)));
+                        }
+                    },
+                    None => {
+                        self.emit(
+                            view,
+                            Some(UiEvent::PasteRejected(spes_transfer::TransferError::NoText)),
+                        );
+                    }
+                }
+            }
+        }
+        self.application.clipboard(event);
+    }
+
+    fn resize_direction(&self, id: ViewId) -> Option<ResizeDirection> {
+        let entry = self.views.get(&id)?;
+        if entry.chrome.decorations {
+            return None;
+        }
+        let size = entry.window.inner_size();
+        if size.width == 0 || size.height == 0 {
+            return None;
+        }
+        let width = f64::from(size.width);
+        let height = f64::from(size.height);
+        let x = entry.cursor.x;
+        let y = entry.cursor.y;
+        if x < 0.0 || y < 0.0 || x > width || y > height {
+            return None;
+        }
+        let margin = 6.0 * entry.window.scale_factor();
+        let west = x < margin;
+        let east = x > width - margin;
+        let north = y < margin;
+        let south = y > height - margin;
+        match (north, south, west, east) {
+            (true, _, true, _) => Some(ResizeDirection::NorthWest),
+            (true, _, _, true) => Some(ResizeDirection::NorthEast),
+            (_, true, true, _) => Some(ResizeDirection::SouthWest),
+            (_, true, _, true) => Some(ResizeDirection::SouthEast),
+            (true, _, _, _) => Some(ResizeDirection::North),
+            (_, true, _, _) => Some(ResizeDirection::South),
+            (_, _, true, _) => Some(ResizeDirection::West),
+            (_, _, _, true) => Some(ResizeDirection::East),
+            _ => None,
+        }
+    }
 }
 
 impl<A: Application> ApplicationHandler<RuntimeEvent> for Runtime<A> {
@@ -801,6 +958,7 @@ impl<A: Application> ApplicationHandler<RuntimeEvent> for Runtime<A> {
             let gpu = self.gpu.as_ref().expect("the gpu is initialized");
             self.renderer = Some(Renderer::new(gpu));
         }
+        self.apply_renderer_diagnostics();
         if self.views.is_empty() {
             let initial = std::mem::take(&mut self.initial);
             for options in initial {
@@ -841,6 +999,30 @@ impl<A: Application> ApplicationHandler<RuntimeEvent> for Runtime<A> {
             RuntimeEvent::AccessKit(event) => self.handle_accessibility_event(event),
             RuntimeEvent::OpenWindow(options) => self.spawn_window(event_loop, options),
             RuntimeEvent::CloseWindow(id) => self.close_view(event_loop, id),
+            RuntimeEvent::Clipboard(event) => self.handle_clipboard_event(event),
+            RuntimeEvent::RequestCapture(view) => {
+                if self.views.contains_key(&view) {
+                    if !self.diagnostics.enabled {
+                        self.diagnostics = RenderDiagnosticsConfig {
+                            enabled: true,
+                            markers: false,
+                        };
+                        self.apply_renderer_diagnostics();
+                    }
+                    if let Some(renderer) = self.renderer.as_mut() {
+                        renderer.request_capture();
+                    }
+                    if let Some(entry) = self.views.get(&view) {
+                        entry.window.request_redraw();
+                    }
+                }
+            }
+            RuntimeEvent::SetDiagnostics(config) => {
+                self.diagnostics = config;
+                self.apply_renderer_diagnostics();
+                self.sync_diagnostic_markers();
+                self.request_all_redraw();
+            }
             RuntimeEvent::Wake => {
                 let ids: Vec<ViewId> = self.views.keys().copied().collect();
                 for id in ids {
@@ -917,6 +1099,15 @@ impl<A: Application> ApplicationHandler<RuntimeEvent> for Runtime<A> {
                 if let Some(entry) = self.views.get_mut(&id) {
                     entry.cursor = position;
                 }
+                if let Some(direction) = self.resize_direction(id) {
+                    window.set_cursor(CursorIcon::from(direction));
+                } else if self
+                    .views
+                    .get(&id)
+                    .is_some_and(|entry| !entry.chrome.decorations)
+                {
+                    window.set_cursor(CursorIcon::Default);
+                }
                 let point = self.cursor_point(id);
                 let produced = self
                     .application
@@ -941,6 +1132,55 @@ impl<A: Application> ApplicationHandler<RuntimeEvent> for Runtime<A> {
                 ..
             } => {
                 let cursor = self.cursor_point(id);
+                if state == ElementState::Pressed {
+                    if let Some(direction) = self.resize_direction(id) {
+                        window
+                            .drag_resize_window(direction)
+                            .expect("the window starts a resize");
+                        return;
+                    }
+                    match self.application.ui(id).window_action_at(cursor) {
+                        WindowAction::None | WindowAction::NoDrag => {}
+                        WindowAction::Drag => {
+                            let now = Instant::now();
+                            let double = self
+                                .views
+                                .get(&id)
+                                .and_then(|entry| entry.last_title_click)
+                                .is_some_and(|last| {
+                                    now.duration_since(last) <= Duration::from_millis(400)
+                                });
+                            if double {
+                                if let Some(entry) = self.views.get_mut(&id) {
+                                    entry.last_title_click = None;
+                                }
+                                window.set_maximized(!window.is_maximized());
+                            } else {
+                                if let Some(entry) = self.views.get_mut(&id) {
+                                    entry.last_title_click = Some(now);
+                                }
+                                window.drag_window().expect("the window starts a drag");
+                            }
+                            return;
+                        }
+                        WindowAction::Minimize => {
+                            window.set_minimized(true);
+                            return;
+                        }
+                        WindowAction::Maximize => {
+                            window.set_maximized(true);
+                            return;
+                        }
+                        WindowAction::ToggleMaximize => {
+                            window.set_maximized(!window.is_maximized());
+                            return;
+                        }
+                        WindowAction::Close => {
+                            self.close_view(event_loop, id);
+                            return;
+                        }
+                    }
+                }
                 let phase = match state {
                     ElementState::Pressed => PointerPhase::Started,
                     ElementState::Released => PointerPhase::Ended,
@@ -1052,11 +1292,37 @@ impl<A: Application> ApplicationHandler<RuntimeEvent> for Runtime<A> {
                 let produced = self.application.ui(id).ime(input::ime(ime));
                 self.emit(id, Some(produced));
             }
-            WindowEvent::DroppedFile(path) => self.emit(id, Some(UiEvent::DropFile(path))),
-            WindowEvent::HoveredFile(path) => {
-                self.emit(id, Some(UiEvent::DragHover(Some(path))));
+            WindowEvent::DroppedFile(path) => {
+                let cursor = self.cursor_point(id);
+                let data = TransferData::from_files([path]);
+                self.application
+                    .ui(id)
+                    .drop_data(cursor, data, DropEffect::ALL);
+                self.emit(id, None);
             }
-            WindowEvent::HoveredFileCancelled => self.emit(id, Some(UiEvent::DragHover(None))),
+            WindowEvent::HoveredFile(path) => {
+                let cursor = self.cursor_point(id);
+                let data = TransferData::from_files([path]);
+                self.application
+                    .ui(id)
+                    .drag_hover(cursor, &data, DropEffect::ALL);
+                self.emit(id, None);
+            }
+            WindowEvent::HoveredFileCancelled => {
+                self.application.ui(id).drag_leave();
+                self.emit(id, None);
+            }
+            WindowEvent::ThemeChanged(theme) => {
+                let system = self
+                    .views
+                    .get(&id)
+                    .is_some_and(|entry| entry.chrome.theme == ThemePreference::System);
+                if system {
+                    let scheme = chrome::scheme_from_theme(theme);
+                    self.application.ui(id).set_color_scheme(scheme);
+                    self.emit(id, None);
+                }
+            }
             WindowEvent::Focused(false) => {
                 if let Some(entry) = self.views.get_mut(&id) {
                     entry.modifiers = ModifiersState::empty();

@@ -2,6 +2,7 @@ use crate::style::{
     LiveRegion, Role, StateFlags, StateStyles, Style, StyleBinding, TextStylePatch, Transition,
 };
 use crate::validation::Validation;
+use crate::window::WindowAction;
 use spes_data::{Path, Scope, Store, Template, Value, path_dependencies, resolve_value};
 use spes_input::KeyChord;
 use std::borrow::Cow;
@@ -155,7 +156,10 @@ pub struct Node {
     scope: Option<Scope>,
     list: Option<ListSpec>,
     on_click: Option<String>,
+    on_drop: Option<String>,
     keymap: HashMap<KeyChord, String>,
+    window_action: WindowAction,
+    drop_target: bool,
 }
 
 impl Node {
@@ -188,7 +192,10 @@ impl Node {
             scope: None,
             list: None,
             on_click: None,
+            on_drop: None,
             keymap: HashMap::new(),
+            window_action: WindowAction::None,
+            drop_target: false,
         }
     }
 
@@ -357,6 +364,21 @@ impl Node {
         self
     }
 
+    pub(crate) fn with_on_drop(mut self, action: Option<String>) -> Self {
+        self.on_drop = action;
+        self
+    }
+
+    pub(crate) fn with_window_action(mut self, action: WindowAction) -> Self {
+        self.window_action = action;
+        self
+    }
+
+    pub(crate) fn with_drop_target(mut self, drop_target: bool) -> Self {
+        self.drop_target = drop_target;
+        self
+    }
+
     pub(crate) fn with_keymap(mut self, keymap: HashMap<KeyChord, String>) -> Self {
         self.keymap = keymap;
         self
@@ -493,6 +515,18 @@ impl Node {
 
     pub fn on_click(&self) -> Option<&str> {
         self.on_click.as_deref()
+    }
+
+    pub fn on_drop(&self) -> Option<&str> {
+        self.on_drop.as_deref()
+    }
+
+    pub fn window_action(&self) -> WindowAction {
+        self.window_action
+    }
+
+    pub fn drop_target(&self) -> bool {
+        self.drop_target
     }
 
     pub fn keymap(&self) -> &HashMap<KeyChord, String> {

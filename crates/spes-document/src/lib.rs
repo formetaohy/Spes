@@ -5,7 +5,9 @@ mod machine;
 mod node;
 mod parse;
 mod style;
+mod theme;
 mod validation;
+mod window;
 
 pub use action::{Action, ActionOp, ValueExpr};
 pub use animation::{Animation, AnimationGroup, Keyframe, KeyframeTrack};
@@ -23,4 +25,6 @@ pub use style::{
     TextDecoration, TextDirection, TextStyle, TextStylePatch, TextWrap, Transition, UnderlineStyle,
     VisualStyle, VisualStylePatch,
 };
+pub use theme::{ColorScheme, ThemeSet};
 pub use validation::Validation;
+pub use window::WindowAction;

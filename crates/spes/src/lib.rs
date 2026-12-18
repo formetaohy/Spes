@@ -10,6 +10,7 @@ pub use spes_paint as paint;
 pub use spes_platform as platform;
 pub use spes_render as render;
 pub use spes_text as text;
+pub use spes_transfer as transfer;
 pub use spes_ui as ui;
 
 #[cfg(test)]
@@ -93,6 +94,7 @@ mod tests {
                     scene: ui.scene(),
                     atlas: resources.atlas(),
                     images: Some(resources.image_atlas()),
+                    timing: crate::render::FrameTiming::default(),
                 },
             );
             drop(resources);
@@ -136,6 +138,7 @@ mod tests {
                     scene: ui.scene(),
                     atlas: resources.atlas(),
                     images: Some(resources.image_atlas()),
+                    timing: crate::render::FrameTiming::default(),
                 },
             );
             drop(resources);
@@ -157,6 +160,7 @@ mod tests {
                     scene: ui.scene(),
                     atlas: resources.atlas(),
                     images: Some(resources.image_atlas()),
+                    timing: crate::render::FrameTiming::default(),
                 },
             );
             drop(resources);

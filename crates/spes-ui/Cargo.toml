@@ -19,4 +19,5 @@ spes-input = { workspace = true }
 spes-layout = { workspace = true }
 spes-paint = { workspace = true }
 spes-text = { workspace = true }
+spes-transfer = { workspace = true }
 unicode-segmentation = { workspace = true }

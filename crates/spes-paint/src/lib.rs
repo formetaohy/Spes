@@ -106,6 +106,13 @@ pub struct GradientStopData {
     pub color: [f32; 4],
 }
 
+#[derive(Clone, Debug, PartialEq)]
+pub struct SceneMarker {
+    pub label: String,
+    pub rect: Rect,
+    pub color: [f32; 4],
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct Scene {
     instances: Vec<Instance>,
@@ -114,6 +121,7 @@ pub struct Scene {
     gradient_stops: Vec<GradientStopData>,
     layers: Vec<SceneLayer>,
     batches: Vec<Batch>,
+    markers: Vec<SceneMarker>,
 }
 
 impl Scene {
@@ -145,6 +153,14 @@ impl Scene {
         &self.batches
     }
 
+    pub fn markers(&self) -> &[SceneMarker] {
+        &self.markers
+    }
+
+    pub fn set_markers(&mut self, markers: Vec<SceneMarker>) {
+        self.markers = markers;
+    }
+
     pub fn is_empty(&self) -> bool {
         self.instances.is_empty()
     }
@@ -156,6 +172,7 @@ impl Scene {
         self.gradient_stops.clear();
         self.layers.clear();
         self.batches.clear();
+        self.markers.clear();
     }
 
     pub fn finalize_bounds(&mut self, viewport: Rect) {

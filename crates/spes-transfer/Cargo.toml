@@ -1,0 +1,16 @@
+[package]
+name = "spes-transfer"
+version.workspace = true
+edition.workspace = true
+description.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+ego-tree = "0.10"
+pulldown-cmark = { version = "0.13", default-features = false }
+scraper = { version = "0.24", default-features = false }
+spes-data = { workspace = true }

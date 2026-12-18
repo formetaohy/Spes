@@ -39,6 +39,7 @@ spes-paint = { version = "0.1.0", path = "crates/spes-paint" }
 spes-platform = { version = "0.1.0", path = "crates/spes-platform" }
 spes-render = { version = "0.1.0", path = "crates/spes-render" }
 spes-text = { version = "0.1.0", path = "crates/spes-text" }
+spes-transfer = { version = "0.1.0", path = "crates/spes-transfer" }
 spes-ui = { version = "0.1.0", path = "crates/spes-ui" }
 
 [workspace.lints.rust]

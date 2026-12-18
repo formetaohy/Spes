@@ -11,7 +11,9 @@ use crate::style::{
     TextDirection, TextStylePatch, TextWrap, Transition, UnderlineStyle, VisualStylePatch,
     is_style_property, is_text_style_property,
 };
+use crate::theme::{ColorScheme, ThemeSet};
 use crate::validation::Validation;
+use crate::window::WindowAction;
 use spes_color::Color;
 use spes_data::{Path, Scope, ScopeBinding, Store, Template, Value};
 use spes_geometry::{Corners, Edges};
@@ -37,6 +39,7 @@ pub fn parse_document(text: &str) -> DocumentFile {
                 key.as_str(),
                 "data"
                     | "theme"
+                    | "themes"
                     | "ui"
                     | "actions"
                     | "keymap"
@@ -54,16 +57,34 @@ pub fn parse_document(text: &str) -> DocumentFile {
     let Value::Table(data_table) = &mut data_value else {
         panic!("the document data is a table");
     };
-    if let Some(theme) = root.get("theme") {
-        assert!(
-            theme.is_table(),
-            "the document theme is a table, found {theme:?}"
-        );
+    let base_theme = match root.get("theme") {
+        Some(theme) => value_table(theme.as_table().expect("the document theme is a table")),
+        None => BTreeMap::new(),
+    };
+    let mut light_theme = None;
+    let mut dark_theme = None;
+    if let Some(themes) = root.get("themes") {
+        let table = themes.as_table().expect("the document themes is a table");
+        for (name, value) in table {
+            let tokens = value_table(
+                value
+                    .as_table()
+                    .unwrap_or_else(|| panic!("the {name:?} theme is a table")),
+            );
+            match name.as_str() {
+                "light" => light_theme = Some(tokens),
+                "dark" => dark_theme = Some(tokens),
+                other => panic!("unknown theme variant {other:?}"),
+            }
+        }
+    }
+    let theme = ThemeSet::new(base_theme, light_theme, dark_theme);
+    if !theme.is_empty() {
         assert!(
             !data_table.contains_key("theme"),
             "the document data does not also define the theme section"
         );
-        data_table.insert("theme".to_string(), Value::from_toml(theme.clone()));
+        data_table.insert("theme".to_string(), theme.resolve(ColorScheme::Light));
     }
     let actions = match root.get("actions") {
         Some(Toml::Table(table)) => table
@@ -149,11 +170,26 @@ pub fn parse_document(text: &str) -> DocumentFile {
         .expect("the document defines a [ui] table")
         .as_table()
         .expect("the [ui] entry is a table");
-    let document = build_document(ui, &components, actions, keymap, machines, animations);
+    let document = build_document(
+        ui,
+        &components,
+        actions,
+        keymap,
+        machines,
+        animations,
+        theme,
+    );
     DocumentFile {
         document,
         data: data_value,
     }
+}
+
+fn value_table(table: &Table) -> BTreeMap<String, Value> {
+    table
+        .iter()
+        .map(|(key, value)| (key.clone(), Value::from_toml(value.clone())))
+        .collect()
 }
 
 fn build_document(
@@ -163,6 +199,7 @@ fn build_document(
     keymap: HashMap<KeyChord, String>,
     machines: HashMap<String, Machine>,
     animations: HashMap<String, Animation>,
+    theme: ThemeSet,
 ) -> Document {
     let expander = Expander { components };
     let mut stack = Vec::new();
@@ -175,6 +212,7 @@ fn build_document(
     document.set_interactions(actions, keymap);
     document.set_machines(machines);
     document.set_animations(animations);
+    document.set_theme(theme);
     document.validate_interactions();
     document
 }
@@ -542,6 +580,9 @@ const NODE_KEYS: &[&str] = &[
     "item_extent",
     "item_key",
     "on_click",
+    "on_drop",
+    "window_action",
+    "drop_target",
     "keys",
 ];
 
@@ -650,6 +691,20 @@ fn parse_node(table: &Table, scope: Option<&Scope>, name: Option<String>) -> Nod
             .expect("on_click is an action name")
             .to_string()
     });
+    let on_drop = table.get("on_drop").map(|value| {
+        value
+            .as_str()
+            .expect("on_drop is an action name")
+            .to_string()
+    });
+    let window_action = table
+        .get("window_action")
+        .map(|value| WindowAction::parse(value.as_str().expect("window_action is a string")))
+        .unwrap_or_default();
+    let drop_target = table
+        .get("drop_target")
+        .map(|value| value.as_bool().expect("drop_target is a bool"))
+        .unwrap_or(false);
     let keymap = match table.get("keys") {
         Some(value) => parse_keymap(value.as_table().expect("keys is a table of chords")),
         None => HashMap::new(),
@@ -678,6 +733,9 @@ fn parse_node(table: &Table, scope: Option<&Scope>, name: Option<String>) -> Nod
         .with_live(live)
         .with_animation(animation)
         .with_on_click(on_click)
+        .with_on_drop(on_drop)
+        .with_window_action(window_action)
+        .with_drop_target(drop_target)
         .with_keymap(keymap);
     node.set_scope(scope.cloned());
     node
@@ -775,7 +833,7 @@ fn parse_node_style(table: &Table) -> StyleLayer {
             | "focusable" | "role" | "label" | "description" | "placeholder" | "checked"
             | "selected" | "expanded" | "required" | "read_only" | "live" | "animation"
             | "states" | "transition" | "children" | "for_each" | "item_extent" | "item_key"
-            | "on_click" | "keys" => {}
+            | "on_click" | "on_drop" | "window_action" | "drop_target" | "keys" => {}
             _ => parse_style_entry(&mut layer, key, value, is_style_property),
         }
     }

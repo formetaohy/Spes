@@ -5,7 +5,7 @@ struct Uniforms {
     atlas_size: f32,
     image_atlas_size: f32,
     batch_count: u32,
-    pad0: f32,
+    flags: u32,
 };
 
 struct Instance {
@@ -89,7 +89,7 @@ fn cull(@builtin(workgroup_id) group: vec3<u32>, @builtin(local_invocation_id) l
     let lane = local.x;
     let index = group.x * 64u + lane;
     let visible = is_visible(index);
-    if (visible) {
+    if (visible && (uniforms.flags & 1u) != 0u) {
         atomicAdd(&stats[0], 1u);
     }
     scan[lane] = select(0u, 1u, visible);
@@ -158,7 +158,9 @@ fn batch_args(
     draw_args[index].instance_count = end - start;
     draw_args[index].first_vertex = 0u;
     draw_args[index].first_instance = start;
-    atomicAdd(&stats[1], end - start);
+    if ((uniforms.flags & 1u) != 0u) {
+        atomicAdd(&stats[1], end - start);
+    }
 }
 
 @compute @workgroup_size(64)
