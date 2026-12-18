@@ -198,6 +198,9 @@ impl Ui {
             }
             return None;
         }
+        if let Some(event) = self.range_key_with(resources, &input) {
+            return event;
+        }
         if input.state == KeyState::Pressed && self.scroll_key_with(resources, &input) {
             return None;
         }

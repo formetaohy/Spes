@@ -6,6 +6,7 @@ mod machine;
 mod menu;
 mod node;
 mod parse;
+mod range;
 mod style;
 mod theme;
 mod validation;
@@ -25,6 +26,7 @@ pub use node::{Binding, Node, NodeId, NodeKind, ResolvedNode, ResolvedSpan, Text
 pub use parse::{
     DocumentFile, parse_document, text_style_patch_from_properties, text_style_patch_to_properties,
 };
+pub use range::NumericValue;
 pub use style::{
     Align, AlignContent, AlignSelf, Background, BlendMode, BoxShadow, CursorStyle, Dimension,
     Direction, Display, Easing, FilterMatrix, FlexWrap, FontFeature, FontStretch, FontStyle,

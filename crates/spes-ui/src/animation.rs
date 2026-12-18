@@ -1,4 +1,5 @@
 use spes_document::{Animation, Easing, Spring, Transition, VisualStyle};
+use spes_geometry::Rect;
 
 pub(crate) const FIXED_STEP_SECONDS: f64 = 1.0 / 240.0;
 
@@ -46,9 +47,7 @@ impl MotionClock {
     }
 }
 
-pub(crate) struct VisualAnimation {
-    pub from: VisualStyle,
-    pub to: VisualStyle,
+pub(crate) struct MotionCurve {
     spec: Transition,
     elapsed_ms: f32,
     progress: f32,
@@ -56,16 +55,15 @@ pub(crate) struct VisualAnimation {
     done: bool,
 }
 
-impl VisualAnimation {
-    pub fn new(from: VisualStyle, to: VisualStyle, spec: Transition) -> Self {
-        let done = match spec {
-            Transition::Instant => true,
-            Transition::Tween { duration_ms, .. } => duration_ms <= 0.0,
-            Transition::Spring(_) => from == to,
-        };
+impl MotionCurve {
+    pub fn new(spec: Transition, settled: bool) -> Self {
+        let done = settled
+            || match spec {
+                Transition::Instant => true,
+                Transition::Tween { duration_ms, .. } => duration_ms <= 0.0,
+                Transition::Spring(_) => false,
+            };
         Self {
-            from,
-            to,
             spec,
             elapsed_ms: 0.0,
             progress: 0.0,
@@ -74,11 +72,11 @@ impl VisualAnimation {
         }
     }
 
-    pub fn current(&self) -> VisualStyle {
+    pub fn sample(&self) -> f32 {
         if self.done {
-            return self.to.clone();
+            return 1.0;
         }
-        let t = match self.spec {
+        match self.spec {
             Transition::Instant => 1.0,
             Transition::Tween {
                 duration_ms,
@@ -92,8 +90,7 @@ impl VisualAnimation {
                 ease(easing, raw)
             }
             Transition::Spring(_) => self.progress.clamp(0.0, 1.0),
-        };
-        self.from.lerp(&self.to, t)
+        }
     }
 
     pub fn step(&mut self, delta: ClockDelta) {
@@ -150,6 +147,89 @@ impl VisualAnimation {
     pub fn is_done(&self) -> bool {
         self.done
     }
+}
+
+pub(crate) struct VisualAnimation {
+    pub from: VisualStyle,
+    pub to: VisualStyle,
+    curve: MotionCurve,
+}
+
+impl VisualAnimation {
+    pub fn new(from: VisualStyle, to: VisualStyle, spec: Transition) -> Self {
+        let settled = from == to;
+        Self {
+            from,
+            to,
+            curve: MotionCurve::new(spec, settled),
+        }
+    }
+
+    pub fn current(&self) -> VisualStyle {
+        if self.curve.is_done() {
+            return self.to.clone();
+        }
+        self.from.lerp(&self.to, self.curve.sample())
+    }
+
+    pub fn step(&mut self, delta: ClockDelta) {
+        self.curve.step(delta);
+    }
+
+    pub fn finish(&mut self) {
+        self.curve.finish();
+    }
+
+    pub fn is_done(&self) -> bool {
+        self.curve.is_done()
+    }
+}
+
+pub(crate) struct LayoutAnimation {
+    from: Rect,
+    to: Rect,
+    curve: MotionCurve,
+}
+
+impl LayoutAnimation {
+    pub fn new(from: Rect, to: Rect, spec: Transition) -> Self {
+        let settled = from == to;
+        Self {
+            from,
+            to,
+            curve: MotionCurve::new(spec, settled),
+        }
+    }
+
+    pub fn current(&self) -> Rect {
+        if self.curve.is_done() {
+            return self.to;
+        }
+        lerp_rect(self.from, self.to, self.curve.sample())
+    }
+
+    pub fn target(&self) -> Rect {
+        self.to
+    }
+
+    pub fn step(&mut self, delta: ClockDelta) {
+        self.curve.step(delta);
+    }
+
+    pub fn is_done(&self) -> bool {
+        self.curve.is_done()
+    }
+}
+
+fn lerp_rect(from: Rect, to: Rect, t: f32) -> Rect {
+    let width = (from.size.width + (to.size.width - from.size.width) * t).max(0.0);
+    let height = (from.size.height + (to.size.height - from.size.height) * t).max(0.0);
+    Rect::new(
+        from.origin.x + (to.origin.x - from.origin.x) * t,
+        from.origin.y + (to.origin.y - from.origin.y) * t,
+        width,
+        height,
+    )
 }
 
 pub(crate) struct KeyframeAnimation {

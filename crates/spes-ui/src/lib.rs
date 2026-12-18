@@ -1,9 +1,11 @@
 mod animation;
 mod dependencies;
 mod input;
+mod layout_animation;
 mod lists;
 mod menu;
 mod pointer;
+mod range;
 mod resources;
 mod rich;
 mod routing;
@@ -25,7 +27,7 @@ pub use semantics::{
 };
 pub use spes_input::KeyChord;
 
-use animation::{KeyframeAnimation, MotionClock, NodeAnimation, VisualAnimation};
+use animation::{KeyframeAnimation, LayoutAnimation, MotionClock, NodeAnimation, VisualAnimation};
 use dependencies::DependencyIndex;
 use lists::ListView;
 use pointer::{PointerState, TouchGesture};
@@ -86,6 +88,7 @@ pub struct Ui {
     active_modal: Option<NodeId>,
     modal_focus: Vec<(NodeId, Option<NodeId>)>,
     animations: HashMap<NodeId, NodeAnimation>,
+    layout_animations: HashMap<NodeId, LayoutAnimation>,
     clock: MotionClock,
     paused: bool,
     reduce_motion: bool,
@@ -166,6 +169,7 @@ impl Ui {
             active_modal: None,
             modal_focus: Vec::new(),
             animations: HashMap::new(),
+            layout_animations: HashMap::new(),
             clock: MotionClock::default(),
             paused: false,
             reduce_motion: false,
@@ -271,6 +275,7 @@ impl Ui {
         self.pending_scrolls.clear();
         self.dirty_lists.clear();
         self.animations.clear();
+        self.layout_animations.clear();
         for id in self.document.preorder() {
             let node = self.document.node(id);
             let mut resolved = node.resolve(&self.store);
@@ -390,6 +395,8 @@ impl Ui {
         self.pending_scrolls.remove(&id);
         self.dirty_lists.remove(&id);
         self.animations.remove(&id);
+        self.layout_animations.remove(&id);
+        self.layout.clear_local_override(id);
         self.editors.remove(&id);
         self.rich_editors.remove(&id);
         self.scrolls.remove(&id);
@@ -435,6 +442,9 @@ impl Ui {
                     }
                 }
                 self.mark_lists_for_rects();
+            }
+            if self.sync_layout_animations() {
+                scene_changed = true;
             }
             if self.sync_auxiliary(resources) {
                 self.layout.refresh_scrolled(&self.document);
@@ -699,6 +709,10 @@ impl Ui {
         let font_changed = self.sync_fonts(resources);
         let mut scene_changed = self.sync_shared(resources) || font_changed;
         let mut transform_changed = false;
+        let layout_animation_changed = self.step_layout_animations(delta);
+        if layout_animation_changed {
+            scene_changed = true;
+        }
         for id in ids {
             let animation = self.animations.get_mut(&id).expect("the animation exists");
             let before = animation.current();
@@ -781,7 +795,7 @@ impl Ui {
             scroll_moved = true;
             self.layout.refresh_scrolled(&self.document);
         }
-        if scroll_moved || transform_changed || font_changed {
+        if scroll_moved || transform_changed || font_changed || layout_animation_changed {
             scene_changed = self.reconcile_layout(resources, font_changed, scene_changed);
         }
         if scene_changed {
@@ -799,6 +813,7 @@ impl Ui {
             return false;
         }
         !self.animations.is_empty()
+            || !self.layout_animations.is_empty()
             || self.scrolls.values().any(ScrollState::is_active)
             || self.menu_pending()
             || self.tooltip_pending()
@@ -849,6 +864,9 @@ impl Ui {
                 self.layout.update_node(&self.resolved, id, false);
                 changed = true;
             }
+        }
+        if self.clear_layout_animations() {
+            changed = true;
         }
         let scroll_ids: Vec<NodeId> = self.scrolls.keys().copied().collect();
         let mut scroll_moved = false;
@@ -3179,6 +3197,21 @@ impl Ui {
                 ui.commit_editor(resources, id);
                 Some(UiEvent::TextChanged { node: id, text })
             }
+            SemanticAction::Increment | SemanticAction::Decrement => {
+                if !ui.is_range_writable(id) {
+                    return None;
+                }
+                let numeric = ui.resolved.get(&id).and_then(|resolved| resolved.numeric)?;
+                let direction = match action {
+                    SemanticAction::Increment => 1.0,
+                    SemanticAction::Decrement => -1.0,
+                    _ => unreachable!("the numeric adjustment action is increment or decrement"),
+                };
+                ui.set_numeric_value_with(resources, id, numeric.stepped(direction))
+            }
+            SemanticAction::SetNumericValue(value) => {
+                ui.set_numeric_value_with(resources, id, value)
+            }
             SemanticAction::SetTextSelection { anchor, focus } => {
                 if !ui.is_editable(id) {
                     return None;
@@ -3952,8 +3985,15 @@ mod tests {
         assert_eq!(ui.resolved(button).unwrap().style.blur, 4.0);
         ui.key(KeyInput::new(Key::Named(NamedKey::Tab), KeyState::Pressed));
         assert_eq!(ui.focused(), Some(button));
+        assert_eq!(ui.rect(button).unwrap().size.width, 40.0);
+        ui.advance(0.05);
+        let mid_width = ui.rect(button).unwrap().size.width;
+        assert!(
+            mid_width > 45.0 && mid_width < 55.0,
+            "mid layout width {mid_width}"
+        );
+        ui.advance(0.05);
         assert_eq!(ui.rect(button).unwrap().size.width, 60.0);
-        ui.advance(0.1);
         let focused = background(&ui).to_rgba8();
         assert_eq!(focused[0], 255);
         assert_eq!(focused[1], 0);
@@ -8300,5 +8340,390 @@ mod tests {
         let style = &ui.resolved(filtered).unwrap().style;
         assert!(!style.filter.is_identity());
         assert!(!style.backdrop_filter.is_identity());
+    }
+
+    #[test]
+    fn range_controls_step_through_keyboard_actions_and_pointer() {
+        let mut ui = Ui::from_toml(
+            r##"
+            [data]
+            volume = 40.0
+            count = 5
+            progress = 25.0
+            changes = 0
+
+            [actions.bump]
+            add = { path = "changes", by = 1 }
+
+            [ui]
+            width = 300
+            height = 240
+
+            [[ui.children]]
+            name = "volume"
+            role = "slider"
+            value = "{volume}"
+            min = 0
+            max = 100
+            step = 5
+            jump = 20
+            position = "absolute"
+            left = 10
+            top = 10
+            width = 100
+            height = 20
+            pointer = true
+            focusable = true
+            on_change = "bump"
+
+            [[ui.children]]
+            name = "count"
+            role = "spin_button"
+            value = "{count}"
+            min = 0
+            max = 10
+            step = 1
+            jump = 5
+            position = "absolute"
+            left = 10
+            top = 40
+            width = 100
+            height = 20
+            focusable = true
+
+            [[ui.children]]
+            name = "progress"
+            role = "progress"
+            value = "{progress}"
+            min = 0
+            max = 100
+            step = 1
+            position = "absolute"
+            left = 10
+            top = 70
+            width = 100
+            height = 10
+
+            [[ui.children]]
+            name = "meter"
+            role = "meter"
+            value = "{progress}"
+            position = "absolute"
+            left = 10
+            top = 90
+            width = 100
+            height = 10
+
+            [[ui.children]]
+            name = "choice"
+            role = "combo_box"
+            value = "{volume}"
+            min = 0
+            max = 100
+            step = 10
+            position = "absolute"
+            left = 10
+            top = 120
+            width = 100
+            height = 20
+            focusable = true
+            "##,
+            Size::new(300.0, 240.0),
+        );
+        let volume = ui.document().find("volume").unwrap();
+        let count = ui.document().find("count").unwrap();
+        let progress = ui.document().find("progress").unwrap();
+        let meter = ui.document().find("meter").unwrap();
+        let choice = ui.document().find("choice").unwrap();
+        assert_eq!(ui.numeric_value(volume).unwrap().value, 40.0);
+        assert_eq!(ui.numeric_value(count).unwrap().value, 5.0);
+        assert_eq!(ui.numeric_value(progress).unwrap().max, 100.0);
+        assert_eq!(ui.numeric_value(meter).unwrap().step, 0.01);
+
+        ui.set_focus(Some(volume));
+        assert_eq!(
+            ui.key(KeyInput::new(
+                Key::Named(NamedKey::ArrowRight),
+                KeyState::Pressed
+            )),
+            Some(UiEvent::ValueChanged {
+                node: volume,
+                value: 45.0
+            })
+        );
+        assert_eq!(ui.store().expect(&Path::parse("volume")).as_float(), 45.0);
+        assert_eq!(ui.store().expect(&Path::parse("changes")).as_int(), 1);
+        assert!(
+            ui.take_events()
+                .iter()
+                .any(|event| matches!(event, UiEvent::Action { name, target: Some(target) } if name == "bump" && *target == volume))
+        );
+        assert_eq!(
+            ui.key(KeyInput::new(
+                Key::Named(NamedKey::PageUp),
+                KeyState::Pressed
+            )),
+            Some(UiEvent::ValueChanged {
+                node: volume,
+                value: 65.0
+            })
+        );
+        assert_eq!(
+            ui.key(KeyInput::new(Key::Named(NamedKey::End), KeyState::Pressed)),
+            Some(UiEvent::ValueChanged {
+                node: volume,
+                value: 100.0
+            })
+        );
+        assert_eq!(
+            ui.key(KeyInput::new(
+                Key::Named(NamedKey::ArrowLeft),
+                KeyState::Pressed
+            )),
+            Some(UiEvent::ValueChanged {
+                node: volume,
+                value: 95.0
+            })
+        );
+        assert_eq!(
+            ui.key(KeyInput::new(Key::Named(NamedKey::Home), KeyState::Pressed)),
+            Some(UiEvent::ValueChanged {
+                node: volume,
+                value: 0.0
+            })
+        );
+        assert_eq!(
+            ui.key(KeyInput::new(
+                Key::Named(NamedKey::ArrowLeft),
+                KeyState::Pressed
+            )),
+            None
+        );
+        assert_eq!(ui.store().expect(&Path::parse("volume")).as_float(), 0.0);
+        ui.take_events();
+
+        let rect = *ui.rect(volume).unwrap();
+        let quarter = Point::new(
+            rect.origin.x + rect.size.width * 0.25,
+            rect.origin.y + rect.size.height * 0.5,
+        );
+        let half = Point::new(
+            rect.origin.x + rect.size.width * 0.5,
+            rect.origin.y + rect.size.height * 0.5,
+        );
+        assert_eq!(ui.pointer_down(quarter), Some(volume));
+        assert_eq!(ui.store().expect(&Path::parse("volume")).as_float(), 25.0);
+        let moved = ui.pointer_event(PointerEvent::mouse(PointerPhase::Moved, half));
+        assert!(moved.iter().any(|event| matches!(event, UiEvent::ValueChanged { node, value } if *node == volume && *value == 50.0)));
+        assert_eq!(ui.store().expect(&Path::parse("volume")).as_float(), 50.0);
+        ui.pointer_up(half);
+        assert_eq!(ui.store().expect(&Path::parse("volume")).as_float(), 50.0);
+
+        ui.set_focus(Some(count));
+        assert_eq!(
+            ui.key(KeyInput::new(
+                Key::Named(NamedKey::ArrowRight),
+                KeyState::Pressed
+            )),
+            Some(UiEvent::ValueChanged {
+                node: count,
+                value: 6.0
+            })
+        );
+        assert_eq!(ui.store().expect(&Path::parse("count")).as_int(), 6);
+        assert_eq!(
+            ui.semantic_action(count, SemanticAction::Decrement),
+            Some(UiEvent::ValueChanged {
+                node: count,
+                value: 5.0
+            })
+        );
+        assert_eq!(
+            ui.semantic_action(count, SemanticAction::SetNumericValue(99.0)),
+            Some(UiEvent::ValueChanged {
+                node: count,
+                value: 10.0
+            })
+        );
+        assert_eq!(ui.semantic_action(count, SemanticAction::Increment), None);
+
+        assert_eq!(
+            ui.semantic_action(progress, SemanticAction::Increment),
+            None
+        );
+        assert_eq!(
+            ui.semantic_action(progress, SemanticAction::SetNumericValue(1.0)),
+            None
+        );
+        ui.set_focus(Some(choice));
+        assert_eq!(
+            ui.key(KeyInput::new(
+                Key::Named(NamedKey::ArrowRight),
+                KeyState::Pressed
+            )),
+            Some(UiEvent::ValueChanged {
+                node: choice,
+                value: 60.0
+            })
+        );
+
+        ui.store_mut()
+            .set(&Path::parse("volume"), Value::Float(80.0));
+        ui.update();
+        assert_eq!(ui.numeric_value(volume).unwrap().value, 80.0);
+        ui.set_focus(Some(volume));
+        assert_eq!(
+            ui.key(KeyInput::new(Key::Character("x".into()), KeyState::Pressed)),
+            Some(UiEvent::UnhandledKey(KeyInput::new(
+                Key::Character("x".into()),
+                KeyState::Pressed
+            )))
+        );
+    }
+
+    #[test]
+    fn layout_box_tween_animates_hits_semantics_and_scroll_range() {
+        let mut ui = Ui::from_toml(
+            r##"
+            [data]
+            x = 10
+            w = 50
+            height = 40
+
+            [ui]
+            width = 200
+            height = 100
+            direction = "column"
+
+            [[ui.children]]
+            name = "card"
+            transition = { duration_ms = 100, easing = "linear" }
+            position = "absolute"
+            left = "{x}"
+            top = 10
+            width = "{w}"
+            height = 20
+            pointer = true
+
+            [[ui.children]]
+            name = "scroll"
+            position = "absolute"
+            left = 0
+            top = 40
+            width = 200
+            height = 60
+            direction = "column"
+            overflow = "scroll"
+            pointer = true
+
+            [[ui.children.children]]
+            name = "content"
+            transition = { duration_ms = 100, easing = "linear" }
+            width = 200
+            height = "{height}"
+            flex_shrink = 0
+            "##,
+            Size::new(200.0, 100.0),
+        );
+        let card = ui.document().find("card").unwrap();
+        let scroll = ui.document().find("scroll").unwrap();
+        let content = ui.document().find("content").unwrap();
+        assert_eq!(
+            ui.rect(card).copied(),
+            Some(Rect::new(10.0, 10.0, 50.0, 20.0))
+        );
+        let initial_limit = ui.scroll_limit(scroll).unwrap();
+        ui.store_mut().set(&Path::parse("x"), Value::Int(90));
+        ui.store_mut().set(&Path::parse("w"), Value::Int(100));
+        ui.store_mut().set(&Path::parse("height"), Value::Int(200));
+        ui.update();
+        assert!(ui.is_animating());
+        assert_eq!(
+            ui.rect(card).copied(),
+            Some(Rect::new(10.0, 10.0, 50.0, 20.0))
+        );
+        assert_eq!(ui.rect(content).unwrap().size.height, 40.0);
+        let target_limit = ui.scroll_limit(scroll).unwrap();
+        assert!(target_limit.height > initial_limit.height);
+        assert_eq!(ui.hit_test(Point::new(110.0, 20.0)), None);
+        let semantics = ui.semantics();
+        let card_semantics = semantics.nodes.iter().find(|node| node.id == card).unwrap();
+        assert_eq!(card_semantics.bounds, *ui.bounds(card).unwrap());
+
+        ui.advance(0.05);
+        let mid_card = *ui.rect(card).unwrap();
+        assert!((mid_card.origin.x - 50.0).abs() < 0.01);
+        assert!((mid_card.size.width - 75.0).abs() < 0.01);
+        assert_eq!(ui.hit_test(Point::new(60.0, 20.0)), Some(card));
+        assert_eq!(ui.hit_test(Point::new(20.0, 20.0)), None);
+        assert!((ui.rect(content).unwrap().size.height - 120.0).abs() < 0.01);
+        assert_eq!(ui.scroll_limit(scroll).unwrap(), target_limit);
+        let semantics = ui.semantics();
+        let card_semantics = semantics.nodes.iter().find(|node| node.id == card).unwrap();
+        assert_eq!(card_semantics.bounds, *ui.bounds(card).unwrap());
+        assert_eq!(card_semantics.bounds, mid_card);
+
+        assert!(!ui.advance(0.05));
+        assert_eq!(
+            ui.rect(card).copied(),
+            Some(Rect::new(90.0, 10.0, 100.0, 20.0))
+        );
+        assert_eq!(ui.rect(content).unwrap().size.height, 200.0);
+        assert_eq!(ui.scroll_limit(scroll).unwrap(), target_limit);
+        assert_eq!(ui.hit_test(Point::new(110.0, 20.0)), Some(card));
+        assert!(!ui.is_animating());
+
+        ui.set_reduce_motion(true);
+        ui.store_mut().set(&Path::parse("w"), Value::Int(30));
+        ui.update();
+        assert_eq!(ui.rect(card).unwrap().size.width, 30.0);
+        assert!(!ui.is_animating());
+    }
+
+    #[test]
+    fn layout_box_spring_interpolates_and_settles() {
+        let mut ui = Ui::from_toml(
+            r##"
+            [data]
+            w = 40
+
+            [ui]
+            width = 200
+            height = 80
+
+            [[ui.children]]
+            name = "box"
+            transition = { stiffness = 400, damping = 20, mass = 1 }
+            width = "{w}"
+            height = 20
+            pointer = true
+            "##,
+            Size::new(200.0, 80.0),
+        );
+        let node = ui.document().find("box").unwrap();
+        ui.store_mut().set(&Path::parse("w"), Value::Int(100));
+        ui.update();
+        assert_eq!(ui.rect(node).unwrap().size.width, 40.0);
+        let mut saw_intermediate = false;
+        for _ in 0..240 {
+            if !ui.advance(1.0 / 60.0) {
+                break;
+            }
+            let width = ui.rect(node).unwrap().size.width;
+            if width > 40.5 && width < 99.5 {
+                saw_intermediate = true;
+            }
+            let semantics = ui.semantics();
+            let bounds = semantics
+                .nodes
+                .iter()
+                .find(|semantic| semantic.id == node)
+                .unwrap()
+                .bounds;
+            assert_eq!(bounds, *ui.bounds(node).unwrap());
+        }
+        assert!(saw_intermediate);
+        assert_eq!(ui.rect(node).unwrap().size.width, 100.0);
+        assert!(!ui.is_animating());
     }
 }

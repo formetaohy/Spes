@@ -38,6 +38,10 @@ pub enum UiEvent {
         node: NodeId,
         text: String,
     },
+    ValueChanged {
+        node: NodeId,
+        value: f64,
+    },
     LinkActivated {
         node: NodeId,
         target: String,

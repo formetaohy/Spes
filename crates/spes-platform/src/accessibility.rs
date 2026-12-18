@@ -1,12 +1,12 @@
 use accesskit::{
     Action, ActionData, Color as AccessColor, CustomAction, HasPopup, Live, Node,
-    NodeId as AccessNodeId, Rect as AccessRect, Role as AccessRole,
-    SortDirection as AccessSortDirection, TextAlign as AccessTextAlign,
+    NodeId as AccessNodeId, Orientation as AccessOrientation, Rect as AccessRect,
+    Role as AccessRole, SortDirection as AccessSortDirection, TextAlign as AccessTextAlign,
     TextDecoration as AccessTextDecoration, TextDecorationStyle,
     TextDirection as AccessTextDirection, TextPosition, TextSelection, Toggled, TreeId, TreeInfo,
     TreeUpdate,
 };
-use spes_document::{LiveRegion, NodeId, Role, SortDirection};
+use spes_document::{Direction, LiveRegion, NodeId, Role, SortDirection};
 use spes_geometry::{Point, Rect};
 use spes_text::{FontStyle, TextAlign, TextFormat, UnderlineStyle};
 use spes_ui::{
@@ -323,6 +323,19 @@ fn build_node(node: &SemanticsNode, scale: f32) -> (Node, Vec<(AccessNodeId, Nod
     if let Some(expanded) = node.expanded {
         accessibility.set_expanded(expanded);
     }
+    if let Some(numeric) = node.numeric {
+        accessibility.set_numeric_value(numeric.value);
+        accessibility.set_min_numeric_value(numeric.min);
+        accessibility.set_max_numeric_value(numeric.max);
+        accessibility.set_numeric_value_step(numeric.step);
+        accessibility.set_numeric_value_jump(numeric.jump);
+    }
+    if let Some(orientation) = node.orientation {
+        accessibility.set_orientation(match orientation {
+            Direction::Row => AccessOrientation::Horizontal,
+            Direction::Column => AccessOrientation::Vertical,
+        });
+    }
     if node.multiselectable {
         accessibility.set_multiselectable();
     }
@@ -478,6 +491,11 @@ fn build_node(node: &SemanticsNode, scale: f32) -> (Node, Vec<(AccessNodeId, Nod
     if node.editable && !node.disabled && !node.read_only {
         accessibility.add_action(Action::SetValue);
         accessibility.add_action(Action::ReplaceSelectedText);
+    }
+    if node.value_writable {
+        accessibility.add_action(Action::Increment);
+        accessibility.add_action(Action::Decrement);
+        accessibility.add_action(Action::SetValue);
     }
     if node.scrollable {
         accessibility.add_action(Action::ScrollUp);
@@ -635,8 +653,11 @@ pub fn action(action: Action, data: Option<&ActionData>) -> Option<SemanticActio
         },
         Action::SetValue => match data {
             Some(ActionData::Value(text)) => Some(SemanticAction::SetValue(text.to_string())),
+            Some(ActionData::NumericValue(value)) => Some(SemanticAction::SetNumericValue(*value)),
             _ => None,
         },
+        Action::Increment => Some(SemanticAction::Increment),
+        Action::Decrement => Some(SemanticAction::Decrement),
         Action::ReplaceSelectedText => match data {
             Some(ActionData::Value(text)) => {
                 Some(SemanticAction::ReplaceSelectedText(text.to_string()))
@@ -2130,5 +2151,110 @@ mod tests {
             assert_eq!(selection.anchor.node, text_run_node_id(id, 0));
             assert_eq!(selection.anchor.character_index, 0);
         }
+    }
+
+    #[test]
+    fn exposes_range_values_actions_and_incremental_updates() {
+        let mut ui = Ui::from_toml(
+            r##"
+            [data]
+            level = 40.0
+            progress = 25.0
+
+            [ui]
+            width = 240
+            height = 120
+
+            [[ui.children]]
+            name = "slider"
+            role = "slider"
+            value = "{level}"
+            min = 0
+            max = 100
+            step = 5
+            jump = 20
+            focusable = true
+            width = 120
+            height = 20
+
+            [[ui.children]]
+            name = "progress"
+            role = "progress"
+            value = "{progress}"
+            min = 0
+            max = 100
+            step = 1
+            width = 120
+            height = 10
+            "##,
+            Size::new(240.0, 120.0),
+        );
+        let slider = ui.document().find("slider").unwrap();
+        let progress = ui.document().find("progress").unwrap();
+        let (update, snapshot) = full_update(&ui);
+        let slider_node = find(&update, slider);
+        assert_eq!(slider_node.role(), AccessRole::Slider);
+        assert_eq!(slider_node.numeric_value(), Some(40.0));
+        assert_eq!(slider_node.min_numeric_value(), Some(0.0));
+        assert_eq!(slider_node.max_numeric_value(), Some(100.0));
+        assert_eq!(slider_node.numeric_value_step(), Some(5.0));
+        assert_eq!(slider_node.numeric_value_jump(), Some(20.0));
+        assert_eq!(
+            slider_node.orientation(),
+            Some(AccessOrientation::Horizontal)
+        );
+        assert!(slider_node.supports_action(Action::Increment));
+        assert!(slider_node.supports_action(Action::Decrement));
+        assert!(slider_node.supports_action(Action::SetValue));
+        let progress_node = find(&update, progress);
+        assert_eq!(progress_node.role(), AccessRole::ProgressIndicator);
+        assert_eq!(progress_node.numeric_value(), Some(25.0));
+        assert_eq!(progress_node.min_numeric_value(), Some(0.0));
+        assert_eq!(progress_node.max_numeric_value(), Some(100.0));
+        assert_eq!(progress_node.numeric_value_step(), Some(1.0));
+        assert!(!progress_node.supports_action(Action::Increment));
+        assert!(!progress_node.supports_action(Action::SetValue));
+
+        let slider_access = semantic_access_node_id(slider.into());
+        let (target, increment) = snapshot
+            .action_request(slider_access, Action::Increment, None)
+            .expect("increment maps to a semantic action");
+        assert_eq!(increment, SemanticAction::Increment);
+        assert_eq!(
+            ui.semantic_action_id(target, increment),
+            Some(spes_ui::UiEvent::ValueChanged {
+                node: slider,
+                value: 45.0
+            })
+        );
+        let set_value = ActionData::NumericValue(77.0);
+        let (target, action) = snapshot
+            .action_request(slider_access, Action::SetValue, Some(&set_value))
+            .expect("numeric set value maps to a semantic action");
+        assert_eq!(action, SemanticAction::SetNumericValue(77.0));
+        assert_eq!(
+            snapshot
+                .action_request(slider_access, Action::Decrement, None)
+                .map(|(_, action)| action),
+            Some(SemanticAction::Decrement)
+        );
+        let (update, _) = update_tree(Some(&snapshot), &ui.semantics(), ui.scale(), false);
+        assert!(update.tree.is_none());
+        assert_eq!(update.nodes.len(), 1);
+        assert_eq!(update.nodes[0].0, slider_access);
+        assert_eq!(update.nodes[0].1.numeric_value(), Some(45.0));
+        assert_eq!(
+            ui.semantic_action_id(target, action),
+            Some(spes_ui::UiEvent::ValueChanged {
+                node: slider,
+                value: 77.0
+            })
+        );
+        assert_eq!(
+            ui.store()
+                .expect(&spes_data::Path::parse("level"))
+                .as_float(),
+            77.0
+        );
     }
 }

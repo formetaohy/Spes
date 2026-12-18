@@ -435,12 +435,12 @@ impl Ui {
             if self.layout.node_dirty(*root) {
                 continue;
             }
-            let Some(root_rect) = self.layout.rect(*root) else {
+            let Some(root_box) = self.layout.layout_box(*root) else {
                 continue;
             };
             let measured = match direction {
-                Direction::Column => root_rect.size.height,
-                Direction::Row => root_rect.size.width,
+                Direction::Column => root_box.size.height,
+                Direction::Row => root_box.size.width,
             };
             if !measured.is_finite() || measured < 0.0 {
                 continue;
@@ -521,6 +521,8 @@ impl Ui {
         let mut focus_cleared = false;
         for id in nodes {
             self.animations.remove(id);
+            self.layout_animations.remove(id);
+            self.layout.clear_local_override(*id);
             self.editors.remove(id);
             self.scrolls.remove(id);
             self.pointer_invalidated(*id);

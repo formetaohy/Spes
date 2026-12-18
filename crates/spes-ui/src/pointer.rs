@@ -503,6 +503,16 @@ impl Ui {
             self.editor_click(resources, hit, event.position);
             editor_used = true;
         }
+        if !is_touch
+            && let Some(hit) = hit
+            && self.is_slider_writable(hit)
+        {
+            self.set_pointer_capture(event.pointer, hit);
+            if let Some(value_event) = self.pointer_range_value_with(resources, hit, event.position)
+            {
+                events.push(value_event);
+            }
+        }
         if (old_focused != next_focus || cancelled) && !editor_used {
             self.refresh_editor_scene(resources);
         }
@@ -564,6 +574,12 @@ impl Ui {
             events.push(UiEvent::Pointer { event, target });
             if let Some(pressed) = old_down.filter(|id| self.is_editable(*id)) {
                 self.editor_drag(resources, pressed, event.position);
+            }
+            if let Some(slider) = captured.filter(|id| self.is_slider_writable(*id))
+                && let Some(value_event) =
+                    self.pointer_range_value_with(resources, slider, event.position)
+            {
+                events.push(value_event);
             }
             if old_hovered != hit {
                 self.apply_state_change(resources, &[old_hovered, hit]);
@@ -746,6 +762,7 @@ impl Ui {
         if (!is_touch || has_capture || moved <= TOUCH_SLOP)
             && let (Some(pressed), Some(touched)) = (old_down, effective)
             && pressed == touched
+            && !self.is_slider_writable(pressed)
         {
             events.push(self.trigger_click_with(resources, pressed, event.modifiers));
         }

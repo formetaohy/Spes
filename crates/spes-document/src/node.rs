@@ -1,4 +1,5 @@
 use crate::drag::DragSourceSpec;
+use crate::range::NumericValue;
 use crate::style::{
     LiveRegion, Role, SortDirection, StateFlags, StateStyles, Style, StyleBinding, TextStylePatch,
     Transition,
@@ -76,6 +77,7 @@ pub struct ResolvedNode {
     pub disabled: bool,
     pub modal: bool,
     pub validation_error: Option<String>,
+    pub numeric: Option<NumericValue>,
     pub style: Style,
 }
 
@@ -96,7 +98,9 @@ impl Binding {
                 }
             }
             toml::Value::Boolean(flag) => Self::Literal(Value::Bool(*flag)),
-            other => panic!("a binding must be a bool or a braced path, found {other:?}"),
+            toml::Value::Integer(number) => Self::Literal(Value::Int(*number)),
+            toml::Value::Float(number) => Self::Literal(Value::Float(*number)),
+            other => panic!("a binding must be a scalar or a braced path, found {other:?}"),
         }
     }
 
@@ -134,6 +138,23 @@ struct ListSpec {
     extent: Option<f32>,
     key: Option<String>,
     template: Box<NodeTemplate>,
+}
+
+#[derive(Clone, Debug, Default)]
+struct RangeSpec {
+    value: Option<Binding>,
+    min: Option<Binding>,
+    max: Option<Binding>,
+    step: Option<Binding>,
+    jump: Option<Binding>,
+}
+
+impl RangeSpec {
+    fn bindings(&self) -> impl Iterator<Item = &Binding> {
+        [&self.value, &self.min, &self.max, &self.step, &self.jump]
+            .into_iter()
+            .flatten()
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -180,6 +201,8 @@ pub struct Node {
     popup_for: Option<NodeId>,
     access_key: Option<String>,
     keyboard_shortcut: Option<String>,
+    range: RangeSpec,
+    on_change: Option<String>,
 }
 
 impl Node {
@@ -227,6 +250,8 @@ impl Node {
             popup_for: None,
             access_key: None,
             keyboard_shortcut: None,
+            range: RangeSpec::default(),
+            on_change: None,
         }
     }
 
@@ -450,6 +475,29 @@ impl Node {
         self
     }
 
+    pub(crate) fn with_range(
+        mut self,
+        value: Option<Binding>,
+        min: Option<Binding>,
+        max: Option<Binding>,
+        step: Option<Binding>,
+        jump: Option<Binding>,
+    ) -> Self {
+        self.range = RangeSpec {
+            value,
+            min,
+            max,
+            step,
+            jump,
+        };
+        self
+    }
+
+    pub(crate) fn with_on_change(mut self, on_change: Option<String>) -> Self {
+        self.on_change = on_change;
+        self
+    }
+
     pub fn with_has_popup(mut self, has_popup: bool) -> Self {
         self.has_popup = has_popup;
         self
@@ -635,6 +683,14 @@ impl Node {
         self.context_menu.as_deref()
     }
 
+    pub fn value_binding(&self) -> Option<&Binding> {
+        self.range.value.as_ref()
+    }
+
+    pub fn on_change(&self) -> Option<&str> {
+        self.on_change.as_deref()
+    }
+
     pub fn has_popup(&self) -> bool {
         self.has_popup
     }
@@ -773,6 +829,9 @@ impl Node {
             .as_ref()
             .map(|template| template.resolve_scoped(store, scope));
         let role = self.role();
+        let numeric = role
+            .is_range()
+            .then(|| self.resolve_numeric(role, store, scope));
         let checked = match &self.checked {
             Some(binding) => Some(binding.resolve_scoped(store, scope).as_bool()),
             None => role.is_toggle().then_some(false),
@@ -814,8 +873,27 @@ impl Node {
             disabled,
             modal: self.modal,
             validation_error,
+            numeric,
             style,
         }
+    }
+
+    fn resolve_numeric(&self, role: Role, store: &Store, scope: Option<&Scope>) -> NumericValue {
+        let read = |binding: &Option<Binding>| {
+            binding
+                .as_ref()
+                .map(|binding| binding.resolve_scoped(store, scope).as_float())
+        };
+        let (min_default, max_default, step_default, jump_default) = match role {
+            Role::Progress | Role::Meter => (0.0, 1.0, 0.01, 0.1),
+            _ => (0.0, 100.0, 1.0, 10.0),
+        };
+        let min = read(&self.range.min).unwrap_or(min_default);
+        let max = read(&self.range.max).unwrap_or(max_default);
+        let step = read(&self.range.step).unwrap_or(step_default);
+        let jump = read(&self.range.jump).unwrap_or(jump_default);
+        let value = read(&self.range.value).unwrap_or(min);
+        NumericValue::new(value, min, max, step, jump)
     }
 
     fn validate(&self, text: &str) -> Option<String> {
@@ -832,6 +910,9 @@ impl Node {
             .into_iter()
             .flatten()
         {
+            paths.extend(binding.dependencies_scoped(scope));
+        }
+        for binding in self.range.bindings() {
             paths.extend(binding.dependencies_scoped(scope));
         }
         if let Some(sort) = &self.sort {

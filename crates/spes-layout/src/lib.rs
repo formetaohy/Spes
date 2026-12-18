@@ -28,6 +28,9 @@ pub struct LayoutEngine {
     nodes: HashMap<NodeId, taffy::NodeId>,
     styles: HashMap<NodeId, TaffyStyle>,
     local_rects: HashMap<NodeId, Rect>,
+    local_overrides: HashMap<NodeId, Rect>,
+    layout_box_changes: HashMap<NodeId, (Rect, Rect)>,
+    display_dirty: HashSet<NodeId>,
     rects: HashMap<NodeId, Rect>,
     transforms: HashMap<NodeId, Transform>,
     visual_bounds: HashMap<NodeId, Rect>,
@@ -254,6 +257,9 @@ impl LayoutEngine {
             nodes: HashMap::new(),
             styles: HashMap::new(),
             local_rects: HashMap::new(),
+            local_overrides: HashMap::new(),
+            layout_box_changes: HashMap::new(),
+            display_dirty: HashSet::new(),
             rects: HashMap::new(),
             transforms: HashMap::new(),
             visual_bounds: HashMap::new(),
@@ -298,6 +304,9 @@ impl LayoutEngine {
         self.nodes.clear();
         self.styles.clear();
         self.local_rects.clear();
+        self.local_overrides.clear();
+        self.layout_box_changes.clear();
+        self.display_dirty.clear();
         self.rects.clear();
         self.transforms.clear();
         self.visual_bounds.clear();
@@ -362,6 +371,9 @@ impl LayoutEngine {
         self.transform_specs
             .insert(id, StyleTransform::of(&resolved_node.style));
         self.meta.insert(id, LayoutMeta::of(&resolved_node.style));
+        self.local_overrides.remove(&id);
+        self.layout_box_changes.remove(&id);
+        self.display_dirty.remove(&id);
         self.transform_dirty.insert(id);
         if resolved_node.style.overflow == DocumentOverflow::Scroll {
             self.scroll_nodes.insert(id);
@@ -393,6 +405,9 @@ impl LayoutEngine {
             }
             self.styles.remove(id);
             self.local_rects.remove(id);
+            self.local_overrides.remove(id);
+            self.layout_box_changes.remove(id);
+            self.display_dirty.remove(id);
             self.rects.remove(id);
             self.transforms.remove(id);
             self.visual_bounds.remove(id);
@@ -678,13 +693,14 @@ impl LayoutEngine {
             }
         }
         if full {
-            self.local_rects.clear();
+            let old_local = std::mem::take(&mut self.local_rects);
             self.rects.clear();
             let mut walk = RectWalk {
                 tree: &self.tree,
                 mapping: &self.nodes,
                 document,
                 local: &mut self.local_rects,
+                overrides: &self.local_overrides,
                 world: &mut self.rects,
                 scroll_offsets: &self.scroll_offsets,
                 scroll_ranges: &self.scroll_ranges,
@@ -692,6 +708,15 @@ impl LayoutEngine {
                 meta: &self.meta,
             };
             walk.collect(root, Point::ZERO, None, None);
+            if !old_local.is_empty() {
+                for id in document.preorder() {
+                    if let (Some(old), Some(new)) = (old_local.get(&id), self.local_rects.get(&id))
+                        && old != new
+                    {
+                        self.layout_box_changes.insert(id, (*old, *new));
+                    }
+                }
+            }
             self.transform_dirty.insert(root);
             self.refresh_transforms(document, resolved);
             return &self.rects;
@@ -944,7 +969,13 @@ impl LayoutEngine {
             layout.size.width,
             layout.size.height,
         );
-        self.local_rects.insert(id, local);
+        let previous = self.local_rects.insert(id, local);
+        if let Some(previous) = previous
+            && previous != local
+        {
+            self.layout_box_changes.insert(id, (previous, local));
+        }
+        let local = self.local_overrides.get(&id).copied().unwrap_or(local);
         let meta = self
             .meta
             .get(&id)
@@ -1038,6 +1069,54 @@ impl LayoutEngine {
         self.scroll_ranges.get(&id).copied().unwrap_or(Size::ZERO)
     }
 
+    pub fn layout_box(&self, id: NodeId) -> Option<Rect> {
+        self.local_rects.get(&id).copied()
+    }
+
+    pub fn take_layout_box_changes(&mut self) -> Vec<(NodeId, Rect, Rect)> {
+        let mut changes: Vec<(NodeId, Rect, Rect)> = std::mem::take(&mut self.layout_box_changes)
+            .into_iter()
+            .map(|(id, (old, new))| (id, old, new))
+            .collect();
+        changes.sort_by_key(|(id, _, _)| id.as_u64());
+        changes
+    }
+
+    pub fn set_local_override(&mut self, id: NodeId, rect: Rect) -> bool {
+        if self.local_overrides.get(&id) == Some(&rect) {
+            return false;
+        }
+        self.local_overrides.insert(id, rect);
+        self.display_dirty.insert(id);
+        true
+    }
+
+    pub fn clear_local_override(&mut self, id: NodeId) -> bool {
+        if self.local_overrides.remove(&id).is_none() {
+            return false;
+        }
+        self.display_dirty.insert(id);
+        true
+    }
+
+    pub fn refresh_animated(&mut self, document: &Document) -> bool {
+        if self.display_dirty.is_empty() {
+            return false;
+        }
+        let mut roots: Vec<NodeId> = self.display_dirty.drain().collect();
+        roots.sort_by_key(|id| depth_of(document, *id));
+        let mut covered = HashSet::new();
+        let mut changed = false;
+        for id in roots {
+            if covered.contains(&id) || !document.contains(id) || !self.nodes.contains_key(&id) {
+                continue;
+            }
+            self.refresh_world_subtree(document, id, &mut covered);
+            changed = true;
+        }
+        changed
+    }
+
     pub fn rects(&self) -> &HashMap<NodeId, Rect> {
         &self.rects
     }
@@ -1113,6 +1192,7 @@ struct RectWalk<'a> {
     mapping: &'a HashMap<NodeId, taffy::NodeId>,
     document: &'a Document,
     local: &'a mut HashMap<NodeId, Rect>,
+    overrides: &'a HashMap<NodeId, Rect>,
     world: &'a mut HashMap<NodeId, Rect>,
     scroll_offsets: &'a HashMap<NodeId, Point>,
     scroll_ranges: &'a HashMap<NodeId, Size>,
@@ -1139,15 +1219,16 @@ impl RectWalk<'_> {
             layout.size.height,
         );
         self.local.insert(id, local);
+        let local = self.overrides.get(&id).copied().unwrap_or(local);
         let meta = *self
             .meta
             .get(&id)
             .expect("every document node carries layout metadata");
         let mut rect = Rect::new(
-            origin.x + layout.location.x,
-            origin.y + layout.location.y,
-            layout.size.width,
-            layout.size.height,
+            origin.x + local.origin.x,
+            origin.y + local.origin.y,
+            local.size.width,
+            local.size.height,
         );
         if meta.position == DocumentPosition::Sticky
             && let (Some(block), Some(scope)) = (parent_block, scope)

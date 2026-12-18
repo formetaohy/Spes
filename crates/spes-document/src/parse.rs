@@ -590,6 +590,12 @@ const NODE_KEYS: &[&str] = &[
     "checked",
     "selected",
     "expanded",
+    "value",
+    "min",
+    "max",
+    "step",
+    "jump",
+    "on_change",
     "multiselectable",
     "sort",
     "required",
@@ -776,6 +782,17 @@ fn parse_node(table: &Table, scope: Option<&Scope>, name: Option<String>) -> Nod
     let checked = table.get("checked").map(Binding::parse_toml);
     let selected = table.get("selected").map(Binding::parse_toml);
     let expanded = table.get("expanded").map(Binding::parse_toml);
+    let value = table.get("value").map(Binding::parse_toml);
+    let min = table.get("min").map(Binding::parse_toml);
+    let max = table.get("max").map(Binding::parse_toml);
+    let step = table.get("step").map(Binding::parse_toml);
+    let jump = table.get("jump").map(Binding::parse_toml);
+    let on_change = table.get("on_change").map(|value| {
+        value
+            .as_str()
+            .expect("on_change is an action name")
+            .to_string()
+    });
     let multiselectable = table
         .get("multiselectable")
         .map(|value| value.as_bool().expect("multiselectable is a bool"))
@@ -863,6 +880,8 @@ fn parse_node(table: &Table, scope: Option<&Scope>, name: Option<String>) -> Nod
         .with_checked(checked)
         .with_selected(selected)
         .with_expanded(expanded)
+        .with_range(value, min, max, step, jump)
+        .with_on_change(on_change)
         .with_multiselectable(multiselectable)
         .with_sort(sort)
         .with_required(required)
@@ -972,11 +991,11 @@ fn parse_node_style(table: &Table) -> StyleLayer {
         match key.as_str() {
             "name" | "kind" | "text" | "spans" | "visible" | "disabled" | "validate"
             | "focusable" | "role" | "label" | "description" | "placeholder" | "tooltip"
-            | "checked" | "selected" | "expanded" | "multiselectable" | "sort" | "required"
-            | "read_only" | "live" | "animation" | "states" | "transition" | "children"
-            | "for_each" | "item_extent" | "item_key" | "on_click" | "on_drop"
-            | "window_action" | "drop_target" | "modal" | "drag_source" | "keys" | "menu"
-            | "context_menu" => {}
+            | "checked" | "selected" | "expanded" | "value" | "min" | "max" | "step" | "jump"
+            | "on_change" | "multiselectable" | "sort" | "required" | "read_only" | "live"
+            | "animation" | "states" | "transition" | "children" | "for_each" | "item_extent"
+            | "item_key" | "on_click" | "on_drop" | "window_action" | "drop_target" | "modal"
+            | "drag_source" | "keys" | "menu" | "context_menu" => {}
             _ => parse_style_entry(&mut layer, key, value, is_style_property),
         }
     }

@@ -1,8 +1,8 @@
 use crate::scroll::ScrollState;
 use spes_color::Color;
 use spes_document::{
-    Display, Document, LiveRegion, NodeId, NodeKind, Overflow, ResolvedNode, Role, SortDirection,
-    TextDirection,
+    Binding, Direction, Display, Document, LiveRegion, NodeId, NodeKind, NumericValue, Overflow,
+    ResolvedNode, Role, SortDirection, TextDirection,
 };
 use spes_geometry::{Point, Rect, Size, Transform};
 use spes_layout::LayoutEngine;
@@ -79,6 +79,9 @@ pub enum SemanticAction {
     ScrollIntoView,
     SetScrollOffset(Point),
     SetValue(String),
+    Increment,
+    Decrement,
+    SetNumericValue(f64),
     SetTextSelection { anchor: usize, focus: usize },
     ReplaceSelectedText(String),
     Select,
@@ -126,6 +129,9 @@ pub struct SemanticsNode {
     pub checked: Option<bool>,
     pub selected: Option<bool>,
     pub expanded: Option<bool>,
+    pub numeric: Option<NumericValue>,
+    pub value_writable: bool,
+    pub orientation: Option<Direction>,
     pub multiselectable: bool,
     pub selectable: bool,
     pub position_in_set: Option<u32>,
@@ -601,8 +607,15 @@ impl Builder<'_> {
         let editable = role.is_text_input();
         let value_bearing = matches!(
             role,
-            Role::Slider | Role::SpinButton | Role::Progress | Role::Meter
+            Role::Slider | Role::SpinButton | Role::Progress | Role::Meter | Role::ComboBox
         );
+        let numeric = value.numeric;
+        let value_writable = numeric.is_some()
+            && role.is_range_interactive()
+            && !value.disabled
+            && !value.read_only
+            && matches!(node.value_binding(), Some(Binding::Path(_)));
+        let orientation = (role == Role::Slider).then_some(value.style.direction);
         let label = value.label.clone().or_else(|| {
             if editable || value_bearing {
                 None
@@ -772,6 +785,9 @@ impl Builder<'_> {
                     checked: None,
                     selected: None,
                     expanded: None,
+                    numeric: None,
+                    value_writable: false,
+                    orientation: None,
                     multiselectable: false,
                     selectable: false,
                     position_in_set: None,
@@ -859,6 +875,9 @@ impl Builder<'_> {
             checked: value.checked,
             selected: value.selected,
             expanded: value.expanded,
+            numeric,
+            value_writable,
+            orientation,
             multiselectable: value.multiselectable,
             selectable,
             position_in_set: None,

@@ -421,6 +421,17 @@ impl Role {
     pub fn is_header(self) -> bool {
         matches!(self, Self::ColumnHeader | Self::RowHeader)
     }
+
+    pub fn is_range(self) -> bool {
+        matches!(
+            self,
+            Self::Slider | Self::SpinButton | Self::Progress | Self::Meter | Self::ComboBox
+        )
+    }
+
+    pub fn is_range_interactive(self) -> bool {
+        matches!(self, Self::Slider | Self::SpinButton | Self::ComboBox)
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
