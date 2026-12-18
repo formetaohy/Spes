@@ -5,7 +5,7 @@ struct Uniforms {
     clip_index: u32,
     blend_mode: u32,
     has_backdrop: u32,
-    pad0: u32,
+    filter_flags: u32,
     backdrop_shape: vec4<f32>,
     backdrop_radii: vec4<f32>,
     target_origin: vec2<f32>,
@@ -18,6 +18,8 @@ struct Uniforms {
     blur_size: vec2<f32>,
     backdrop_inverse: vec4<f32>,
     backdrop_inverse_translate: vec4<f32>,
+    layer_filter: array<vec4<f32>, 3>,
+    backdrop_filter: array<vec4<f32>, 3>,
 };
 
 struct ClipData {
@@ -294,6 +296,54 @@ fn sample_bounded(
     return textureSampleLevel(texture, tex_sampler, uv, 0.0);
 }
 
+fn srgb_encode(channel: f32) -> f32 {
+    let magnitude = abs(channel);
+    let encoded = select(
+        12.92 * magnitude,
+        1.055 * pow(magnitude, 1.0 / 2.4) - 0.055,
+        magnitude > 0.0031308,
+    );
+    return encoded * select(-1.0, 1.0, channel >= 0.0);
+}
+
+fn srgb_decode(channel: f32) -> f32 {
+    let magnitude = abs(channel);
+    let decoded = select(
+        magnitude / 12.92,
+        pow((magnitude + 0.055) / 1.055, 2.4),
+        magnitude > 0.04045,
+    );
+    return decoded * select(-1.0, 1.0, channel >= 0.0);
+}
+
+fn apply_filter(
+    color: vec4<f32>,
+    first: vec4<f32>,
+    second: vec4<f32>,
+    third: vec4<f32>,
+) -> vec4<f32> {
+    if (color.a <= 0.0) {
+        return vec4<f32>(0.0);
+    }
+    let straight = color.rgb / color.a;
+    let encoded = vec3<f32>(
+        srgb_encode(straight.r),
+        srgb_encode(straight.g),
+        srgb_encode(straight.b),
+    );
+    let filtered = vec3<f32>(
+        max(dot(first.xyz, encoded) + first.w, 0.0),
+        max(dot(second.xyz, encoded) + second.w, 0.0),
+        max(dot(third.xyz, encoded) + third.w, 0.0),
+    );
+    let linear = vec3<f32>(
+        srgb_decode(filtered.r),
+        srgb_decode(filtered.g),
+        srgb_decode(filtered.b),
+    );
+    return vec4<f32>(linear * color.a, color.a);
+}
+
 @fragment
 fn fs_main(input: VertexOut) -> @location(0) vec4<f32> {
     let global_physical = params.target_origin + input.uv * params.target_size;
@@ -307,12 +357,23 @@ fn fs_main(input: VertexOut) -> @location(0) vec4<f32> {
     let clip_cov = clip_coverage(params.clip_index, logical);
     var base = backdrop;
     if (params.has_backdrop != 0u) {
-        let blurred = sample_bounded(
-            blurred_texture,
-            params.blur_origin,
-            params.blur_size,
-            global_physical,
-        );
+        var sampled = backdrop;
+        if ((params.filter_flags & 4u) != 0u) {
+            sampled = sample_bounded(
+                blurred_texture,
+                params.blur_origin,
+                params.blur_size,
+                global_physical,
+            );
+        }
+        if ((params.filter_flags & 2u) != 0u) {
+            sampled = apply_filter(
+                sampled,
+                params.backdrop_filter[0],
+                params.backdrop_filter[1],
+                params.backdrop_filter[2],
+            );
+        }
         let local = apply_inverse(
             params.backdrop_inverse,
             params.backdrop_inverse_translate,
@@ -320,14 +381,22 @@ fn fs_main(input: VertexOut) -> @location(0) vec4<f32> {
         );
         let field = shape_field(local, params.backdrop_shape, params.backdrop_radii);
         let shape_cov = field_coverage(field, params.backdrop_inverse);
-        base = mix(backdrop, blurred, shape_cov * clip_cov);
+        base = mix(backdrop, sampled, shape_cov * clip_cov);
     }
-    let layer = sample_bounded(
+    var layer = sample_bounded(
         layer_texture,
         params.layer_origin,
         params.layer_size,
         global_physical,
     );
+    if ((params.filter_flags & 1u) != 0u) {
+        layer = apply_filter(
+            layer,
+            params.layer_filter[0],
+            params.layer_filter[1],
+            params.layer_filter[2],
+        );
+    }
     let source = layer * params.opacity * clip_cov;
     return composite(base, source, params.blend_mode);
 }

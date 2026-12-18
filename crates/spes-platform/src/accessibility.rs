@@ -184,6 +184,7 @@ fn apply_inline_style(node: &mut Node, format: &TextFormat, background: Option<s
         TextAlign::Left => AccessTextAlign::Left,
         TextAlign::Center => AccessTextAlign::Center,
         TextAlign::Right => AccessTextAlign::Right,
+        TextAlign::Justify => AccessTextAlign::Justify,
     });
     if let Some(color) = format.color {
         node.set_foreground_color(access_color(color));
@@ -288,6 +289,9 @@ fn build_node(node: &SemanticsNode, scale: f32) -> (Node, Vec<(AccessNodeId, Nod
     }
     if let Some(description) = &node.description {
         accessibility.set_description(description.clone());
+    }
+    if let Some(tooltip) = &node.tooltip {
+        accessibility.set_tooltip(tooltip.clone());
     }
     if let Some(placeholder) = &node.placeholder {
         accessibility.set_placeholder(placeholder.clone());

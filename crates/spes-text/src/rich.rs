@@ -235,6 +235,16 @@ fn rich_format(style: &RichStyle, base: &TextFormat) -> (TextFormat, Option<Colo
                     format.line_height = Some(height);
                 }
             }
+            "letter_spacing" => {
+                if let Some(spacing) = style_number(value) {
+                    format.letter_spacing = spacing;
+                }
+            }
+            "word_spacing" => {
+                if let Some(spacing) = style_number(value) {
+                    format.word_spacing = spacing;
+                }
+            }
             "font_weight" => {
                 if let Some(weight) = style_number(value)
                     && weight > 0.0
@@ -324,7 +334,8 @@ fn line_height(format: &TextFormat) -> f32 {
 
 fn map_align(align: RichAlign) -> TextAlign {
     match align {
-        RichAlign::Left | RichAlign::Justify => TextAlign::Left,
+        RichAlign::Left => TextAlign::Left,
+        RichAlign::Justify => TextAlign::Justify,
         RichAlign::Center => TextAlign::Center,
         RichAlign::Right => TextAlign::Right,
     }

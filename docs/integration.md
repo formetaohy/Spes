@@ -89,6 +89,9 @@ The runtime provides:
 - asynchronous native file dialogs for opening files, saving files and picking folders, parented to a view and returning selections or cancellation through `SystemEvent`, plus asynchronous open URL, open path and reveal path operations;
 - declarative `[window]` title templates bound to the data store and icon resources, runtime title and icon overrides, fullscreen and restore controls, configurable node cursor styles with inheritance and text-input defaults, and `WindowStatus` updates carrying title, icon, fullscreen, maximized, focus, scale factor, geometry and monitor details, including windowed geometry persistence across fullscreen;
 - linear, radial and conic gradients on rounded rectangles, with per-stop colors and interpolation across state transitions and animations;
+- color filter chains (`brightness`, `contrast`, `saturate`, `grayscale`, `sepia`, `invert`, `hue_rotate`) on node layers and backdrop shapes, composited in sRGB on the linear render pipeline;
+- text justification, letter and word spacing, line clamping and ellipsis truncation with width-aware fitting;
+- hover and focus tooltips with a show delay, viewport edge flipping and horizontal shifting, Escape dismissal and AccessKit tooltip semantics;
 - physics-based scrolling with draggable scrollbar thumbs, track paging, wheel and touch scrolling, and keyboard Page Up, Page Down, Home and End scrolling for the focused scroll container;
 - modal nodes that confine pointer hit testing, drops, scroll targeting and Tab focus to the topmost visible modal subtree, restore previous focus when dismissed, exclude background content from semantics, and expose the AccessKit modal state;
 - AccessKit semantic tree updates on demand.

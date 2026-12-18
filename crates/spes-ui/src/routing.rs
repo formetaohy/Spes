@@ -216,6 +216,9 @@ impl Ui {
                     .or(Some(UiEvent::UnhandledKey(input)))
             }
             (Key::Named(NamedKey::Escape), KeyState::Pressed) => {
+                if self.dismiss_tooltip_with(resources) {
+                    return None;
+                }
                 let Some(old) = self.focused.take() else {
                     return Some(UiEvent::UnhandledKey(input));
                 };

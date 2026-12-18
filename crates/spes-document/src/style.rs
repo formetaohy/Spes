@@ -185,6 +185,14 @@ pub enum TextAlign {
     Left,
     Center,
     Right,
+    Justify,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum TextOverflow {
+    #[default]
+    Clip,
+    Ellipsis,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -439,6 +447,55 @@ impl BlendMode {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct FilterMatrix {
+    rows: [[f32; 4]; 3],
+}
+
+impl FilterMatrix {
+    pub const IDENTITY: Self = Self {
+        rows: [
+            [1.0, 0.0, 0.0, 0.0],
+            [0.0, 1.0, 0.0, 0.0],
+            [0.0, 0.0, 1.0, 0.0],
+        ],
+    };
+
+    pub const fn from_rows(rows: [[f32; 4]; 3]) -> Self {
+        Self { rows }
+    }
+
+    pub fn rows(self) -> [[f32; 4]; 3] {
+        self.rows
+    }
+
+    pub fn is_identity(self) -> bool {
+        self == Self::IDENTITY
+    }
+
+    pub fn then(self, next: Self) -> Self {
+        let mut rows = [[0.0; 4]; 3];
+        for (index, row) in rows.iter_mut().enumerate() {
+            for (coefficient, value) in row.iter_mut().take(3).enumerate() {
+                *value = next.rows[index][0] * self.rows[0][coefficient]
+                    + next.rows[index][1] * self.rows[1][coefficient]
+                    + next.rows[index][2] * self.rows[2][coefficient];
+            }
+            row[3] = next.rows[index][0] * self.rows[0][3]
+                + next.rows[index][1] * self.rows[1][3]
+                + next.rows[index][2] * self.rows[2][3]
+                + next.rows[index][3];
+        }
+        Self { rows }
+    }
+}
+
+impl Default for FilterMatrix {
+    fn default() -> Self {
+        Self::IDENTITY
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Easing {
     Linear,
@@ -557,6 +614,10 @@ pub struct TextStyle {
     pub align: TextAlign,
     pub wrap: TextWrap,
     pub direction: TextDirection,
+    pub letter_spacing: f32,
+    pub word_spacing: f32,
+    pub max_lines: Option<u32>,
+    pub overflow: TextOverflow,
 }
 
 impl Default for TextStyle {
@@ -576,6 +637,10 @@ impl Default for TextStyle {
             align: TextAlign::Left,
             wrap: TextWrap::WordOrGlyph,
             direction: TextDirection::Auto,
+            letter_spacing: 0.0,
+            word_spacing: 0.0,
+            max_lines: None,
+            overflow: TextOverflow::Clip,
         }
     }
 }
@@ -593,6 +658,8 @@ pub struct TextStylePatch {
     pub variations: Option<Vec<FontVariation>>,
     pub decoration: Option<TextDecoration>,
     pub decoration_color: Option<Color>,
+    pub letter_spacing: Option<f32>,
+    pub word_spacing: Option<f32>,
 }
 
 impl TextStylePatch {
@@ -630,6 +697,12 @@ impl TextStylePatch {
         if let Some(value) = self.decoration_color {
             text.decoration_color = Some(value);
         }
+        if let Some(value) = self.letter_spacing {
+            text.letter_spacing = value;
+        }
+        if let Some(value) = self.word_spacing {
+            text.word_spacing = value;
+        }
     }
 
     pub fn apply_to_style(&self, style: &mut Style) {
@@ -648,6 +721,8 @@ impl TextStylePatch {
             && self.variations.is_none()
             && self.decoration.is_none()
             && self.decoration_color.is_none()
+            && self.letter_spacing.is_none()
+            && self.word_spacing.is_none()
     }
 
     pub fn merge(&mut self, other: Self) {
@@ -683,6 +758,12 @@ impl TextStylePatch {
         }
         if let Some(value) = other.decoration_color {
             self.decoration_color = Some(value);
+        }
+        if let Some(value) = other.letter_spacing {
+            self.letter_spacing = Some(value);
+        }
+        if let Some(value) = other.word_spacing {
+            self.word_spacing = Some(value);
         }
     }
 }
@@ -757,6 +838,8 @@ pub struct Style {
     pub opacity: f32,
     pub blur: f32,
     pub backdrop_blur: f32,
+    pub filter: FilterMatrix,
+    pub backdrop_filter: FilterMatrix,
     pub focus_ring_color: Color,
     pub focus_ring_width: f32,
     pub focus_ring_offset: f32,
@@ -829,6 +912,8 @@ impl Default for Style {
             opacity: 1.0,
             blur: 0.0,
             backdrop_blur: 0.0,
+            filter: FilterMatrix::IDENTITY,
+            backdrop_filter: FilterMatrix::IDENTITY,
             focus_ring_color: Color::from_rgba8(59, 130, 246, 255),
             focus_ring_width: 2.0,
             focus_ring_offset: 2.0,
@@ -892,6 +977,8 @@ pub struct StylePatch {
     pub opacity: Option<f32>,
     pub blur: Option<f32>,
     pub backdrop_blur: Option<f32>,
+    pub filter: Option<FilterMatrix>,
+    pub backdrop_filter: Option<FilterMatrix>,
     pub focus_ring_color: Option<Color>,
     pub focus_ring_width: Option<f32>,
     pub focus_ring_offset: Option<f32>,
@@ -912,6 +999,10 @@ pub struct StylePatch {
     pub text_decoration: Option<TextDecoration>,
     pub text_decoration_color: Option<Color>,
     pub text_direction: Option<TextDirection>,
+    pub letter_spacing: Option<f32>,
+    pub word_spacing: Option<f32>,
+    pub max_lines: Option<Option<u32>>,
+    pub text_overflow: Option<TextOverflow>,
 }
 
 impl StylePatch {
@@ -1069,6 +1160,12 @@ impl StylePatch {
         if let Some(value) = self.backdrop_blur {
             style.backdrop_blur = value;
         }
+        if let Some(value) = self.filter {
+            style.filter = value;
+        }
+        if let Some(value) = self.backdrop_filter {
+            style.backdrop_filter = value;
+        }
         if let Some(value) = self.focus_ring_color {
             style.focus_ring_color = value;
         }
@@ -1129,6 +1226,18 @@ impl StylePatch {
         if let Some(value) = self.text_direction {
             style.text.direction = value;
         }
+        if let Some(value) = self.letter_spacing {
+            style.text.letter_spacing = value;
+        }
+        if let Some(value) = self.word_spacing {
+            style.text.word_spacing = value;
+        }
+        if let Some(value) = self.max_lines {
+            style.text.max_lines = value;
+        }
+        if let Some(value) = self.text_overflow {
+            style.text.overflow = value;
+        }
     }
 
     pub fn text_patch(&self) -> TextStylePatch {
@@ -1144,6 +1253,8 @@ impl StylePatch {
             variations: self.font_variations.clone(),
             decoration: self.text_decoration,
             decoration_color: self.text_decoration_color,
+            letter_spacing: self.letter_spacing,
+            word_spacing: self.word_spacing,
         }
     }
 }
@@ -1240,6 +1351,8 @@ pub const STYLE_PROPERTIES: &[&str] = &[
     "opacity",
     "blur",
     "backdrop_blur",
+    "filter",
+    "backdrop_filter",
     "focus_ring_color",
     "focus_ring_width",
     "focus_ring_offset",
@@ -1260,6 +1373,10 @@ pub const STYLE_PROPERTIES: &[&str] = &[
     "text_align",
     "text_direction",
     "wrap",
+    "letter_spacing",
+    "word_spacing",
+    "max_lines",
+    "text_overflow",
 ];
 
 pub const TEXT_STYLE_PROPERTIES: &[&str] = &[
@@ -1274,6 +1391,8 @@ pub const TEXT_STYLE_PROPERTIES: &[&str] = &[
     "font_variations",
     "text_decoration",
     "text_decoration_color",
+    "letter_spacing",
+    "word_spacing",
 ];
 
 pub fn is_style_property(key: &str) -> bool {

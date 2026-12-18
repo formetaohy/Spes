@@ -13,7 +13,7 @@ pub use editor::{EditorLayout, EditorMotion, TextEditor};
 pub use engine::{
     FontFeature, FontStretch, FontStyle, FontVariation, GlyphContent, GlyphKey, GlyphRaster,
     PhysicalGlyph, ShapeRequest, ShapedDecoration, ShapedGlyph, ShapedText, TextAlign,
-    TextDecoration, TextDirection, TextEngine, TextFormat, TextFormatPatch, TextWrap,
+    TextDecoration, TextDirection, TextEngine, TextFormat, TextFormatPatch, TextOverflow, TextWrap,
     UnderlineStyle,
 };
 pub use rich::{

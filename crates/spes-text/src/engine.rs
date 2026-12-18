@@ -18,6 +18,7 @@ use std::thread::{self, JoinHandle};
 use swash::scale::image::Content as SwashContent;
 use swash::scale::{Render, ScaleContext, Source, StrikeWith};
 use swash::zeno::{Angle, Format, Transform, Vector};
+use unicode_segmentation::UnicodeSegmentation;
 
 const SHAPE_CACHE_LIMIT: usize = 4096;
 
@@ -34,6 +35,14 @@ pub enum TextAlign {
     Left,
     Center,
     Right,
+    Justify,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum TextOverflow {
+    #[default]
+    Clip,
+    Ellipsis,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -170,6 +179,8 @@ pub struct TextFormat {
     pub wrap: TextWrap,
     pub align: TextAlign,
     pub direction: TextDirection,
+    pub letter_spacing: f32,
+    pub word_spacing: f32,
 }
 
 impl Default for TextFormat {
@@ -189,6 +200,8 @@ impl Default for TextFormat {
             wrap: TextWrap::WordOrGlyph,
             align: TextAlign::Left,
             direction: TextDirection::Auto,
+            letter_spacing: 0.0,
+            word_spacing: 0.0,
         }
     }
 }
@@ -206,6 +219,8 @@ pub struct TextFormatPatch {
     pub decoration: Option<TextDecoration>,
     pub decoration_color: Option<Color>,
     pub color: Option<Color>,
+    pub letter_spacing: Option<f32>,
+    pub word_spacing: Option<f32>,
 }
 
 impl TextFormatPatch {
@@ -243,6 +258,12 @@ impl TextFormatPatch {
         if let Some(value) = self.color {
             format.color = Some(value);
         }
+        if let Some(value) = self.letter_spacing {
+            format.letter_spacing = value;
+        }
+        if let Some(value) = self.word_spacing {
+            format.word_spacing = value;
+        }
     }
 
     pub fn merge(&mut self, other: &Self) {
@@ -279,6 +300,12 @@ impl TextFormatPatch {
         if let Some(value) = other.color {
             self.color = Some(value);
         }
+        if let Some(value) = other.letter_spacing {
+            self.letter_spacing = Some(value);
+        }
+        if let Some(value) = other.word_spacing {
+            self.word_spacing = Some(value);
+        }
     }
 
     pub fn is_empty(&self) -> bool {
@@ -293,6 +320,8 @@ impl TextFormatPatch {
             && self.decoration.is_none()
             && self.decoration_color.is_none()
             && self.color.is_none()
+            && self.letter_spacing.is_none()
+            && self.word_spacing.is_none()
     }
 
     pub fn diff(base: &TextFormat, format: &TextFormat) -> Self {
@@ -329,6 +358,12 @@ impl TextFormatPatch {
         }
         if base.color != format.color {
             patch.color = format.color;
+        }
+        if base.letter_spacing.to_bits() != format.letter_spacing.to_bits() {
+            patch.letter_spacing = Some(format.letter_spacing);
+        }
+        if base.word_spacing.to_bits() != format.word_spacing.to_bits() {
+            patch.word_spacing = Some(format.word_spacing);
         }
         patch
     }
@@ -463,6 +498,8 @@ pub struct ShapedText {
 pub struct ShapeRequest {
     pub spans: Vec<(String, TextFormat)>,
     pub max_width: Option<f32>,
+    pub max_lines: Option<u32>,
+    pub overflow: TextOverflow,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -497,6 +534,8 @@ struct FormatKey {
     wrap: TextWrap,
     align: TextAlign,
     direction: TextDirection,
+    letter_spacing_bits: u32,
+    word_spacing_bits: u32,
 }
 
 impl FormatKey {
@@ -516,6 +555,8 @@ impl FormatKey {
             wrap: format.wrap,
             align: format.align,
             direction: format.direction,
+            letter_spacing_bits: format.letter_spacing.to_bits(),
+            word_spacing_bits: format.word_spacing.to_bits(),
         }
     }
 }
@@ -533,6 +574,8 @@ fn color_bits(color: Color) -> [u32; 4] {
 struct ShapeKey {
     spans: Vec<(String, FormatKey)>,
     max_width_bits: Option<u32>,
+    max_lines: Option<u32>,
+    overflow: TextOverflow,
 }
 
 pub struct TextEngine {
@@ -581,6 +624,8 @@ impl TextEngine {
                     .map(|(text, format)| (text.clone(), FormatKey::new(format)))
                     .collect(),
                 max_width_bits: request.max_width.map(f32::to_bits),
+                max_lines: request.max_lines,
+                overflow: request.overflow,
             };
             if self.cache.contains_key(&key) || !seen.insert(key.clone()) {
                 continue;
@@ -589,6 +634,8 @@ impl TextEngine {
             payloads.push(ShapePayload {
                 spans: request.spans.clone(),
                 max_width: request.max_width,
+                max_lines: request.max_lines,
+                overflow: request.overflow,
             });
         }
         if payloads.is_empty() {
@@ -620,6 +667,8 @@ impl TextEngine {
                         &mut self.layout_context,
                         &borrowed,
                         payload.max_width,
+                        payload.max_lines,
+                        payload.overflow,
                     )
                 })
                 .collect()
@@ -643,13 +692,39 @@ impl TextEngine {
         spans: &[(&str, &TextFormat)],
         max_width: Option<f32>,
     ) -> Arc<ShapedText> {
+        self.shape_spans_limited(spans, max_width, None, TextOverflow::Clip)
+    }
+
+    pub fn shape_limited(
+        &mut self,
+        text: &str,
+        format: &TextFormat,
+        max_width: Option<f32>,
+        max_lines: Option<u32>,
+        overflow: TextOverflow,
+    ) -> Arc<ShapedText> {
+        self.shape_spans_limited(&[(text, format)], max_width, max_lines, overflow)
+    }
+
+    pub fn shape_spans_limited(
+        &mut self,
+        spans: &[(&str, &TextFormat)],
+        max_width: Option<f32>,
+        max_lines: Option<u32>,
+        overflow: TextOverflow,
+    ) -> Arc<ShapedText> {
         assert!(!spans.is_empty(), "shaped text carries at least one span");
+        if let Some(lines) = max_lines {
+            assert!(lines > 0, "shaped text carries at least one line");
+        }
         let key = ShapeKey {
             spans: spans
                 .iter()
                 .map(|(text, format)| ((*text).to_string(), FormatKey::new(format)))
                 .collect(),
             max_width_bits: max_width.map(f32::to_bits),
+            max_lines,
+            overflow,
         };
         if let Some(shaped) = self.cache.get(&key) {
             return shaped.clone();
@@ -662,6 +737,8 @@ impl TextEngine {
             &mut self.layout_context,
             spans,
             max_width,
+            max_lines,
+            overflow,
         ));
         self.cache.insert(key, shaped.clone());
         shaped
@@ -741,6 +818,8 @@ const FLAG_EMBOLDEN: u8 = 2;
 struct ShapePayload {
     spans: Vec<(String, TextFormat)>,
     max_width: Option<f32>,
+    max_lines: Option<u32>,
+    overflow: TextOverflow,
 }
 
 enum ShaperJob {
@@ -748,6 +827,8 @@ enum ShaperJob {
         index: usize,
         spans: Vec<(String, TextFormat)>,
         max_width: Option<f32>,
+        max_lines: Option<u32>,
+        overflow: TextOverflow,
         reply: Sender<(usize, ShapedText)>,
     },
     Stop,
@@ -778,6 +859,8 @@ impl ShaperPool {
                                 index,
                                 spans,
                                 max_width,
+                                max_lines,
+                                overflow,
                                 reply,
                             } => {
                                 let borrowed: Vec<(&str, &TextFormat)> = spans
@@ -789,6 +872,8 @@ impl ShaperPool {
                                     &mut layout_context,
                                     &borrowed,
                                     max_width,
+                                    max_lines,
+                                    overflow,
                                 );
                                 let _ = reply.send((index, shaped));
                             }
@@ -815,6 +900,8 @@ impl ShaperPool {
                     index,
                     spans: payload.spans,
                     max_width: payload.max_width,
+                    max_lines: payload.max_lines,
+                    overflow: payload.overflow,
                     reply: reply.clone(),
                 })
                 .expect("the text shaper worker accepts jobs");
@@ -846,11 +933,10 @@ impl Drop for ShaperPool {
     }
 }
 
-pub(crate) fn build_layout(
+fn build_raw_layout(
     font: &mut FontContext,
     layout_context: &mut LayoutContext<ShapeBrush>,
     spans: &[(&str, &TextFormat)],
-    max_width: Option<f32>,
 ) -> Layout<ShapeBrush> {
     assert!(!spans.is_empty(), "text layout carries at least one span");
     let base = spans[0].1;
@@ -875,7 +961,42 @@ pub(crate) fn build_layout(
     }
     let mut layout = builder.build(&text);
     layout.set_alignment(alignment(base.align), AlignmentOptions::default());
+    layout
+}
+
+pub(crate) fn build_layout(
+    font: &mut FontContext,
+    layout_context: &mut LayoutContext<ShapeBrush>,
+    spans: &[(&str, &TextFormat)],
+    max_width: Option<f32>,
+) -> Layout<ShapeBrush> {
+    let mut layout = build_raw_layout(font, layout_context, spans);
     layout.break_all_lines(max_width);
+    layout
+}
+
+fn build_limited_layout(
+    font: &mut FontContext,
+    layout_context: &mut LayoutContext<ShapeBrush>,
+    spans: &[(&str, &TextFormat)],
+    max_width: Option<f32>,
+    max_lines: u32,
+) -> Layout<ShapeBrush> {
+    let mut layout = build_raw_layout(font, layout_context, spans);
+    {
+        let mut breaker = layout.break_lines();
+        let advance = max_width.unwrap_or(f32::MAX);
+        breaker.state_mut().set_layout_max_advance(advance);
+        breaker.state_mut().set_line_max_advance(advance);
+        let mut lines = 0;
+        while lines < max_lines {
+            match breaker.break_next() {
+                Some(parley::YieldData::LineBreak(_)) => lines += 1,
+                Some(_) => {}
+                None => break,
+            }
+        }
+    }
     layout
 }
 
@@ -890,6 +1011,8 @@ fn push_defaults(builder: &mut parley::RangedBuilder<'_, ShapeBrush>, format: &T
     )));
     builder.push_default(StyleProperty::FontStyle(parley_style(format.style)));
     builder.push_default(StyleProperty::LineHeight(line_height(format)));
+    builder.push_default(StyleProperty::LetterSpacing(format.letter_spacing));
+    builder.push_default(StyleProperty::WordSpacing(format.word_spacing));
     push_wrap_defaults(builder, format.wrap);
     builder.push_default(StyleProperty::FontVariations(font_variations(format)));
     builder.push_default(StyleProperty::FontFeatures(font_features(format)));
@@ -945,6 +1068,14 @@ fn push_span(
     );
     builder.push(
         StyleProperty::LineHeight(line_height(format)),
+        range.clone(),
+    );
+    builder.push(
+        StyleProperty::LetterSpacing(format.letter_spacing),
+        range.clone(),
+    );
+    builder.push(
+        StyleProperty::WordSpacing(format.word_spacing),
         range.clone(),
     );
     builder.push(
@@ -1019,6 +1150,7 @@ fn alignment(value: TextAlign) -> Alignment {
         TextAlign::Left => Alignment::Start,
         TextAlign::Center => Alignment::Center,
         TextAlign::Right => Alignment::End,
+        TextAlign::Justify => Alignment::Justify,
     }
 }
 
@@ -1027,6 +1159,8 @@ fn shape_with(
     layout_context: &mut LayoutContext<ShapeBrush>,
     spans: &[(&str, &TextFormat)],
     max_width: Option<f32>,
+    max_lines: Option<u32>,
+    overflow: TextOverflow,
 ) -> ShapedText {
     if spans.iter().all(|(text, _)| text.is_empty()) {
         return ShapedText {
@@ -1036,8 +1170,121 @@ fn shape_with(
             lines: Vec::new(),
         };
     }
-    let layout = build_layout(font, layout_context, spans, max_width);
+    let effective_lines = max_lines.or_else(|| {
+        (overflow == TextOverflow::Ellipsis && spans[0].1.wrap == TextWrap::None).then_some(1)
+    });
+    let Some(max_lines) = effective_lines else {
+        let layout = build_layout(font, layout_context, spans, max_width);
+        return convert_layout(&layout);
+    };
+    let full = build_layout(font, layout_context, spans, max_width);
+    let overflows = full.len() > max_lines as usize
+        || full
+            .lines()
+            .next_back()
+            .is_some_and(|line| line.metrics().advance > max_width.unwrap_or(f32::INFINITY) + 0.01);
+    if !overflows {
+        return convert_layout(&full);
+    }
+    if overflow == TextOverflow::Clip {
+        let layout = build_limited_layout(font, layout_context, spans, max_width, max_lines);
+        return convert_layout(&layout);
+    }
+    let flat: String = spans.iter().map(|(text, _)| *text).collect();
+    let upper = if full.len() > max_lines as usize {
+        full.get(max_lines as usize)
+            .map(|line| line.text_range().start)
+            .unwrap_or(flat.len())
+            .min(flat.len())
+    } else {
+        flat.len()
+    };
+    let boundaries: Vec<usize> = flat
+        .as_str()
+        .grapheme_indices(true)
+        .map(|(index, _)| index)
+        .chain(std::iter::once(flat.len()))
+        .filter(|index| *index <= upper)
+        .collect();
+    let mut low = 0usize;
+    let mut high = boundaries.len();
+    let mut best: Option<Layout<ShapeBrush>> = None;
+    while low < high {
+        let middle = (low + high) / 2;
+        let cutoff = boundaries[middle];
+        let candidate = truncated_spans(spans, cutoff);
+        let borrowed: Vec<(&str, &TextFormat)> = candidate
+            .iter()
+            .map(|(text, format)| (text.as_str(), format))
+            .collect();
+        let layout = build_layout(font, layout_context, &borrowed, max_width);
+        let fits = layout.len() <= max_lines as usize
+            && layout.lines().next_back().is_none_or(|line| {
+                line.metrics().advance <= max_width.unwrap_or(f32::INFINITY) + 0.01
+            });
+        if fits {
+            best = Some(layout);
+            low = middle + 1;
+        } else {
+            high = middle;
+        }
+    }
+    let layout = match best {
+        Some(layout) => layout,
+        None => {
+            let candidate = truncated_spans(spans, 0);
+            let borrowed: Vec<(&str, &TextFormat)> = candidate
+                .iter()
+                .map(|(text, format)| (text.as_str(), format))
+                .collect();
+            build_layout(font, layout_context, &borrowed, max_width)
+        }
+    };
     convert_layout(&layout)
+}
+
+fn truncated_spans(spans: &[(&str, &TextFormat)], cutoff: usize) -> Vec<(String, TextFormat)> {
+    let mut cursor = 0usize;
+    let mut ellipsis_format = spans.last().expect("truncated text has a span").1.clone();
+    for (text, format) in spans {
+        let start = cursor;
+        let end = start + text.len();
+        if cutoff <= end {
+            ellipsis_format = (*format).clone();
+            break;
+        }
+        cursor = end;
+    }
+    let mut result: Vec<(String, TextFormat)> = Vec::new();
+    let mut cursor = 0usize;
+    for (text, format) in spans {
+        let start = cursor;
+        let end = start + text.len();
+        cursor = end;
+        if cutoff <= start {
+            break;
+        }
+        let cut = cutoff.min(end) - start;
+        if cut == 0 {
+            continue;
+        }
+        let piece = &text[..cut];
+        if let Some((last_text, last_format)) = result.last_mut()
+            && *last_format == **format
+        {
+            last_text.push_str(piece);
+        } else {
+            result.push((piece.to_string(), (*format).clone()));
+        }
+    }
+    if let Some((last_text, last_format)) = result.last_mut()
+        && *last_format == ellipsis_format
+    {
+        last_text.push('…');
+    } else {
+        result.push(("…".to_string(), ellipsis_format));
+    }
+    result
 }
 
 pub(crate) fn convert_layout(layout: &Layout<ShapeBrush>) -> ShapedText {
@@ -1177,6 +1424,8 @@ mod tests {
             .map(|index| ShapeRequest {
                 spans: vec![(format!("parallel warm {index}"), base.clone())],
                 max_width: Some(120.0 + index as f32),
+                max_lines: None,
+                overflow: TextOverflow::Clip,
             })
             .collect();
         let before = engine.cache.len();
@@ -1310,5 +1559,60 @@ mod tests {
         let heavy = engine.shape("Variable", &bold, None);
         assert!(regular.size.width > 0.0);
         assert!(heavy.size.width > 0.0);
+    }
+
+    #[test]
+    fn limits_lines_and_appends_ellipsis_while_preserving_fit() {
+        let mut engine = TextEngine::new();
+        let format = TextFormat {
+            size: 20.0,
+            wrap: TextWrap::Word,
+            ..TextFormat::default()
+        };
+        let text = "one two three four five six seven eight";
+        let full = engine.shape(text, &format, Some(96.0));
+        assert!(full.lines.len() > 2);
+        let clipped = engine.shape_limited(text, &format, Some(96.0), Some(2), TextOverflow::Clip);
+        assert_eq!(clipped.lines.len(), 2);
+        assert!(clipped.size.height < full.size.height);
+        assert!(clipped.glyphs.len() < full.glyphs.len());
+        let ellipsis =
+            engine.shape_limited(text, &format, Some(96.0), Some(2), TextOverflow::Ellipsis);
+        assert_eq!(ellipsis.lines.len(), 2);
+        assert!(ellipsis.size.width <= 96.5, "{}", ellipsis.size.width);
+        assert!(ellipsis.glyphs.len() < full.glyphs.len());
+        assert!(ellipsis.glyphs.len() > clipped.glyphs.len().saturating_sub(4));
+        let nowrap = TextFormat {
+            wrap: TextWrap::None,
+            ..format.clone()
+        };
+        let single = engine.shape_limited(text, &nowrap, Some(96.0), None, TextOverflow::Ellipsis);
+        assert_eq!(single.lines.len(), 1);
+        assert!(single.size.width <= 96.5, "{}", single.size.width);
+        let justify = TextFormat {
+            align: TextAlign::Justify,
+            ..format.clone()
+        };
+        let justified = engine.shape(text, &justify, Some(96.0));
+        assert_eq!(justified.lines.len(), full.lines.len());
+    }
+
+    #[test]
+    fn applies_letter_and_word_spacing() {
+        let mut engine = TextEngine::new();
+        let plain = format(20.0);
+        let spaced = TextFormat {
+            letter_spacing: 3.0,
+            ..plain.clone()
+        };
+        let base = engine.shape("Hello world", &plain, None);
+        let letters = engine.shape("Hello world", &spaced, None);
+        assert!(letters.size.width > base.size.width + 20.0);
+        let words = TextFormat {
+            word_spacing: 12.0,
+            ..plain.clone()
+        };
+        let worded = engine.shape("Hello world", &words, None);
+        assert!(worded.size.width > base.size.width + 8.0);
     }
 }

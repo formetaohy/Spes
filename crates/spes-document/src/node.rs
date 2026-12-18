@@ -63,6 +63,7 @@ pub struct ResolvedNode {
     pub label: Option<String>,
     pub description: Option<String>,
     pub placeholder: Option<String>,
+    pub tooltip: Option<String>,
     pub checked: Option<bool>,
     pub selected: Option<bool>,
     pub expanded: Option<bool>,
@@ -145,6 +146,7 @@ pub struct Node {
     label: Option<Template>,
     description: Option<Template>,
     placeholder: Option<Template>,
+    tooltip: Option<Template>,
     visible: Binding,
     disabled: Binding,
     checked: Option<Binding>,
@@ -191,6 +193,7 @@ impl Node {
             label: None,
             description: None,
             placeholder: None,
+            tooltip: None,
             visible: Binding::Literal(Value::Bool(true)),
             disabled: Binding::Literal(Value::Bool(false)),
             checked: None,
@@ -267,6 +270,11 @@ impl Node {
 
     pub fn with_placeholder(mut self, placeholder: Option<Template>) -> Self {
         self.placeholder = placeholder;
+        self
+    }
+
+    pub fn with_tooltip(mut self, tooltip: Option<Template>) -> Self {
+        self.tooltip = tooltip;
         self
     }
 
@@ -760,6 +768,10 @@ impl Node {
             .placeholder
             .as_ref()
             .map(|template| template.resolve_scoped(store, scope));
+        let tooltip = self
+            .tooltip
+            .as_ref()
+            .map(|template| template.resolve_scoped(store, scope));
         let role = self.role();
         let checked = match &self.checked {
             Some(binding) => Some(binding.resolve_scoped(store, scope).as_bool()),
@@ -789,6 +801,7 @@ impl Node {
             label,
             description,
             placeholder,
+            tooltip,
             checked,
             selected,
             expanded,
@@ -830,9 +843,14 @@ impl Node {
                 paths.extend(binding.dependencies(scope));
             }
         }
-        for template in [&self.label, &self.description, &self.placeholder]
-            .into_iter()
-            .flatten()
+        for template in [
+            &self.label,
+            &self.description,
+            &self.placeholder,
+            &self.tooltip,
+        ]
+        .into_iter()
+        .flatten()
         {
             paths.extend(template.dependencies_scoped(scope));
         }

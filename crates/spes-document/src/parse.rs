@@ -6,12 +6,13 @@ use crate::menu::parse_menu;
 use crate::node::{Binding, Node, NodeId, NodeKind, NodeTemplate, TextSpan};
 use crate::style::{
     Align, AlignContent, AlignSelf, Background, BlendMode, BoxShadow, CursorStyle, Dimension,
-    Direction, Display, Easing, FlexWrap, FontFeature, FontStretch, FontStyle, FontVariation,
-    Gradient, GradientDirection, GradientKind, GradientStop, GridAutoFlow, GridAxisPlacement,
-    GridPlacement, GridTrack, GridTrackBreadth, ImageBackground, ImageFit, Justify, LiveRegion,
-    Overflow, Position, Role, STYLE_PROPERTIES, Spring, StateStyles, Style, StyleBinding,
-    StyleLayer, StylePatch, TextAlign, TextDecoration, TextDirection, TextStylePatch, TextWrap,
-    Transition, UnderlineStyle, VisualStylePatch, is_style_property, is_text_style_property,
+    Direction, Display, Easing, FilterMatrix, FlexWrap, FontFeature, FontStretch, FontStyle,
+    FontVariation, Gradient, GradientDirection, GradientKind, GradientStop, GridAutoFlow,
+    GridAxisPlacement, GridPlacement, GridTrack, GridTrackBreadth, ImageBackground, ImageFit,
+    Justify, LiveRegion, Overflow, Position, Role, STYLE_PROPERTIES, Spring, StateStyles, Style,
+    StyleBinding, StyleLayer, StylePatch, TextAlign, TextDecoration, TextDirection, TextOverflow,
+    TextStylePatch, TextWrap, Transition, UnderlineStyle, VisualStylePatch, is_style_property,
+    is_text_style_property,
 };
 use crate::theme::{ColorScheme, ThemeSet};
 use crate::validation::Validation;
@@ -584,6 +585,7 @@ const NODE_KEYS: &[&str] = &[
     "label",
     "description",
     "placeholder",
+    "tooltip",
     "checked",
     "selected",
     "expanded",
@@ -647,6 +649,8 @@ const NODE_KEYS: &[&str] = &[
     "opacity",
     "blur",
     "backdrop_blur",
+    "filter",
+    "backdrop_filter",
     "focus_ring_color",
     "focus_ring_width",
     "focus_ring_offset",
@@ -665,6 +669,10 @@ const NODE_KEYS: &[&str] = &[
     "text_align",
     "text_direction",
     "wrap",
+    "letter_spacing",
+    "word_spacing",
+    "max_lines",
+    "text_overflow",
     "pointer",
     "cursor",
     "for_each",
@@ -757,6 +765,9 @@ fn parse_node(table: &Table, scope: Option<&Scope>, name: Option<String>) -> Nod
     let placeholder = table
         .get("placeholder")
         .map(|value| Template::parse(value.as_str().expect("placeholder is a string template")));
+    let tooltip = table
+        .get("tooltip")
+        .map(|value| Template::parse(value.as_str().expect("tooltip is a string template")));
     let checked = table.get("checked").map(Binding::parse_toml);
     let selected = table.get("selected").map(Binding::parse_toml);
     let expanded = table.get("expanded").map(Binding::parse_toml);
@@ -843,6 +854,7 @@ fn parse_node(table: &Table, scope: Option<&Scope>, name: Option<String>) -> Nod
         .with_label(label)
         .with_description(description)
         .with_placeholder(placeholder)
+        .with_tooltip(tooltip)
         .with_checked(checked)
         .with_selected(selected)
         .with_expanded(expanded)
@@ -954,11 +966,12 @@ fn parse_node_style(table: &Table) -> StyleLayer {
     for (key, value) in table {
         match key.as_str() {
             "name" | "kind" | "text" | "spans" | "visible" | "disabled" | "validate"
-            | "focusable" | "role" | "label" | "description" | "placeholder" | "checked"
-            | "selected" | "expanded" | "multiselectable" | "sort" | "required" | "read_only"
-            | "live" | "animation" | "states" | "transition" | "children" | "for_each"
-            | "item_extent" | "item_key" | "on_click" | "on_drop" | "window_action"
-            | "drop_target" | "modal" | "drag_source" | "keys" | "menu" | "context_menu" => {}
+            | "focusable" | "role" | "label" | "description" | "placeholder" | "tooltip"
+            | "checked" | "selected" | "expanded" | "multiselectable" | "sort" | "required"
+            | "read_only" | "live" | "animation" | "states" | "transition" | "children"
+            | "for_each" | "item_extent" | "item_key" | "on_click" | "on_drop"
+            | "window_action" | "drop_target" | "modal" | "drag_source" | "keys" | "menu"
+            | "context_menu" => {}
             _ => parse_style_entry(&mut layer, key, value, is_style_property),
         }
     }
@@ -1123,6 +1136,15 @@ pub fn text_style_patch_to_properties(patch: &TextStylePatch) -> BTreeMap<String
     }
     if let Some(color) = patch.decoration_color {
         properties.insert("text_decoration_color".to_string(), color_to_value(color));
+    }
+    if let Some(spacing) = patch.letter_spacing {
+        properties.insert(
+            "letter_spacing".to_string(),
+            Value::Float(f64::from(spacing)),
+        );
+    }
+    if let Some(spacing) = patch.word_spacing {
+        properties.insert("word_spacing".to_string(), Value::Float(f64::from(spacing)));
     }
     properties
 }
@@ -1362,6 +1384,8 @@ pub(crate) fn apply_style_property(patch: &mut StylePatch, key: &str, value: &Va
             );
             patch.backdrop_blur = Some(blur);
         }
+        "filter" => patch.filter = Some(parse_filter_matrix(value)),
+        "backdrop_filter" => patch.backdrop_filter = Some(parse_filter_matrix(value)),
         "focus_ring_color" => patch.focus_ring_color = Some(parse_color(value)),
         "focus_ring_width" => {
             let width = parse_number(value);
@@ -1422,7 +1446,37 @@ pub(crate) fn apply_style_property(patch: &mut StylePatch, key: &str, value: &Va
                 "left" => TextAlign::Left,
                 "center" => TextAlign::Center,
                 "right" => TextAlign::Right,
+                "justify" => TextAlign::Justify,
                 other => panic!("unknown text_align {other:?}"),
+            })
+        }
+        "letter_spacing" => {
+            let spacing = parse_number(value);
+            assert!(spacing.is_finite(), "letter_spacing is finite");
+            patch.letter_spacing = Some(spacing);
+        }
+        "word_spacing" => {
+            let spacing = parse_number(value);
+            assert!(spacing.is_finite(), "word_spacing is finite");
+            patch.word_spacing = Some(spacing);
+        }
+        "max_lines" => {
+            let lines = match value {
+                Value::Int(number) => u32::try_from(*number).expect("max_lines is non-negative"),
+                Value::Text(text) if text == "none" || text == "auto" => {
+                    patch.max_lines = Some(None);
+                    return;
+                }
+                other => panic!("expected max_lines integer or none, found {other:?}"),
+            };
+            assert!(lines > 0, "max_lines is positive");
+            patch.max_lines = Some(Some(lines));
+        }
+        "text_overflow" => {
+            patch.text_overflow = Some(match parse_name_value(value) {
+                "clip" => TextOverflow::Clip,
+                "ellipsis" => TextOverflow::Ellipsis,
+                other => panic!("unknown text_overflow {other:?}"),
             })
         }
         "text_direction" => {
@@ -1777,6 +1831,203 @@ fn parse_animation(name: &str, table: &Table, stack: &mut Vec<String>) -> Animat
         easing,
         keyframes,
     })
+}
+
+fn parse_filter_matrix(value: &Value) -> FilterMatrix {
+    let text = value.as_text();
+    let trimmed = text.trim();
+    if trimmed.is_empty() || trimmed == "none" {
+        return FilterMatrix::IDENTITY;
+    }
+    let mut matrix = FilterMatrix::IDENTITY;
+    let bytes = trimmed.as_bytes();
+    let mut index = 0;
+    while index < bytes.len() {
+        while index < bytes.len() && (bytes[index].is_ascii_whitespace() || bytes[index] == b',') {
+            index += 1;
+        }
+        if index == bytes.len() {
+            break;
+        }
+        let name_start = index;
+        while index < bytes.len() && bytes[index] != b'(' {
+            index += 1;
+        }
+        assert!(
+            index < bytes.len(),
+            "a filter function carries a parenthesis"
+        );
+        let name = trimmed[name_start..index].trim();
+        index += 1;
+        let argument_start = index;
+        while index < bytes.len() && bytes[index] != b')' {
+            index += 1;
+        }
+        assert!(
+            index < bytes.len(),
+            "a filter function closes its parenthesis"
+        );
+        let argument = trimmed[argument_start..index].trim();
+        index += 1;
+        matrix = matrix.then(filter_function_matrix(name, argument));
+    }
+    matrix
+}
+
+fn filter_function_matrix(name: &str, argument: &str) -> FilterMatrix {
+    let amount = filter_amount(argument);
+    match name {
+        "brightness" => FilterMatrix::from_rows([
+            [amount, 0.0, 0.0, 0.0],
+            [0.0, amount, 0.0, 0.0],
+            [0.0, 0.0, amount, 0.0],
+        ]),
+        "contrast" => {
+            let bias = 0.5 - 0.5 * amount;
+            FilterMatrix::from_rows([
+                [amount, 0.0, 0.0, bias],
+                [0.0, amount, 0.0, bias],
+                [0.0, 0.0, amount, bias],
+            ])
+        }
+        "saturate" => saturate_matrix(amount),
+        "grayscale" => {
+            let factor = amount.clamp(0.0, 1.0);
+            let gray = saturate_matrix(0.0);
+            let rows = [
+                lerp_row(FilterMatrix::IDENTITY.rows()[0], gray.rows()[0], factor),
+                lerp_row(FilterMatrix::IDENTITY.rows()[1], gray.rows()[1], factor),
+                lerp_row(FilterMatrix::IDENTITY.rows()[2], gray.rows()[2], factor),
+            ];
+            FilterMatrix::from_rows(rows)
+        }
+        "sepia" => {
+            let factor = 1.0 - amount.clamp(0.0, 1.0);
+            FilterMatrix::from_rows([
+                [
+                    0.393 + 0.607 * factor,
+                    0.769 - 0.769 * factor,
+                    0.189 - 0.189 * factor,
+                    0.0,
+                ],
+                [
+                    0.349 - 0.349 * factor,
+                    0.686 + 0.314 * factor,
+                    0.168 - 0.168 * factor,
+                    0.0,
+                ],
+                [
+                    0.272 - 0.272 * factor,
+                    0.534 - 0.534 * factor,
+                    0.131 + 0.869 * factor,
+                    0.0,
+                ],
+            ])
+        }
+        "invert" => {
+            let factor = amount.clamp(0.0, 1.0);
+            let scale = 1.0 - 2.0 * factor;
+            FilterMatrix::from_rows([
+                [scale, 0.0, 0.0, factor],
+                [0.0, scale, 0.0, factor],
+                [0.0, 0.0, scale, factor],
+            ])
+        }
+        "hue_rotate" => hue_rotate_matrix(argument),
+        "blur" => panic!("use the blur property for blur filters"),
+        other => panic!("unknown filter function {other:?}"),
+    }
+}
+
+fn lerp_row(start: [f32; 4], end: [f32; 4], t: f32) -> [f32; 4] {
+    [
+        start[0] + (end[0] - start[0]) * t,
+        start[1] + (end[1] - start[1]) * t,
+        start[2] + (end[2] - start[2]) * t,
+        start[3] + (end[3] - start[3]) * t,
+    ]
+}
+
+fn saturate_matrix(amount: f32) -> FilterMatrix {
+    FilterMatrix::from_rows([
+        [
+            0.213 + 0.787 * amount,
+            0.715 - 0.715 * amount,
+            0.072 - 0.072 * amount,
+            0.0,
+        ],
+        [
+            0.213 - 0.213 * amount,
+            0.715 + 0.285 * amount,
+            0.072 - 0.072 * amount,
+            0.0,
+        ],
+        [
+            0.213 - 0.213 * amount,
+            0.715 - 0.715 * amount,
+            0.072 + 0.928 * amount,
+            0.0,
+        ],
+    ])
+}
+
+fn hue_rotate_matrix(argument: &str) -> FilterMatrix {
+    let degrees = filter_degrees(argument);
+    let radians = degrees.to_radians();
+    let cos = radians.cos();
+    let sin = radians.sin();
+    FilterMatrix::from_rows([
+        [
+            0.213 + cos * 0.787 - sin * 0.213,
+            0.715 - cos * 0.715 - sin * 0.715,
+            0.072 - cos * 0.072 + sin * 0.928,
+            0.0,
+        ],
+        [
+            0.213 - cos * 0.213 + sin * 0.143,
+            0.715 + cos * 0.285 + sin * 0.140,
+            0.072 - cos * 0.072 - sin * 0.283,
+            0.0,
+        ],
+        [
+            0.213 - cos * 0.213 - sin * 0.787,
+            0.715 - cos * 0.715 + sin * 0.715,
+            0.072 + cos * 0.928 + sin * 0.072,
+            0.0,
+        ],
+    ])
+}
+
+fn filter_amount(argument: &str) -> f32 {
+    let trimmed = argument.trim();
+    let (number, percent) = match trimmed.strip_suffix('%') {
+        Some(number) => (number, true),
+        None => (trimmed, false),
+    };
+    let value: f32 = number
+        .parse()
+        .unwrap_or_else(|_| panic!("filter amount {argument:?} is a number"));
+    let value = if percent { value / 100.0 } else { value };
+    assert!(
+        value.is_finite() && value >= 0.0,
+        "filter amount is non-negative and finite"
+    );
+    value
+}
+
+fn filter_degrees(argument: &str) -> f32 {
+    let trimmed = argument.trim();
+    let value = if let Some(number) = trimmed.strip_suffix("deg") {
+        number
+            .parse::<f32>()
+            .unwrap_or_else(|_| panic!("hue rotation {argument:?} is an angle"))
+    } else {
+        trimmed
+            .parse::<f32>()
+            .unwrap_or_else(|_| panic!("hue rotation {argument:?} is an angle"))
+    };
+    assert!(value.is_finite(), "hue rotation is finite");
+    value
 }
 
 fn parse_optional_number(table: &Table, key: &str, default: f32) -> f32 {

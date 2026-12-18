@@ -1,8 +1,9 @@
 use bytemuck::{Pod, Zeroable};
 use spes_color::Color;
 use spes_document::{
-    Background, BlendMode, BoxShadow, Document, Gradient, GradientDirection, GradientKind,
-    ImageBackground, ImageFit, NodeId, NodeKind, Overflow, ResolvedNode, ResolvedSpan, Style,
+    Background, BlendMode, BoxShadow, Document, FilterMatrix, Gradient, GradientDirection,
+    GradientKind, ImageBackground, ImageFit, NodeId, NodeKind, Overflow, ResolvedNode,
+    ResolvedSpan, Style, TextOverflow,
 };
 use spes_geometry::{Corners, Edges, Point, Rect, Size, Transform};
 use spes_image::{AtlasImage, ImageAtlas, ImageIntrinsic, ImageStore};
@@ -62,6 +63,7 @@ pub enum LayerItem {
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Backdrop {
     pub blur: f32,
+    pub filter: FilterMatrix,
     pub shape: Rect,
     pub radii: Corners,
     pub transform: Transform,
@@ -74,6 +76,7 @@ pub struct SceneLayer {
     pub clip_bounds: Rect,
     pub opacity: f32,
     pub blur: f32,
+    pub filter: FilterMatrix,
     pub blend: BlendMode,
     pub backdrop: Option<Backdrop>,
     pub items: Vec<LayerItem>,
@@ -358,8 +361,10 @@ struct LocalClip {
 struct LayerProps {
     opacity: f32,
     blur: f32,
+    filter: FilterMatrix,
     blend: BlendMode,
     backdrop_blur: f32,
+    backdrop_filter: FilterMatrix,
 }
 
 struct DrawOp {
@@ -529,6 +534,7 @@ impl Assembler<'_> {
             clip_bounds: viewport,
             opacity: 1.0,
             blur: 0.0,
+            filter: FilterMatrix::IDENTITY,
             blend: BlendMode::Normal,
             backdrop: None,
             items: Vec::new(),
@@ -684,18 +690,21 @@ impl Assembler<'_> {
         if fragment.layered {
             let layer_index = self.scene.layers.len() as u32;
             let props = fragment.layer;
-            let backdrop = (props.backdrop_blur > 0.0).then_some(Backdrop {
-                blur: props.backdrop_blur,
-                shape: rect,
-                radii: fragment.radii,
-                transform,
-                bounds: transform.bounds(rect),
-            });
+            let backdrop = (props.backdrop_blur > 0.0 || !props.backdrop_filter.is_identity())
+                .then_some(Backdrop {
+                    blur: props.backdrop_blur,
+                    filter: props.backdrop_filter,
+                    shape: rect,
+                    radii: fragment.radii,
+                    transform,
+                    bounds: transform.bounds(rect),
+                });
             self.scene.layers.push(SceneLayer {
                 clip_index: clip.index,
                 clip_bounds: clip.bounds,
                 opacity: props.opacity,
                 blur: props.blur,
+                filter: props.filter,
                 blend: props.blend,
                 backdrop,
                 items: Vec::new(),
@@ -842,6 +851,13 @@ fn linear(transform: Transform) -> [f32; 4] {
     [transform.m11, transform.m12, transform.m21, transform.m22]
 }
 
+fn text_overflow(overflow: TextOverflow) -> spes_text::TextOverflow {
+    match overflow {
+        TextOverflow::Clip => spes_text::TextOverflow::Clip,
+        TextOverflow::Ellipsis => spes_text::TextOverflow::Ellipsis,
+    }
+}
+
 fn offset(transform: Transform) -> [f32; 4] {
     [transform.tx, transform.ty, 0.0, 0.0]
 }
@@ -886,8 +902,15 @@ fn build_fragment(input: FragmentBuildInput<'_>) -> NodeFragment {
     let opacity = style.opacity.clamp(0.0, 1.0);
     let blur = style.blur;
     let backdrop_blur = style.backdrop_blur;
+    let filter = style.filter;
+    let backdrop_filter = style.backdrop_filter;
     let blend = style.blend_mode;
-    let layered = opacity < 1.0 || blur > 0.0 || backdrop_blur > 0.0 || blend != BlendMode::Normal;
+    let layered = opacity < 1.0
+        || blur > 0.0
+        || backdrop_blur > 0.0
+        || !filter.is_identity()
+        || !backdrop_filter.is_identity()
+        || blend != BlendMode::Normal;
     let clipped = matches!(style.overflow, Overflow::Hidden | Overflow::Scroll);
     let content = rect.inset(style.border_width);
     let viewport_rect = Rect::new(0.0, 0.0, viewport.width, viewport.height);
@@ -1132,8 +1155,10 @@ fn build_fragment(input: FragmentBuildInput<'_>) -> NodeFragment {
         layer: LayerProps {
             opacity,
             blur,
+            filter,
             blend,
             backdrop_blur,
+            backdrop_filter,
         },
         clips,
         outer,
@@ -1477,9 +1502,13 @@ impl Brush<'_> {
         }
         if draw.spans.is_empty() {
             let format = text_format(&draw.style.text);
-            let shaped = self
-                .text
-                .shape(draw.content, &format, Some(draw.content_rect.size.width));
+            let shaped = self.text.shape_limited(
+                draw.content,
+                &format,
+                Some(draw.content_rect.size.width),
+                draw.style.text.max_lines,
+                text_overflow(draw.style.text.overflow),
+            );
             for glyph in &shaped.glyphs {
                 self.glyph(glyph, draw.color, draw.content_rect.origin);
             }
@@ -1500,9 +1529,12 @@ impl Brush<'_> {
             .zip(formats.iter())
             .map(|(span, format)| (span.text.as_str(), format))
             .collect();
-        let shaped = self
-            .text
-            .shape_spans(&runs, Some(draw.content_rect.size.width));
+        let shaped = self.text.shape_spans_limited(
+            &runs,
+            Some(draw.content_rect.size.width),
+            draw.style.text.max_lines,
+            text_overflow(draw.style.text.overflow),
+        );
         for glyph in &shaped.glyphs {
             self.glyph(glyph, draw.color, draw.content_rect.origin);
         }

@@ -94,7 +94,7 @@ struct CompositeUniforms {
     clip_index: u32,
     blend_mode: u32,
     has_backdrop: u32,
-    pad0: u32,
+    filter_flags: u32,
     backdrop_shape: [f32; 4],
     backdrop_radii: [f32; 4],
     target_origin: [f32; 2],
@@ -107,7 +107,11 @@ struct CompositeUniforms {
     blur_size: [f32; 2],
     backdrop_inverse: [f32; 4],
     backdrop_inverse_translate: [f32; 4],
+    layer_filter: [[f32; 4]; 3],
+    backdrop_filter: [[f32; 4]; 3],
 }
+
+const _: () = assert!(size_of::<CompositeUniforms>() <= UNIFORM_SLOT);
 
 #[repr(C)]
 #[derive(Clone, Copy, Pod, Zeroable)]
@@ -1946,6 +1950,7 @@ impl Renderer {
                     let layer = &scene.layers()[child_index];
                     let opacity = layer.opacity;
                     let blur = layer.blur;
+                    let filter = layer.filter;
                     let blend = layer.blend;
                     let backdrop = layer.backdrop;
                     let clip_index = layer.clip_index;
@@ -1971,7 +1976,9 @@ impl Renderer {
                     } else {
                         (child_texture, child_areas.content)
                     };
-                    let blurred_backdrop = if let Some(filter) = backdrop {
+                    let blurred_backdrop = if let Some(filter) = backdrop
+                        && filter.blur > 0.0
+                    {
                         let shape =
                             PixelRect::from_logical(filter.bounds, state.scale, state.viewport_px);
                         let padding = (filter.blur * state.scale * 3.0).ceil() as u32;
@@ -2039,6 +2046,7 @@ impl Renderer {
                                 opacity,
                                 clip_index,
                                 blend,
+                                filter,
                                 backdrop,
                                 backdrop_blurred: blurred_backdrop.is_some(),
                                 target_area: accumulator_area,
@@ -2197,14 +2205,27 @@ impl Renderer {
                         [inverse.tx, inverse.ty, 0.0, 0.0],
                     )
                 });
+        let mut filter_flags = 0u32;
+        if !spec.filter.is_identity() {
+            filter_flags |= 1;
+        }
+        if spec
+            .backdrop
+            .is_some_and(|backdrop| !backdrop.filter.is_identity())
+        {
+            filter_flags |= 2;
+        }
+        if spec.backdrop_blurred {
+            filter_flags |= 4;
+        }
         composite_data.push(CompositeUniforms {
             viewport: [spec.viewport.width, spec.viewport.height],
             scale: spec.scale,
             opacity: spec.opacity,
             clip_index: spec.clip_index,
             blend_mode: spec.blend.index(),
-            has_backdrop: u32::from(spec.backdrop_blurred),
-            pad0: 0,
+            has_backdrop: u32::from(spec.backdrop.is_some()),
+            filter_flags,
             backdrop_shape: spec
                 .backdrop
                 .map_or([0.0; 4], |backdrop| backdrop.shape.as_array()),
@@ -2221,6 +2242,12 @@ impl Renderer {
             blur_size: spec.blur_area.size_f(),
             backdrop_inverse,
             backdrop_inverse_translate,
+            layer_filter: spec.filter.rows(),
+            backdrop_filter: spec
+                .backdrop
+                .map_or(spes_document::FilterMatrix::IDENTITY.rows(), |backdrop| {
+                    backdrop.filter.rows()
+                }),
         });
         let group = device.create_bind_group(&BindGroupDescriptor {
             label: Some("spes.composite.group"),
@@ -2479,6 +2506,7 @@ struct CompositeSpec<'a> {
     opacity: f32,
     clip_index: u32,
     blend: BlendMode,
+    filter: spes_document::FilterMatrix,
     backdrop: Option<Backdrop>,
     backdrop_blurred: bool,
     target_area: PixelRect,
@@ -3592,6 +3620,131 @@ mod tests {
             assert!(
                 clip_center[0] > 140 && clip_center[1] < 30,
                 "cross-layer clip center on {backend:?}: {clip_center:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn renders_filters_and_backdrop_filters_with_viewport_safe_layers() {
+        let source = r##"
+            [ui]
+            width = 240
+            height = 160
+            background = "#000000"
+
+            [[ui.children]]
+            name = "inverted"
+            position = "absolute"
+            left = 8
+            top = 8
+            width = 40
+            height = 40
+            background = "#ff0000"
+            filter = "invert(1)"
+
+            [[ui.children]]
+            name = "dimmed"
+            position = "absolute"
+            left = 56
+            top = 8
+            width = 40
+            height = 40
+            background = "#ff0000"
+            filter = "invert(1) brightness(0.5)"
+
+            [[ui.children]]
+            name = "gray"
+            position = "absolute"
+            left = 104
+            top = 8
+            width = 40
+            height = 40
+            background = "#ff0000"
+            filter = "grayscale(1)"
+
+            [[ui.children]]
+            name = "stripe"
+            position = "absolute"
+            left = 0
+            top = 72
+            width = 112
+            height = 72
+            background = "#ff0000"
+
+            [[ui.children]]
+            name = "backdrop_glass"
+            position = "absolute"
+            left = 56
+            top = 84
+            width = 56
+            height = 48
+            backdrop_filter = "grayscale(1)"
+
+            [[ui.children]]
+            name = "filtered_group"
+            position = "absolute"
+            left = 152
+            top = 8
+            width = 48
+            height = 48
+            background = "#000000"
+            filter = "invert(1)"
+
+            [[ui.children.children]]
+            name = "child_dot"
+            position = "absolute"
+            left = 8
+            top = 8
+            width = 24
+            height = 24
+            background = "#ff0000"
+            "##;
+        for backend in Backend::ALL {
+            let Some(gpu) = open_backend(backend) else {
+                continue;
+            };
+            let mut ui = Ui::from_toml(source, Size::new(240.0, 160.0));
+            let pixels = render_ui(&mut ui, &gpu, 240, 160);
+            let inverted = pixel(&pixels, 240, 28, 28);
+            assert!(
+                inverted[0] < 40 && inverted[1] > 200 && inverted[2] > 200,
+                "invert filter on {backend:?}: {inverted:?}"
+            );
+            let dimmed = pixel(&pixels, 240, 76, 28);
+            assert!(
+                dimmed[0] < 30 && dimmed[1] > 90 && dimmed[1] < 165 && dimmed[2] > 90,
+                "composed filter on {backend:?}: {dimmed:?}"
+            );
+            let gray = pixel(&pixels, 240, 124, 28);
+            assert!(
+                gray[0] > 30
+                    && gray[0] < 90
+                    && (i32::from(gray[0]) - i32::from(gray[1])).abs() < 12
+                    && (i32::from(gray[1]) - i32::from(gray[2])).abs() < 12,
+                "grayscale filter on {backend:?}: {gray:?}"
+            );
+            let sharp = pixel(&pixels, 240, 28, 108);
+            assert!(
+                sharp[0] > 200 && sharp[1] < 40,
+                "unfiltered backdrop on {backend:?}: {sharp:?}"
+            );
+            let backdrop = pixel(&pixels, 240, 84, 108);
+            assert!(
+                backdrop[0] > 30
+                    && backdrop[0] < 90
+                    && (i32::from(backdrop[0]) - i32::from(backdrop[1])).abs() < 12
+                    && (i32::from(backdrop[1]) - i32::from(backdrop[2])).abs() < 12,
+                "backdrop filter on {backend:?}: {backdrop:?}"
+            );
+            let group_background = pixel(&pixels, 240, 196, 48);
+            assert!(
+                group_background[0] > 200 && group_background[1] > 200 && group_background[2] > 200,
+                "filtered group background on {backend:?}: {group_background:?}"
+            );
+            let group_child = pixel(&pixels, 240, 168, 24);
+            assert!(
+                group_child[0] < 40 && group_child[1] > 200 && group_child[2] > 200,
+                "filtered group child on {backend:?}: {group_child:?}"
             );
         }
     }

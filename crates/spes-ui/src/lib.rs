@@ -10,6 +10,7 @@ mod routing;
 mod scroll;
 mod selection;
 mod semantics;
+mod tooltip;
 
 pub use input::{
     GestureEvent, GestureInput, GestureKind, GesturePhase, ImeEvent, Key, KeyInput, KeyState,
@@ -100,6 +101,8 @@ pub struct Ui {
     client_menu_bar_enabled: bool,
     menu_bar: Option<menu::ClientMenuBar>,
     menu_scroll_restore: Vec<(NodeId, Point)>,
+    tooltip: Option<tooltip::TooltipState>,
+    tooltip_dismissed: Option<NodeId>,
 }
 
 impl Ui {
@@ -177,6 +180,8 @@ impl Ui {
             client_menu_bar_enabled: false,
             menu_bar: None,
             menu_scroll_restore: Vec::new(),
+            tooltip: None,
+            tooltip_dismissed: None,
         };
         ui.initialize_lists();
         let handle = Arc::clone(&ui.resources);
@@ -443,6 +448,7 @@ impl Ui {
         resources.poll_images();
         self.sync_client_menu_bar();
         self.sync_menu_overlay_with(resources);
+        self.sync_tooltip_with(resources);
         let changes = self.document.take_changes();
         let dirty_paths = self.store.take_dirty();
         let viewport_changed = self.viewport != self.built_viewport;
@@ -529,6 +535,9 @@ impl Ui {
             self.reconcile_layout(resources, false, true);
             self.paint_scene(resources);
             self.generation += 1;
+        }
+        if self.sync_tooltip_with(resources) {
+            self.update_with(resources);
         }
     }
 
@@ -662,6 +671,9 @@ impl Ui {
         }
         resources.poll_images();
         let delta = self.clock.advance(seconds);
+        if self.tooltip.is_some() {
+            self.update_with(resources);
+        }
         self.advance_menu_with(resources);
         let ids: Vec<NodeId> = self.animations.keys().copied().collect();
         let mut scene_changed = self.sync_shared(resources);
@@ -719,6 +731,9 @@ impl Ui {
             self.paint_scene(resources);
             self.generation += 1;
         }
+        if self.tooltip.is_some() && (scroll_moved || self.tooltip_pending()) {
+            self.update_with(resources);
+        }
         self.is_animating()
     }
 
@@ -729,6 +744,7 @@ impl Ui {
         !self.animations.is_empty()
             || self.scrolls.values().any(ScrollState::is_active)
             || self.menu_pending()
+            || self.tooltip_pending()
     }
 
     pub fn motion_time(&self) -> f32 {
@@ -1048,6 +1064,7 @@ impl Ui {
             self.paint_scene(resources);
             self.generation += 1;
         }
+        self.update_with(resources);
     }
 
     fn paint_scene(&mut self, resources: &mut UiResources) {
@@ -1810,6 +1827,9 @@ impl Ui {
             };
             ui.drag_target = target.filter(|_| !effect.is_none());
             ui.events.push(UiEvent::DragOver { target, effect });
+            if ui.tooltip.is_some() {
+                ui.update_with(resources);
+            }
             effect
         })
     }
@@ -1819,6 +1839,9 @@ impl Ui {
             ui.update_with(resources);
             ui.drag_target = None;
             ui.events.push(UiEvent::DragLeave);
+            if ui.tooltip.is_some() {
+                ui.update_with(resources);
+            }
         });
     }
 
@@ -2487,6 +2510,9 @@ impl Ui {
         self.layout.refresh_scrolled(&self.document);
         self.reconcile_layout(resources, false, true);
         self.refresh_editor_scene(resources);
+        if self.tooltip.is_some() && self.sync_tooltip_with(resources) {
+            self.update_with(resources);
+        }
     }
 
     pub fn scroll_offset(&self, id: NodeId) -> Option<Point> {
@@ -3190,6 +3216,8 @@ fn text_style_patch_from_text(patch: &spes_text::TextFormatPatch) -> spes_docume
                 overline: decoration.overline,
             }),
         decoration_color: patch.decoration_color,
+        letter_spacing: patch.letter_spacing,
+        word_spacing: patch.word_spacing,
     }
 }
 
@@ -3251,6 +3279,8 @@ fn text_format_patch(patch: &spes_document::TextStylePatch) -> spes_text::TextFo
             }),
         decoration_color: patch.decoration_color,
         color: patch.color,
+        letter_spacing: patch.letter_spacing,
+        word_spacing: patch.word_spacing,
     }
 }
 
@@ -7500,5 +7530,202 @@ mod tests {
                 .iter()
                 .any(|node| node.id == background)
         );
+    }
+
+    #[test]
+    fn tooltips_anchor_flip_shift_focus_and_dismiss() {
+        let source = r##"
+            [ui]
+            name = "root"
+            width = 200
+            height = 120
+            background = "#101010"
+
+            [[ui.children]]
+            name = "trigger"
+            position = "absolute"
+            left = 60
+            top = 50
+            width = 70
+            height = 24
+            pointer = true
+            tooltip = "Helpful text"
+
+            [[ui.children]]
+            name = "top"
+            position = "absolute"
+            left = 20
+            top = 0
+            width = 80
+            height = 20
+            pointer = true
+            tooltip = "Near the top edge"
+
+            [[ui.children]]
+            name = "right"
+            position = "absolute"
+            left = 180
+            top = 60
+            width = 20
+            height = 20
+            pointer = true
+            tooltip = "Near the right edge"
+
+            [[ui.children]]
+            name = "focused"
+            position = "absolute"
+            left = 20
+            top = 84
+            width = 70
+            height = 20
+            pointer = true
+            focusable = true
+            tooltip = "Focus tip"
+            "##;
+        let mut ui = Ui::from_toml(source, Size::new(200.0, 120.0));
+        let trigger = ui.document().find("trigger").unwrap();
+        let top = ui.document().find("top").unwrap();
+        let right = ui.document().find("right").unwrap();
+        let focused = ui.document().find("focused").unwrap();
+
+        assert_eq!(ui.pointer_move(Point::new(80.0, 60.0)), Some(trigger));
+        assert!(ui.tooltip_node().is_none());
+        assert!(ui.is_animating());
+        ui.advance(0.2);
+        assert!(ui.tooltip_node().is_none());
+        ui.advance(0.4);
+        let node = ui
+            .tooltip_node()
+            .expect("the tooltip appears after the delay");
+        assert_eq!(ui.tooltip_anchor(), Some(trigger));
+        assert_eq!(ui.tooltip_text(), Some("Helpful text"));
+        let rect = *ui.rect(node).unwrap();
+        let anchor = *ui.rect(trigger).unwrap();
+        assert!(
+            rect.bottom() <= anchor.origin.y,
+            "tooltip sits above the anchor: {rect:?} {anchor:?}"
+        );
+        assert!(
+            rect.origin.x >= 0.0 && rect.right() <= 200.0 && rect.origin.y >= 0.0,
+            "tooltip stays inside the viewport: {rect:?}"
+        );
+        let semantics = ui.semantics();
+        assert!(semantics.nodes.iter().any(|semantic| {
+            semantic.role == Role::Tooltip && semantic.label.as_deref() == Some("Helpful text")
+        }));
+        let trigger_semantics = semantics
+            .nodes
+            .iter()
+            .find(|semantic| semantic.id == trigger)
+            .expect("the trigger is semantic");
+        assert_eq!(trigger_semantics.tooltip.as_deref(), Some("Helpful text"));
+        assert!(!ui.is_animating());
+
+        ui.pointer_move(Point::new(30.0, 10.0));
+        assert_eq!(ui.hovered(), Some(top));
+        assert!(ui.tooltip_node().is_none());
+        ui.advance(0.6);
+        let node = ui.tooltip_node().expect("the edge tooltip appears");
+        let rect = *ui.rect(node).unwrap();
+        let anchor = *ui.rect(top).unwrap();
+        assert!(
+            rect.origin.y >= anchor.bottom(),
+            "tooltip flips below near the top edge: {rect:?} {anchor:?}"
+        );
+        assert!(rect.origin.x >= 4.0 && rect.right() <= 196.0);
+
+        ui.pointer_move(Point::new(190.0, 70.0));
+        assert_eq!(ui.hovered(), Some(right));
+        ui.advance(0.6);
+        let node = ui.tooltip_node().expect("the right edge tooltip appears");
+        let rect = *ui.rect(node).unwrap();
+        assert!(
+            rect.right() <= 196.0 && rect.origin.x >= 4.0,
+            "tooltip shifts inside the right edge: {rect:?}"
+        );
+
+        assert_eq!(
+            ui.key(KeyInput::new(
+                Key::Named(NamedKey::Escape),
+                KeyState::Pressed
+            )),
+            None
+        );
+        assert!(ui.tooltip_node().is_none());
+        assert!(!ui.is_animating());
+        ui.pointer_move(Point::new(100.0, 110.0));
+        ui.pointer_move(Point::new(190.0, 70.0));
+        ui.advance(0.6);
+        assert!(ui.tooltip_node().is_some());
+
+        ui.pointer_leave();
+        assert!(ui.tooltip_node().is_none());
+        ui.set_focus(Some(focused));
+        ui.advance(0.6);
+        assert_eq!(ui.tooltip_anchor(), Some(focused));
+        assert!(ui.tooltip_node().is_some());
+        ui.set_focus(None);
+        assert!(ui.tooltip_node().is_none());
+    }
+
+    #[test]
+    fn typography_truncation_and_filters_parse_and_apply() {
+        let source = r##"
+            [ui]
+            width = 180
+            height = 160
+            background = "#000000"
+
+            [[ui.children]]
+            name = "clamped"
+            position = "absolute"
+            left = 8
+            top = 8
+            width = 100
+            text = "one two three four five six seven eight nine"
+            font_size = 16
+            wrap = "word"
+            max_lines = 2
+            text_overflow = "ellipsis"
+            letter_spacing = 0.5
+            word_spacing = 1.0
+            text_align = "justify"
+            color = "#ffffff"
+
+            [[ui.children]]
+            name = "unbounded"
+            position = "absolute"
+            left = 8
+            top = 80
+            width = 100
+            text = "one two three four five six seven eight nine"
+            font_size = 16
+            wrap = "word"
+            color = "#ffffff"
+
+            [[ui.children]]
+            name = "filtered"
+            position = "absolute"
+            left = 130
+            top = 8
+            width = 30
+            height = 30
+            background = "#ffffff"
+            filter = "brightness(50%)"
+            backdrop_filter = "grayscale(1)"
+            "##;
+        let ui = Ui::from_toml(source, Size::new(180.0, 160.0));
+        let clamped = ui.document().find("clamped").unwrap();
+        let unbounded = ui.document().find("unbounded").unwrap();
+        let clamped_rect = *ui.rect(clamped).unwrap();
+        let unbounded_rect = *ui.rect(unbounded).unwrap();
+        assert!(clamped_rect.size.height < unbounded_rect.size.height);
+        assert_eq!(ui.resolved(clamped).unwrap().style.text.max_lines, Some(2));
+        assert_eq!(ui.resolved(clamped).unwrap().style.text.letter_spacing, 0.5);
+        assert_eq!(ui.resolved(clamped).unwrap().style.text.word_spacing, 1.0);
+        let filtered = ui.document().find("filtered").unwrap();
+        let style = &ui.resolved(filtered).unwrap().style;
+        assert!(!style.filter.is_identity());
+        assert!(!style.backdrop_filter.is_identity());
     }
 }

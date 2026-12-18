@@ -9,7 +9,7 @@ use spes_document::{
     TextStylePatch, TextWrap, UnderlineStyle,
 };
 use spes_geometry::{Point, Rect, Size, Transform};
-use spes_text::{TextEngine, TextFormat};
+use spes_text::{TextEngine, TextFormat, TextOverflow};
 use std::collections::{HashMap, HashSet};
 use taffy::TaffyTree;
 use taffy::geometry::{
@@ -488,7 +488,14 @@ impl LayoutEngine {
                             let shaped = if resolved_node.spans.is_empty() {
                                 let format = text_format(&resolved_node.style.text);
                                 let content = resolved_node.text.as_deref().unwrap_or("");
-                                text.shape(content, &format, max_width)
+                                let text_style = &resolved_node.style.text;
+                                text.shape_limited(
+                                    content,
+                                    &format,
+                                    max_width,
+                                    text_style.max_lines,
+                                    text_overflow(text_style.overflow),
+                                )
                             } else {
                                 let formats: Vec<TextFormat> = resolved_node
                                     .spans
@@ -506,7 +513,13 @@ impl LayoutEngine {
                                     .zip(formats.iter())
                                     .map(|(span, format)| (span.text.as_str(), format))
                                     .collect();
-                                text.shape_spans(&runs, max_width)
+                                let text_style = &resolved_node.style.text;
+                                text.shape_spans_limited(
+                                    &runs,
+                                    max_width,
+                                    text_style.max_lines,
+                                    text_overflow(text_style.overflow),
+                                )
                             };
                             TaffySize {
                                 width: shaped.size.width,
@@ -1223,7 +1236,19 @@ fn shape_request(resolved: &ResolvedNode, max_width: Option<f32>) -> spes_text::
             })
             .collect()
     };
-    spes_text::ShapeRequest { spans, max_width }
+    spes_text::ShapeRequest {
+        spans,
+        max_width,
+        max_lines: resolved.style.text.max_lines,
+        overflow: text_overflow(resolved.style.text.overflow),
+    }
+}
+
+fn text_overflow(overflow: spes_document::TextOverflow) -> TextOverflow {
+    match overflow {
+        spes_document::TextOverflow::Clip => TextOverflow::Clip,
+        spes_document::TextOverflow::Ellipsis => TextOverflow::Ellipsis,
+    }
 }
 
 pub fn text_format(style: &TextStyle) -> TextFormat {
@@ -1282,12 +1307,15 @@ pub fn text_format(style: &TextStyle) -> TextFormat {
             TextAlign::Left => spes_text::TextAlign::Left,
             TextAlign::Center => spes_text::TextAlign::Center,
             TextAlign::Right => spes_text::TextAlign::Right,
+            TextAlign::Justify => spes_text::TextAlign::Justify,
         },
         direction: match style.direction {
             spes_document::TextDirection::Auto => spes_text::TextDirection::Auto,
             spes_document::TextDirection::Ltr => spes_text::TextDirection::Ltr,
             spes_document::TextDirection::Rtl => spes_text::TextDirection::Rtl,
         },
+        letter_spacing: style.letter_spacing,
+        word_spacing: style.word_spacing,
     }
 }
 

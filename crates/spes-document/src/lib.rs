@@ -27,12 +27,13 @@ pub use parse::{
 };
 pub use style::{
     Align, AlignContent, AlignSelf, Background, BlendMode, BoxShadow, CursorStyle, Dimension,
-    Direction, Display, Easing, FlexWrap, FontFeature, FontStretch, FontStyle, FontVariation,
-    Gradient, GradientDirection, GradientKind, GradientStop, GridAutoFlow, GridAxisPlacement,
-    GridPlacement, GridTrack, GridTrackBreadth, ImageBackground, ImageFit, Insets, Justify,
-    LiveRegion, Overflow, Position, Role, SortDirection, Spring, StateFlags, StateStyles, Style,
-    StyleBinding, StyleLayer, StylePatch, TextAlign, TextDecoration, TextDirection, TextStyle,
-    TextStylePatch, TextWrap, Transition, UnderlineStyle, VisualStyle, VisualStylePatch,
+    Direction, Display, Easing, FilterMatrix, FlexWrap, FontFeature, FontStretch, FontStyle,
+    FontVariation, Gradient, GradientDirection, GradientKind, GradientStop, GridAutoFlow,
+    GridAxisPlacement, GridPlacement, GridTrack, GridTrackBreadth, ImageBackground, ImageFit,
+    Insets, Justify, LiveRegion, Overflow, Position, Role, SortDirection, Spring, StateFlags,
+    StateStyles, Style, StyleBinding, StyleLayer, StylePatch, TextAlign, TextDecoration,
+    TextDirection, TextOverflow, TextStyle, TextStylePatch, TextWrap, Transition, UnderlineStyle,
+    VisualStyle, VisualStylePatch,
 };
 pub use theme::{ColorScheme, ThemeSet};
 pub use validation::Validation;
