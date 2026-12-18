@@ -2719,6 +2719,9 @@ dependencies = [
 [[package]]
 name = "spes-input"
 version = "0.1.0"
+dependencies = [
+ "spes-geometry",
+]
 
 [[package]]
 name = "spes-layout"

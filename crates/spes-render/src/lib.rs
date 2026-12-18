@@ -2340,7 +2340,8 @@ mod tests {
             Size::new(width, height),
         );
         let mut editors = std::collections::HashMap::new();
-        let images = spes_image::ImageStore::new();
+        let mut images = spes_image::ImageStore::new();
+        images.begin_frame();
         let mut image_atlas = spes_image::ImageAtlas::new(256);
         Painter::new(PaintInput {
             document: &file.document,
@@ -2350,7 +2351,7 @@ mod tests {
             focused: None,
             text: &mut engine,
             atlas,
-            images: &images,
+            images: &mut images,
             image_atlas: &mut image_atlas,
             scale,
             viewport: Size::new(width, height),
@@ -2562,13 +2563,7 @@ mod tests {
                 pixels[offset + 3] = 255;
             }
         }
-        let mut images = ImageStore::new();
-        images.insert(
-            "sliced",
-            ImageSource::Raster(ImageData::new(12, 12, pixels)),
-        );
         let svg = r##"<svg xmlns="http://www.w3.org/2000/svg" width="10" height="10"><circle cx="5" cy="5" r="5" fill="#ff00ff"/></svg>"##;
-        images.insert("dot", ImageSource::Vector(svg.into()));
         let source = r##"
             [ui]
             width = 160
@@ -2597,7 +2592,29 @@ mod tests {
             let Some(gpu) = open_backend(backend) else {
                 continue;
             };
-            let mut ui = Ui::from_toml_with_images(source, Size::new(160.0, 80.0), images.clone());
+            let mut images = ImageStore::new();
+            images.insert(
+                "sliced",
+                ImageSource::Raster(ImageData::new(12, 12, pixels.clone())),
+            );
+            images.insert("dot", ImageSource::Vector(svg.into()));
+            let mut ui = Ui::from_toml_with_images(source, Size::new(160.0, 80.0), images);
+            let deadline = Instant::now() + std::time::Duration::from_secs(5);
+            loop {
+                ui.update();
+                let ready = ui
+                    .scene()
+                    .instances()
+                    .iter()
+                    .filter(|instance| instance.kind == spes_paint::KIND_IMAGE)
+                    .count()
+                    == 10;
+                if ready {
+                    break;
+                }
+                assert!(Instant::now() < deadline, "image scene became ready");
+                std::thread::sleep(std::time::Duration::from_millis(1));
+            }
             let rendered = render_ui(&mut ui, &gpu, 160, 80);
             let corner = pixel(&rendered, 160, 5, 5);
             assert!(

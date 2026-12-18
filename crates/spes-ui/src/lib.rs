@@ -2,12 +2,17 @@ mod animation;
 mod dependencies;
 mod input;
 mod lists;
+mod pointer;
 mod resources;
 mod routing;
 mod scroll;
 mod semantics;
 
-pub use input::{ImeEvent, Key, KeyInput, KeyState, Modifiers, NamedKey, UiEvent};
+pub use input::{
+    GestureEvent, GestureInput, GestureKind, GesturePhase, ImeEvent, Key, KeyInput, KeyState,
+    Modifiers, NamedKey, PointerEvent, PointerId, PointerKind, PointerPhase, ScrollInput,
+    ScrollPhase, ScrollSource, UiEvent,
+};
 pub use resources::UiResources;
 pub use semantics::{SemanticAction, Semantics, SemanticsNode};
 pub use spes_input::KeyChord;
@@ -15,6 +20,7 @@ pub use spes_input::KeyChord;
 use animation::VisualAnimation;
 use dependencies::DependencyIndex;
 use lists::ListView;
+use pointer::{PointerState, TouchGesture};
 use scroll::ScrollState;
 use spes_data::{Path, RichText, RichTextSpan, Store, Template, Value, resolve_path};
 use spes_document::{
@@ -69,8 +75,9 @@ pub struct Ui {
     atlas_placement: u64,
     image_placement: u64,
     generation: u64,
-    hovered: Option<NodeId>,
-    pressed: Option<NodeId>,
+    pointers: HashMap<PointerId, PointerState>,
+    captures: HashMap<PointerId, NodeId>,
+    touch_gesture: Option<TouchGesture>,
     key_pressed: Option<NodeId>,
     focused: Option<NodeId>,
     animations: HashMap<NodeId, VisualAnimation>,
@@ -120,8 +127,9 @@ impl Ui {
             atlas_placement: 0,
             image_placement: 0,
             generation: 0,
-            hovered: None,
-            pressed: None,
+            pointers: HashMap::new(),
+            captures: HashMap::new(),
+            touch_gesture: None,
             key_pressed: None,
             focused: None,
             animations: HashMap::new(),
@@ -243,8 +251,7 @@ impl Ui {
         self.layout.take_changed_rects();
         self.layout.take_scroll_range_changed();
         self.animations.clear();
-        self.hovered = None;
-        self.pressed = None;
+        self.initialize_pointer();
         self.key_pressed = None;
         self.focused = None;
         self.editors.clear();
@@ -304,12 +311,7 @@ impl Ui {
                 }
             }
         }
-        if self.hovered == Some(id) {
-            self.hovered = None;
-        }
-        if self.pressed == Some(id) {
-            self.pressed = None;
-        }
+        self.pointer_invalidated(id);
         if self.key_pressed == Some(id) {
             self.key_pressed = None;
         }
@@ -369,6 +371,7 @@ impl Ui {
     }
 
     fn update_with(&mut self, resources: &mut UiResources) {
+        resources.poll_images();
         let changes = self.document.take_changes();
         let dirty_paths = self.store.take_dirty();
         let viewport_changed = self.viewport != self.built_viewport;
@@ -564,6 +567,7 @@ impl Ui {
             seconds.is_finite() && seconds >= 0.0,
             "the frame delta is a finite non-negative duration"
         );
+        resources.poll_images();
         let ids: Vec<NodeId> = self.animations.keys().copied().collect();
         let mut scene_changed = self.sync_shared(resources);
         let mut transform_changed = false;
@@ -629,8 +633,8 @@ impl Ui {
 
     fn state_flags(&self, id: NodeId) -> StateFlags {
         StateFlags {
-            hovered: self.hovered == Some(id),
-            active: self.pressed == Some(id) || self.key_pressed == Some(id),
+            hovered: self.is_hovered(id),
+            active: self.is_pressed(id) || self.key_pressed == Some(id),
             focused: self.focused == Some(id),
             disabled: false,
             invalid: false,
@@ -809,19 +813,27 @@ impl Ui {
             viewport,
             ..
         } = self;
+        let UiResources {
+            text,
+            atlas,
+            images,
+            image_atlas,
+            ..
+        } = resources;
         *scene = scene_painter.paint(PaintInput {
             document,
             resolved,
             layout,
             editors,
             focused: *focused,
-            text: &mut resources.text,
-            atlas: &mut resources.atlas,
-            images: &resources.images,
-            image_atlas: &mut resources.image_atlas,
+            text,
+            atlas,
+            images,
+            image_atlas,
             scale: *scale,
             viewport: *viewport,
         });
+        resources.enforce_image_budget();
         self.atlas_placement = resources.atlas.placement();
         self.image_placement = resources.image_atlas.placement();
     }
@@ -849,11 +861,56 @@ impl Ui {
     pub fn define_image(&mut self, name: impl Into<String>, source: ImageSource) {
         self.with_resources(|ui, resources| {
             resources.define_image(name, source);
-            ui.image_revision = resources.image_revision;
-            ui.scene_painter.invalidate_images();
-            ui.paint_scene(resources);
-            ui.generation += 1;
+            ui.refresh_images(resources);
         });
+    }
+
+    pub fn load_image(&mut self, name: impl Into<String>, source: ImageSource) {
+        self.define_image(name, source);
+    }
+
+    pub fn load_image_path(
+        &mut self,
+        name: impl Into<String>,
+        path: impl Into<std::path::PathBuf>,
+    ) {
+        self.with_resources(|ui, resources| {
+            resources.load_image_path(name, path);
+            ui.refresh_images(resources);
+        });
+    }
+
+    pub fn watch_image_path(
+        &mut self,
+        name: impl Into<String>,
+        path: impl Into<std::path::PathBuf>,
+    ) {
+        self.with_resources(|ui, resources| {
+            resources.watch_image_path(name, path);
+            ui.refresh_images(resources);
+        });
+    }
+
+    pub fn load_image_stream(
+        &mut self,
+        name: impl Into<String>,
+        reader: Box<dyn std::io::Read + Send>,
+        total: Option<u64>,
+    ) {
+        self.with_resources(|ui, resources| {
+            resources.load_image_stream(name, reader, total);
+            ui.refresh_images(resources);
+        });
+    }
+
+    pub fn reload_image(&mut self, name: &str) -> bool {
+        self.with_resources(|ui, resources| {
+            if !resources.reload_image(name) {
+                return false;
+            }
+            ui.refresh_images(resources);
+            true
+        })
     }
 
     pub fn remove_image(&mut self, name: &str) -> bool {
@@ -861,12 +918,27 @@ impl Ui {
             if !resources.remove_image(name) {
                 return false;
             }
-            ui.image_revision = resources.image_revision;
-            ui.scene_painter.invalidate_images();
-            ui.paint_scene(resources);
-            ui.generation += 1;
+            ui.refresh_images(resources);
             true
         })
+    }
+
+    pub fn set_image_budget(&mut self, bytes: usize) {
+        self.with_resources(|ui, resources| {
+            resources.set_image_budget(bytes);
+            ui.refresh_images(resources);
+        });
+    }
+
+    pub fn image_state(&self, name: &str) -> Option<spes_image::ImageState> {
+        self.lock_resources().image_state(name)
+    }
+
+    fn refresh_images(&mut self, resources: &mut UiResources) {
+        self.image_revision = resources.image_revision;
+        self.scene_painter.invalidate_images();
+        self.paint_scene(resources);
+        self.generation += 1;
     }
 
     pub fn viewport(&self) -> Size {
@@ -1153,24 +1225,15 @@ impl Ui {
 
     pub fn pointer_move(&mut self, point: Point) -> Option<NodeId> {
         self.with_resources(|ui, resources| {
-            ui.update_with(resources);
-            if let Some(pressed) = ui.pressed.filter(|id| ui.is_editable(*id)) {
-                ui.editor_drag(resources, pressed, point);
-            }
-            let hovered = ui.hit_test_current(point);
-            if hovered != ui.hovered {
-                let old = ui.hovered;
-                ui.hovered = hovered;
-                ui.apply_state_change(resources, &[old, hovered]);
-            }
-            hovered
+            ui.pointer_event_with(resources, PointerEvent::mouse(PointerPhase::Moved, point))
+                .target
         })
     }
 
     pub fn pointer_leave(&mut self) {
         self.with_resources(|ui, resources| {
             ui.update_with(resources);
-            if let Some(old) = ui.hovered.take() {
+            if let Some(old) = ui.pointer_leave_state(PointerId::Mouse) {
                 ui.apply_state_change(resources, &[Some(old)]);
             }
         });
@@ -1179,12 +1242,10 @@ impl Ui {
     pub fn window_blur(&mut self) {
         self.with_resources(|ui, resources| {
             ui.update_with(resources);
-            let old_hovered = ui.hovered.take();
-            let old_pressed = ui.pressed.take();
-            let old_key = ui.key_pressed.take();
-            if old_hovered.is_some() || old_pressed.is_some() || old_key.is_some() {
-                ui.apply_state_change(resources, &[old_hovered, old_pressed, old_key]);
-            }
+            let mut nodes = Vec::new();
+            ui.clear_pointer_state(&mut nodes);
+            nodes.push(ui.key_pressed.take());
+            ui.apply_state_change(resources, &nodes);
         });
     }
 
@@ -1201,63 +1262,26 @@ impl Ui {
 
     pub fn pointer_down(&mut self, point: Point) -> Option<NodeId> {
         self.with_resources(|ui, resources| {
-            ui.update_with(resources);
-            let hit = ui.hit_test_current(point);
-            let next_focus = hit.and_then(|id| ui.focus_target(id));
-            let old_hovered = ui.hovered;
-            let old_pressed = ui.pressed;
-            let old_focused = ui.focused;
-            let cancelled = if old_focused != next_focus {
-                ui.cancel_preedit_for(old_focused)
-            } else {
-                false
-            };
-            ui.hovered = hit;
-            ui.pressed = hit;
-            ui.focused = next_focus;
-            ui.apply_state_change(
-                resources,
-                &[old_hovered, hit, old_pressed, hit, old_focused, next_focus],
-            );
-            let mut editor_used = false;
-            if let Some(hit) = hit
-                && ui.is_editable(hit)
-                && next_focus == Some(hit)
-            {
-                ui.editor_click(resources, hit, point);
-                editor_used = true;
-            }
-            if (old_focused != next_focus || cancelled) && !editor_used {
-                ui.refresh_editor_scene(resources);
-            }
-            hit
+            ui.pointer_event_with(resources, PointerEvent::mouse(PointerPhase::Started, point))
+                .target
         })
     }
 
     pub fn pointer_up(&mut self, point: Point) -> Option<UiEvent> {
         self.with_resources(|ui, resources| {
-            ui.update_with(resources);
-            let hit = ui.hit_test_current(point);
-            let old_hovered = ui.hovered;
-            let old_pressed = ui.pressed;
-            let pressed = ui.pressed.take();
-            ui.hovered = hit;
-            ui.apply_state_change(resources, &[old_hovered, hit, old_pressed, pressed]);
-            match (pressed, hit) {
-                (Some(pressed), Some(hit)) if pressed == hit => {
-                    Some(ui.trigger_click_with(resources, pressed))
-                }
-                _ => None,
-            }
+            ui.pointer_event_with(resources, PointerEvent::mouse(PointerPhase::Ended, point))
+                .events
+                .into_iter()
+                .find(|event| matches!(event, UiEvent::Click(_)))
         })
     }
 
     pub fn hovered(&self) -> Option<NodeId> {
-        self.hovered
+        self.mouse_hovered()
     }
 
     pub fn pressed(&self) -> Option<NodeId> {
-        self.pressed
+        self.mouse_pressed()
     }
 
     pub fn focused(&self) -> Option<NodeId> {
@@ -1597,13 +1621,14 @@ impl Ui {
     }
 
     pub fn scroll_at(&mut self, point: Point, delta: Point) -> bool {
-        self.with_resources(|ui, resources| {
-            ui.update_with(resources);
-            let Some(id) = ui.scroll_target(point) else {
-                return false;
-            };
-            ui.scroll_node(resources, id, delta)
-        })
+        self.scroll(
+            point,
+            ScrollInput {
+                delta,
+                source: ScrollSource::Wheel,
+                phase: ScrollPhase::Moved,
+            },
+        )
     }
 
     pub fn scroll_to(&mut self, id: NodeId, offset: Point) -> bool {
@@ -3962,6 +3987,364 @@ mod tests {
         assert_eq!(ui.valid(field), Some(false));
         assert!(!ui.form_valid(root));
         assert!(!ui.scene().is_empty());
+    }
+
+    const RED_PNG: &[u8] = &[
+        137, 80, 78, 71, 13, 10, 26, 10, 0, 0, 0, 13, 73, 72, 68, 82, 0, 0, 0, 4, 0, 0, 0, 4, 8, 6,
+        0, 0, 0, 169, 241, 158, 126, 0, 0, 0, 18, 73, 68, 65, 84, 120, 156, 99, 248, 207, 192, 240,
+        31, 25, 51, 144, 46, 0, 0, 60, 64, 31, 225, 224, 129, 119, 180, 0, 0, 0, 0, 73, 69, 78, 68,
+        174, 66, 96, 130,
+    ];
+
+    #[test]
+    fn async_image_pipeline_notifies_repaints_and_honors_budget() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::time::{Duration, Instant};
+
+        let source = r##"
+            [ui]
+            width = 80
+            height = 80
+            background = "#000000"
+
+            [[ui.children]]
+            name = "photo"
+            width = 80
+            height = 80
+            background = { image = "photo", fit = "fill" }
+            "##;
+        let resources = UiResources::shared_with_atlas(
+            spes_image::ImageStore::new(),
+            spes_image::ImageAtlas::new(16),
+        );
+        let notified = Arc::new(AtomicUsize::new(0));
+        let counter = Arc::clone(&notified);
+        resources
+            .lock()
+            .expect("resources are free")
+            .set_image_notifier(move || {
+                counter.fetch_add(1, Ordering::Relaxed);
+            });
+        {
+            let mut resources = resources.lock().expect("resources are free");
+            resources.load_image("spare", ImageSource::Encoded(RED_PNG.to_vec()));
+            resources.load_image("photo", ImageSource::Encoded(RED_PNG.to_vec()));
+        }
+        let mut ui =
+            Ui::from_toml_with_resources(Arc::clone(&resources), source, Size::new(80.0, 80.0));
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            ui.update();
+            let ready = ui
+                .scene()
+                .instances()
+                .iter()
+                .any(|instance| instance.kind == spes_paint::KIND_IMAGE);
+            if ready
+                && ui
+                    .image_state("spare")
+                    .is_some_and(|state| matches!(state, spes_image::ImageState::Ready(_)))
+            {
+                break;
+            }
+            assert!(Instant::now() < deadline, "async images became visible");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        assert!(notified.load(Ordering::Relaxed) > 0);
+        let budget = 16 * 16 * 4 + 4 * 4 * 4;
+        assert!(
+            ui.resources()
+                .lock()
+                .expect("resources")
+                .image_memory_usage()
+                > budget
+        );
+        ui.set_image_budget(budget);
+        let resources = ui.resources();
+        let resources = resources.lock().expect("resources");
+        assert!(resources.image_memory_usage() <= budget);
+        assert_eq!(resources.image_store_memory(), 4 * 4 * 4);
+    }
+
+    #[test]
+    fn touches_emit_gestures_focus_and_tap_clicks() {
+        let source = r##"
+            [ui]
+            width = 100
+            height = 100
+
+            [[ui.children]]
+            name = "pad"
+            pointer = true
+            focusable = true
+            width = 100
+            height = 100
+            background = "#222222"
+            "##;
+        let mut ui = Ui::from_toml(source, Size::new(100.0, 100.0));
+        let pad = ui.document().find("pad").unwrap();
+        let first = ui.pointer_event(PointerEvent::touch(
+            1,
+            PointerPhase::Started,
+            Point::new(20.0, 20.0),
+            Some(0.5),
+            true,
+        ));
+        assert!(first.iter().any(|event| matches!(
+            event,
+            UiEvent::Pointer { target: Some(target), .. } if *target == pad
+        )));
+        assert_eq!(ui.focused(), Some(pad));
+        let second = ui.pointer_event(PointerEvent::touch(
+            2,
+            PointerPhase::Started,
+            Point::new(60.0, 20.0),
+            Some(0.5),
+            false,
+        ));
+        assert!(second.iter().any(|event| matches!(
+            event,
+            UiEvent::Gesture(GestureEvent {
+                target: Some(target),
+                kind: GestureKind::Pinch { .. },
+                phase: GesturePhase::Started,
+            }) if *target == pad
+        )));
+        let moved = ui.pointer_event(PointerEvent::touch(
+            2,
+            PointerPhase::Moved,
+            Point::new(80.0, 20.0),
+            Some(0.5),
+            false,
+        ));
+        assert!(moved.iter().any(|event| matches!(
+            event,
+            UiEvent::Gesture(GestureEvent {
+                kind: GestureKind::Pinch { scale },
+                phase: GesturePhase::Moved,
+                ..
+            }) if (*scale - 1.5).abs() < 0.01
+        )));
+        let ended = ui.pointer_event(PointerEvent::touch(
+            1,
+            PointerPhase::Ended,
+            Point::new(20.0, 20.0),
+            None,
+            true,
+        ));
+        assert!(ended.iter().any(|event| matches!(
+            event,
+            UiEvent::Gesture(GestureEvent {
+                phase: GesturePhase::Ended,
+                ..
+            })
+        )));
+        assert!(!ended.iter().any(|event| matches!(event, UiEvent::Click(_))));
+        let last = ui.pointer_event(PointerEvent::touch(
+            2,
+            PointerPhase::Ended,
+            Point::new(80.0, 20.0),
+            None,
+            false,
+        ));
+        assert!(!last.iter().any(|event| matches!(event, UiEvent::Click(_))));
+        let tap = ui.pointer_event(PointerEvent::touch(
+            3,
+            PointerPhase::Started,
+            Point::new(30.0, 30.0),
+            None,
+            true,
+        ));
+        assert!(
+            tap.iter()
+                .any(|event| matches!(event, UiEvent::Pointer { .. }))
+        );
+        let released = ui.pointer_event(PointerEvent::touch(
+            3,
+            PointerPhase::Ended,
+            Point::new(30.0, 30.0),
+            None,
+            true,
+        ));
+        assert!(
+            released
+                .iter()
+                .any(|event| matches!(event, UiEvent::Click(target) if *target == pad))
+        );
+    }
+
+    #[test]
+    fn pointer_capture_routes_moves_and_releases_on_up() {
+        let source = r##"
+            [ui]
+            width = 120
+            height = 60
+
+            [[ui.children]]
+            name = "drag"
+            pointer = true
+            position = "absolute"
+            left = 0
+            top = 0
+            width = 50
+            height = 50
+            background = "#ff0000"
+
+            [[ui.children]]
+            name = "other"
+            pointer = true
+            position = "absolute"
+            left = 60
+            top = 0
+            width = 50
+            height = 50
+            background = "#0000ff"
+            "##;
+        let mut ui = Ui::from_toml(source, Size::new(120.0, 60.0));
+        let drag = ui.document().find("drag").unwrap();
+        let other = ui.document().find("other").unwrap();
+        let start = Point::new(20.0, 20.0);
+        let other_point = Point::new(80.0, 20.0);
+        let started = ui.pointer_event(PointerEvent::mouse(PointerPhase::Started, start));
+        assert!(started.iter().any(|event| matches!(
+            event,
+            UiEvent::Pointer { target: Some(target), .. } if *target == drag
+        )));
+        ui.set_pointer_capture(PointerId::Mouse, drag);
+        assert_eq!(ui.pointer_capture(PointerId::Mouse), Some(drag));
+        let moved = ui.pointer_event(PointerEvent::mouse(PointerPhase::Moved, other_point));
+        assert!(moved.iter().any(|event| matches!(
+            event,
+            UiEvent::Pointer { target: Some(target), .. } if *target == drag
+        )));
+        let ended = ui.pointer_event(PointerEvent::mouse(PointerPhase::Ended, other_point));
+        assert!(
+            ended
+                .iter()
+                .any(|event| matches!(event, UiEvent::Click(target) if *target == drag))
+        );
+        assert_eq!(ui.pointer_capture(PointerId::Mouse), None);
+        assert_eq!(ui.hit_test(other_point), Some(other));
+    }
+
+    #[test]
+    fn touch_drag_and_trackpad_phase_scroll_precisely() {
+        let source = r##"
+            [ui]
+            width = 100
+            height = 100
+
+            [[ui.children]]
+            name = "scroller"
+            width = 100
+            height = 100
+            overflow = "scroll"
+
+            [[ui.children.children]]
+            name = "content"
+            width = 100
+            height = 400
+            background = "#ffffff"
+            "##;
+        let mut ui = Ui::from_toml(source, Size::new(100.0, 100.0));
+        let scroller = ui.document().find("scroller").unwrap();
+        let point = Point::new(50.0, 80.0);
+        assert!(ui.scroll(
+            point,
+            ScrollInput {
+                delta: Point::new(0.0, 12.5),
+                source: ScrollSource::Trackpad,
+                phase: ScrollPhase::Started,
+            }
+        ));
+        assert_eq!(ui.scroll_offset(scroller).unwrap().y, 12.5);
+        assert!(ui.scroll(
+            point,
+            ScrollInput {
+                delta: Point::new(0.0, 7.5),
+                source: ScrollSource::Trackpad,
+                phase: ScrollPhase::Moved,
+            }
+        ));
+        assert_eq!(ui.scroll_offset(scroller).unwrap().y, 20.0);
+        assert!(ui.scroll(
+            point,
+            ScrollInput {
+                delta: Point::ZERO,
+                source: ScrollSource::Trackpad,
+                phase: ScrollPhase::Ended,
+            }
+        ));
+        let before = ui.scroll_offset(scroller).unwrap().y;
+        assert!(ui.is_animating());
+        ui.advance(0.016);
+        assert!(ui.scroll_offset(scroller).unwrap().y > before);
+
+        ui.scroll_to(scroller, Point::ZERO);
+        let started = ui.pointer_event(PointerEvent::touch(
+            7,
+            PointerPhase::Started,
+            Point::new(50.0, 60.0),
+            None,
+            true,
+        ));
+        assert!(
+            !started
+                .iter()
+                .any(|event| matches!(event, UiEvent::Click(_)))
+        );
+        let moved = ui.pointer_event(PointerEvent::touch(
+            7,
+            PointerPhase::Moved,
+            Point::new(50.0, 20.0),
+            None,
+            true,
+        ));
+        assert!(moved.iter().any(|event| matches!(
+            event,
+            UiEvent::Pointer { target: Some(target), .. } if *target == scroller
+        )));
+        assert_eq!(ui.scroll_offset(scroller).unwrap().y, 40.0);
+        let ended = ui.pointer_event(PointerEvent::touch(
+            7,
+            PointerPhase::Ended,
+            Point::new(50.0, 20.0),
+            None,
+            true,
+        ));
+        assert!(!ended.iter().any(|event| matches!(event, UiEvent::Click(_))));
+        assert!(ui.is_animating());
+    }
+
+    #[test]
+    fn native_gestures_target_hovered_nodes() {
+        let source = r##"
+            [ui]
+            width = 100
+            height = 100
+
+            [[ui.children]]
+            name = "canvas"
+            pointer = true
+            width = 100
+            height = 100
+            background = "#000000"
+            "##;
+        let mut ui = Ui::from_toml(source, Size::new(100.0, 100.0));
+        let canvas = ui.document().find("canvas").unwrap();
+        let produced = ui.gesture(GestureInput {
+            kind: GestureKind::Pinch { scale: 1.25 },
+            phase: GesturePhase::Moved,
+            position: Some(Point::new(20.0, 20.0)),
+        });
+        assert_eq!(
+            produced,
+            Some(UiEvent::Gesture(GestureEvent {
+                target: Some(canvas),
+                kind: GestureKind::Pinch { scale: 1.25 },
+                phase: GesturePhase::Moved,
+            }))
+        );
     }
 
     #[test]

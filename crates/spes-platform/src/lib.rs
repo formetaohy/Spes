@@ -8,13 +8,13 @@ use spes_document::NodeId;
 use spes_geometry::{Point, Size};
 use spes_gpu::{AcquiredSurface, GpuDevice};
 use spes_render::{RenderFrame, RenderTarget, Renderer};
-use spes_ui::{KeyInput, Ui, UiEvent};
+use spes_ui::{GestureInput, KeyInput, PointerEvent, PointerPhase, Ui, UiEvent};
 use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Instant;
 use winit::application::ApplicationHandler;
 use winit::dpi::{LogicalSize, PhysicalPosition, PhysicalSize};
-use winit::event::{ElementState, MouseButton, MouseScrollDelta, WindowEvent};
+use winit::event::{ElementState, MouseButton, TouchPhase, WindowEvent};
 use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop, EventLoopProxy};
 use winit::keyboard::{Key as WinitKey, ModifiersState};
 use winit::window::{Window, WindowId};
@@ -32,6 +32,7 @@ pub enum RuntimeEvent {
     AccessKit(accesskit_winit::Event),
     OpenWindow(WindowOptions),
     CloseWindow(ViewId),
+    Wake,
 }
 
 impl From<accesskit_winit::Event> for RuntimeEvent {
@@ -90,6 +91,7 @@ struct ViewEntry {
     surface: Option<spes_gpu::Surface>,
     modifiers: ModifiersState,
     cursor: Point,
+    primary_touch: Option<u64>,
     last_frame: Instant,
     smoothed_frame_nanos: f64,
     ime_allowed: bool,
@@ -162,6 +164,15 @@ impl<A: Application> Runtime<A> {
         let id = ViewId(self.next_view);
         self.next_view += 1;
         self.application.open(id, &options);
+        let proxy = self.proxy.clone();
+        self.application
+            .ui(id)
+            .resources()
+            .lock()
+            .expect("ui resources are not borrowed recursively")
+            .set_image_notifier(move || {
+                let _ = proxy.send_event(RuntimeEvent::Wake);
+            });
         let scale = window.scale_factor() as f32;
         let physical = window.inner_size();
         let width = physical.width.max(1);
@@ -181,6 +192,7 @@ impl<A: Application> Runtime<A> {
             surface: Some(surface),
             modifiers: ModifiersState::empty(),
             cursor: Point::ZERO,
+            primary_touch: None,
             last_frame: Instant::now(),
             smoothed_frame_nanos: 0.0,
             ime_allowed: false,
@@ -320,8 +332,12 @@ impl<A: Application> Runtime<A> {
     }
 
     fn emit(&mut self, id: ViewId, event: Option<UiEvent>) {
+        self.emit_many(id, event.into_iter().collect());
+    }
+
+    fn emit_many(&mut self, id: ViewId, events: Vec<UiEvent>) {
         let signature = self.resource_signature(id);
-        if let Some(event) = event {
+        for event in events {
             self.application.event(id, event, &mut self.context);
         }
         self.application.ui(id).update();
@@ -659,6 +675,17 @@ impl<A: Application> ApplicationHandler<RuntimeEvent> for Runtime<A> {
             RuntimeEvent::AccessKit(event) => self.handle_accessibility_event(event),
             RuntimeEvent::OpenWindow(options) => self.spawn_window(event_loop, options),
             RuntimeEvent::CloseWindow(id) => self.close_view(event_loop, id),
+            RuntimeEvent::Wake => {
+                let ids: Vec<ViewId> = self.views.keys().copied().collect();
+                for id in ids {
+                    self.application.ui(id).update();
+                    self.sync_ime(id);
+                    self.sync_accessibility(id);
+                    if let Some(entry) = self.views.get(&id) {
+                        entry.window.request_redraw();
+                    }
+                }
+            }
         }
     }
 
@@ -698,26 +725,24 @@ impl<A: Application> ApplicationHandler<RuntimeEvent> for Runtime<A> {
                 if let Some(entry) = self.views.get_mut(&id) {
                     entry.cursor = point;
                 }
-                self.application.ui(id).pointer_move(point);
-                self.emit(id, None);
+                let produced = self
+                    .application
+                    .ui(id)
+                    .pointer_event(PointerEvent::mouse(PointerPhase::Moved, point));
+                self.emit_many(id, produced);
             }
             WindowEvent::CursorLeft { .. } => {
                 self.application.ui(id).pointer_leave();
                 self.emit(id, None);
             }
-            WindowEvent::MouseWheel { delta, .. } => {
+            WindowEvent::MouseWheel { delta, phase, .. } => {
                 let scale = self.application.ui(id).scale();
                 let cursor = self
                     .views
                     .get(&id)
                     .map_or(Point::ZERO, |entry| entry.cursor);
-                let scroll = match delta {
-                    MouseScrollDelta::LineDelta(x, y) => Point::new(-x * 40.0, -y * 40.0),
-                    MouseScrollDelta::PixelDelta(position) => {
-                        Point::new(-position.x as f32 / scale, -position.y as f32 / scale)
-                    }
-                };
-                self.application.ui(id).scroll_at(cursor, scroll);
+                let input = input::scroll(delta, phase, scale);
+                self.application.ui(id).scroll(cursor, input);
                 self.emit(id, None);
             }
             WindowEvent::MouseInput {
@@ -729,16 +754,114 @@ impl<A: Application> ApplicationHandler<RuntimeEvent> for Runtime<A> {
                     .views
                     .get(&id)
                     .map_or(Point::ZERO, |entry| entry.cursor);
-                match state {
-                    ElementState::Pressed => {
-                        self.application.ui(id).pointer_down(cursor);
-                        self.emit(id, None);
+                let phase = match state {
+                    ElementState::Pressed => PointerPhase::Started,
+                    ElementState::Released => PointerPhase::Ended,
+                };
+                let produced = self
+                    .application
+                    .ui(id)
+                    .pointer_event(PointerEvent::mouse(phase, cursor));
+                self.emit_many(id, produced);
+            }
+            WindowEvent::Touch(touch) => {
+                let scale = self.application.ui(id).scale();
+                let point = Point::new(
+                    touch.location.x as f32 / scale,
+                    touch.location.y as f32 / scale,
+                );
+                let primary = {
+                    let entry = self.views.get_mut(&id).expect("the view exists");
+                    match touch.phase {
+                        TouchPhase::Started => {
+                            if entry.primary_touch.is_none() {
+                                entry.primary_touch = Some(touch.id);
+                            }
+                            entry.primary_touch == Some(touch.id)
+                        }
+                        TouchPhase::Ended | TouchPhase::Cancelled => {
+                            let primary = entry.primary_touch == Some(touch.id);
+                            if primary {
+                                entry.primary_touch = None;
+                            }
+                            primary
+                        }
+                        TouchPhase::Moved => entry.primary_touch == Some(touch.id),
                     }
-                    ElementState::Released => {
-                        let produced = self.application.ui(id).pointer_up(cursor);
-                        self.emit(id, produced);
-                    }
-                }
+                };
+                let pressure = touch.force.map(|force| force.normalized() as f32);
+                let event = PointerEvent::touch(
+                    touch.id,
+                    input::pointer_phase(touch.phase),
+                    point,
+                    pressure,
+                    primary,
+                );
+                let produced = self.application.ui(id).pointer_event(event);
+                self.emit_many(id, produced);
+            }
+            WindowEvent::PinchGesture { delta, phase, .. } => {
+                let cursor = self
+                    .views
+                    .get(&id)
+                    .map_or(Point::ZERO, |entry| entry.cursor);
+                let produced = self.application.ui(id).gesture(GestureInput {
+                    kind: spes_ui::GestureKind::Pinch {
+                        scale: if delta.is_finite() {
+                            (1.0 + delta) as f32
+                        } else {
+                            1.0
+                        },
+                    },
+                    phase: input::gesture_phase(phase),
+                    position: Some(cursor),
+                });
+                self.emit(id, produced);
+            }
+            WindowEvent::RotationGesture { delta, phase, .. } => {
+                let cursor = self
+                    .views
+                    .get(&id)
+                    .map_or(Point::ZERO, |entry| entry.cursor);
+                let produced = self.application.ui(id).gesture(GestureInput {
+                    kind: spes_ui::GestureKind::Rotate {
+                        radians: if delta.is_finite() {
+                            delta.to_radians()
+                        } else {
+                            0.0
+                        },
+                    },
+                    phase: input::gesture_phase(phase),
+                    position: Some(cursor),
+                });
+                self.emit(id, produced);
+            }
+            WindowEvent::PanGesture { delta, phase, .. } => {
+                let scale = self.application.ui(id).scale();
+                let cursor = self
+                    .views
+                    .get(&id)
+                    .map_or(Point::ZERO, |entry| entry.cursor);
+                let produced = self.application.ui(id).gesture(GestureInput {
+                    kind: spes_ui::GestureKind::Pan {
+                        delta: Point::new(delta.x / scale, delta.y / scale),
+                    },
+                    phase: input::gesture_phase(phase),
+                    position: Some(cursor),
+                });
+                self.emit(id, produced);
+            }
+            WindowEvent::DoubleTapGesture { .. } => {
+                let cursor = self
+                    .views
+                    .get(&id)
+                    .map_or(Point::ZERO, |entry| entry.cursor);
+                let produced = self.application.ui(id).gesture(GestureInput {
+                    kind: spes_ui::GestureKind::DoubleTap,
+                    phase: spes_ui::GesturePhase::Ended,
+                    position: Some(cursor),
+                });
+                self.emit(id, produced);
             }
             WindowEvent::KeyboardInput {
                 event,
@@ -762,6 +885,7 @@ impl<A: Application> ApplicationHandler<RuntimeEvent> for Runtime<A> {
             WindowEvent::Focused(false) => {
                 if let Some(entry) = self.views.get_mut(&id) {
                     entry.modifiers = ModifiersState::empty();
+                    entry.primary_touch = None;
                 }
                 self.application.ui(id).window_blur();
                 self.emit(id, None);

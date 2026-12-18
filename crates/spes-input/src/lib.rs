@@ -1,4 +1,118 @@
+use spes_geometry::Point;
 use std::fmt::{self, Display, Formatter};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum PointerId {
+    Mouse,
+    Pen(u64),
+    Touch(u64),
+}
+
+impl PointerId {
+    pub fn is_touch(self) -> bool {
+        matches!(self, Self::Touch(_))
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PointerKind {
+    Mouse,
+    Pen,
+    Touch,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PointerPhase {
+    Started,
+    Moved,
+    Ended,
+    Cancelled,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct PointerEvent {
+    pub pointer: PointerId,
+    pub kind: PointerKind,
+    pub phase: PointerPhase,
+    pub position: Point,
+    pub pressure: Option<f32>,
+    pub primary: bool,
+}
+
+impl PointerEvent {
+    pub fn mouse(phase: PointerPhase, position: Point) -> Self {
+        Self {
+            pointer: PointerId::Mouse,
+            kind: PointerKind::Mouse,
+            phase,
+            position,
+            pressure: None,
+            primary: true,
+        }
+    }
+
+    pub fn touch(
+        id: u64,
+        phase: PointerPhase,
+        position: Point,
+        pressure: Option<f32>,
+        primary: bool,
+    ) -> Self {
+        Self {
+            pointer: PointerId::Touch(id),
+            kind: PointerKind::Touch,
+            phase,
+            position,
+            pressure,
+            primary,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ScrollSource {
+    Wheel,
+    Trackpad,
+    Touch,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ScrollPhase {
+    Started,
+    Moved,
+    Ended,
+    Cancelled,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ScrollInput {
+    pub delta: Point,
+    pub source: ScrollSource,
+    pub phase: ScrollPhase,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum GesturePhase {
+    Started,
+    Moved,
+    Ended,
+    Cancelled,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum GestureKind {
+    Pinch { scale: f32 },
+    Rotate { radians: f32 },
+    Pan { delta: Point },
+    DoubleTap,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct GestureInput {
+    pub kind: GestureKind,
+    pub phase: GesturePhase,
+    pub position: Option<Point>,
+}
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub struct Modifiers {

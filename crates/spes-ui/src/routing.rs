@@ -209,6 +209,9 @@ impl Ui {
                 let Some(id) = self.focused else {
                     return Some(UiEvent::UnhandledKey(input));
                 };
+                if !self.is_clickable_node(id) {
+                    return Some(UiEvent::UnhandledKey(input));
+                }
                 let resolved = self
                     .resolved
                     .get(&id)

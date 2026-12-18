@@ -486,6 +486,7 @@ impl Ui {
         }
         state.offset = offset;
         state.velocity = Point::ZERO;
+        state.tracking = false;
         self.layout.set_scroll_offset(list_id, offset);
         self.layout.refresh_scrolled(&self.document);
         true
@@ -522,12 +523,7 @@ impl Ui {
             self.animations.remove(id);
             self.editors.remove(id);
             self.scrolls.remove(id);
-            if self.hovered == Some(*id) {
-                self.hovered = None;
-            }
-            if self.pressed == Some(*id) {
-                self.pressed = None;
-            }
+            self.pointer_invalidated(*id);
             if self.key_pressed == Some(*id) {
                 self.key_pressed = None;
             }

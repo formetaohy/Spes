@@ -1,23 +1,18 @@
-use crate::source::{ImageData, ImageSource, ImageStore, rasterize_svg};
+use crate::loader::RasterKey;
+use crate::source::{ImageData, ImageStore};
 use spes_geometry::Size;
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 pub const IMAGE_ATLAS_SIZE: u32 = 1024;
 pub const MAX_IMAGE_ATLAS_SIZE: u32 = 4096;
+const MIN_IMAGE_ATLAS_SIZE: u32 = 16;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct AtlasImage {
     pub uv: [f32; 4],
     pub width: u32,
     pub height: u32,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-struct ImageKey {
-    asset: u64,
-    width: u32,
-    height: u32,
 }
 
 struct Entry {
@@ -35,12 +30,13 @@ impl Default for ImageAtlas {
 pub struct ImageAtlas {
     id: u64,
     size: u32,
+    min_size: u32,
     pixels: Vec<u8>,
     cursor_x: u32,
     cursor_y: u32,
     row_height: u32,
     free: Vec<[u32; 4]>,
-    entries: HashMap<ImageKey, Entry>,
+    entries: HashMap<RasterKey, Entry>,
     revision: u64,
     placement: u64,
     frame: u64,
@@ -62,6 +58,7 @@ impl ImageAtlas {
         Self {
             id: NEXT_ID.fetch_add(1, Ordering::Relaxed),
             size,
+            min_size: size.min(MIN_IMAGE_ATLAS_SIZE),
             pixels: vec![0; size as usize * size as usize * 4],
             cursor_x: 0,
             cursor_y: 0,
@@ -112,93 +109,72 @@ impl ImageAtlas {
         self.placement
     }
 
-    pub fn touch(&mut self, store: &ImageStore, name: &str, target: Option<Size>) -> bool {
-        let Some(asset) = store.asset(name) else {
-            return false;
-        };
-        let key = match &asset.source {
-            ImageSource::Raster(_) => ImageKey {
+    pub fn memory_bytes(&self) -> usize {
+        self.pixels.len()
+    }
+
+    fn key(&self, store: &ImageStore, name: &str, target: Option<Size>) -> Option<RasterKey> {
+        let asset = store.asset(name)?;
+        let size = asset.size?;
+        if asset.vector {
+            let target = target.unwrap_or(size);
+            let mut width = target.width.max(1.0).round() as u32;
+            let mut height = target.height.max(1.0).round() as u32;
+            let limit = self.max_size;
+            if width > limit || height > limit {
+                let scale = (limit as f32 / width as f32).min(limit as f32 / height as f32);
+                width = ((width as f32 * scale).floor() as u32).max(1);
+                height = ((height as f32 * scale).floor() as u32).max(1);
+            }
+            Some(RasterKey {
                 asset: asset.id,
+                version: asset.version,
+                width,
+                height,
+            })
+        } else {
+            Some(RasterKey {
+                asset: asset.id,
+                version: asset.version,
                 width: 0,
                 height: 0,
-            },
-            ImageSource::Vector(_) => {
-                let target = target.unwrap_or(asset.size);
-                let mut width = target.width.max(1.0).round() as u32;
-                let mut height = target.height.max(1.0).round() as u32;
-                let limit = self.max_size;
-                if width > limit || height > limit {
-                    let scale = (limit as f32 / width as f32).min(limit as f32 / height as f32);
-                    width = ((width as f32 * scale).floor() as u32).max(1);
-                    height = ((height as f32 * scale).floor() as u32).max(1);
-                }
-                ImageKey {
-                    asset: asset.id,
-                    width,
-                    height,
-                }
-            }
-        };
-        match self.entries.get_mut(&key) {
-            Some(entry) => {
-                entry.last_used = self.frame;
-                true
-            }
-            None => false,
+            })
         }
     }
 
-    pub fn image(&mut self, store: &ImageStore, name: &str, target: Option<Size>) -> AtlasImage {
-        let asset = store
-            .asset(name)
-            .unwrap_or_else(|| panic!("the image {name:?} is registered"));
-        let (key, bitmap) = match &asset.source {
-            ImageSource::Raster(_) => (
-                ImageKey {
-                    asset: asset.id,
-                    width: 0,
-                    height: 0,
-                },
-                None,
-            ),
-            ImageSource::Vector(svg) => {
-                let target = target.unwrap_or(asset.size);
-                let mut width = target.width.max(1.0).round() as u32;
-                let mut height = target.height.max(1.0).round() as u32;
-                let limit = self.max_size;
-                if width > limit || height > limit {
-                    let scale = (limit as f32 / width as f32).min(limit as f32 / height as f32);
-                    width = ((width as f32 * scale).floor() as u32).max(1);
-                    height = ((height as f32 * scale).floor() as u32).max(1);
-                }
-                let key = ImageKey {
-                    asset: asset.id,
-                    width,
-                    height,
-                };
-                if let Some(entry) = self.entries.get_mut(&key) {
-                    entry.last_used = self.frame;
-                    return entry.image;
-                }
-                let data = rasterize_svg(svg, width, height);
-                (key, Some(data))
-            }
+    pub fn touch(&mut self, store: &mut ImageStore, name: &str, target: Option<Size>) -> bool {
+        let Some(key) = self.key(store, name, target) else {
+            return false;
         };
+        let Some(entry) = self.entries.get_mut(&key) else {
+            return false;
+        };
+        entry.last_used = self.frame;
+        store.touch_key(&key);
+        true
+    }
+
+    pub fn image(
+        &mut self,
+        store: &mut ImageStore,
+        name: &str,
+        target: Option<Size>,
+    ) -> Option<AtlasImage> {
+        let key = self.key(store, name, target)?;
         if let Some(entry) = self.entries.get_mut(&key) {
             entry.last_used = self.frame;
-            return entry.image;
+            let image = entry.image;
+            store.touch_key(&key);
+            return Some(image);
         }
-        let data = match bitmap {
-            Some(data) => data,
-            None => match &asset.source {
-                ImageSource::Raster(data) => data.clone(),
-                ImageSource::Vector(_) => unreachable!("vector images rasterize before placement"),
-            },
-        };
-        self.insert(key, &data)
+        let data = store.raster_data(
+            name,
+            (key.width > 0 && key.height > 0).then_some((key.width, key.height)),
+        )?;
+        Some(self.insert(key, &data))
     }
 
-    fn insert(&mut self, key: ImageKey, data: &ImageData) -> AtlasImage {
+    fn insert(&mut self, key: RasterKey, data: &ImageData) -> AtlasImage {
         let alloc_width = data.width() + 1;
         let alloc_height = data.height() + 1;
         self.max_alloc_height = self.max_alloc_height.max(alloc_height);
@@ -393,6 +369,73 @@ impl ImageAtlas {
         true
     }
 
+    fn evict_for_budget(&mut self) -> bool {
+        let victim = self
+            .entries
+            .iter()
+            .filter(|(_, entry)| entry.last_used < self.frame)
+            .min_by_key(|(_, entry)| entry.last_used)
+            .map(|(key, _)| *key);
+        let Some(key) = victim else {
+            return false;
+        };
+        let entry = self.entries.remove(&key).expect("the evicted entry exists");
+        if entry.alloc[2] > 0 && entry.alloc[3] > 0 {
+            self.free.push(entry.alloc);
+        }
+        true
+    }
+
+    pub fn prune(&mut self, store: &ImageStore) -> bool {
+        let stale: Vec<RasterKey> = self
+            .entries
+            .keys()
+            .copied()
+            .filter(|key| store.asset_version(key.asset) != Some(key.version))
+            .collect();
+        if stale.is_empty() {
+            return false;
+        }
+        for key in stale {
+            let entry = self.entries.remove(&key).expect("the stale entry exists");
+            if entry.alloc[2] > 0 && entry.alloc[3] > 0 {
+                self.free.push(entry.alloc);
+            }
+        }
+        self.revision += 1;
+        self.placement += 1;
+        true
+    }
+
+    pub fn reclaim(&mut self, limit_bytes: usize) -> bool {
+        let mut changed = false;
+        while self.pixels.len() > limit_bytes {
+            if self.evict_for_budget() {
+                changed = true;
+                continue;
+            }
+            if self.entries.is_empty() && self.size > self.min_size {
+                let mut next = self.size / 2;
+                while next > self.min_size && next as usize * next as usize * 4 > limit_bytes {
+                    next /= 2;
+                }
+                self.pixels = vec![0; next as usize * next as usize * 4];
+                self.size = next;
+                self.cursor_x = 0;
+                self.cursor_y = 0;
+                self.row_height = 0;
+                self.free.clear();
+                self.max_alloc_height = 0;
+                self.revision += 1;
+                self.placement += 1;
+                changed = true;
+                continue;
+            }
+            break;
+        }
+        changed
+    }
+
     fn write(&mut self, x: u32, y: u32, data: &ImageData) {
         let stride = self.size as usize * 4;
         for row in 0..data.height() {
@@ -408,6 +451,8 @@ impl ImageAtlas {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::source::{ImageData, ImageSource, ImageStore};
+    use std::time::{Duration, Instant};
 
     #[test]
     fn packs_rasters_and_vectors_and_tracks_revision() {
@@ -421,14 +466,55 @@ mod tests {
         let mut atlas = ImageAtlas::new(16);
         atlas.begin_frame();
         let before = atlas.revision();
-        let tile = atlas.image(&store, "tile", None);
+        let tile = atlas.image(&mut store, "tile", None).unwrap();
         assert_eq!((tile.width, tile.height), (2, 2));
-        let icon = atlas.image(&store, "icon", Some(Size::new(8.0, 8.0)));
+        assert!(atlas.revision() > before);
+        assert!(
+            atlas
+                .image(&mut store, "icon", Some(Size::new(8.0, 8.0)))
+                .is_none()
+        );
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let icon = loop {
+            store.poll();
+            if let Some(icon) = atlas.image(&mut store, "icon", Some(Size::new(8.0, 8.0))) {
+                break icon;
+            }
+            assert!(Instant::now() < deadline, "vector raster became ready");
+            std::thread::sleep(Duration::from_millis(1));
+        };
         assert_eq!((icon.width, icon.height), (8, 8));
         assert!(icon.uv[2] <= 16.0 && icon.uv[3] <= 16.0);
-        assert!(atlas.revision() > before);
-        let after = atlas.revision();
-        assert_eq!(atlas.image(&store, "icon", Some(Size::new(8.0, 8.0))), icon);
-        assert_eq!(atlas.revision(), after);
+        let after = store.revision();
+        assert_eq!(
+            atlas.image(&mut store, "icon", Some(Size::new(8.0, 8.0))),
+            Some(icon)
+        );
+        assert_eq!(store.revision(), after);
+        assert!(atlas.touch(&mut store, "icon", Some(Size::new(8.0, 8.0))));
+    }
+
+    #[test]
+    fn prunes_reloaded_assets_and_reclaims_budget() {
+        let mut store = ImageStore::new();
+        let data = ImageData::new(2, 2, vec![200; 16]);
+        store.insert("tile", ImageSource::Raster(data));
+        let mut atlas = ImageAtlas::new(64);
+        atlas.begin_frame();
+        let tile = atlas.image(&mut store, "tile", None).unwrap();
+        assert_eq!((tile.width, tile.height), (2, 2));
+        assert_eq!(atlas.memory_bytes(), 64 * 64 * 4);
+        atlas.begin_frame();
+        assert!(atlas.reclaim(16 * 16 * 4));
+        assert_eq!(atlas.size(), 16);
+        assert_eq!(atlas.memory_bytes(), 16 * 16 * 4);
+        store.remove("tile");
+        let data = ImageData::new(2, 2, vec![200; 16]);
+        store.insert("next", ImageSource::Raster(data));
+        atlas.begin_frame();
+        assert!(atlas.image(&mut store, "next", None).is_some());
+        store.remove("next");
+        assert!(atlas.prune(&store));
+        assert!(!atlas.touch(&mut store, "next", None));
     }
 }

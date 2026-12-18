@@ -282,7 +282,7 @@ pub struct PaintInput<'a> {
     pub focused: Option<NodeId>,
     pub text: &'a mut TextEngine,
     pub atlas: &'a mut GlyphAtlas,
-    pub images: &'a ImageStore,
+    pub images: &'a mut ImageStore,
     pub image_atlas: &'a mut ImageAtlas,
     pub scale: f32,
     pub viewport: Size,
@@ -465,7 +465,7 @@ struct Assembler<'a> {
     focused: Option<NodeId>,
     text: &'a mut TextEngine,
     atlas: &'a mut GlyphAtlas,
-    images: &'a ImageStore,
+    images: &'a mut ImageStore,
     image_atlas: &'a mut ImageAtlas,
     scale: f32,
     viewport: Size,
@@ -478,6 +478,7 @@ impl Assembler<'_> {
     fn paint(mut self) -> Scene {
         self.atlas.begin_frame();
         self.image_atlas.begin_frame();
+        self.images.begin_frame();
         let viewport = Rect::new(0.0, 0.0, self.viewport.width, self.viewport.height);
         self.scene.layers.push(SceneLayer {
             clip_index: 0,
@@ -742,7 +743,7 @@ struct FragmentBuildInput<'a> {
     editor: Option<&'a mut TextEditor>,
     text: &'a mut TextEngine,
     atlas: &'a mut GlyphAtlas,
-    images: &'a ImageStore,
+    images: &'a mut ImageStore,
     image_atlas: &'a mut ImageAtlas,
 }
 
@@ -937,7 +938,7 @@ fn build_fragment(input: FragmentBuildInput<'_>) -> NodeFragment {
 struct FragmentBuilder<'a> {
     text: &'a mut TextEngine,
     atlas: &'a mut GlyphAtlas,
-    images: &'a ImageStore,
+    images: &'a mut ImageStore,
     image_atlas: &'a mut ImageAtlas,
     scale: f32,
     outer: Vec<DrawOp>,
@@ -1038,10 +1039,18 @@ impl FragmentBuilder<'_> {
     }
 
     fn paint_image(&mut self, rect: Rect, style: &Style, image: &ImageBackground) {
-        let intrinsic = self
-            .images
-            .intrinsic(&image.source)
-            .unwrap_or_else(|| panic!("the image {:?} is registered", image.source));
+        let Some(intrinsic) = self.images.intrinsic(&image.source) else {
+            assert!(
+                self.images.contains(&image.source),
+                "the image {:?} is registered",
+                image.source
+            );
+            self.image_refs.push(ImageRef {
+                name: image.source.clone(),
+                target: None,
+            });
+            return;
+        };
         let slice = image.slice;
         if slice.top > 0.0 || slice.right > 0.0 || slice.bottom > 0.0 || slice.left > 0.0 {
             self.paint_nine_slice(rect, style, image, intrinsic);
@@ -1071,11 +1080,13 @@ impl FragmentBuilder<'_> {
             }
         };
         let target = intrinsic.vector.then(|| pixel_size(fitted, self.scale));
-        let tile = self.image_atlas.image(self.images, &image.source, target);
         self.image_refs.push(ImageRef {
             name: image.source.clone(),
             target,
         });
+        let Some(tile) = self.image_atlas.image(self.images, &image.source, target) else {
+            return;
+        };
         let uv = crop_uv(tile, fractions);
         self.push_image(draw_rect, rect, style.radius, uv);
     }
@@ -1089,11 +1100,13 @@ impl FragmentBuilder<'_> {
     ) {
         let slice = image.slice;
         let target = intrinsic.vector.then(|| pixel_size(rect.size, self.scale));
-        let tile = self.image_atlas.image(self.images, &image.source, target);
         self.image_refs.push(ImageRef {
             name: image.source.clone(),
             target,
         });
+        let Some(tile) = self.image_atlas.image(self.images, &image.source, target) else {
+            return;
+        };
         let base = if intrinsic.vector {
             rect.size
         } else {
@@ -1540,6 +1553,7 @@ mod tests {
         let mut atlas = GlyphAtlas::new(256);
         let mut images = ImageStore::new();
         configure(&mut images);
+        images.begin_frame();
         let mut image_atlas = ImageAtlas::new(256);
         let mut layout = LayoutEngine::new();
         layout.rebuild(
@@ -1558,7 +1572,7 @@ mod tests {
             focused: None,
             text: &mut text_engine,
             atlas: &mut atlas,
-            images: &images,
+            images: &mut images,
             image_atlas: &mut image_atlas,
             scale: 1.0,
             viewport: Size::new(width, height),
@@ -1603,7 +1617,8 @@ mod tests {
             Size::new(200.0, 100.0),
         );
         let mut editors = HashMap::new();
-        let images = ImageStore::new();
+        let mut images = ImageStore::new();
+        images.begin_frame();
         let mut image_atlas = ImageAtlas::new(256);
         let scene = Painter::new(PaintInput {
             document: &file.document,
@@ -1613,7 +1628,7 @@ mod tests {
             focused: None,
             text: &mut text,
             atlas: &mut atlas,
-            images: &images,
+            images: &mut images,
             image_atlas: &mut image_atlas,
             scale: 1.0,
             viewport: Size::new(200.0, 100.0),
@@ -1780,7 +1795,8 @@ mod tests {
             Size::new(200.0, 100.0),
         );
         let mut editors = HashMap::new();
-        let images = ImageStore::new();
+        let mut images = ImageStore::new();
+        images.begin_frame();
         let mut image_atlas = ImageAtlas::new(256);
         let scene = Painter::new(PaintInput {
             document: &file.document,
@@ -1790,7 +1806,7 @@ mod tests {
             focused: None,
             text: &mut text,
             atlas: &mut atlas,
-            images: &images,
+            images: &mut images,
             image_atlas: &mut image_atlas,
             scale: 1.0,
             viewport: Size::new(200.0, 100.0),
@@ -1903,7 +1919,7 @@ mod tests {
         editors: HashMap<NodeId, TextEditor>,
         text: TextEngine,
         atlas: GlyphAtlas,
-        images: &'a ImageStore,
+        images: ImageStore,
         image_atlas: ImageAtlas,
     }
 
@@ -1921,7 +1937,7 @@ mod tests {
                 focused: None,
                 text: &mut self.text,
                 atlas: &mut self.atlas,
-                images: self.images,
+                images: &mut self.images,
                 image_atlas: &mut self.image_atlas,
                 scale: 1.0,
                 viewport: Size::new(220.0, 140.0),
@@ -1933,8 +1949,9 @@ mod tests {
         document: &Document,
         resolved: &HashMap<NodeId, ResolvedNode>,
         layout: &LayoutEngine,
-        images: &ImageStore,
     ) -> Scene {
+        let mut images = ImageStore::new();
+        images.begin_frame();
         Painter::new(PaintInput {
             document,
             resolved,
@@ -1943,7 +1960,7 @@ mod tests {
             focused: None,
             text: &mut TextEngine::new(),
             atlas: &mut GlyphAtlas::new(256),
-            images,
+            images: &mut images,
             image_atlas: &mut ImageAtlas::new(256),
             scale: 1.0,
             viewport: Size::new(220.0, 140.0),
@@ -2006,14 +2023,15 @@ mod tests {
         let inner = file.document.find("inner").unwrap();
         let group = file.document.find("group").unwrap();
         let badge = file.document.find("badge").unwrap();
-        let images = ImageStore::new();
+        let mut images = ImageStore::new();
+        images.begin_frame();
         let mut fixture = CachedFixture {
             cache: ScenePainter::new(),
             document: &file.document,
             editors: HashMap::new(),
             text: TextEngine::new(),
             atlas: GlyphAtlas::new(256),
-            images: &images,
+            images,
             image_atlas: ImageAtlas::new(256),
         };
         let mut layout = LayoutEngine::new();
@@ -2024,18 +2042,18 @@ mod tests {
             Size::new(220.0, 140.0),
         );
         let painted = fixture.paint(&resolved, &layout);
-        let full = paint_fresh(&file.document, &resolved, &layout, &images);
+        let full = paint_fresh(&file.document, &resolved, &layout);
         assert_scene_matches(&painted, &full);
         resolved.get_mut(&inner).unwrap().style.background =
             spes_document::Background::Solid(spes_color::Color::from_hex("#00ffff"));
         fixture.cache.invalidate(inner);
         let painted = fixture.paint(&resolved, &layout);
-        let full = paint_fresh(&file.document, &resolved, &layout, &images);
+        let full = paint_fresh(&file.document, &resolved, &layout);
         assert_scene_matches(&painted, &full);
         resolved.get_mut(&group).unwrap().style.opacity = 0.25;
         fixture.cache.invalidate(group);
         let painted = fixture.paint(&resolved, &layout);
-        let full = paint_fresh(&file.document, &resolved, &layout, &images);
+        let full = paint_fresh(&file.document, &resolved, &layout);
         assert_scene_matches(&painted, &full);
         resolved.get_mut(&card).unwrap().visible = false;
         assert!(layout.update_node(&resolved, card, false));
@@ -2047,7 +2065,7 @@ mod tests {
         );
         fixture.cache.invalidate(card);
         let painted = fixture.paint(&resolved, &layout);
-        let full = paint_fresh(&file.document, &resolved, &layout, &images);
+        let full = paint_fresh(&file.document, &resolved, &layout);
         assert_scene_matches(&painted, &full);
         assert!(resolved[&badge].visible);
         assert!(

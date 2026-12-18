@@ -1,4 +1,5 @@
 use spes_geometry::{Point, Size};
+use spes_input::ScrollPhase;
 
 const FRICTION: f32 = 6.0;
 const SPRING_STIFFNESS: f32 = 180.0;
@@ -6,12 +7,14 @@ const SPRING_DAMPING: f32 = 26.0;
 const OVERSCROLL_RESISTANCE: f32 = 0.35;
 const MIN_VELOCITY: f32 = 0.5;
 const IMPULSE: f32 = 6.0;
+const TRACK_DECAY: f32 = 0.5;
 
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct ScrollState {
     pub offset: Point,
     pub velocity: Point,
     pub limit: Size,
+    pub tracking: bool,
 }
 
 impl ScrollState {
@@ -20,6 +23,7 @@ impl ScrollState {
             offset: Point::ZERO,
             velocity: Point::ZERO,
             limit,
+            tracking: false,
         }
     }
 
@@ -41,6 +45,7 @@ impl ScrollState {
     }
 
     pub fn scroll_by(&mut self, delta: Point) -> bool {
+        self.tracking = false;
         let before = self.offset;
         self.offset.x = overscroll(self.offset.x, delta.x, self.limit.width);
         self.offset.y = overscroll(self.offset.y, delta.y, self.limit.height);
@@ -67,6 +72,51 @@ impl ScrollState {
         self.offset != before
     }
 
+    pub fn scroll_phase(&mut self, delta: Point, phase: ScrollPhase) -> bool {
+        let before = self.offset;
+        match phase {
+            ScrollPhase::Started => {
+                self.tracking = true;
+                self.velocity = Point::ZERO;
+                self.move_direct(delta);
+                self.velocity.x = estimate_velocity(0.0, delta.x, self.offset.x, self.limit.width);
+                self.velocity.y = estimate_velocity(0.0, delta.y, self.offset.y, self.limit.height);
+            }
+            ScrollPhase::Moved => {
+                self.tracking = true;
+                self.move_direct(delta);
+                self.velocity.x =
+                    estimate_velocity(self.velocity.x, delta.x, self.offset.x, self.limit.width);
+                self.velocity.y =
+                    estimate_velocity(self.velocity.y, delta.y, self.offset.y, self.limit.height);
+            }
+            ScrollPhase::Ended => {
+                self.tracking = false;
+                if self.velocity.x.abs() < MIN_VELOCITY {
+                    self.velocity.x = 0.0;
+                }
+                if self.velocity.y.abs() < MIN_VELOCITY {
+                    self.velocity.y = 0.0;
+                }
+            }
+            ScrollPhase::Cancelled => {
+                self.tracking = false;
+                self.velocity = Point::ZERO;
+            }
+        }
+        self.offset != before
+    }
+
+    pub fn cancel_tracking(&mut self) {
+        self.tracking = false;
+        self.velocity = Point::ZERO;
+    }
+
+    fn move_direct(&mut self, delta: Point) {
+        self.offset.x = overscroll(self.offset.x, delta.x, self.limit.width);
+        self.offset.y = overscroll(self.offset.y, delta.y, self.limit.height);
+    }
+
     pub fn scroll_to(&mut self, offset: Point) -> bool {
         let next = Point::new(
             clamp_axis(offset.x, self.limit.width),
@@ -75,6 +125,7 @@ impl ScrollState {
         let changed = next != self.offset;
         self.offset = next;
         self.velocity = Point::ZERO;
+        self.tracking = false;
         changed
     }
 
@@ -83,6 +134,9 @@ impl ScrollState {
             return false;
         }
         let before = self.offset;
+        if self.tracking {
+            return false;
+        }
         let steps = (seconds * 120.0).ceil().max(1.0) as u32;
         let step = seconds / steps as f32;
         for _ in 0..steps {
@@ -103,6 +157,9 @@ impl ScrollState {
     }
 
     pub fn is_active(&self) -> bool {
+        if self.tracking {
+            return false;
+        }
         self.velocity.x != 0.0
             || self.velocity.y != 0.0
             || self.offset.x < 0.0
@@ -110,6 +167,14 @@ impl ScrollState {
             || self.offset.y < 0.0
             || self.offset.y > self.limit.height
     }
+}
+
+fn estimate_velocity(previous: f32, delta: f32, offset: f32, limit: f32) -> f32 {
+    if limit <= 0.0 || offset < 0.0 || offset > limit {
+        return 0.0;
+    }
+    let sample = delta * 60.0;
+    (previous * TRACK_DECAY + sample * (1.0 - TRACK_DECAY)).clamp(-6000.0, 6000.0)
 }
 
 fn clamp_axis(offset: f32, limit: f32) -> f32 {
