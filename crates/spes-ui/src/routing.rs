@@ -126,6 +126,8 @@ impl Ui {
             return false;
         };
         match command {
+            Command::FindNext => self.find_command_search_with(resources, id, true),
+            Command::FindPrevious => self.find_command_search_with(resources, id, false),
             Command::Bold => self.toggle_selection_style(resources, id, 'b'),
             Command::Italic => self.toggle_selection_style(resources, id, 'i'),
             Command::Underline => self.toggle_selection_style(resources, id, 'u'),

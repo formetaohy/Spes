@@ -324,6 +324,12 @@ fn push_gradient(scene: &mut Scene, gradient: &Gradient) -> u32 {
     index
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SearchHighlight {
+    pub matches: Vec<spes_text::TextSearchMatch>,
+    pub current: Option<usize>,
+}
+
 pub struct PaintInput<'a> {
     pub document: &'a Document,
     pub resolved: &'a HashMap<NodeId, ResolvedNode>,
@@ -333,6 +339,7 @@ pub struct PaintInput<'a> {
     pub focused: Option<NodeId>,
     pub focus_visible: bool,
     pub spell: &'a HashMap<NodeId, Vec<SpellingIssue>>,
+    pub search: &'a HashMap<NodeId, SearchHighlight>,
     pub text: &'a mut TextEngine,
     pub atlas: &'a mut GlyphAtlas,
     pub images: &'a mut ImageStore,
@@ -471,6 +478,7 @@ impl ScenePainter {
             focused,
             focus_visible,
             spell,
+            search,
             text,
             atlas,
             images,
@@ -496,6 +504,7 @@ impl ScenePainter {
             focused,
             focus_visible,
             spell,
+            search,
             text,
             atlas,
             images,
@@ -542,6 +551,7 @@ struct Assembler<'a> {
     focused: Option<NodeId>,
     focus_visible: bool,
     spell: &'a HashMap<NodeId, Vec<SpellingIssue>>,
+    search: &'a HashMap<NodeId, SearchHighlight>,
     text: &'a mut TextEngine,
     atlas: &'a mut GlyphAtlas,
     images: &'a mut ImageStore,
@@ -616,6 +626,61 @@ impl Assembler<'_> {
                     issue.start(),
                     issue.end(),
                 ));
+            }
+        }
+        rects
+    }
+
+    fn search_rects_for(
+        &mut self,
+        id: NodeId,
+        resolved: &ResolvedNode,
+        rect: Rect,
+    ) -> Vec<(Rect, bool)> {
+        let Some(highlight) = self.search.get(&id) else {
+            return Vec::new();
+        };
+        if highlight.matches.is_empty() {
+            return Vec::new();
+        }
+        let content = content_rect(rect, &resolved.style);
+        if content.is_empty() {
+            return Vec::new();
+        }
+        let width = content.size.width;
+        let format = text_format(&resolved.style.text);
+        let mut rects = Vec::new();
+        if let Some(document) = &resolved.document {
+            let display = self
+                .rich_editors
+                .get(&id)
+                .map_or(document, RichTextEditor::document);
+            let layout = layout_rich_document(self.text, display, &format, width);
+            for (index, matched) in highlight.matches.iter().enumerate() {
+                let current = highlight.current == Some(index);
+                rects.extend(
+                    spes_text::rich_range_rects(self.text, &layout, matched.start(), matched.end())
+                        .into_iter()
+                        .map(|rect| (rect, current)),
+                );
+            }
+        } else if let Some(editor) = self.editors.get_mut(&id) {
+            let expected = resolved.text.as_deref().unwrap_or("");
+            for (index, matched) in highlight.matches.iter().enumerate() {
+                let current = highlight.current == Some(index);
+                rects.extend(
+                    editor
+                        .range_rects(
+                            self.text,
+                            expected,
+                            &format,
+                            width,
+                            matched.start(),
+                            matched.end(),
+                        )
+                        .into_iter()
+                        .map(|rect| (rect, current)),
+                );
             }
         }
         rects
@@ -800,6 +865,7 @@ impl Assembler<'_> {
         let scroll_offset = self.layout.scroll_offset(id);
         let scroll_range = self.layout.scroll_range(id);
         let spell_rects = self.spelling_rects_for(id, resolved_node, rect);
+        let search_rects = self.search_rects_for(id, resolved_node, rect);
         let dirty = self.dirty.remove(&id);
         let cached = if dirty {
             None
@@ -846,6 +912,7 @@ impl Assembler<'_> {
                     editor,
                     rich_editor,
                     spell_rects,
+                    search_rects,
                     text: self.text,
                     atlas: self.atlas,
                     images: self.images,
@@ -1067,6 +1134,7 @@ struct FragmentBuildInput<'a> {
     editor: Option<&'a mut TextEditor>,
     rich_editor: Option<&'a mut RichTextEditor>,
     spell_rects: Vec<Rect>,
+    search_rects: Vec<(Rect, bool)>,
     text: &'a mut TextEngine,
     atlas: &'a mut GlyphAtlas,
     images: &'a mut ImageStore,
@@ -1087,6 +1155,7 @@ fn build_fragment(input: FragmentBuildInput<'_>) -> NodeFragment {
         editor,
         rich_editor,
         spell_rects,
+        search_rects,
         text,
         atlas,
         images,
@@ -1263,6 +1332,23 @@ fn build_fragment(input: FragmentBuildInput<'_>) -> NodeFragment {
                 }
             }
             let color = resolved.style.text.color;
+            for (highlight, current) in &search_rects {
+                let highlight_color = if *current {
+                    style.search_highlight_current_color
+                } else {
+                    style.search_highlight_color
+                };
+                brush.solid_rect(
+                    Rect::new(
+                        content_rect.origin.x + highlight.origin.x,
+                        content_rect.origin.y + highlight.origin.y - scroll,
+                        highlight.size.width,
+                        highlight.size.height,
+                    ),
+                    highlight_color,
+                    Corners::ZERO,
+                );
+            }
             let selection_color = color.with_alpha(0.25);
             for highlight in selection_rects {
                 brush.solid_rect(
@@ -1342,6 +1428,7 @@ fn build_fragment(input: FragmentBuildInput<'_>) -> NodeFragment {
                 content_rect,
                 placeholder: resolved.placeholder.as_deref(),
                 spell_rects: &spell_rects,
+                search_rects: &search_rects,
             });
         } else if let Some(content) = resolved.text.as_deref() {
             let role = document.node(node_id).role();
@@ -1383,6 +1470,23 @@ fn build_fragment(input: FragmentBuildInput<'_>) -> NodeFragment {
                 glyph_keys: &mut builder.glyph_keys,
                 scale: builder.scale,
             };
+            for (highlight, current) in &search_rects {
+                let highlight_color = if *current {
+                    style.search_highlight_current_color
+                } else {
+                    style.search_highlight_color
+                };
+                brush.solid_rect(
+                    Rect::new(
+                        content_rect.origin.x + highlight.origin.x,
+                        content_rect.origin.y + highlight.origin.y,
+                        highlight.size.width,
+                        highlight.size.height,
+                    ),
+                    highlight_color,
+                    Corners::ZERO,
+                );
+            }
             brush.text(TextDraw {
                 color,
                 content,
@@ -1819,6 +1923,7 @@ struct EditorDraw<'a> {
     content_rect: Rect,
     placeholder: Option<&'a str>,
     spell_rects: &'a [Rect],
+    search_rects: &'a [(Rect, bool)],
 }
 
 impl Brush<'_> {
@@ -1954,6 +2059,23 @@ impl Brush<'_> {
             for decoration in &shaped.decorations {
                 self.decoration(decoration, color, draw.content_rect.origin);
             }
+        }
+        for (highlight, current) in draw.search_rects {
+            let color = if *current {
+                draw.style.search_highlight_current_color
+            } else {
+                draw.style.search_highlight_color
+            };
+            self.solid_rect(
+                Rect::new(
+                    draw.content_rect.origin.x + highlight.origin.x - scroll_x,
+                    draw.content_rect.origin.y + highlight.origin.y - scroll,
+                    highlight.size.width,
+                    highlight.size.height,
+                ),
+                color,
+                Corners::ZERO,
+            );
         }
         for highlight in &layout.selection {
             self.solid_rect(
@@ -2303,6 +2425,7 @@ mod tests {
             focused: None,
             focus_visible: false,
             spell: &HashMap::new(),
+            search: &HashMap::new(),
             text: &mut text_engine,
             atlas: &mut atlas,
             images: &mut images,
@@ -2363,6 +2486,7 @@ mod tests {
             focused: None,
             focus_visible: false,
             spell: &HashMap::new(),
+            search: &HashMap::new(),
             text: &mut text,
             atlas: &mut atlas,
             images: &mut images,
@@ -2603,6 +2727,7 @@ mod tests {
             focused: None,
             focus_visible: false,
             spell: &HashMap::new(),
+            search: &HashMap::new(),
             text: &mut text,
             atlas: &mut atlas,
             images: &mut images,
@@ -2738,6 +2863,7 @@ mod tests {
                 focused: None,
                 focus_visible: false,
                 spell: &HashMap::new(),
+                search: &HashMap::new(),
                 text: &mut self.text,
                 atlas: &mut self.atlas,
                 images: &mut self.images,
@@ -2765,6 +2891,7 @@ mod tests {
             focused: None,
             focus_visible: false,
             spell: &HashMap::new(),
+            search: &HashMap::new(),
             text: &mut TextEngine::new(),
             atlas: &mut GlyphAtlas::new(256),
             images: &mut images,
@@ -3047,6 +3174,7 @@ mod tests {
             focused: None,
             focus_visible: false,
             spell: &HashMap::new(),
+            search: &HashMap::new(),
             text: &mut text,
             atlas: &mut atlas,
             images: &mut images,

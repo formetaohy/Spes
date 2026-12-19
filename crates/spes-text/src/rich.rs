@@ -909,6 +909,15 @@ pub fn rich_spelling_range_rects(
     start: usize,
     end: usize,
 ) -> Vec<Rect> {
+    rich_range_rects(engine, layout, start, end)
+}
+
+pub fn rich_range_rects(
+    engine: &mut TextEngine,
+    layout: &RichDocumentLayout,
+    start: usize,
+    end: usize,
+) -> Vec<Rect> {
     let mut rects = Vec::new();
     let mut cursor = 0usize;
     for leaf in &layout.leaves {

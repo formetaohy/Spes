@@ -233,6 +233,7 @@ fn lerp_rect(from: Rect, to: Rect, t: f32) -> Rect {
 }
 
 pub(crate) struct KeyframeAnimation {
+    name: String,
     specification: Animation,
     base: VisualStyle,
     elapsed_ms: f32,
@@ -242,10 +243,14 @@ pub(crate) struct KeyframeAnimation {
 }
 
 impl KeyframeAnimation {
-    pub fn new(specification: Animation, base: VisualStyle) -> Self {
+    pub fn new(name: String, specification: Animation, base: VisualStyle) -> Self {
         let driven = !specification.is_time_based();
-        let done = !driven && specification.end_ms() <= 0.0;
+        let done = !driven
+            && specification
+                .total_duration_ms()
+                .is_some_and(|total| total <= 0.0);
         Self {
+            name,
             specification,
             base,
             elapsed_ms: 0.0,
@@ -253,6 +258,10 @@ impl KeyframeAnimation {
             driven,
             done,
         }
+    }
+
+    pub fn name(&self) -> &str {
+        &self.name
     }
 
     pub fn is_driven(&self) -> bool {
@@ -277,6 +286,9 @@ impl KeyframeAnimation {
                 .specification
                 .sample_style_progress(&self.base, self.progress);
         }
+        if self.done {
+            return self.specification.sample_style_at_end(&self.base);
+        }
         self.specification.sample_style(&self.base, self.elapsed_ms)
     }
 
@@ -284,8 +296,7 @@ impl KeyframeAnimation {
         if self.driven {
             return self.specification.sample_style_progress(&self.base, 1.0);
         }
-        self.specification
-            .sample_style(&self.base, self.specification.end_ms())
+        self.specification.sample_style_at_end(&self.base)
     }
 
     pub fn step(&mut self, delta: ClockDelta) {
@@ -293,9 +304,10 @@ impl KeyframeAnimation {
             return;
         }
         self.elapsed_ms += delta.elapsed_ms;
-        let end = self.specification.end_ms();
-        if self.elapsed_ms >= end {
-            self.elapsed_ms = end;
+        if let Some(total) = self.specification.total_duration_ms()
+            && self.elapsed_ms >= total
+        {
+            self.elapsed_ms = total;
             self.done = true;
         }
     }
@@ -303,6 +315,8 @@ impl KeyframeAnimation {
     pub fn finish(&mut self) {
         if self.driven {
             self.progress = 1.0;
+        } else if let Some(total) = self.specification.total_duration_ms() {
+            self.elapsed_ms = total;
         } else {
             self.elapsed_ms = self.specification.end_ms();
         }
@@ -403,6 +417,13 @@ impl NodeAnimation {
                 animation.set_base(base);
                 true
             }
+        }
+    }
+
+    pub fn keyframe_name(&self) -> Option<&str> {
+        match self {
+            Self::Transition(_) => None,
+            Self::Keyframes(animation) => Some(animation.name()),
         }
     }
 }

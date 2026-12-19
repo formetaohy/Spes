@@ -716,10 +716,11 @@ pub enum NodeEvent {
     DoubleTap,
     KeyDown,
     KeyUp,
+    AnimationEnd,
 }
 
 impl NodeEvent {
-    pub const ALL: [Self; 20] = [
+    pub const ALL: [Self; 21] = [
         Self::Click,
         Self::Change,
         Self::Drop,
@@ -740,6 +741,7 @@ impl NodeEvent {
         Self::DoubleTap,
         Self::KeyDown,
         Self::KeyUp,
+        Self::AnimationEnd,
     ];
 
     pub fn property(self) -> &'static str {
@@ -764,6 +766,7 @@ impl NodeEvent {
             Self::DoubleTap => "on_double_tap",
             Self::KeyDown => "on_key_down",
             Self::KeyUp => "on_key_up",
+            Self::AnimationEnd => "on_animation_end",
         }
     }
 
@@ -789,6 +792,7 @@ impl NodeEvent {
             Self::DoubleTap => "double_tap",
             Self::KeyDown => "key_down",
             Self::KeyUp => "key_up",
+            Self::AnimationEnd => "animation_end",
         }
     }
 }

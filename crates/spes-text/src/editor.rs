@@ -1179,6 +1179,18 @@ impl TextEditor {
         start: usize,
         end: usize,
     ) -> Vec<Rect> {
+        self.range_rects(engine, expected, format, width, start, end)
+    }
+
+    pub fn range_rects(
+        &mut self,
+        engine: &mut TextEngine,
+        expected: &str,
+        format: &TextFormat,
+        width: f32,
+        start: usize,
+        end: usize,
+    ) -> Vec<Rect> {
         if self.masked || self.content != expected || start >= end || end > self.content.len() {
             return Vec::new();
         }

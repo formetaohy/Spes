@@ -17,8 +17,8 @@ mod window;
 
 pub use action::{Action, ActionOp, Command, ValueExpr};
 pub use animation::{
-    Animation, AnimationGroup, AnimationTimeline, Keyframe, KeyframeTrack, TimelineAxis,
-    TimelineRange,
+    Animation, AnimationDirection, AnimationFill, AnimationGroup, AnimationIterations,
+    AnimationTimeline, Keyframe, KeyframeTrack, TimelineAxis, TimelineRange,
 };
 pub use document::{Document, DocumentChange, TableOverlay};
 pub use drag::DragSourceSpec;

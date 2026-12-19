@@ -1,7 +1,7 @@
 use crate::action::{Action, parse_action};
 use crate::animation::{
-    Animation, AnimationGroup, AnimationTimeline, Keyframe, KeyframeTrack, TimelineAxis,
-    TimelineRange,
+    Animation, AnimationDirection, AnimationFill, AnimationGroup, AnimationIterations,
+    AnimationTimeline, Keyframe, KeyframeTrack, TimelineAxis, TimelineRange,
 };
 use crate::document::Document;
 use crate::machine::Machine;
@@ -32,6 +32,7 @@ use spes_geometry::{Corners, Edges};
 use spes_input::KeyChord;
 use spes_locale::{Catalog, Locale};
 use std::collections::{BTreeMap, HashMap};
+use std::num::NonZeroU32;
 use toml::Value as Toml;
 
 type Table = toml::map::Map<String, Toml>;
@@ -1135,6 +1136,7 @@ const NODE_KEYS: &[&str] = &[
     "on_double_tap",
     "on_key_down",
     "on_key_up",
+    "on_animation_end",
     "multiselectable",
     "sort",
     "required",
@@ -1214,6 +1216,8 @@ const NODE_KEYS: &[&str] = &[
     "focus_ring_width",
     "focus_ring_offset",
     "blend_mode",
+    "search_highlight_color",
+    "search_highlight_current_color",
     "color",
     "font_size",
     "line_height",
@@ -1882,13 +1886,13 @@ fn parse_node_style(table: &Table) -> StyleLayer {
             | "max" | "step" | "jump" | "on_change" | "on_focus" | "on_blur" | "on_hover"
             | "on_leave" | "on_scroll" | "on_submit" | "on_pointer_down" | "on_pointer_move"
             | "on_pointer_up" | "on_pointer_cancel" | "on_pinch" | "on_rotate" | "on_pan"
-            | "on_double_tap" | "on_key_down" | "on_key_up" | "multiselectable" | "sort"
-            | "required" | "read_only" | "live" | "spellcheck" | "animation" | "states"
-            | "variants" | "transition" | "children" | "for_each" | "item_extent" | "columns"
-            | "item_key" | "table" | "table_header" | "table_row" | "table_cell"
-            | "table_filter" | "tree" | "on_click" | "on_drop" | "on_reorder" | "reorderable"
-            | "window_action" | "drop_target" | "modal" | "drag_source" | "popover" | "keys"
-            | "menu" | "context_menu" => {}
+            | "on_double_tap" | "on_key_down" | "on_key_up" | "on_animation_end"
+            | "multiselectable" | "sort" | "required" | "read_only" | "live" | "spellcheck"
+            | "animation" | "states" | "variants" | "transition" | "children" | "for_each"
+            | "item_extent" | "columns" | "item_key" | "table" | "table_header" | "table_row"
+            | "table_cell" | "table_filter" | "tree" | "on_click" | "on_drop" | "on_reorder"
+            | "reorderable" | "window_action" | "drop_target" | "modal" | "drag_source"
+            | "popover" | "keys" | "menu" | "context_menu" => {}
             _ => parse_style_entry(&mut layer, key, value, is_style_property),
         }
     }
@@ -2392,6 +2396,10 @@ pub(crate) fn apply_style_property(patch: &mut StylePatch, key: &str, value: &Va
                 other => panic!("unknown blend mode {other:?}"),
             })
         }
+        "search_highlight_color" => patch.search_highlight_color = Some(parse_color(value)),
+        "search_highlight_current_color" => {
+            patch.search_highlight_current_color = Some(parse_color(value));
+        }
         "color" => patch.text_color = Some(parse_color(value)),
         "font_size" => patch.font_size = Some(parse_number(value)),
         "line_height" => patch.line_height = Some(parse_number(value)),
@@ -2736,12 +2744,18 @@ fn parse_animation(name: &str, table: &Table, stack: &mut Vec<String>) -> Animat
     if raw.contains_key("children") {
         for key in raw.keys() {
             assert!(
-                matches!(key.as_str(), "children" | "delay_ms" | "stagger_ms"),
+                matches!(
+                    key.as_str(),
+                    "children" | "delay_ms" | "stagger_ms" | "iterations" | "direction" | "fill"
+                ),
                 "unknown animation group property {key:?}"
             );
         }
         let delay_ms = parse_optional_number(raw, "delay_ms", 0.0);
         let stagger_ms = parse_optional_number(raw, "stagger_ms", 0.0);
+        let iterations = parse_animation_iterations(raw);
+        let direction = parse_animation_direction(raw);
+        let fill = parse_animation_fill(raw);
         assert!(
             delay_ms.is_finite() && delay_ms >= 0.0,
             "animation delay is non-negative and finite"
@@ -2776,18 +2790,32 @@ fn parse_animation(name: &str, table: &Table, stack: &mut Vec<String>) -> Animat
                 child.is_time_based(),
                 "animation group children are time-based animations"
             );
+            assert!(
+                child.total_duration_ms().is_some(),
+                "animation group children are finite animations"
+            );
         }
         return Animation::Group(AnimationGroup {
             delay_ms,
             stagger_ms,
             children,
+            iterations,
+            direction,
+            fill,
         });
     }
     for key in raw.keys() {
         assert!(
             matches!(
                 key.as_str(),
-                "duration_ms" | "delay_ms" | "easing" | "keyframes" | "timeline"
+                "duration_ms"
+                    | "delay_ms"
+                    | "easing"
+                    | "keyframes"
+                    | "timeline"
+                    | "iterations"
+                    | "direction"
+                    | "fill"
             ),
             "unknown animation property {key:?}"
         );
@@ -2799,10 +2827,17 @@ fn parse_animation(name: &str, table: &Table, stack: &mut Vec<String>) -> Animat
     let driven = !timeline.is_time();
     if driven {
         assert!(
-            !raw.contains_key("duration_ms") && !raw.contains_key("delay_ms"),
-            "a timeline-driven animation does not declare duration_ms or delay_ms"
+            !raw.contains_key("duration_ms")
+                && !raw.contains_key("delay_ms")
+                && !raw.contains_key("iterations")
+                && !raw.contains_key("direction")
+                && !raw.contains_key("fill"),
+            "a timeline-driven animation does not declare duration_ms, delay_ms, iterations, direction or fill"
         );
     }
+    let iterations = parse_animation_iterations(raw);
+    let direction = parse_animation_direction(raw);
+    let fill = parse_animation_fill(raw);
     let duration_ms = if driven {
         1.0
     } else {
@@ -2910,7 +2945,47 @@ fn parse_animation(name: &str, table: &Table, stack: &mut Vec<String>) -> Animat
         easing,
         keyframes,
         timeline,
+        iterations,
+        direction,
+        fill,
     })
+}
+
+fn parse_animation_iterations(raw: &Table) -> AnimationIterations {
+    match raw.get("iterations") {
+        None => AnimationIterations::ONCE,
+        Some(Toml::String(text)) => {
+            assert_eq!(
+                text, "infinite",
+                "animation iterations is a positive integer or \"infinite\""
+            );
+            AnimationIterations::Infinite
+        }
+        Some(Toml::Integer(count)) => {
+            let count = u32::try_from(*count).expect("animation iterations is non-negative");
+            let count = NonZeroU32::new(count).expect("animation iterations is positive");
+            AnimationIterations::Count(count)
+        }
+        Some(other) => {
+            panic!("animation iterations is a positive integer or \"infinite\", found {other:?}")
+        }
+    }
+}
+
+fn parse_animation_direction(raw: &Table) -> AnimationDirection {
+    match raw.get("direction") {
+        None => AnimationDirection::Normal,
+        Some(value) => {
+            AnimationDirection::parse(value.as_str().expect("animation direction is a string"))
+        }
+    }
+}
+
+fn parse_animation_fill(raw: &Table) -> AnimationFill {
+    match raw.get("fill") {
+        None => AnimationFill::Both,
+        Some(value) => AnimationFill::parse(value.as_str().expect("animation fill is a string")),
+    }
 }
 
 fn parse_timeline(value: &Toml) -> AnimationTimeline {

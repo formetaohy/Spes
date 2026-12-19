@@ -63,6 +63,45 @@ pub fn key(key: &WinitKey) -> Key {
             WinitNamedKey::ArrowRight => Key::Named(NamedKey::ArrowRight),
             WinitNamedKey::ArrowUp => Key::Named(NamedKey::ArrowUp),
             WinitNamedKey::ArrowDown => Key::Named(NamedKey::ArrowDown),
+            WinitNamedKey::F1 => Key::Named(NamedKey::Function(1)),
+            WinitNamedKey::F2 => Key::Named(NamedKey::Function(2)),
+            WinitNamedKey::F3 => Key::Named(NamedKey::Function(3)),
+            WinitNamedKey::F4 => Key::Named(NamedKey::Function(4)),
+            WinitNamedKey::F5 => Key::Named(NamedKey::Function(5)),
+            WinitNamedKey::F6 => Key::Named(NamedKey::Function(6)),
+            WinitNamedKey::F7 => Key::Named(NamedKey::Function(7)),
+            WinitNamedKey::F8 => Key::Named(NamedKey::Function(8)),
+            WinitNamedKey::F9 => Key::Named(NamedKey::Function(9)),
+            WinitNamedKey::F10 => Key::Named(NamedKey::Function(10)),
+            WinitNamedKey::F11 => Key::Named(NamedKey::Function(11)),
+            WinitNamedKey::F12 => Key::Named(NamedKey::Function(12)),
+            WinitNamedKey::F13 => Key::Named(NamedKey::Function(13)),
+            WinitNamedKey::F14 => Key::Named(NamedKey::Function(14)),
+            WinitNamedKey::F15 => Key::Named(NamedKey::Function(15)),
+            WinitNamedKey::F16 => Key::Named(NamedKey::Function(16)),
+            WinitNamedKey::F17 => Key::Named(NamedKey::Function(17)),
+            WinitNamedKey::F18 => Key::Named(NamedKey::Function(18)),
+            WinitNamedKey::F19 => Key::Named(NamedKey::Function(19)),
+            WinitNamedKey::F20 => Key::Named(NamedKey::Function(20)),
+            WinitNamedKey::F21 => Key::Named(NamedKey::Function(21)),
+            WinitNamedKey::F22 => Key::Named(NamedKey::Function(22)),
+            WinitNamedKey::F23 => Key::Named(NamedKey::Function(23)),
+            WinitNamedKey::F24 => Key::Named(NamedKey::Function(24)),
+            WinitNamedKey::F25 => Key::Named(NamedKey::Function(25)),
+            WinitNamedKey::F26 => Key::Named(NamedKey::Function(26)),
+            WinitNamedKey::F27 => Key::Named(NamedKey::Function(27)),
+            WinitNamedKey::F28 => Key::Named(NamedKey::Function(28)),
+            WinitNamedKey::F29 => Key::Named(NamedKey::Function(29)),
+            WinitNamedKey::F30 => Key::Named(NamedKey::Function(30)),
+            WinitNamedKey::F31 => Key::Named(NamedKey::Function(31)),
+            WinitNamedKey::F32 => Key::Named(NamedKey::Function(32)),
+            WinitNamedKey::F33 => Key::Named(NamedKey::Function(33)),
+            WinitNamedKey::F34 => Key::Named(NamedKey::Function(34)),
+            WinitNamedKey::F35 => Key::Named(NamedKey::Function(35)),
+            WinitNamedKey::Insert => Key::Named(NamedKey::Insert),
+            WinitNamedKey::ContextMenu => Key::Named(NamedKey::ContextMenu),
+            WinitNamedKey::Pause => Key::Named(NamedKey::Pause),
+            WinitNamedKey::PrintScreen => Key::Named(NamedKey::PrintScreen),
             _ => Key::Unidentified,
         },
         WinitKey::Character(text) => Key::Character(text.to_string()),
@@ -173,5 +212,13 @@ mod tests {
         assert_eq!(cursor(CursorStyle::Text), CursorIcon::Text);
         assert_eq!(cursor(CursorStyle::Auto), CursorIcon::Default);
         assert_eq!(cursor(CursorStyle::EwResize), CursorIcon::EwResize);
+        assert_eq!(
+            key(&WinitKey::Named(WinitNamedKey::F3)),
+            Key::Named(spes_ui::NamedKey::Function(3))
+        );
+        assert_eq!(
+            key(&WinitKey::Named(WinitNamedKey::Insert)),
+            Key::Named(spes_ui::NamedKey::Insert)
+        );
     }
 }

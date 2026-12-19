@@ -14,6 +14,7 @@ mod resources;
 mod rich;
 mod routing;
 mod scroll;
+mod search;
 mod select;
 mod selection;
 mod semantics;
@@ -38,6 +39,7 @@ pub use semantics::{
 pub use spell::SpellRequest;
 pub use spes_document::PopupKind;
 pub use spes_input::KeyChord;
+pub use spes_text::{SearchQuery, TextSearchMatch};
 
 use animation::{KeyframeAnimation, LayoutAnimation, MotionClock, NodeAnimation, VisualAnimation};
 use dependencies::DependencyIndex;
@@ -169,6 +171,8 @@ pub struct Ui {
     spell_requests: Vec<SpellRequest>,
     spell_revision: u64,
     spell_dirty: bool,
+    searches: HashMap<NodeId, search::SearchSession>,
+    active_search: Option<NodeId>,
 }
 
 impl Ui {
@@ -294,6 +298,8 @@ impl Ui {
             spell_requests: Vec::new(),
             spell_revision: 0,
             spell_dirty: false,
+            searches: HashMap::new(),
+            active_search: None,
         };
         ui.initialize_lists();
         let handle = Arc::clone(&ui.resources);
@@ -408,7 +414,7 @@ impl Ui {
                     .unwrap_or_else(|| panic!("the animation {name:?} is defined"))
                     .clone();
                 let base = VisualStyle::of(&resolved.style);
-                let mut animation = KeyframeAnimation::new(specification, base);
+                let mut animation = KeyframeAnimation::new(name.to_string(), specification, base);
                 if self.reduce_motion {
                     animation.finish();
                 }
@@ -489,6 +495,8 @@ impl Ui {
         self.spell_entries.clear();
         self.spell_issues.clear();
         self.spell_requests.clear();
+        self.searches.clear();
+        self.active_search = None;
         self.reconcile_layout(resources, false, false);
         self.sync_popover_focus(resources);
         self.sync_modal_focus(resources);
@@ -787,6 +795,10 @@ impl Ui {
         self.rich_editors.remove(&id);
         self.spell_entries.remove(&id);
         self.spell_issues.remove(&id);
+        self.searches.remove(&id);
+        if self.active_search == Some(id) {
+            self.active_search = None;
+        }
         self.scrolls.remove(&id);
         self.tables.remove(&id);
         self.table_states.remove(&id);
@@ -1192,20 +1204,31 @@ impl Ui {
             scene_changed = true;
         }
         for id in ids {
-            let animation = self.animations.get_mut(&id).expect("the animation exists");
-            if animation.is_driven() {
-                continue;
+            let mut completed = None;
+            let mut visual = None;
+            let done;
+            {
+                let animation = self.animations.get_mut(&id).expect("the animation exists");
+                if animation.is_driven() {
+                    continue;
+                }
+                let before = animation.current();
+                animation.step(delta);
+                done = animation.is_done();
+                let after = if done {
+                    animation.end_style()
+                } else {
+                    animation.current()
+                };
+                if before != after {
+                    visual = Some(after);
+                }
+                if done {
+                    completed = animation.keyframe_name().map(str::to_string);
+                }
             }
-            let before = animation.current();
-            animation.step(delta);
-            let done = animation.is_done();
-            let after = if done {
-                animation.end_style()
-            } else {
-                animation.current()
-            };
             let mut updated = false;
-            if before != after
+            if let Some(after) = visual
                 && let Some(resolved) = self.resolved.get_mut(&id)
             {
                 after.apply(&mut resolved.style);
@@ -1215,6 +1238,9 @@ impl Ui {
             }
             if done {
                 self.animations.remove(&id);
+            }
+            if let Some(name) = completed {
+                self.queue_animation_end(id, &name);
             }
             if updated {
                 self.layout.update_node(&self.resolved, id, false);
@@ -1458,7 +1484,7 @@ impl Ui {
             return false;
         };
         let base = VisualStyle::of(&resolved.style);
-        let mut animation = KeyframeAnimation::new(specification, base);
+        let mut animation = KeyframeAnimation::new(name.to_string(), specification, base);
         if self.reduce_motion {
             animation.finish();
         }
@@ -1517,7 +1543,7 @@ impl Ui {
                 .unwrap_or_else(|| panic!("the animation {name:?} is defined"))
                 .clone();
             let base = VisualStyle::of(&resolved.style);
-            let mut animation = KeyframeAnimation::new(specification, base);
+            let mut animation = KeyframeAnimation::new(name, specification, base);
             if self.reduce_motion {
                 animation.finish();
             }
@@ -1704,7 +1730,9 @@ impl Ui {
     }
 
     fn paint_scene(&mut self, resources: &mut UiResources) {
+        self.sync_search_sessions();
         self.sync_focused_editor_scroll(resources, false);
+        let search = self.search_highlights();
         let previous_names: HashSet<String> = self.scene.image_names().iter().cloned().collect();
         image_animation::sync_image_playback(
             &mut self.image_playback,
@@ -1747,6 +1775,7 @@ impl Ui {
             focused: *focused,
             focus_visible: *focus_visible,
             spell: spell_issues,
+            search: &search,
             text,
             atlas,
             images,
@@ -8484,6 +8513,101 @@ mod tests {
         ui.advance(0.15);
         assert_eq!(ui.resolved(target).unwrap().style.opacity, 1.0);
         assert!(!ui.is_animating());
+    }
+
+    #[test]
+    fn animation_lifecycle_events_infinite_reduced_motion_and_playback() {
+        let source = r##"
+            [data]
+            ended = 0
+            last = ""
+
+            [actions.finished]
+            add = { path = "ended", by = 1 }
+            set = { path = "last", value = "{event.name}" }
+
+            [animations.pulse]
+            duration_ms = 100
+            delay_ms = 10
+            easing = "linear"
+            iterations = 2
+            direction = "alternate"
+            fill = "forwards"
+            keyframes = [
+                { at = 0.0, opacity = 0.0 },
+                { at = 1.0, opacity = 1.0 },
+            ]
+
+            [animations.loop]
+            duration_ms = 100
+            easing = "linear"
+            iterations = "infinite"
+            direction = "alternate"
+            keyframes = [
+                { at = 0.0, translate_x = 0.0 },
+                { at = 1.0, translate_x = 40.0 },
+            ]
+
+            [ui]
+            width = 200
+            height = 120
+            direction = "column"
+
+            [[ui.children]]
+            name = "box"
+            width = 40
+            height = 20
+            opacity = 1
+            animation = "pulse"
+            on_animation_end = "finished"
+            background = "#000000"
+
+            [[ui.children]]
+            name = "loop_box"
+            width = 40
+            height = 20
+            animation = "loop"
+            background = "#000000"
+
+            [[ui.children]]
+            name = "target"
+            width = 40
+            height = 20
+            opacity = 1
+            on_animation_end = "finished"
+            background = "#000000"
+        "##;
+        let mut ui = Ui::from_toml(source, Size::new(200.0, 120.0));
+        let box_node = ui.document().find("box").unwrap();
+        let loop_box = ui.document().find("loop_box").unwrap();
+        let target = ui.document().find("target").unwrap();
+        assert_eq!(ui.resolved(box_node).unwrap().style.opacity, 1.0);
+        ui.advance(0.06);
+        assert!((ui.resolved(box_node).unwrap().style.opacity - 0.5).abs() < 0.02);
+        ui.advance(0.1);
+        assert!((ui.resolved(box_node).unwrap().style.opacity - 0.5).abs() < 0.02);
+        ui.advance(0.1);
+        assert_eq!(ui.resolved(box_node).unwrap().style.opacity, 0.0);
+        assert_eq!(ui.store().expect(&Path::parse("ended")).as_int(), 1);
+        assert_eq!(ui.store().expect(&Path::parse("last")).as_text(), "pulse");
+        assert!(ui.is_animating());
+        ui.advance(0.25);
+        assert!(ui.is_animating());
+        assert!(ui.resolved(loop_box).unwrap().style.translate_x > 0.0);
+        assert_eq!(ui.store().expect(&Path::parse("ended")).as_int(), 1);
+        ui.set_reduce_motion(true);
+        assert!(!ui.is_animating());
+        assert_eq!(ui.resolved(loop_box).unwrap().style.translate_x, 40.0);
+        ui.set_reduce_motion(false);
+
+        assert!(ui.play_animation(target, "pulse"));
+        assert_eq!(ui.resolved(target).unwrap().style.opacity, 1.0);
+        ui.advance(0.06);
+        assert!((ui.resolved(target).unwrap().style.opacity - 0.5).abs() < 0.02);
+        ui.advance(0.2);
+        assert_eq!(ui.resolved(target).unwrap().style.opacity, 0.0);
+        assert_eq!(ui.store().expect(&Path::parse("ended")).as_int(), 2);
+        assert_eq!(ui.store().expect(&Path::parse("last")).as_text(), "pulse");
     }
 
     #[test]

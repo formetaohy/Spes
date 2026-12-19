@@ -1053,6 +1053,8 @@ pub struct Style {
     pub focus_ring_width: f32,
     pub focus_ring_offset: f32,
     pub blend_mode: BlendMode,
+    pub search_highlight_color: Color,
+    pub search_highlight_current_color: Color,
     pub pointer: bool,
     pub cursor: CursorStyle,
 }
@@ -1138,6 +1140,8 @@ impl Default for Style {
             focus_ring_width: 2.0,
             focus_ring_offset: 2.0,
             blend_mode: BlendMode::Normal,
+            search_highlight_color: Color::from_rgba8(255, 214, 0, 90),
+            search_highlight_current_color: Color::from_rgba8(255, 153, 0, 170),
             pointer: false,
             cursor: CursorStyle::Auto,
         }
@@ -1214,6 +1218,8 @@ pub struct StylePatch {
     pub focus_ring_width: Option<f32>,
     pub focus_ring_offset: Option<f32>,
     pub blend_mode: Option<BlendMode>,
+    pub search_highlight_color: Option<Color>,
+    pub search_highlight_current_color: Option<Color>,
     pub pointer: Option<bool>,
     pub cursor: Option<CursorStyle>,
     pub text_color: Option<Color>,
@@ -1442,6 +1448,12 @@ impl StylePatch {
         if let Some(value) = self.blend_mode {
             style.blend_mode = value;
         }
+        if let Some(value) = self.search_highlight_color {
+            style.search_highlight_color = value;
+        }
+        if let Some(value) = self.search_highlight_current_color {
+            style.search_highlight_current_color = value;
+        }
         if let Some(value) = self.pointer {
             style.pointer = value;
         }
@@ -1632,6 +1644,8 @@ pub const STYLE_PROPERTIES: &[&str] = &[
     "focus_ring_width",
     "focus_ring_offset",
     "blend_mode",
+    "search_highlight_color",
+    "search_highlight_current_color",
     "pointer",
     "cursor",
     "color",

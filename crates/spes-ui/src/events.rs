@@ -273,6 +273,13 @@ impl Ui {
         })
     }
 
+    pub(crate) fn queue_animation_end(&mut self, node: NodeId, name: &str) {
+        let payload = self.event_payload_with(NodeEvent::AnimationEnd, node, |table| {
+            table.insert("name".to_string(), Value::Text(name.to_string()));
+        });
+        self.queue_callback(node, NodeEvent::AnimationEnd, payload);
+    }
+
     pub(crate) fn key_event_payload(
         &self,
         event: NodeEvent,

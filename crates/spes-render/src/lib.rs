@@ -2759,6 +2759,7 @@ mod tests {
             focused: None,
             focus_visible: false,
             spell: &HashMap::new(),
+            search: &HashMap::new(),
             text: &mut engine,
             atlas,
             images: &mut images,

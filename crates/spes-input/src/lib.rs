@@ -152,11 +152,24 @@ pub enum NamedKey {
     ArrowRight,
     ArrowUp,
     ArrowDown,
+    Function(u8),
+    Insert,
+    ContextMenu,
+    Pause,
+    PrintScreen,
 }
 
 impl NamedKey {
     pub fn name(self) -> &'static str {
         named_name(self)
+    }
+
+    pub fn function(number: u8) -> Self {
+        assert!(
+            (1..=35).contains(&number),
+            "a function key number lies between 1 and 35"
+        );
+        Self::Function(number)
     }
 }
 
@@ -322,8 +335,19 @@ fn parse_key_name(lower: &str, original: &str) -> Key {
         "arrow_right" | "right" => Key::Named(NamedKey::ArrowRight),
         "arrow_up" | "up" => Key::Named(NamedKey::ArrowUp),
         "arrow_down" | "down" => Key::Named(NamedKey::ArrowDown),
+        "insert" | "ins" => Key::Named(NamedKey::Insert),
+        "context_menu" | "contextmenu" | "menu" | "apps" => Key::Named(NamedKey::ContextMenu),
+        "pause" => Key::Named(NamedKey::Pause),
+        "print_screen" | "printscreen" | "prtsc" => Key::Named(NamedKey::PrintScreen),
         "plus" => Key::Character("+".to_string()),
         _ => {
+            if let Some(number) = lower
+                .strip_prefix('f')
+                .and_then(|digits| digits.parse::<u8>().ok())
+                .filter(|number| (1..=35).contains(number))
+            {
+                return Key::Named(NamedKey::Function(number));
+            }
             let mut characters = original.chars();
             let character = characters
                 .next()
@@ -378,7 +402,26 @@ fn named_name(named: NamedKey) -> &'static str {
         NamedKey::ArrowRight => "arrow_right",
         NamedKey::ArrowUp => "arrow_up",
         NamedKey::ArrowDown => "arrow_down",
+        NamedKey::Function(number) => function_key_name(number),
+        NamedKey::Insert => "insert",
+        NamedKey::ContextMenu => "context_menu",
+        NamedKey::Pause => "pause",
+        NamedKey::PrintScreen => "print_screen",
     }
+}
+
+const FUNCTION_KEY_NAMES: [&str; 35] = [
+    "f1", "f2", "f3", "f4", "f5", "f6", "f7", "f8", "f9", "f10", "f11", "f12", "f13", "f14", "f15",
+    "f16", "f17", "f18", "f19", "f20", "f21", "f22", "f23", "f24", "f25", "f26", "f27", "f28",
+    "f29", "f30", "f31", "f32", "f33", "f34", "f35",
+];
+
+fn function_key_name(number: u8) -> &'static str {
+    assert!(
+        (1..=35).contains(&number),
+        "a function key number lies between 1 and 35"
+    );
+    FUNCTION_KEY_NAMES[usize::from(number - 1)]
 }
 
 #[cfg(test)]
@@ -400,5 +443,29 @@ mod tests {
         let plain = KeyChord::parse("Escape");
         assert!(!plain.matches(&input));
         assert_eq!(plain.key(), &Key::Named(NamedKey::Escape));
+    }
+
+    #[test]
+    fn parses_function_and_extended_named_keys() {
+        for (chord, key, name) in [
+            ("F1", NamedKey::Function(1), "f1"),
+            ("Ctrl+F12", NamedKey::Function(12), "f12"),
+            ("Shift+F35", NamedKey::Function(35), "f35"),
+            ("Insert", NamedKey::Insert, "insert"),
+            ("ContextMenu", NamedKey::ContextMenu, "context_menu"),
+            ("Pause", NamedKey::Pause, "pause"),
+            ("PrintScreen", NamedKey::PrintScreen, "print_screen"),
+        ] {
+            let parsed = KeyChord::parse(chord);
+            assert_eq!(parsed.key(), &Key::Named(key));
+            assert_eq!(key.name(), name);
+        }
+        let input = KeyInput::new(Key::Named(NamedKey::Function(3)), KeyState::Pressed)
+            .with_modifiers(Modifiers {
+                control: true,
+                ..Modifiers::default()
+            });
+        assert!(KeyChord::parse("ctrl+f3").matches(&input));
+        assert_eq!(KeyChord::parse("ctrl+f3").to_string(), "ctrl+f3");
     }
 }

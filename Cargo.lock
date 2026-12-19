@@ -3798,6 +3798,7 @@ version = "0.1.0"
 dependencies = [
  "fontique",
  "parley",
+ "regex",
  "spes-color",
  "spes-data",
  "spes-geometry",

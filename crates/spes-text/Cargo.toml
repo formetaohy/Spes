@@ -12,6 +12,7 @@ workspace = true
 [dependencies]
 fontique = { workspace = true }
 parley = { workspace = true }
+regex = { workspace = true }
 spes-color = { workspace = true }
 spes-data = { workspace = true }
 spes-geometry = { workspace = true }
