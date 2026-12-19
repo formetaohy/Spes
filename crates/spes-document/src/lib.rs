@@ -12,6 +12,7 @@ mod range;
 mod stacking;
 mod style;
 mod theme;
+mod timer;
 mod validation;
 mod window;
 
@@ -56,5 +57,6 @@ pub use style::{
     Transition, UnderlineStyle, VisualStyle, VisualStylePatch,
 };
 pub use theme::{ColorScheme, ThemeSet};
+pub use timer::TimerSpec;
 pub use validation::Validation;
 pub use window::{WindowAction, WindowSpec};

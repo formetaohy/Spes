@@ -24,10 +24,11 @@ use crate::style::{
     UnderlineStyle, VisualStylePatch, is_style_property, is_text_style_property,
 };
 use crate::theme::{ColorScheme, ThemeSet};
+use crate::timer::TimerSpec;
 use crate::validation::Validation;
 use crate::window::{WindowAction, WindowSpec};
 use spes_color::Color;
-use spes_data::{Path, Scope, ScopeBinding, Store, Template, Value};
+use spes_data::{Computed, Expression, Path, Scope, ScopeBinding, Store, Template, Value};
 use spes_geometry::{Corners, Edges};
 use spes_input::KeyChord;
 use spes_locale::{Catalog, Locale};
@@ -65,6 +66,8 @@ pub fn parse_document(text: &str) -> DocumentFile {
                     | "app_menu"
                     | "window"
                     | "i18n"
+                    | "computed"
+                    | "timers"
             ),
             "unknown document section {key:?}"
         );
@@ -217,6 +220,25 @@ pub fn parse_document(text: &str) -> DocumentFile {
         Some(value) => parse_window_spec(value.as_table().expect("the window section is a table")),
         None => WindowSpec::default(),
     };
+    let computed = match root.get("computed") {
+        Some(Toml::Table(table)) => parse_computed(table),
+        Some(other) => panic!("computed must be a table, found {other:?}"),
+        None => Vec::new(),
+    };
+    let timers = match root.get("timers") {
+        Some(Toml::Table(table)) => table
+            .iter()
+            .map(|(name, value)| {
+                assert!(!name.is_empty(), "a timer name is non-empty");
+                let definition = value
+                    .as_table()
+                    .unwrap_or_else(|| panic!("timer {name:?} is a table"));
+                (name.clone(), TimerSpec::parse(name, definition))
+            })
+            .collect(),
+        Some(other) => panic!("timers must be a table, found {other:?}"),
+        None => BTreeMap::new(),
+    };
     let components = match root.get("components") {
         Some(Toml::Table(table)) => table
             .iter()
@@ -252,6 +274,8 @@ pub fn parse_document(text: &str) -> DocumentFile {
             app_menu,
             window,
             catalog,
+            computed,
+            timers,
         },
     );
     DocumentFile {
@@ -265,6 +289,39 @@ fn value_table(table: &Table) -> BTreeMap<String, Value> {
         .iter()
         .map(|(key, value)| (key.clone(), Value::from_toml(value.clone())))
         .collect()
+}
+
+fn parse_computed(table: &Table) -> Vec<Computed> {
+    let mut computed = Vec::new();
+    collect_computed("", table, &mut computed);
+    computed
+}
+
+fn collect_computed(prefix: &str, table: &Table, computed: &mut Vec<Computed>) {
+    for (key, value) in table {
+        assert!(!key.is_empty(), "a computed value name is non-empty");
+        let path = if prefix.is_empty() {
+            key.clone()
+        } else {
+            format!("{prefix}.{key}")
+        };
+        if let Toml::Table(inner) = value {
+            assert!(
+                !inner.is_empty(),
+                "the computed table {path:?} is not empty"
+            );
+            collect_computed(&path, inner, computed);
+            continue;
+        }
+        let expression = match value {
+            Toml::String(text) => match text.trim_start().strip_prefix('=') {
+                Some(source) => Expression::parse(source),
+                None => Expression::literal(Value::Text(text.clone())),
+            },
+            other => Expression::literal(Value::from_toml(other.clone())),
+        };
+        computed.push(Computed::new(Path::parse(&path), expression));
+    }
 }
 
 fn parse_window_spec(table: &Table) -> WindowSpec {
@@ -346,6 +403,8 @@ struct DocumentSections {
     app_menu: Option<String>,
     window: WindowSpec,
     catalog: Catalog,
+    computed: Vec<Computed>,
+    timers: BTreeMap<String, TimerSpec>,
 }
 
 fn parse_i18n(table: &Table) -> Catalog {
@@ -398,6 +457,8 @@ fn build_document(ui: &Table, sections: DocumentSections) -> Document {
         app_menu,
         window,
         catalog,
+        computed,
+        timers,
     } = sections;
     let expander = Expander {
         components: &components,
@@ -418,6 +479,8 @@ fn build_document(ui: &Table, sections: DocumentSections) -> Document {
     document.set_app_menu(app_menu);
     document.set_window(window);
     document.set_catalog(catalog);
+    document.set_computed(computed);
+    document.set_timers(timers);
     document.validate_interactions();
     document
 }
@@ -1665,12 +1728,8 @@ fn parse_spans(value: &Toml) -> Vec<TextSpan> {
                     is_text_style_property(key),
                     "unknown text span property {key:?}"
                 );
-                if let Some((path, scoped)) = dynamic_binding(value) {
-                    bindings.push(StyleBinding {
-                        property: canonical_property(key),
-                        path,
-                        scoped,
-                    });
+                if let Some(dynamic) = dynamic_binding(value) {
+                    bindings.push(style_binding(canonical_property(key), dynamic));
                 } else {
                     let parsed = Value::from_toml(value.clone());
                     apply_text_style_property(&mut style, key, &parsed);
@@ -1901,31 +1960,57 @@ fn parse_node_style(table: &Table) -> StyleLayer {
 
 fn parse_style_entry(layer: &mut StyleLayer, key: &str, value: &Toml, allowed: fn(&str) -> bool) {
     assert!(allowed(key), "unknown style property {key:?}");
-    if let Some((path, scoped)) = dynamic_binding(value) {
-        layer.bindings.push(StyleBinding {
-            property: canonical_property(key),
-            path,
-            scoped,
-        });
+    if let Some(dynamic) = dynamic_binding(value) {
+        layer
+            .bindings
+            .push(style_binding(canonical_property(key), dynamic));
         return;
     }
     let parsed = Value::from_toml(value.clone());
     apply_style_property(&mut layer.patch, key, &parsed);
 }
 
-fn dynamic_binding(value: &Toml) -> Option<(Path, bool)> {
+enum DynamicBinding {
+    Path { path: Path, scoped: bool },
+    Expression(Expression),
+}
+
+fn style_binding(property: &'static str, binding: DynamicBinding) -> StyleBinding {
+    match binding {
+        DynamicBinding::Path { path, scoped } => StyleBinding::Path {
+            property,
+            path,
+            scoped,
+        },
+        DynamicBinding::Expression(expression) => StyleBinding::Expression {
+            property,
+            expression,
+        },
+    }
+}
+
+fn dynamic_binding(value: &Toml) -> Option<DynamicBinding> {
     let Toml::String(text) = value else {
         return None;
     };
     if text.starts_with('{') && text.ends_with('}') && text.len() >= 2 {
         let inner = &text[1..text.len() - 1];
+        if let Some(expression) = inner.trim_start().strip_prefix('=') {
+            return Some(DynamicBinding::Expression(Expression::parse(expression)));
+        }
         assert!(!inner.is_empty(), "a style binding names a data path");
-        return Some((Path::parse(inner), true));
+        return Some(DynamicBinding::Path {
+            path: Path::parse(inner),
+            scoped: true,
+        });
     }
     if let Some(token) = text.strip_prefix('$') {
         assert!(!token.is_empty(), "a theme token reference names a token");
         let path = Path::parse(&format!("theme.{token}"));
-        return Some((path, false));
+        return Some(DynamicBinding::Path {
+            path,
+            scoped: false,
+        });
     }
     None
 }
@@ -1946,7 +2031,7 @@ pub(crate) fn apply_style_bindings(
     for binding in bindings {
         let value = binding.resolve(store, scope);
         let mut patch = StylePatch::default();
-        apply_style_property(&mut patch, binding.property, &value);
+        apply_style_property(&mut patch, binding.property(), &value);
         patch.apply(style);
     }
 }

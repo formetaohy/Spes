@@ -1,4 +1,4 @@
-use spes_data::{Path, Scope, Store, Value, resolve_path, resolve_value};
+use spes_data::{Expression, Path, Scope, Store, Value, resolve_path, resolve_value};
 use toml::Value as Toml;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -177,6 +177,7 @@ mod tests {
 pub enum ValueExpr {
     Literal(Value),
     Path(Path),
+    Expression(Expression),
 }
 
 impl ValueExpr {
@@ -185,7 +186,11 @@ impl ValueExpr {
             Toml::String(text)
                 if text.starts_with('{') && text.ends_with('}') && text.len() >= 2 =>
             {
-                Self::Path(Path::parse(&text[1..text.len() - 1]))
+                let inner = &text[1..text.len() - 1];
+                match inner.trim_start().strip_prefix('=') {
+                    Some(expression) => Self::Expression(Expression::parse(expression)),
+                    None => Self::Path(Path::parse(inner)),
+                }
             }
             other => Self::Literal(Value::from_toml(other.clone())),
         }
@@ -195,6 +200,7 @@ impl ValueExpr {
         match self {
             Self::Literal(value) => value.clone(),
             Self::Path(path) => resolve_value(store, path, scope).into_owned(),
+            Self::Expression(expression) => expression.evaluate(store, scope),
         }
     }
 }
@@ -236,6 +242,9 @@ pub enum ActionOp {
     Emit {
         machine: String,
         event: String,
+    },
+    RestartTimer {
+        timer: String,
     },
 }
 
@@ -340,6 +349,9 @@ impl ActionOp {
             }
             Self::Emit { .. } => {
                 panic!("a machine emission requires the document machine registry")
+            }
+            Self::RestartTimer { .. } => {
+                panic!("a timer restart requires the UI timer registry")
             }
         }
     }
@@ -545,6 +557,29 @@ fn parse_op(name: &str, value: &Toml) -> ActionOp {
                 .expect("an emit event is a string")
                 .to_string();
             ActionOp::Emit { machine, event }
+        }
+        "restart_timer" => {
+            let table = value
+                .as_table()
+                .expect("a restart_timer operation is a table");
+            for key in table.keys() {
+                assert!(
+                    matches!(key.as_str(), "timer"),
+                    "unknown restart_timer property {key:?}"
+                );
+            }
+            let timer = table
+                .get("timer")
+                .expect("a restart_timer operation names a timer")
+                .as_str()
+                .expect("a restart_timer timer name is a string");
+            assert!(
+                !timer.is_empty(),
+                "a restart_timer operation names a non-empty timer"
+            );
+            ActionOp::RestartTimer {
+                timer: timer.to_string(),
+            }
         }
         other => panic!("unknown action operation {other:?}"),
     }

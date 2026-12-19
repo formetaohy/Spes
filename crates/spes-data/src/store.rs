@@ -1,7 +1,8 @@
-use crate::path::Path;
+use crate::expression::Expression;
+use crate::path::{Path, Segment};
 use crate::value::Value;
 use spes_locale::Localizer;
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::rc::Rc;
 
 const HISTORY_LIMIT: usize = 256;
@@ -72,6 +73,33 @@ struct Transaction {
     depth: usize,
 }
 
+#[derive(Clone, Debug, PartialEq)]
+pub struct Computed {
+    path: Path,
+    expression: Expression,
+}
+
+impl Computed {
+    pub fn new(path: Path, expression: Expression) -> Self {
+        assert!(!path.is_empty(), "a computed value path is not empty");
+        assert!(
+            path.segments()
+                .iter()
+                .all(|segment| matches!(segment, Segment::Key(_))),
+            "a computed value path uses table keys: {path}"
+        );
+        Self { path, expression }
+    }
+
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
+    pub fn expression(&self) -> &Expression {
+        &self.expression
+    }
+}
+
 pub struct Store {
     root: Value,
     revision: u64,
@@ -80,6 +108,8 @@ pub struct Store {
     redo_stack: Vec<HistoryEntry>,
     transaction: Option<Transaction>,
     localizer: Rc<Localizer>,
+    computed: Vec<Computed>,
+    computed_plan: Vec<usize>,
 }
 
 impl Store {
@@ -92,6 +122,8 @@ impl Store {
             redo_stack: Vec::new(),
             transaction: None,
             localizer: Rc::new(Localizer::default()),
+            computed: Vec::new(),
+            computed_plan: Vec::new(),
         }
     }
 
@@ -101,6 +133,47 @@ impl Store {
 
     pub fn set_localizer(&mut self, localizer: Rc<Localizer>) {
         self.localizer = localizer;
+    }
+
+    pub fn set_computed(&mut self, computed: Vec<Computed>) {
+        assert!(
+            self.computed.is_empty(),
+            "computed values are attached once before the store is shared"
+        );
+        if computed.is_empty() {
+            return;
+        }
+        let mut seen = Vec::new();
+        for entry in &computed {
+            assert!(
+                !seen.contains(&entry.path),
+                "computed value {} is declared more than once",
+                entry.path
+            );
+            seen.push(entry.path.clone());
+            assert!(
+                !path_exists(&self.root, &entry.path),
+                "computed value {} collides with existing data",
+                entry.path
+            );
+        }
+        let plan = computed_plan(&computed);
+        self.computed = computed;
+        self.computed_plan = plan;
+        for index in self.computed_plan.clone() {
+            let path = self.computed[index].path.clone();
+            let value = self.computed[index].expression.evaluate(self, None);
+            insert_computed(&mut self.root, &path, value);
+            self.revision += 1;
+        }
+    }
+
+    pub fn computed(&self) -> &[Computed] {
+        &self.computed
+    }
+
+    pub fn is_computed(&self, path: &Path) -> bool {
+        self.computed.iter().any(|entry| entry.path == *path)
     }
 
     pub fn root(&self) -> &Value {
@@ -268,7 +341,34 @@ impl Store {
         }
     }
 
+    fn assert_writable(&self, path: &Path) {
+        for entry in &self.computed {
+            assert!(
+                !path.overlaps(&entry.path),
+                "computed value {} is read-only",
+                entry.path
+            );
+        }
+    }
+
+    fn recompute_computed(&mut self) {
+        if self.computed.is_empty() {
+            return;
+        }
+        for index in self.computed_plan.clone() {
+            let path = self.computed[index].path.clone();
+            let value = self.computed[index].expression.evaluate(self, None);
+            let slot = computed_slot(&mut self.root, &path);
+            if *slot != value {
+                *slot = value;
+                self.revision += 1;
+                self.dirty.push(path);
+            }
+        }
+    }
+
     pub fn set(&mut self, path: &Path, value: Value) -> bool {
+        self.assert_writable(path);
         let recording = self.transaction_active();
         let (before, after) = {
             let slot = slot_mut(&mut self.root, path);
@@ -285,10 +385,12 @@ impl Store {
         if let Some(before) = before {
             self.record(path, before, after);
         }
+        self.recompute_computed();
         true
     }
 
     pub fn set_exact(&mut self, path: &Path, value: Value) -> bool {
+        self.assert_writable(path);
         let recording = self.transaction_active();
         let (before, after) = {
             let slot = slot_mut(&mut self.root, path);
@@ -309,10 +411,12 @@ impl Store {
         if let (Some(before), Some(after)) = (before, after) {
             self.record(path, before, after);
         }
+        self.recompute_computed();
         true
     }
 
     pub fn modify(&mut self, path: &Path, change: impl FnOnce(&mut Value)) -> bool {
+        self.assert_writable(path);
         let recording = self.transaction_active();
         let (before, after) = {
             let slot = slot_mut(&mut self.root, path);
@@ -331,6 +435,7 @@ impl Store {
         if let Some(before) = before {
             self.record(path, before, after);
         }
+        self.recompute_computed();
         true
     }
 
@@ -355,6 +460,119 @@ fn slot_mut<'a>(root: &'a mut Value, path: &Path) -> &'a mut Value {
             .unwrap_or_else(|| panic!("the data path {path} does not exist"));
     }
     current
+}
+
+fn computed_slot<'a>(root: &'a mut Value, path: &Path) -> &'a mut Value {
+    let mut current = root;
+    for segment in path.segments() {
+        current = current
+            .get_mut(segment)
+            .unwrap_or_else(|| panic!("the computed value {path} is materialized"));
+    }
+    current
+}
+
+fn path_exists(root: &Value, path: &Path) -> bool {
+    let mut current = root;
+    for segment in path.segments() {
+        let Some(next) = current.get(segment) else {
+            return false;
+        };
+        current = next;
+    }
+    true
+}
+
+fn insert_computed(root: &mut Value, path: &Path, value: Value) {
+    let (last, parents) = path
+        .segments()
+        .split_last()
+        .expect("a computed value path is not empty");
+    let mut current = root;
+    for segment in parents {
+        let Segment::Key(key) = segment else {
+            panic!("a computed value path uses table keys: {path}");
+        };
+        let Value::Table(table) = current else {
+            panic!("the computed value {path} traverses a non-table value");
+        };
+        current = table
+            .entry(key.clone())
+            .or_insert_with(|| Value::Table(BTreeMap::new()));
+        assert!(
+            matches!(current, Value::Table(_)),
+            "the computed value {path} traverses a non-table value"
+        );
+    }
+    let Value::Table(table) = current else {
+        panic!("computed values live under a table root");
+    };
+    let Segment::Key(key) = last else {
+        panic!("a computed value path uses table keys: {path}");
+    };
+    assert!(
+        table.insert(key.clone(), value).is_none(),
+        "computed value {path} collides with existing data"
+    );
+}
+
+fn computed_plan(computed: &[Computed]) -> Vec<usize> {
+    let count = computed.len();
+    let mut dependents = vec![Vec::new(); count];
+    let mut indegree = vec![0usize; count];
+    for target in 0..count {
+        let reads = computed[target].expression.dependencies();
+        let mut seen = vec![false; count];
+        for (source, candidate) in computed.iter().enumerate() {
+            if reads.iter().any(|read| read.overlaps(&candidate.path)) {
+                assert!(
+                    source != target,
+                    "computed value {} depends on itself",
+                    candidate.path
+                );
+                if !seen[source] {
+                    seen[source] = true;
+                    dependents[source].push(target);
+                    indegree[target] += 1;
+                }
+            }
+        }
+    }
+    let mut ready: Vec<usize> = (0..count).filter(|index| indegree[*index] == 0).collect();
+    ready.sort_by(|left, right| {
+        computed[*left]
+            .path
+            .to_string()
+            .cmp(&computed[*right].path.to_string())
+    });
+    let mut plan = Vec::with_capacity(count);
+    while !ready.is_empty() {
+        let index = ready.remove(0);
+        plan.push(index);
+        for &next in &dependents[index] {
+            indegree[next] -= 1;
+            if indegree[next] == 0 {
+                ready.push(next);
+            }
+        }
+        ready.sort_by(|left, right| {
+            computed[*left]
+                .path
+                .to_string()
+                .cmp(&computed[*right].path.to_string())
+        });
+    }
+    if plan.len() != count {
+        let cycle: Vec<String> = (0..count)
+            .filter(|index| !plan.contains(index))
+            .map(|index| computed[index].path.to_string())
+            .collect();
+        panic!(
+            "computed values form a dependency cycle: {}",
+            cycle.join(", ")
+        );
+    }
+    plan
 }
 
 #[cfg(test)]
@@ -523,5 +741,68 @@ mod tests {
         assert_eq!(store.expect(&count).as_int(), 4);
         assert_eq!(store.undo(), Some("Bump".into()));
         assert_eq!(store.expect(&count).as_int(), 3);
+    }
+
+    #[test]
+    fn computed_values_recompute_and_stay_out_of_history() {
+        let mut store = Store::new(Value::parse_toml(
+            r#"
+            price = 10
+            quantity = 3
+            "#,
+        ));
+        store.set_computed(vec![
+            Computed::new(
+                Path::parse("summary.label"),
+                Expression::parse("'sum ' + text(total)"),
+            ),
+            Computed::new(Path::parse("total"), Expression::parse("price * quantity")),
+        ]);
+        let total = Path::parse("total");
+        let label = Path::parse("summary.label");
+        let quantity = Path::parse("quantity");
+        assert_eq!(store.expect(&total).as_int(), 30);
+        assert_eq!(store.expect(&label).as_text(), "sum 30");
+        assert!(store.is_computed(&total));
+        assert!(store.take_dirty().is_empty());
+
+        store.begin_transaction("change quantity");
+        assert!(store.set(&quantity, Value::Int(4)));
+        store.commit_transaction();
+        assert_eq!(store.expect(&total).as_int(), 40);
+        assert_eq!(store.expect(&label).as_text(), "sum 40");
+        assert_eq!(
+            store.take_dirty(),
+            vec![quantity.clone(), total.clone(), label.clone()]
+        );
+
+        assert_eq!(store.undo(), Some("change quantity".into()));
+        assert_eq!(store.expect(&quantity).as_int(), 3);
+        assert_eq!(store.expect(&total).as_int(), 30);
+        assert_eq!(store.expect(&label).as_text(), "sum 30");
+        assert_eq!(store.redo(), Some("change quantity".into()));
+        assert_eq!(store.expect(&total).as_int(), 40);
+        assert_eq!(store.expect(&label).as_text(), "sum 40");
+    }
+
+    #[test]
+    #[should_panic(expected = "read-only")]
+    fn computed_values_are_read_only() {
+        let mut store = Store::new(Value::parse_toml("price = 2"));
+        store.set_computed(vec![Computed::new(
+            Path::parse("double"),
+            Expression::parse("price * 2"),
+        )]);
+        store.set(&Path::parse("double"), Value::Int(5));
+    }
+
+    #[test]
+    #[should_panic(expected = "dependency cycle")]
+    fn computed_cycles_are_rejected() {
+        let mut store = Store::new(Value::parse_toml(""));
+        store.set_computed(vec![
+            Computed::new(Path::parse("a"), Expression::parse("b + 1")),
+            Computed::new(Path::parse("b"), Expression::parse("a + 1")),
+        ]);
     }
 }

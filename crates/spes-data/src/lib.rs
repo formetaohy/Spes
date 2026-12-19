@@ -1,4 +1,5 @@
 mod document;
+mod expression;
 mod path;
 mod rich;
 mod scope;
@@ -13,6 +14,7 @@ pub use document::{
     parse_color, push_run, style_background, style_color, style_decoration, style_font_family,
     style_font_size, style_is_bold, style_is_italic, style_is_monospace, style_link, style_weight,
 };
+pub use expression::Expression;
 pub use path::{Path, Segment};
 pub use rich::{RichText, RichTextSpan};
 pub use scope::{
@@ -20,7 +22,7 @@ pub use scope::{
     resolve_value,
 };
 pub use spes_locale::{Catalog, Length, Locale, Localizer, MessageArg};
-pub use store::Store;
+pub use store::{Computed, Store};
 pub use template::Template;
 pub use temporal::{
     DateTime, add_days, add_months, days_in_month, format_date, format_datetime, format_offset,

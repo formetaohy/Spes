@@ -1535,11 +1535,15 @@ impl<A: Application> Runtime<A> {
             (seconds, frame_nanos)
         };
         let signature = self.resource_signature(id);
-        let animating = {
+        let (animating, events) = {
             let ui = self.application.ui(id);
             ui.update();
-            ui.advance(seconds)
+            let animating = ui.advance(seconds);
+            (animating, ui.take_events())
         };
+        if !events.is_empty() {
+            self.emit_many(id, events);
+        }
         if let Some(entry) = self.views.get_mut(&id) {
             entry.pacer.schedule(now, animating);
         }
@@ -2552,12 +2556,25 @@ impl<A: Application> ApplicationHandler<RuntimeEvent> for Runtime<A> {
         }
         let mut deadlines = Vec::new();
         for id in ids {
-            let animating = self.application.ui(id).is_animating();
+            let (animating, timer_wait) = {
+                let ui = self.application.ui(id);
+                (ui.is_animating(), ui.next_timer_deadline())
+            };
             let Some(entry) = self.views.get_mut(&id) else {
                 continue;
             };
             if entry.occluded || !animating {
                 entry.pacer.cancel();
+                if !entry.occluded
+                    && let Some(wait) = timer_wait
+                {
+                    let deadline = entry.last_frame + Duration::from_secs_f64(wait.max(0.0));
+                    if deadline <= now {
+                        entry.window.request_redraw();
+                    } else {
+                        deadlines.push(Some(deadline));
+                    }
+                }
                 continue;
             }
             let Some(deadline) = entry.pacer.deadline() else {
@@ -2568,6 +2585,14 @@ impl<A: Application> ApplicationHandler<RuntimeEvent> for Runtime<A> {
                 entry.window.request_redraw();
             } else {
                 deadlines.push(Some(deadline));
+            }
+            if let Some(wait) = timer_wait {
+                let deadline = entry.last_frame + Duration::from_secs_f64(wait.max(0.0));
+                if deadline <= now {
+                    entry.window.request_redraw();
+                } else {
+                    deadlines.push(Some(deadline));
+                }
             }
         }
         if let Some(deadline) = earliest_deadline(deadlines) {

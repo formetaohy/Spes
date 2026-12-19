@@ -46,6 +46,7 @@ count = 0
 dropped = false
 draft = "Hello world"
 close_guarded = false
+timer_count = 0
 
 [data.note]
 blocks = [
@@ -71,6 +72,12 @@ increment = { add = { path = "count", by = 1 } }
 add_five = { add = { path = "count", by = 5 } }
 drop_mark = { set = { path = "dropped", value = true } }
 close_guard = { set = { path = "close_guarded", value = true } }
+timer_tick = { add = { path = "timer_count", by = 1 } }
+
+[timers.pulse]
+delay_ms = 16
+interval_ms = 250
+action = "timer_tick"
 
 [animations.scrub]
 timeline = { kind = "scroll", container = "timeline_scroll", axis = "vertical" }
@@ -1544,6 +1551,22 @@ impl Automation {
         self.check(
             badge_hit == Some(badge),
             "the fixed z-index overlay badge sits above the real window viewport",
+        );
+        let timer_count = self
+            .views
+            .get(&view)
+            .expect("the main view exists")
+            .ui
+            .store()
+            .expect(&Path::parse("timer_count"))
+            .as_int();
+        self.check(
+            timer_count >= 1,
+            "a declarative timer fires through the real runtime event loop",
+        );
+        self.check(
+            self.actions_seen.iter().any(|name| name == "timer_tick"),
+            "timer actions dispatch UiEvent::Action to the application",
         );
         self.check_query_variants(view);
         self.run_evolution_checks(view);

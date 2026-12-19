@@ -1,3 +1,4 @@
+use crate::expression::Expression;
 use crate::path::Path;
 use crate::scope::{Scope, path_dependencies, resolve_value};
 use crate::store::Store;
@@ -28,6 +29,7 @@ struct MessageBinding {
 enum Part {
     Literal(String),
     Binding(Path),
+    Expression(Expression),
     Formatted(FormattedBinding),
     Message(MessageBinding),
 }
@@ -100,6 +102,9 @@ impl Template {
                 Part::Binding(path) => {
                     output.push_str(&resolve_value(store, path, scope).display_text());
                 }
+                Part::Expression(expression) => {
+                    output.push_str(&expression.evaluate(store, scope).display_text());
+                }
                 Part::Formatted(formatted) => {
                     let value = resolve_value(store, &formatted.path, scope);
                     output.push_str(&format_value(
@@ -135,6 +140,7 @@ impl Template {
             .flat_map(|part| match part {
                 Part::Literal(_) => Vec::new(),
                 Part::Binding(path) => path_dependencies(path, scope),
+                Part::Expression(expression) => expression.dependencies_scoped(scope),
                 Part::Formatted(formatted) => path_dependencies(&formatted.path, scope),
                 Part::Message(message) => message
                     .arguments
@@ -155,6 +161,9 @@ impl Template {
 
 fn parse_part(content: &str, template: &str) -> Part {
     let trimmed = content.trim();
+    if let Some(expression) = trimmed.strip_prefix('=') {
+        return Part::Expression(Expression::parse(expression));
+    }
     if let Some(message) = trimmed.strip_prefix('@') {
         return parse_message(message, template);
     }
@@ -308,6 +317,17 @@ mod tests {
         assert_eq!(
             Template::parse("{@items count=count}").dependencies(),
             vec![Path::parse("count")]
+        );
+    }
+
+    #[test]
+    fn resolves_expressions_and_tracks_dependencies() {
+        let store = store();
+        let template = Template::parse("{= count * 2 + 1} for {= upper(user.name)}");
+        assert_eq!(template.resolve(&store), "7 for ADA");
+        assert_eq!(
+            template.dependencies(),
+            vec![Path::parse("count"), Path::parse("user.name")]
         );
     }
 

@@ -32,6 +32,27 @@ impl Ui {
         target: Option<NodeId>,
         payload: Option<Value>,
     ) -> bool {
+        self.invoke_action_payload_inner_with(resources, name, target, payload, true)
+    }
+
+    pub(crate) fn invoke_action_payload_untracked_with(
+        &mut self,
+        resources: &mut UiResources,
+        name: &str,
+        target: Option<NodeId>,
+        payload: Option<Value>,
+    ) -> bool {
+        self.invoke_action_payload_inner_with(resources, name, target, payload, false)
+    }
+
+    fn invoke_action_payload_inner_with(
+        &mut self,
+        resources: &mut UiResources,
+        name: &str,
+        target: Option<NodeId>,
+        payload: Option<Value>,
+        record_history: bool,
+    ) -> bool {
         if !self.document.has_action(name) {
             let command = Command::parse(name).unwrap_or_else(|| panic!("unknown action {name:?}"));
             self.finish_edit_session();
@@ -100,12 +121,20 @@ impl Ui {
         };
         let mut changed = false;
         self.finish_edit_session();
-        self.store.begin_transaction(name.to_string());
+        if record_history {
+            self.store.begin_transaction(name.to_string());
+        }
         for operation in &operations {
-            if let ActionOp::Emit { machine, event } = operation {
-                changed |= self.emit_machine(machine, event);
-            } else {
-                changed |= operation.apply(&mut self.store, scope.as_ref());
+            match operation {
+                ActionOp::Emit { machine, event } => {
+                    changed |= self.emit_machine(machine, event);
+                }
+                ActionOp::RestartTimer { timer } => {
+                    changed |= self.restart_timer(timer);
+                }
+                _ => {
+                    changed |= operation.apply(&mut self.store, scope.as_ref());
+                }
             }
         }
         self.events.push(UiEvent::Action {
@@ -113,7 +142,9 @@ impl Ui {
             target,
         });
         self.update_with(resources);
-        self.store.commit_transaction();
+        if record_history {
+            self.store.commit_transaction();
+        }
         changed
     }
 

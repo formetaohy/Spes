@@ -11,9 +11,10 @@ use crate::style::{
     Justify, Overflow, Position, Role, StateStyles, Style,
 };
 use crate::theme::ThemeSet;
+use crate::timer::TimerSpec;
 use crate::window::WindowSpec;
 use slotmap::SlotMap;
-use spes_data::{Path, Scope, ScopeBinding, Template, TreeItemScope, Value};
+use spes_data::{Computed, Path, Scope, ScopeBinding, Template, TreeItemScope, Value};
 use spes_geometry::Edges;
 use spes_input::KeyChord;
 use spes_locale::Catalog;
@@ -83,6 +84,8 @@ pub struct Document {
     menu_revision: u64,
     window: WindowSpec,
     catalog: Catalog,
+    computed: Vec<Computed>,
+    timers: BTreeMap<String, TimerSpec>,
 }
 
 impl Document {
@@ -108,6 +111,8 @@ impl Document {
             menu_revision: 0,
             window: WindowSpec::default(),
             catalog: Catalog::default(),
+            computed: Vec::new(),
+            timers: BTreeMap::new(),
         };
         document.register_name(root_id);
         document
@@ -119,6 +124,26 @@ impl Document {
 
     pub fn set_catalog(&mut self, catalog: Catalog) {
         self.catalog = catalog;
+    }
+
+    pub fn computed(&self) -> &[Computed] {
+        &self.computed
+    }
+
+    pub fn set_computed(&mut self, computed: Vec<Computed>) {
+        self.computed = computed;
+    }
+
+    pub fn timers(&self) -> &BTreeMap<String, TimerSpec> {
+        &self.timers
+    }
+
+    pub fn set_timers(&mut self, timers: BTreeMap<String, TimerSpec>) {
+        self.timers = timers;
+    }
+
+    pub fn timer(&self, name: &str) -> Option<&TimerSpec> {
+        self.timers.get(name)
     }
 
     pub fn theme(&self) -> &ThemeSet {
@@ -581,16 +606,32 @@ impl Document {
         }
         for (name, action) in &self.actions {
             for operation in action.operations() {
-                if let ActionOp::Emit { machine, event } = operation {
-                    let definition = self.machines.get(machine).unwrap_or_else(|| {
-                        panic!("action {name:?} emits to the unknown machine {machine:?}")
-                    });
-                    assert!(
-                        definition.has_event(event),
-                        "action {name:?} emits the unknown event {event:?} on machine {machine:?}"
-                    );
+                match operation {
+                    ActionOp::Emit { machine, event } => {
+                        let definition = self.machines.get(machine).unwrap_or_else(|| {
+                            panic!("action {name:?} emits to the unknown machine {machine:?}")
+                        });
+                        assert!(
+                            definition.has_event(event),
+                            "action {name:?} emits the unknown event {event:?} on machine {machine:?}"
+                        );
+                    }
+                    ActionOp::RestartTimer { timer } => {
+                        assert!(
+                            self.timers.contains_key(timer),
+                            "action {name:?} restarts the unknown timer {timer:?}"
+                        );
+                    }
+                    _ => {}
                 }
             }
+        }
+        for (name, timer) in &self.timers {
+            assert!(
+                self.has_action_or_command(timer.action()),
+                "timer {name:?} runs the unknown action {:?}",
+                timer.action()
+            );
         }
     }
 

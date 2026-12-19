@@ -1,5 +1,5 @@
 use spes_color::Color;
-use spes_data::{Path, Scope, Store, Value, path_dependencies, resolve_value};
+use spes_data::{Expression, Path, Scope, Store, Value, path_dependencies, resolve_value};
 use spes_geometry::{Corners, Edges};
 use std::borrow::Cow;
 
@@ -1536,26 +1536,48 @@ impl StylePatch {
 }
 
 #[derive(Clone, Debug, PartialEq)]
-pub struct StyleBinding {
-    pub property: &'static str,
-    pub path: Path,
-    pub scoped: bool,
+pub enum StyleBinding {
+    Path {
+        property: &'static str,
+        path: Path,
+        scoped: bool,
+    },
+    Expression {
+        property: &'static str,
+        expression: Expression,
+    },
 }
 
 impl StyleBinding {
+    pub fn property(&self) -> &'static str {
+        match self {
+            Self::Path { property, .. } | Self::Expression { property, .. } => property,
+        }
+    }
+
     pub fn resolve<'a>(&self, store: &'a Store, scope: Option<&Scope>) -> Cow<'a, Value> {
-        if self.scoped {
-            resolve_value(store, &self.path, scope)
-        } else {
-            Cow::Borrowed(store.expect(&self.path))
+        match self {
+            Self::Path { path, scoped, .. } => {
+                if *scoped {
+                    resolve_value(store, path, scope)
+                } else {
+                    Cow::Borrowed(store.expect(path))
+                }
+            }
+            Self::Expression { expression, .. } => Cow::Owned(expression.evaluate(store, scope)),
         }
     }
 
     pub fn dependencies(&self, scope: Option<&Scope>) -> Vec<Path> {
-        if self.scoped {
-            path_dependencies(&self.path, scope)
-        } else {
-            vec![self.path.clone()]
+        match self {
+            Self::Path { path, scoped, .. } => {
+                if *scoped {
+                    path_dependencies(path, scope)
+                } else {
+                    vec![path.clone()]
+                }
+            }
+            Self::Expression { expression, .. } => expression.dependencies_scoped(scope),
         }
     }
 }

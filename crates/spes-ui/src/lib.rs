@@ -22,6 +22,7 @@ mod spell;
 mod tables;
 mod temporal;
 mod text_selection;
+mod timer;
 mod tooltip;
 mod trees;
 
@@ -59,11 +60,12 @@ use spes_locale::{Locale, Localizer};
 use spes_paint::{PaintInput, Scene, ScenePainter};
 use spes_text::{RichTextEditor, TextEditor};
 use spes_transfer::{DropEffect, TransferData};
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
+use timer::TimerState;
 use unicode_segmentation::UnicodeSegmentation;
 
 struct ChangeOutcome {
@@ -173,6 +175,7 @@ pub struct Ui {
     spell_dirty: bool,
     searches: HashMap<NodeId, search::SearchSession>,
     active_search: Option<NodeId>,
+    timers: BTreeMap<String, TimerState>,
 }
 
 impl Ui {
@@ -206,6 +209,8 @@ impl Ui {
         ));
         let mut store = Store::new(data);
         store.set_localizer(localizer);
+        store.set_computed(document.computed().to_vec());
+        let timers = timer::initial_states(&document, &store);
         let mut ui = Self {
             document,
             store,
@@ -300,6 +305,7 @@ impl Ui {
             spell_dirty: false,
             searches: HashMap::new(),
             active_search: None,
+            timers,
         };
         ui.initialize_lists();
         let handle = Arc::clone(&ui.resources);
@@ -1188,6 +1194,7 @@ impl Ui {
         }
         resources.poll_images();
         let delta = self.clock.advance(seconds);
+        self.advance_timers_with(resources, seconds);
         let image_changed = self.advance_images_with(resources, delta.elapsed_ms);
         if self.tooltip.is_some() {
             self.update_with(resources);

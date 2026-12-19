@@ -8,9 +8,9 @@ use crate::style::{
 use crate::validation::Validation;
 use crate::window::WindowAction;
 use spes_data::{
-    Date, DateTime, Path, RichDocument, Scope, Store, Template, Time, Value, Weekday, format_date,
-    format_datetime, format_time, parse_date, parse_datetime, parse_time, path_dependencies,
-    resolve_value,
+    Date, DateTime, Expression, Path, RichDocument, Scope, Store, Template, Time, Value, Weekday,
+    format_date, format_datetime, format_time, parse_date, parse_datetime, parse_time,
+    path_dependencies, resolve_value,
 };
 use spes_input::KeyChord;
 use spes_locale::{
@@ -312,16 +312,22 @@ fn parse_select_option(value: &Value) -> SelectOption {
 pub enum Binding {
     Literal(Value),
     Path(Path),
+    Expression(Expression),
 }
 
 impl Binding {
     pub fn parse_toml(value: &toml::Value) -> Self {
         match value {
             toml::Value::String(text) => {
-                if text.starts_with('{') && text.ends_with('}') && text.len() >= 2 {
-                    Self::Path(Path::parse(&text[1..text.len() - 1]))
+                assert!(
+                    text.starts_with('{') && text.ends_with('}') && text.len() >= 2,
+                    "a binding string must be a single braced path or expression: {text:?}"
+                );
+                let inner = &text[1..text.len() - 1];
+                if let Some(expression) = inner.trim_start().strip_prefix('=') {
+                    Self::Expression(Expression::parse(expression))
                 } else {
-                    panic!("a binding string must be a single braced path: {text:?}")
+                    Self::Path(Path::parse(inner))
                 }
             }
             toml::Value::Boolean(flag) => Self::Literal(Value::Bool(*flag)),
@@ -335,6 +341,7 @@ impl Binding {
         match self {
             Self::Literal(value) => Cow::Borrowed(value),
             Self::Path(path) => resolve_value(store, path, scope),
+            Self::Expression(expression) => Cow::Owned(expression.evaluate(store, scope)),
         }
     }
 
@@ -342,6 +349,7 @@ impl Binding {
         match self {
             Self::Literal(_) => Vec::new(),
             Self::Path(path) => vec![path.clone()],
+            Self::Expression(expression) => expression.dependencies(),
         }
     }
 
@@ -349,6 +357,7 @@ impl Binding {
         match self {
             Self::Literal(_) => Vec::new(),
             Self::Path(path) => path_dependencies(path, scope),
+            Self::Expression(expression) => expression.dependencies_scoped(scope),
         }
     }
 }
@@ -1785,7 +1794,7 @@ impl Node {
             for binding in &span.bindings {
                 let value = binding.resolve(store, scope);
                 let mut patch = crate::style::StylePatch::default();
-                crate::parse::apply_text_style_property(&mut patch, binding.property, &value);
+                crate::parse::apply_text_style_property(&mut patch, binding.property(), &value);
                 style.merge(patch.text_patch());
             }
             if let Some(bound) = bound_document {
