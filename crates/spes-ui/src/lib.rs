@@ -26,6 +26,7 @@ mod text_selection;
 mod timer;
 mod tooltip;
 mod trees;
+mod view_transition;
 
 pub use cursor::{CursorImage, CursorRequest};
 pub use input::{
@@ -62,6 +63,7 @@ use spes_locale::{Locale, Localizer};
 use spes_paint::{PaintInput, Scene, ScenePainter};
 use spes_text::{RichTextEditor, TextEditor};
 use spes_transfer::{DropEffect, TransferData, TransferImage};
+use std::collections::hash_map::Entry;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::PathBuf;
 use std::rc::Rc;
@@ -73,6 +75,24 @@ use unicode_segmentation::UnicodeSegmentation;
 struct ChangeOutcome {
     layout_changed: bool,
     scene_changed: bool,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct DiscreteTarget {
+    visible: bool,
+    display: Display,
+}
+
+fn transition_animatable(transition: Transition) -> bool {
+    match transition {
+        Transition::Instant => false,
+        Transition::Tween { duration_ms, .. } => duration_ms > 0.0,
+        Transition::Spring { .. } => true,
+    }
+}
+
+fn resolved_rendered(resolved: &ResolvedNode) -> bool {
+    resolved.visible && resolved.style.display != Display::None
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -124,7 +144,10 @@ pub struct Ui {
     active_modal: Option<NodeId>,
     modal_focus: Vec<(NodeId, Option<NodeId>)>,
     animations: HashMap<NodeId, NodeAnimation>,
+    discrete_pending: HashMap<NodeId, DiscreteTarget>,
     layout_animations: HashMap<NodeId, LayoutAnimation>,
+    pending_view_transition: Option<view_transition::PendingViewTransition>,
+    view_transition: Option<view_transition::ViewTransition>,
     clock: MotionClock,
     paused: bool,
     reduce_motion: bool,
@@ -254,7 +277,10 @@ impl Ui {
             active_modal: None,
             modal_focus: Vec::new(),
             animations: HashMap::new(),
+            discrete_pending: HashMap::new(),
             layout_animations: HashMap::new(),
+            pending_view_transition: None,
+            view_transition: None,
             clock: MotionClock::default(),
             paused: false,
             reduce_motion: false,
@@ -403,7 +429,10 @@ impl Ui {
         self.pending_scrolls.clear();
         self.dirty_lists.clear();
         self.animations.clear();
+        self.discrete_pending.clear();
         self.layout_animations.clear();
+        self.pending_view_transition = None;
+        self.view_transition = None;
         for id in self.document.preorder() {
             let active = self.active_queries_for(id);
             let has_variants = self.document.node(id).has_variants();
@@ -411,8 +440,13 @@ impl Ui {
                 self.query_states.insert(id, active.clone());
             }
             let node = self.document.node(id);
+            let has_animation = node.animation().is_some();
+            let is_text_input = node.role().is_text_input();
+            let has_list = node.list_source().is_some();
+            let dependencies = node_dependencies(node);
             let mut resolved =
                 node.resolve_with_flags_and_variants(&self.store, StateFlags::default(), &active);
+            resolved.resolve_color_scheme(self.color_scheme);
             self.apply_table_node_meta(id, &mut resolved, StateFlags::default(), &active);
             self.apply_tree_node_meta(id, &mut resolved);
             if let Some(name) = node.animation() {
@@ -431,8 +465,10 @@ impl Ui {
                     self.animations
                         .insert(id, NodeAnimation::Keyframes(Box::new(animation)));
                 }
+            } else if !has_animation {
+                self.apply_starting_transition(id, &mut resolved);
             }
-            if node.role().is_text_input() {
+            if is_text_input {
                 self.editable_nodes.insert(id);
                 self.pending_editable.insert(id);
             }
@@ -440,13 +476,14 @@ impl Ui {
                 self.scroll_nodes.insert(id);
                 self.pending_scrolls.insert(id);
             }
-            if node.list_source().is_some() {
+            if has_list {
                 self.list_nodes.insert(id);
                 self.dirty_lists.insert(id);
             }
             self.resolved.insert(id, resolved);
-            self.dependencies.replace(id, node_dependencies(node));
+            self.dependencies.replace(id, dependencies);
         }
+        self.layout.set_color_scheme(self.color_scheme);
         self.layout.rebuild(
             &self.document,
             &self.resolved,
@@ -797,6 +834,7 @@ impl Ui {
         self.pending_scrolls.remove(&id);
         self.dirty_lists.remove(&id);
         self.animations.remove(&id);
+        self.discrete_pending.remove(&id);
         self.layout_animations.remove(&id);
         self.layout.clear_local_override(id);
         self.editors.remove(&id);
@@ -1039,7 +1077,13 @@ impl Ui {
         let popover_focus_changed = self.sync_popover_focus(resources);
         let modal_focus_changed = self.sync_modal_focus(resources);
         let autofocus_changed = self.sync_autofocus(resources);
-        if reconciled || modal_focus_changed || popover_focus_changed || autofocus_changed {
+        let view_transition_started = self.activate_pending_view_transition();
+        if reconciled
+            || modal_focus_changed
+            || popover_focus_changed
+            || autofocus_changed
+            || view_transition_started
+        {
             self.paint_scene(resources);
             self.generation += 1;
         }
@@ -1208,9 +1252,18 @@ impl Ui {
         let font_changed = self.sync_fonts(resources);
         let mut scene_changed = self.sync_shared(resources) || font_changed || image_changed;
         let mut transform_changed = false;
+        let mut animation_layout_changed = false;
         let layout_animation_changed = self.step_layout_animations(delta);
         if layout_animation_changed {
             scene_changed = true;
+        }
+        let (view_transition_changed, view_transition_finished) = self.step_view_transition(delta);
+        if view_transition_finished {
+            self.view_transition = None;
+        }
+        if view_transition_changed || view_transition_finished {
+            scene_changed = true;
+            transform_changed = true;
         }
         for id in ids {
             let mut completed = None;
@@ -1247,12 +1300,21 @@ impl Ui {
             }
             if done {
                 self.animations.remove(&id);
+                if let Some(target) = self.discrete_pending.remove(&id)
+                    && let Some(resolved) = self.resolved.get_mut(&id)
+                {
+                    resolved.visible = target.visible;
+                    resolved.style.display = target.display;
+                    self.scene_painter.invalidate(id);
+                    scene_changed = true;
+                    updated = true;
+                }
             }
             if let Some(name) = completed {
                 self.queue_animation_end(id, &name);
             }
             if updated {
-                self.layout.update_node(&self.resolved, id, false);
+                animation_layout_changed |= self.layout.update_node(&self.resolved, id, false);
                 transform_changed = true;
             }
         }
@@ -1335,8 +1397,17 @@ impl Ui {
             scroll_moved = true;
             self.layout.refresh_scrolled(&self.document);
         }
-        if scroll_moved || transform_changed || font_changed || layout_animation_changed {
-            scene_changed = self.reconcile_layout(resources, font_changed, scene_changed);
+        if scroll_moved
+            || transform_changed
+            || font_changed
+            || layout_animation_changed
+            || animation_layout_changed
+        {
+            scene_changed = self.reconcile_layout(
+                resources,
+                font_changed || animation_layout_changed,
+                scene_changed,
+            );
         }
         if scroll_moved
             && let Some((pointer, position)) = self
@@ -1363,6 +1434,7 @@ impl Ui {
         }
         self.animations.values().any(NodeAnimation::is_animating)
             || !self.layout_animations.is_empty()
+            || self.view_transition.is_some()
             || self.scrolls.values().any(ScrollState::is_active)
             || self.menu_pending()
             || self.tooltip_pending()
@@ -1415,9 +1487,11 @@ impl Ui {
             self.paint_scene(resources);
             self.generation += 1;
         }
+        self.pending_view_transition = None;
+        let mut changed = self.discard_view_transition();
+        let mut reduced_layout_changed = false;
         self.update_with(resources);
         let animation_ids: Vec<NodeId> = self.animations.keys().copied().collect();
-        let mut changed = false;
         let mut completed = Vec::new();
         for id in animation_ids {
             let mut animation = self.animations.remove(&id).expect("the animation exists");
@@ -1428,8 +1502,12 @@ impl Ui {
             let style = animation.end_style();
             if let Some(resolved) = self.resolved.get_mut(&id) {
                 style.apply(&mut resolved.style);
+                if let Some(target) = self.discrete_pending.remove(&id) {
+                    resolved.visible = target.visible;
+                    resolved.style.display = target.display;
+                }
                 self.scene_painter.invalidate(id);
-                self.layout.update_node(&self.resolved, id, false);
+                reduced_layout_changed |= self.layout.update_node(&self.resolved, id, false);
                 changed = true;
             }
             if animation.is_driven() {
@@ -1463,8 +1541,8 @@ impl Ui {
         if scroll_moved {
             self.layout.refresh_scrolled(&self.document);
         }
-        if changed || scroll_moved {
-            self.reconcile_layout(resources, false, true);
+        if changed || scroll_moved || reduced_layout_changed {
+            self.reconcile_layout(resources, reduced_layout_changed, true);
             self.paint_scene(resources);
             self.generation += 1;
         }
@@ -1648,6 +1726,27 @@ impl Ui {
         }
     }
 
+    fn apply_starting_transition(&mut self, id: NodeId, resolved: &mut ResolvedNode) -> bool {
+        if self.reduce_motion || !resolved_rendered(resolved) {
+            return false;
+        }
+        let node = self.document.node(id);
+        let transition = node.transition();
+        if !transition_animatable(transition) || node.starting_style().is_none() {
+            return false;
+        }
+        let target = VisualStyle::of(&resolved.style);
+        let starting = node.resolve_starting_style(&self.store, &resolved.style, self.color_scheme);
+        let animation = VisualAnimation::new(VisualStyle::of(&starting), target, transition);
+        if animation.is_done() {
+            return false;
+        }
+        animation.current().apply(&mut resolved.style);
+        self.animations
+            .insert(id, NodeAnimation::Transition(Box::new(animation)));
+        true
+    }
+
     fn resolve_fresh(&mut self, id: NodeId) {
         let active = self.active_queries_for(id);
         if self.document.node(id).has_variants() {
@@ -1666,7 +1765,9 @@ impl Ui {
                 node.animation().map(str::to_string),
             )
         };
+        resolved.resolve_color_scheme(self.color_scheme);
         self.animations.remove(&id);
+        self.discrete_pending.remove(&id);
         if let Some(name) = animation_name {
             let specification = self
                 .document
@@ -1683,6 +1784,8 @@ impl Ui {
                 self.animations
                     .insert(id, NodeAnimation::Keyframes(Box::new(animation)));
             }
+        } else {
+            self.apply_starting_transition(id, &mut resolved);
         }
         self.apply_table_node_meta(id, &mut resolved, flags, &active);
         self.apply_tree_node_meta(id, &mut resolved);
@@ -1717,26 +1820,67 @@ impl Ui {
             .clone();
         let flags = self.state_flags(id);
         let active = self.query_states.get(&id).cloned().unwrap_or_default();
-        let (mut resolved, dependencies, transition, is_text_input, is_list) = {
+        let (mut resolved, dependencies, transition, allow_discrete, is_text_input, is_list) = {
             let node = self.document.node(id);
             (
                 node.resolve_with_flags_and_variants(&self.store, flags, &active),
                 node_dependencies(node),
                 node.transition(),
+                node.transition_discrete(),
                 node.role().is_text_input(),
                 node.list_source().is_some(),
             )
         };
+        resolved.resolve_color_scheme(self.color_scheme);
         self.apply_table_node_meta(id, &mut resolved, flags, &active);
         self.apply_tree_node_meta(id, &mut resolved);
         self.apply_temporal_meta(id, &mut resolved);
         let target_visual = VisualStyle::of(&resolved.style);
         let current_visual = VisualStyle::of(&old.style);
-        let animatable = match transition {
-            Transition::Instant => false,
-            Transition::Tween { duration_ms, .. } => duration_ms > 0.0,
-            Transition::Spring { .. } => true,
-        };
+        let animatable = transition_animatable(transition);
+        let was_rendered = resolved_rendered(&old);
+        let will_render = resolved_rendered(&resolved);
+        let discrete = allow_discrete && animatable && !self.reduce_motion;
+        let mut exiting = false;
+        if discrete {
+            match self.discrete_pending.entry(id) {
+                Entry::Occupied(mut entry) => {
+                    if will_render {
+                        entry.remove();
+                    } else {
+                        exiting = true;
+                        entry.insert(DiscreteTarget {
+                            visible: resolved.visible,
+                            display: resolved.style.display,
+                        });
+                        resolved.visible = old.visible;
+                        resolved.style.display = if old.style.display != Display::None {
+                            old.style.display
+                        } else {
+                            resolved.style.display
+                        };
+                    }
+                }
+                Entry::Vacant(entry) => {
+                    if was_rendered && !will_render {
+                        exiting = true;
+                        entry.insert(DiscreteTarget {
+                            visible: resolved.visible,
+                            display: resolved.style.display,
+                        });
+                        resolved.visible = old.visible;
+                        resolved.style.display = if old.style.display != Display::None {
+                            old.style.display
+                        } else {
+                            resolved.style.display
+                        };
+                    }
+                }
+            }
+        } else {
+            self.discrete_pending.remove(&id);
+        }
+        let entering = !was_rendered && will_render && !exiting;
         if let Some(animation) = self.animations.get_mut(&id) {
             let keep = animation.set_keyframe_base(target_visual.clone())
                 || animation.transition_target() == Some(&target_visual);
@@ -1756,13 +1900,37 @@ impl Ui {
                         .insert(id, NodeAnimation::Transition(Box::new(next)));
                 }
             }
-        } else if animatable && !self.reduce_motion && current_visual != target_visual {
-            let animation = VisualAnimation::new(current_visual.clone(), target_visual, transition);
-            if !animation.is_done() {
-                animation.current().apply(&mut resolved.style);
-                self.animations
-                    .insert(id, NodeAnimation::Transition(Box::new(animation)));
+        } else if animatable && !self.reduce_motion {
+            let from = if entering {
+                let node = self.document.node(id);
+                node.starting_style().map(|_| {
+                    let starting = node.resolve_starting_style(
+                        &self.store,
+                        &resolved.style,
+                        self.color_scheme,
+                    );
+                    VisualStyle::of(&starting)
+                })
+            } else {
+                None
+            };
+            let from = from.unwrap_or(current_visual.clone());
+            if from != target_visual {
+                let animation = VisualAnimation::new(from, target_visual, transition);
+                if !animation.is_done() {
+                    animation.current().apply(&mut resolved.style);
+                    self.animations
+                        .insert(id, NodeAnimation::Transition(Box::new(animation)));
+                }
             }
+        }
+        if self.discrete_pending.contains_key(&id) && !self.animations.contains_key(&id) {
+            let target = self
+                .discrete_pending
+                .remove(&id)
+                .expect("the pending discrete target exists");
+            resolved.visible = target.visible;
+            resolved.style.display = target.display;
         }
         let document_changed = old.document != resolved.document;
         let text_changed = old.text != resolved.text
@@ -1888,6 +2056,8 @@ impl Ui {
             viewport,
             diagnostic_markers,
             spell_issues,
+            color_scheme,
+            view_transition,
             ..
         } = self;
         let UiResources {
@@ -1897,7 +2067,7 @@ impl Ui {
             image_atlas,
             ..
         } = resources;
-        *scene = scene_painter.paint(PaintInput {
+        let fresh = scene_painter.paint(PaintInput {
             document,
             resolved,
             layout,
@@ -1912,9 +2082,15 @@ impl Ui {
             images,
             image_atlas,
             image_frames: &image_frames,
+            color_scheme: *color_scheme,
             scale: *scale,
             viewport: *viewport,
         });
+        *scene = if let Some(transition) = view_transition.as_ref() {
+            Scene::crossfade(&transition.old_scene, &fresh, transition.progress)
+        } else {
+            fresh
+        };
         if *diagnostic_markers {
             let mut markers = Vec::new();
             for id in document.preorder() {
@@ -3597,7 +3773,7 @@ impl Ui {
             let Some(base) = self.editors.get(&id).map(|editor| editor.format().clone()) else {
                 return false;
             };
-            let spans = rich_text_to_editor_spans(&rich, &base);
+            let spans = rich_text_to_editor_spans(&rich, &base, self.color_scheme);
             self.ime_preedit = None;
             self.finish_edit_session();
             self.editors.get_mut(&id).is_some_and(|editor| {
@@ -3713,6 +3889,8 @@ impl Ui {
             }
             ui.color_scheme = scheme;
             ui.apply_theme_tokens();
+            ui.layout.set_color_scheme(scheme);
+            ui.relocalize = true;
             ui.update_with(resources);
             true
         })
@@ -3830,7 +4008,7 @@ impl Ui {
         id: NodeId,
         patch: &spes_document::TextStylePatch,
     ) -> bool {
-        let converted = text_format_patch(patch);
+        let converted = text_format_patch(patch, self.color_scheme);
         if self.document.node(id).role().is_password() {
             return false;
         }
@@ -4388,6 +4566,7 @@ impl Ui {
                 resolved: &self.resolved,
                 layout: &self.layout,
                 focused: self.focused,
+                color_scheme: self.color_scheme,
                 scrolls: &self.scrolls,
                 editors: &self.editors,
                 rich_editors: &self.rich_editors,
@@ -4830,6 +5009,7 @@ impl Ui {
 fn rich_text_to_editor_spans(
     rich: &RichText,
     base: &spes_text::TextFormat,
+    scheme: ColorScheme,
 ) -> Vec<(String, spes_text::TextFormat)> {
     let chars: Vec<char> = rich.text().chars().collect();
     let mut spans = Vec::new();
@@ -4853,9 +5033,10 @@ fn rich_text_to_editor_spans(
         let text: String = chars[cursor..end].iter().collect();
         let format = match active {
             Some(span) => {
-                let patch = spes_document::text_style_patch_from_properties(&span.style);
+                let mut patch = spes_document::text_style_patch_from_properties(&span.style);
+                patch.resolve_color_scheme(scheme);
                 let mut format = base.clone();
-                text_format_patch(&patch).apply(&mut format);
+                text_format_patch(&patch, scheme).apply(&mut format);
                 format
             }
             None => base.clone(),
@@ -5151,7 +5332,10 @@ fn node_dependencies(node: &spes_document::Node) -> Vec<Path> {
     dependencies
 }
 
-fn text_format_patch(patch: &spes_document::TextStylePatch) -> spes_text::TextFormatPatch {
+fn text_format_patch(
+    patch: &spes_document::TextStylePatch,
+    scheme: ColorScheme,
+) -> spes_text::TextFormatPatch {
     spes_text::TextFormatPatch {
         family: patch.family.clone(),
         size: patch.size,
@@ -5199,8 +5383,8 @@ fn text_format_patch(patch: &spes_document::TextStylePatch) -> spes_text::TextFo
                 strikethrough: decoration.strikethrough,
                 overline: decoration.overline,
             }),
-        decoration_color: patch.decoration_color,
-        color: patch.color,
+        decoration_color: patch.decoration_color.map(|color| color.resolve(scheme)),
+        color: patch.color.map(|color| color.resolve(scheme)),
         letter_spacing: patch.letter_spacing,
         word_spacing: patch.word_spacing,
     }

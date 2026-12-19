@@ -40,7 +40,7 @@ spellbook = "0.4"
 slotmap = "1"
 swash = "0.2"
 time = { version = "0.3.55", default-features = false, features = ["std"] }
-taffy = { version = "0.17", default-features = false, features = ["std", "taffy_tree", "flexbox", "flexbox_balance", "grid", "block_layout", "float_layout", "content_size"] }
+taffy = { version = "0.17", default-features = false, features = ["std", "taffy_tree", "flexbox", "flexbox_balance", "grid", "block_layout", "float_layout", "content_size", "detailed_layout_info"] }
 toml = "1"
 tray-icon = { version = "0.28", default-features = false }
 unicode-segmentation = "1"

@@ -8,7 +8,7 @@ use crate::node::{
 use crate::query::SizeQuery;
 use crate::style::{
     Align, Dimension, Direction, Display, GridAutoFlow, GridTrack, GridTrackBreadth, Insets,
-    Justify, Overflow, Position, Role, StateStyles, Style,
+    Justify, Overflow, Position, Role, StateStyles, Style, ViewTransitionSpec,
 };
 use crate::theme::ThemeSet;
 use crate::timer::TimerSpec;
@@ -86,6 +86,7 @@ pub struct Document {
     catalog: Catalog,
     computed: Vec<Computed>,
     timers: BTreeMap<String, TimerSpec>,
+    view_transition: ViewTransitionSpec,
 }
 
 impl Document {
@@ -113,6 +114,7 @@ impl Document {
             catalog: Catalog::default(),
             computed: Vec::new(),
             timers: BTreeMap::new(),
+            view_transition: ViewTransitionSpec::default(),
         };
         document.register_name(root_id);
         document
@@ -144,6 +146,14 @@ impl Document {
 
     pub fn timer(&self, name: &str) -> Option<&TimerSpec> {
         self.timers.get(name)
+    }
+
+    pub fn view_transition(&self) -> ViewTransitionSpec {
+        self.view_transition
+    }
+
+    pub fn set_view_transition(&mut self, view_transition: ViewTransitionSpec) {
+        self.view_transition = view_transition;
     }
 
     pub fn theme(&self) -> &ThemeSet {

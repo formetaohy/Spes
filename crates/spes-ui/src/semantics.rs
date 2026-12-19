@@ -9,7 +9,7 @@ use spes_geometry::{Point, Rect, Size, Transform};
 use spes_layout::LayoutEngine;
 use spes_text::{
     RichDocumentLayout, RichOutlineKind, RichTextEditor, TextEditor, TextEngine, TextFormat,
-    TextRunFragment, layout_rich_document, layout_text_accessibility, rich_semantic_text,
+    TextRunFragment, layout_text_accessibility, rich_semantic_text,
 };
 use std::collections::{HashMap, HashSet};
 use std::ops::Range;
@@ -247,6 +247,7 @@ struct Builder<'a> {
     select: Option<SelectSemantics>,
     date: Option<DateSemantics>,
     popup_kinds: HashMap<NodeId, PopupKind>,
+    color_scheme: spes_document::ColorScheme,
     nodes: Vec<SemanticsNode>,
 }
 
@@ -256,6 +257,7 @@ pub struct SemanticsInput<'a> {
     pub resolved: &'a HashMap<NodeId, ResolvedNode>,
     pub layout: &'a LayoutEngine,
     pub focused: Option<NodeId>,
+    pub color_scheme: spes_document::ColorScheme,
     pub scrolls: &'a HashMap<NodeId, ScrollState>,
     pub editors: &'a HashMap<NodeId, TextEditor>,
     pub rich_editors: &'a HashMap<NodeId, RichTextEditor>,
@@ -310,6 +312,7 @@ pub fn build(input: SemanticsInput<'_>, text: &mut TextEngine) -> Semantics {
         resolved,
         layout,
         focused,
+        color_scheme,
         scrolls,
         editors,
         rich_editors,
@@ -347,6 +350,7 @@ pub fn build(input: SemanticsInput<'_>, text: &mut TextEngine) -> Semantics {
         select,
         date,
         popup_kinds,
+        color_scheme,
         nodes: Vec::new(),
     };
     let root = builder
@@ -1089,8 +1093,15 @@ impl Builder<'_> {
             - value.style.padding.horizontal())
         .max(1.0);
         let transform = self.layout.transform(id);
-        let rich_layout =
-            rich_document.map(|document| layout_rich_document(self.text, document, &base, width));
+        let rich_layout = rich_document.map(|document| {
+            spes_text::layout_rich_document_with_scheme(
+                self.text,
+                document,
+                &base,
+                width,
+                self.color_scheme,
+            )
+        });
         if let Some(layout) = &rich_layout
             && !hidden
             && !collapsed

@@ -1,11 +1,53 @@
 mod css;
 
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum ColorScheme {
+    #[default]
+    Light,
+    Dark,
+}
+
+impl ColorScheme {
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Light => "light",
+            Self::Dark => "dark",
+        }
+    }
+
+    pub fn toggled(self) -> Self {
+        match self {
+            Self::Light => Self::Dark,
+            Self::Dark => Self::Light,
+        }
+    }
+
+    pub fn parse(name: &str) -> Self {
+        match name {
+            "light" => Self::Light,
+            "dark" => Self::Dark,
+            other => panic!("unknown color scheme {other:?}"),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
 pub struct Color {
     pub r: f32,
     pub g: f32,
     pub b: f32,
     pub a: f32,
+    dark: Option<[f32; 4]>,
+}
+
+impl PartialEq for Color {
+    fn eq(&self, other: &Self) -> bool {
+        self.r == other.r
+            && self.g == other.g
+            && self.b == other.b
+            && self.a == other.a
+            && self.dark == other.dark
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -169,16 +211,56 @@ impl Color {
     pub const WHITE: Self = Self::linear(1.0, 1.0, 1.0, 1.0);
 
     pub const fn linear(r: f32, g: f32, b: f32, a: f32) -> Self {
-        Self { r, g, b, a }
+        Self {
+            r,
+            g,
+            b,
+            a,
+            dark: None,
+        }
     }
 
     pub fn srgb(r: f32, g: f32, b: f32, a: f32) -> Self {
-        Self {
-            r: srgb_to_linear_channel(r),
-            g: srgb_to_linear_channel(g),
-            b: srgb_to_linear_channel(b),
+        Self::linear(
+            srgb_to_linear_channel(r),
+            srgb_to_linear_channel(g),
+            srgb_to_linear_channel(b),
             a,
+        )
+    }
+
+    pub fn from_pair(light: Self, dark: Self) -> Self {
+        let light = light.resolve(ColorScheme::Light);
+        let dark = dark.resolve(ColorScheme::Dark);
+        if light == dark {
+            return light;
         }
+        Self {
+            r: light.r,
+            g: light.g,
+            b: light.b,
+            a: light.a,
+            dark: Some([dark.r, dark.g, dark.b, dark.a]),
+        }
+    }
+
+    pub fn is_scheme_dependent(self) -> bool {
+        self.dark.is_some()
+    }
+
+    pub fn resolve(self, scheme: ColorScheme) -> Self {
+        match (scheme, self.dark) {
+            (ColorScheme::Dark, Some([r, g, b, a])) => Self::linear(r, g, b, a),
+            _ => Self::linear(self.r, self.g, self.b, self.a),
+        }
+    }
+
+    pub fn parse_with_scheme(text: &str, scheme: ColorScheme) -> Self {
+        css::parse_with_scheme(text, scheme).unwrap_or_else(|| panic!("invalid CSS color {text:?}"))
+    }
+
+    pub fn try_parse_with_scheme(text: &str, scheme: ColorScheme) -> Option<Self> {
+        css::parse_with_scheme(text, scheme)
     }
 
     pub fn from_rgba8(r: u8, g: u8, b: u8, a: u8) -> Self {
@@ -248,16 +330,39 @@ impl Color {
     }
 
     pub const fn with_alpha(self, a: f32) -> Self {
-        Self { a, ..self }
+        Self {
+            a,
+            dark: match self.dark {
+                Some([r, g, b, _]) => Some([r, g, b, a]),
+                None => None,
+            },
+            ..self
+        }
     }
 
     pub fn lerp(self, other: Self, t: f32) -> Self {
-        Self {
-            r: self.r + (other.r - self.r) * t,
-            g: self.g + (other.g - self.g) * t,
-            b: self.b + (other.b - self.b) * t,
-            a: self.a + (other.a - self.a) * t,
+        let mix = |a: [f32; 4], b: [f32; 4]| -> [f32; 4] {
+            [
+                a[0] + (b[0] - a[0]) * t,
+                a[1] + (b[1] - a[1]) * t,
+                a[2] + (b[2] - a[2]) * t,
+                a[3] + (b[3] - a[3]) * t,
+            ]
+        };
+        let light = mix(
+            [self.r, self.g, self.b, self.a],
+            [other.r, other.g, other.b, other.a],
+        );
+        if self.dark.is_none() && other.dark.is_none() {
+            return Self::linear(light[0], light[1], light[2], light[3]);
         }
+        let self_dark = self.dark.unwrap_or([self.r, self.g, self.b, self.a]);
+        let other_dark = other.dark.unwrap_or([other.r, other.g, other.b, other.a]);
+        let dark = mix(self_dark, other_dark);
+        Self::from_pair(
+            Self::linear(light[0], light[1], light[2], light[3]),
+            Self::linear(dark[0], dark[1], dark[2], dark[3]),
+        )
     }
 }
 

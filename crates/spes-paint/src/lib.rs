@@ -1,5 +1,5 @@
 use bytemuck::{Pod, Zeroable};
-use spes_color::Color;
+use spes_color::{Color, ColorScheme};
 use spes_document::{
     BackgroundLayer, BlendMode, BorderColors, BorderStyle, BorderStyles, BoxShadow, Display,
     Document, FilterMatrix, Gradient, GradientDirection, GradientKind, ImageBackground, ImageFit,
@@ -11,7 +11,7 @@ use spes_image::{AtlasImage, ImageAtlas, ImageIntrinsic, ImageStore};
 use spes_layout::{LayoutEngine, text_format, text_format_with_patch};
 use spes_text::{
     GlyphAtlas, GlyphKey, RichTextEditor, ShapedGlyph, ShapedText, SpellingIssue, TextEditor,
-    TextEngine, TextFormat, layout_rich_document,
+    TextEngine, TextFormat, layout_rich_document_with_scheme,
 };
 use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
@@ -208,6 +208,145 @@ impl Scene {
         self.markers = markers;
     }
 
+    pub fn crossfade(old: &Scene, new: &Scene, progress: f32) -> Scene {
+        let progress = progress.clamp(0.0, 1.0);
+        if progress <= 0.0 {
+            return old.clone();
+        }
+        if progress >= 1.0 || old.layers.is_empty() {
+            return new.clone();
+        }
+        if new.layers.is_empty() {
+            return old.clone();
+        }
+        let mut scene = Scene::new();
+        let viewport_clip = new.clips.first().copied().unwrap_or(ClipData {
+            rect: new.layers[0].clip_bounds.as_array(),
+            radii: [0.0; 4],
+            inverse: [1.0, 0.0, 0.0, 1.0],
+            inverse_translate: [0.0; 4],
+            parent: u32::MAX,
+            shape_kind: 0,
+            path_first: 0,
+            path_count: 0,
+        });
+        let viewport = Rect::new(
+            viewport_clip.rect[0],
+            viewport_clip.rect[1],
+            viewport_clip.rect[2],
+            viewport_clip.rect[3],
+        );
+        let root = new.layers[0].clone();
+        scene.layers.push(SceneLayer {
+            clip_index: 0,
+            clip_bounds: viewport,
+            opacity: 1.0,
+            blur: 0.0,
+            filter: FilterMatrix::IDENTITY,
+            blend: BlendMode::Normal,
+            backdrop: None,
+            mask: None,
+            items: Vec::new(),
+            content_bounds: root.content_bounds,
+            bounds: root.bounds,
+        });
+        scene.clips.push(viewport_clip);
+        let old_layers = old.layers.len() as u32;
+        let new_layer_offset = 1 + old_layers;
+        let old_clips = old.clips.len() as u32;
+        let old_path_len = old.path_edges.len() as u32;
+        let old_instance_len = old.instances.len() as u32;
+        let old_batch_len = old.batches.len() as u32;
+        let old_gradient_len = old.gradients.len() as u32;
+        scene.path_edges.extend_from_slice(&old.path_edges);
+        scene.clips.extend_from_slice(&old.clips[1..]);
+        scene.gradients.extend_from_slice(&old.gradients);
+        scene.gradient_stops.extend_from_slice(&old.gradient_stops);
+        scene.instances.extend_from_slice(&old.instances);
+        scene.batches.extend_from_slice(&old.batches);
+        for (index, layer) in old.layers.iter().enumerate() {
+            let mut layer = layer.clone();
+            if index == 0 {
+                layer.opacity *= 1.0 - progress;
+            }
+            layer.items = layer
+                .items
+                .into_iter()
+                .map(|item| match item {
+                    LayerItem::Draw(batch) => LayerItem::Draw(batch),
+                    LayerItem::Layer(child) => LayerItem::Layer(1 + child),
+                })
+                .collect();
+            scene.layers.push(layer);
+        }
+        let new_clip_map =
+            |index: u32| -> u32 { if index == 0 { 0 } else { old_clips + index - 1 } };
+        scene.path_edges.extend_from_slice(&new.path_edges);
+        for clip in new.clips.iter().skip(1) {
+            let mut clip = *clip;
+            if clip.parent != u32::MAX {
+                clip.parent = new_clip_map(clip.parent);
+            }
+            if clip.path_count > 0 {
+                clip.path_first += old_path_len;
+            }
+            scene.clips.push(clip);
+        }
+        let new_stop_offset = scene.gradient_stops.len() as u32;
+        for gradient in &new.gradients {
+            let mut gradient = *gradient;
+            gradient.first_stop += new_stop_offset;
+            scene.gradients.push(gradient);
+        }
+        scene.gradient_stops.extend_from_slice(&new.gradient_stops);
+        let new_gradient_offset = old_gradient_len;
+        let new_batch_offset = old_batch_len;
+        let batch_base = old_instance_len;
+        for instance in &new.instances {
+            let mut instance = *instance;
+            instance.clip_index = new_clip_map(instance.clip_index);
+            if instance.gradient > 0 {
+                instance.gradient += new_gradient_offset;
+            }
+            if instance.border_gradient > 0 {
+                instance.border_gradient += new_gradient_offset;
+            }
+            if instance.path_count > 0 {
+                instance.path_first += old_path_len;
+            }
+            scene.instances.push(instance);
+        }
+        for batch in &new.batches {
+            let mut batch = *batch;
+            batch.first += batch_base;
+            scene.batches.push(batch);
+        }
+        for (index, layer) in new.layers.iter().enumerate() {
+            let mut layer = layer.clone();
+            layer.clip_index = new_clip_map(layer.clip_index);
+            if index == 0 {
+                layer.opacity *= progress;
+            }
+            layer.items = layer
+                .items
+                .into_iter()
+                .map(|item| match item {
+                    LayerItem::Draw(batch) => LayerItem::Draw(batch + new_batch_offset),
+                    LayerItem::Layer(child) => LayerItem::Layer(new_layer_offset + child),
+                })
+                .collect();
+            scene.layers.push(layer);
+        }
+        scene.markers = new.markers.clone();
+        scene.image_names = old.image_names.union(&new.image_names).cloned().collect();
+        scene.layers[0].items.push(LayerItem::Layer(1));
+        scene.layers[0]
+            .items
+            .push(LayerItem::Layer(new_layer_offset));
+        scene.finalize_bounds(viewport);
+        scene
+    }
+
     pub fn is_empty(&self) -> bool {
         self.instances.is_empty()
     }
@@ -374,6 +513,7 @@ pub struct PaintInput<'a> {
     pub images: &'a mut ImageStore,
     pub image_atlas: &'a mut ImageAtlas,
     pub image_frames: &'a HashMap<String, u32>,
+    pub color_scheme: ColorScheme,
     pub scale: f32,
     pub viewport: Size,
 }
@@ -516,6 +656,7 @@ impl ScenePainter {
             images,
             image_atlas,
             image_frames,
+            color_scheme,
             scale,
             viewport,
         } = input;
@@ -542,6 +683,7 @@ impl ScenePainter {
             images,
             image_atlas,
             image_frames,
+            color_scheme,
             scale,
             viewport,
             scene: Scene::new(),
@@ -589,6 +731,7 @@ struct Assembler<'a> {
     images: &'a mut ImageStore,
     image_atlas: &'a mut ImageAtlas,
     image_frames: &'a HashMap<String, u32>,
+    color_scheme: ColorScheme,
     scale: f32,
     viewport: Size,
     scene: Scene,
@@ -638,7 +781,13 @@ impl Assembler<'_> {
                 .rich_editors
                 .get(&id)
                 .map_or(document, RichTextEditor::document);
-            let layout = layout_rich_document(self.text, display, &format, width);
+            let layout = layout_rich_document_with_scheme(
+                self.text,
+                display,
+                &format,
+                width,
+                self.color_scheme,
+            );
             for issue in issues {
                 rects.extend(spes_text::rich_spelling_range_rects(
                     self.text,
@@ -687,7 +836,13 @@ impl Assembler<'_> {
                 .rich_editors
                 .get(&id)
                 .map_or(document, RichTextEditor::document);
-            let layout = layout_rich_document(self.text, display, &format, width);
+            let layout = layout_rich_document_with_scheme(
+                self.text,
+                display,
+                &format,
+                width,
+                self.color_scheme,
+            );
             for (index, matched) in highlight.matches.iter().enumerate() {
                 let current = highlight.current == Some(index);
                 rects.extend(
@@ -953,6 +1108,7 @@ impl Assembler<'_> {
                     images: self.images,
                     image_atlas: self.image_atlas,
                     image_frames: self.image_frames,
+                    color_scheme: self.color_scheme,
                 }));
                 self.fragments.insert(id, Rc::clone(&fragment));
                 fragment
@@ -1232,6 +1388,7 @@ struct FragmentBuildInput<'a> {
     images: &'a mut ImageStore,
     image_atlas: &'a mut ImageAtlas,
     image_frames: &'a HashMap<String, u32>,
+    color_scheme: ColorScheme,
 }
 
 fn build_fragment(input: FragmentBuildInput<'_>) -> NodeFragment {
@@ -1253,6 +1410,7 @@ fn build_fragment(input: FragmentBuildInput<'_>) -> NodeFragment {
         images,
         image_atlas,
         image_frames,
+        color_scheme,
     } = input;
     let node = document.node(node_id);
     let style = &resolved.style;
@@ -1338,6 +1496,7 @@ fn build_fragment(input: FragmentBuildInput<'_>) -> NodeFragment {
         images,
         image_atlas,
         image_frames,
+        color_scheme,
         scale,
         outer: Vec::new(),
         inner: Vec::new(),
@@ -1509,8 +1668,13 @@ fn build_fragment(input: FragmentBuildInput<'_>) -> NodeFragment {
                 .as_deref()
                 .map_or(document, RichTextEditor::document);
             let scroll = rich_editor.as_deref().map_or(0.0, RichTextEditor::scroll_y);
-            let layout =
-                layout_rich_document(builder.text, display, &base, content_rect.size.width);
+            let layout = layout_rich_document_with_scheme(
+                builder.text,
+                display,
+                &base,
+                content_rect.size.width,
+                builder.color_scheme,
+            );
             let placeholder = resolved.placeholder.as_deref().unwrap_or("");
             let show_placeholder = display.plain_text().is_empty()
                 && !placeholder.is_empty()
@@ -1778,6 +1942,7 @@ struct FragmentBuilder<'a> {
     images: &'a mut ImageStore,
     image_atlas: &'a mut ImageAtlas,
     image_frames: &'a HashMap<String, u32>,
+    color_scheme: ColorScheme,
     scale: f32,
     outer: Vec<DrawOp>,
     inner: Vec<DrawOp>,
@@ -2758,6 +2923,7 @@ mod tests {
             images: &mut images,
             image_atlas: &mut image_atlas,
             image_frames: &HashMap::new(),
+            color_scheme: ColorScheme::Light,
             scale: 1.0,
             viewport: Size::new(width, height),
         })
@@ -2819,6 +2985,7 @@ mod tests {
             images: &mut images,
             image_atlas: &mut image_atlas,
             image_frames: &HashMap::new(),
+            color_scheme: ColorScheme::Light,
             scale: 1.0,
             viewport: Size::new(200.0, 100.0),
         })
@@ -3060,6 +3227,7 @@ mod tests {
             images: &mut images,
             image_atlas: &mut image_atlas,
             image_frames: &HashMap::new(),
+            color_scheme: ColorScheme::Light,
             scale: 1.0,
             viewport: Size::new(200.0, 100.0),
         })
@@ -3200,6 +3368,7 @@ mod tests {
                 images: &mut self.images,
                 image_atlas: &mut self.image_atlas,
                 image_frames: &HashMap::new(),
+                color_scheme: ColorScheme::Light,
                 scale: 1.0,
                 viewport: Size::new(220.0, 140.0),
             })
@@ -3228,6 +3397,7 @@ mod tests {
             images: &mut images,
             image_atlas: &mut ImageAtlas::new(256),
             image_frames: &HashMap::new(),
+            color_scheme: ColorScheme::Light,
             scale: 1.0,
             viewport: Size::new(220.0, 140.0),
         })
@@ -3511,6 +3681,7 @@ mod tests {
             images: &mut images,
             image_atlas: &mut image_atlas,
             image_frames: &HashMap::new(),
+            color_scheme: ColorScheme::Light,
             scale: 1.0,
             viewport: Size::new(100.0, 100.0),
         })
@@ -3530,5 +3701,83 @@ mod tests {
             .expect("marker background is painted");
         assert_eq!(marker.bounds, [0.0, -10.0, 20.0, 20.0]);
         assert_ne!(marker.clip_index, 0);
+    }
+
+    #[test]
+    fn crossfade_merges_snapshots_with_remapped_resources() {
+        let paint = |color: &str, radius: &str| {
+            let source = format!(
+                r##"
+                [ui]
+                width = 120
+                height = 80
+                background = "#000000"
+
+                [[ui.children]]
+                name = "clipped"
+                width = 80
+                height = 60
+                overflow = "hidden"
+                radius = {radius}
+                background = {{ from = "#ff0000", to = "#0000ff", direction = "horizontal" }}
+                box_shadow = {{ x = 4, y = 4, blur = 8, color = "#11223380" }}
+
+                [[ui.children.children]]
+                name = "inner"
+                width = 40
+                height = 30
+                opacity = 0.5
+                background = "{color}"
+                mask = {{ from = "#ffffffff", to = "#00000000", direction = "vertical" }}
+                "##
+            );
+            let (scene, _) = paint_document(&source, 120.0, 80.0, |_| {});
+            scene
+        };
+        let old = paint("#ff0000", "12");
+        let new = paint("#00ff00", "0");
+        let merged = Scene::crossfade(&old, &new, 0.5);
+        assert!(merged.layers().len() > old.layers().len());
+        assert_eq!(
+            merged.instances().len(),
+            old.instances().len() + new.instances().len()
+        );
+        for instance in merged.instances() {
+            assert!((instance.clip_index as usize) < merged.clips().len());
+            assert!(
+                instance.gradient == 0 || (instance.gradient as usize) <= merged.gradients().len()
+            );
+            assert!(
+                instance.border_gradient == 0
+                    || (instance.border_gradient as usize) <= merged.gradients().len()
+            );
+        }
+        for clip in merged.clips() {
+            assert!(clip.parent == u32::MAX || (clip.parent as usize) < merged.clips().len());
+            if clip.path_count > 0 {
+                assert!((clip.path_first + clip.path_count) as usize <= merged.path_edges().len());
+            }
+        }
+        for layer in merged.layers() {
+            assert!((layer.clip_index as usize) < merged.clips().len());
+            for item in &layer.items {
+                match item {
+                    LayerItem::Draw(batch) => assert!((*batch as usize) < merged.batches().len()),
+                    LayerItem::Layer(child) => assert!((*child as usize) < merged.layers().len()),
+                }
+            }
+        }
+        for batch in merged.batches() {
+            assert!((batch.first + batch.count) as usize <= merged.instances().len());
+        }
+        assert!(!merged.layers()[1].items.is_empty());
+        assert_eq!(
+            Scene::crossfade(&old, &new, 0.0).instances().len(),
+            old.instances().len()
+        );
+        assert_eq!(
+            Scene::crossfade(&old, &new, 1.0).instances().len(),
+            new.instances().len()
+        );
     }
 }

@@ -1,36 +1,7 @@
 use spes_data::Value;
 use std::collections::BTreeMap;
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
-pub enum ColorScheme {
-    #[default]
-    Light,
-    Dark,
-}
-
-impl ColorScheme {
-    pub fn name(self) -> &'static str {
-        match self {
-            Self::Light => "light",
-            Self::Dark => "dark",
-        }
-    }
-
-    pub fn toggled(self) -> Self {
-        match self {
-            Self::Light => Self::Dark,
-            Self::Dark => Self::Light,
-        }
-    }
-
-    pub fn parse(name: &str) -> Self {
-        match name {
-            "light" => Self::Light,
-            "dark" => Self::Dark,
-            other => panic!("unknown color scheme {other:?}"),
-        }
-    }
-}
+pub use spes_color::ColorScheme;
 
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct ThemeSet {

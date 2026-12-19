@@ -1,5 +1,5 @@
 use spes_color::Color;
-use spes_data::Path;
+use spes_data::{Path, Value};
 use spes_document::{ColorScheme, CursorStyle, ResolvedMenuEntry, parse_document};
 use spes_geometry::{Point, Size};
 use spes_image::{ImageData, ImageSource};
@@ -42,12 +42,20 @@ resizable = true
 always_on_top = false
 on_close = "close_guard"
 
+[view_transition]
+duration_ms = 800
+easing = "linear"
+
 [data]
 count = 0
 dropped = false
 draft = "Hello world"
 close_guarded = false
 timer_count = 0
+field_text = "Hi"
+card_left = 520
+panel_open = true
+panel_opacity = 1.0
 
 [data.note]
 blocks = [
@@ -286,6 +294,99 @@ background = "#112233"
 name = "grid_main"
 grid_area = "main"
 background = "color-mix(in srgb, #ff0000, #0000ff)"
+
+[[ui.children]]
+name = "scheme_swatch"
+position = "absolute"
+left = 520
+top = 64
+width = 24
+height = 24
+background = "light-dark(#ff0000, #0000ff)"
+
+[[ui.children]]
+name = "hdr_swatch"
+position = "absolute"
+left = 548
+top = 64
+width = 24
+height = 24
+background = "color(rec2100-pq 0.58069 0.58069 0.58069)"
+
+[[ui.children]]
+name = "missing_swatch"
+position = "absolute"
+left = 576
+top = 64
+width = 24
+height = 24
+background = "color-mix(in srgb, rgb(none 255 0), rgb(255 none 0))"
+
+[[ui.children]]
+name = "subgrid_parent"
+position = "absolute"
+left = 520
+top = 100
+width = 160
+height = 40
+display = "grid"
+grid_template_columns = ["40", "1fr"]
+grid_template_rows = ["20", "20"]
+column_gap = 8
+
+[[ui.children.children]]
+name = "subgrid_wrap"
+grid_column = "1 / 3"
+grid_row = "1 / 3"
+display = "grid"
+grid_template_columns = "subgrid"
+grid_template_rows = "subgrid"
+
+[[ui.children.children.children]]
+name = "subgrid_a"
+grid_column = "1"
+grid_row = "1"
+background = "#112233"
+
+[[ui.children.children.children]]
+name = "subgrid_b"
+grid_column = "2"
+grid_row = "2"
+background = "#334455"
+
+[[ui.children]]
+name = "field_probe"
+role = "text_input"
+text = "{field_text}"
+field_sizing = "content"
+position = "absolute"
+left = 520
+top = 150
+font_size = 14
+
+[[ui.children]]
+name = "entry_panel"
+position = "absolute"
+left = 520
+top = 190
+width = 40
+height = 24
+background = "#445566"
+visible = "{panel_open}"
+opacity = "{panel_opacity}"
+transition = { duration_ms = 100, easing = "linear", allow_discrete = true }
+starting_style = { opacity = 0.0, translate_y = 8.0 }
+
+[[ui.children]]
+name = "view_card"
+position = "absolute"
+left = "{card_left}"
+top = 230
+width = 30
+height = 20
+background = "#abcdef"
+view_transition_name = "card"
+pointer = true
 "##;
 
 const UPDATED_MENUS: &str = r##"
@@ -1659,6 +1760,7 @@ impl Automation {
         self.run_rich_checks(view);
         self.run_drag_checks(view, context);
         self.run_system_checks(view, context);
+        self.run_view_transition_check(view);
         if self.clipboard_available {
             self.start_clipboard_round_trip(view, context);
         }
@@ -1695,31 +1797,150 @@ impl Automation {
     }
 
     fn run_modern_style_checks(&mut self, view: ViewId) {
-        let (layout_ok, header_ok, main_ok) = {
-            let slot = self.views.get(&view).expect("the main view exists");
-            let name = |name: &str| {
-                slot.ui
-                    .document()
+        let (
+            layout_ok,
+            header_ok,
+            main_ok,
+            scheme_ok,
+            hdr_ok,
+            missing_ok,
+            subgrid_ok,
+            field_sizing_ok,
+            discrete_ok,
+        ) = {
+            let slot = self.views.get_mut(&view).expect("the main view exists");
+            let name = |ui: &Ui, name: &str| {
+                ui.document()
                     .find(name)
                     .unwrap_or_else(|| panic!("the modern style node {name:?} exists"))
             };
-            let header = slot.ui.rect(name("grid_header")).copied();
-            let sidebar = slot.ui.rect(name("grid_sidebar")).copied();
-            let main = slot.ui.rect(name("grid_main")).copied();
+            let header = slot.ui.rect(name(&slot.ui, "grid_header")).copied();
+            let sidebar = slot.ui.rect(name(&slot.ui, "grid_sidebar")).copied();
+            let main = slot.ui.rect(name(&slot.ui, "grid_main")).copied();
             let header_color = slot
                 .ui
-                .resolved(name("grid_header"))
+                .resolved(name(&slot.ui, "grid_header"))
                 .and_then(|resolved| resolved.style.background.solid_color());
             let main_color = slot
                 .ui
-                .resolved(name("grid_main"))
+                .resolved(name(&slot.ui, "grid_main"))
                 .and_then(|resolved| resolved.style.background.solid_color());
+            let layout_ok = header == Some(spes_geometry::Rect::new(300.0, 64.0, 200.0, 20.0))
+                && sidebar == Some(spes_geometry::Rect::new(300.0, 84.0, 60.0, 40.0))
+                && main == Some(spes_geometry::Rect::new(360.0, 84.0, 140.0, 40.0));
+            let original_scheme = slot.ui.color_scheme();
+            let swatch = name(&slot.ui, "scheme_swatch");
+            slot.ui.set_color_scheme(ColorScheme::Light);
+            let light_color = slot
+                .ui
+                .resolved(swatch)
+                .and_then(|resolved| resolved.style.background.solid_color());
+            slot.ui.set_color_scheme(ColorScheme::Dark);
+            let dark_color = slot
+                .ui
+                .resolved(swatch)
+                .and_then(|resolved| resolved.style.background.solid_color());
+            slot.ui.set_color_scheme(original_scheme);
+            let scheme_ok = light_color == Some(Color::parse("#ff0000"))
+                && dark_color == Some(Color::parse("#0000ff"));
+            let hdr_color = slot
+                .ui
+                .resolved(name(&slot.ui, "hdr_swatch"))
+                .and_then(|resolved| resolved.style.background.solid_color());
+            let hdr_ok = hdr_color.is_some_and(|color| {
+                (color.r - 1.0).abs() < 0.01
+                    && (color.g - 1.0).abs() < 0.01
+                    && (color.b - 1.0).abs() < 0.01
+            });
+            let missing_color = slot
+                .ui
+                .resolved(name(&slot.ui, "missing_swatch"))
+                .and_then(|resolved| resolved.style.background.solid_color());
+            let missing_ok = missing_color
+                .is_some_and(|color| color.r > 0.99 && color.g > 0.99 && color.b < 0.01);
+            let subgrid_rect = slot.ui.rect(name(&slot.ui, "subgrid_b")).copied();
+            let subgrid_ok =
+                subgrid_rect == Some(spes_geometry::Rect::new(568.0, 120.0, 112.0, 20.0));
+            let field = name(&slot.ui, "field_probe");
+            let initial_field = slot.ui.rect(field).copied();
+            slot.ui.store_mut().set(
+                &Path::parse("field_text"),
+                Value::Text("A much longer field".into()),
+            );
+            slot.ui.update();
+            let grown_field = slot.ui.rect(field).copied();
+            let field_sizing_ok = initial_field.is_some_and(|rect| rect.size.width > 0.0)
+                && grown_field.is_some_and(|rect| {
+                    initial_field.is_some_and(|initial| rect.size.width > initial.size.width + 20.0)
+                });
+            slot.ui
+                .store_mut()
+                .set(&Path::parse("field_text"), Value::Text("Hi".into()));
+            slot.ui.update();
+
+            slot.ui.advance(0.2);
+            let panel = name(&slot.ui, "entry_panel");
+            let settled = slot.ui.resolved(panel).is_some_and(|resolved| {
+                resolved.visible
+                    && (resolved.style.opacity - 1.0).abs() < 1e-3
+                    && resolved.style.translate_y.abs() < 1e-3
+            });
+            slot.ui
+                .store_mut()
+                .set(&Path::parse("panel_open"), Value::Bool(false));
+            slot.ui
+                .store_mut()
+                .set(&Path::parse("panel_opacity"), Value::Float(0.0));
+            slot.ui.update();
+            let exiting_visible = slot
+                .ui
+                .resolved(panel)
+                .is_some_and(|resolved| resolved.visible);
+            slot.ui.advance(0.05);
+            let mid_exit = slot.ui.resolved(panel).is_some_and(|resolved| {
+                resolved.visible && resolved.style.opacity > 0.35 && resolved.style.opacity < 0.65
+            });
+            slot.ui.advance(0.06);
+            let hidden = slot
+                .ui
+                .resolved(panel)
+                .is_some_and(|resolved| !resolved.visible);
+            slot.ui
+                .store_mut()
+                .set(&Path::parse("panel_open"), Value::Bool(true));
+            slot.ui
+                .store_mut()
+                .set(&Path::parse("panel_opacity"), Value::Float(1.0));
+            slot.ui.update();
+            let entering = slot.ui.resolved(panel).is_some_and(|resolved| {
+                resolved.visible && resolved.style.opacity < 0.2 && resolved.style.translate_y > 6.0
+            });
+            slot.ui.advance(0.05);
+            let mid_entry = slot.ui.resolved(panel).is_some_and(|resolved| {
+                resolved.visible && resolved.style.opacity > 0.35 && resolved.style.opacity < 0.65
+            });
+            slot.ui.advance(0.06);
+            let entered = slot.ui.resolved(panel).is_some_and(|resolved| {
+                resolved.visible
+                    && (resolved.style.opacity - 1.0).abs() < 1e-3
+                    && resolved.style.translate_y.abs() < 1e-3
+            });
             (
-                header == Some(spes_geometry::Rect::new(300.0, 64.0, 200.0, 20.0))
-                    && sidebar == Some(spes_geometry::Rect::new(300.0, 84.0, 60.0, 40.0))
-                    && main == Some(spes_geometry::Rect::new(360.0, 84.0, 140.0, 40.0)),
+                layout_ok,
                 header_color == Some(Color::parse("oklch(70% 0.15 180)")),
                 main_color == Some(Color::parse("color-mix(in srgb, #ff0000, #0000ff)")),
+                scheme_ok,
+                hdr_ok,
+                missing_ok,
+                subgrid_ok,
+                field_sizing_ok,
+                settled
+                    && exiting_visible
+                    && mid_exit
+                    && hidden
+                    && entering
+                    && mid_entry
+                    && entered,
             )
         };
         self.check(
@@ -1733,6 +1954,94 @@ impl Automation {
         self.check(
             main_ok,
             "the live window resolves color-mix values in node styles",
+        );
+        self.check(
+            scheme_ok,
+            "the live window resolves light-dark colors against the active color scheme",
+        );
+        self.check(
+            hdr_ok,
+            "the live window resolves rec2100 HDR colors in node styles",
+        );
+        self.check(
+            missing_ok,
+            "the live window resolves color-mix missing components in node styles",
+        );
+        self.check(
+            subgrid_ok,
+            "the live window shares parent grid tracks with a subgrid item",
+        );
+        self.check(
+            field_sizing_ok,
+            "the live window sizes a field-sizing content input to its value",
+        );
+        self.check(
+            discrete_ok,
+            "the live window animates entry and exit with allow_discrete transitions",
+        );
+    }
+
+    fn run_view_transition_check(&mut self, view: ViewId) {
+        let (started, active, progress_ok, deferred_ok, merged_ok, moved_ok) = {
+            let slot = self.views.get_mut(&view).expect("the main view exists");
+            let card = slot
+                .ui
+                .document()
+                .find("view_card")
+                .expect("the view transition card exists");
+            let before = slot.ui.scene().instances().len();
+            let x0 = slot.ui.rect(card).map(|rect| rect.origin.x);
+            let started = slot.ui.start_view_transition();
+            slot.ui
+                .store_mut()
+                .set(&Path::parse("card_left"), Value::Int(600));
+            slot.ui.update();
+            let active = slot.ui.view_transition_active();
+            let deferred_ok = x0 == Some(520.0)
+                && slot
+                    .ui
+                    .rect(card)
+                    .is_some_and(|rect| (rect.origin.x - 520.0).abs() < 0.01);
+            slot.ui.advance(0.1);
+            let progress = slot.ui.view_transition_progress();
+            let progress_ok = progress.is_some_and(|progress| (progress - 0.125).abs() < 0.03);
+            let merged_ok = slot.ui.scene().instances().len() > before;
+            let moved_ok = slot
+                .ui
+                .rect(card)
+                .is_some_and(|rect| (rect.origin.x - 530.0).abs() < 2.0);
+            (
+                started,
+                active,
+                progress_ok,
+                deferred_ok,
+                merged_ok,
+                moved_ok,
+            )
+        };
+        self.check(
+            started,
+            "a view transition captures the current rendered snapshot",
+        );
+        self.check(
+            active,
+            "the next update activates the pending view transition",
+        );
+        self.check(
+            deferred_ok,
+            "a named view transition item starts from its previous position",
+        );
+        self.check(
+            progress_ok,
+            "the view transition advances with the animation clock",
+        );
+        self.check(
+            merged_ok,
+            "the view transition composites old and new rendered scenes",
+        );
+        self.check(
+            moved_ok,
+            "a named view transition item morphs toward its new layout position",
         );
     }
 

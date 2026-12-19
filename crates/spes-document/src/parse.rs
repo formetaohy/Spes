@@ -15,15 +15,15 @@ use crate::query::SizeQuery;
 use crate::style::{
     Align, AlignContent, AlignSelf, Background, BackgroundLayer, BlendMode, BorderColors,
     BorderStyle, BorderStyles, BoxShadow, BoxSizing, Clear, CursorStyle, Dimension, Direction,
-    Display, Easing, FilterMatrix, FlexWrap, Float, FontFeature, FontStretch, FontStyle,
-    FontVariation, Gradient, GradientDirection, GradientKind, GradientStop, GridAutoFlow,
-    GridAxisPlacement, GridPlacement, GridTemplateArea, GridTemplateAreas, GridTrack,
+    Display, Easing, FieldSizing, FilterMatrix, FlexWrap, Float, FontFeature, FontStretch,
+    FontStyle, FontVariation, Gradient, GradientDirection, GradientKind, GradientStop,
+    GridAutoFlow, GridAxisPlacement, GridPlacement, GridTemplateArea, GridTemplateAreas, GridTrack,
     GridTrackBreadth, ImageBackground, ImageFit, Justify, LiveRegion, MaskMode, Overflow,
     OverscrollBehavior, Position, Role, STYLE_PROPERTIES, ScrollSnapAlign, ScrollSnapAxis,
     ScrollSnapStrictness, ScrollSnapType, SnapAlign, Spring, StateStyles, StepPosition, Style,
     StyleBinding, StyleLayer, StylePatch, TextAlign, TextDecoration, TextDirection, TextOverflow,
-    TextStylePatch, TextWrap, Transition, UnderlineStyle, VisualStylePatch, is_style_property,
-    is_text_style_property,
+    TextStylePatch, TextWrap, Transition, UnderlineStyle, ViewTransitionSpec, VisualStylePatch,
+    is_style_property, is_text_style_property,
 };
 use crate::theme::{ColorScheme, ThemeSet};
 use crate::timer::TimerSpec;
@@ -70,6 +70,7 @@ pub fn parse_document(text: &str) -> DocumentFile {
                     | "i18n"
                     | "computed"
                     | "timers"
+                    | "view_transition"
             ),
             "unknown document section {key:?}"
         );
@@ -241,6 +242,14 @@ pub fn parse_document(text: &str) -> DocumentFile {
         Some(other) => panic!("timers must be a table, found {other:?}"),
         None => BTreeMap::new(),
     };
+    let view_transition = match root.get("view_transition") {
+        Some(value) => parse_view_transition(
+            value
+                .as_table()
+                .expect("the view_transition section is a table"),
+        ),
+        None => ViewTransitionSpec::default(),
+    };
     let components = match root.get("components") {
         Some(Toml::Table(table)) => table
             .iter()
@@ -278,6 +287,7 @@ pub fn parse_document(text: &str) -> DocumentFile {
             catalog,
             computed,
             timers,
+            view_transition,
         },
     );
     DocumentFile {
@@ -407,6 +417,7 @@ struct DocumentSections {
     catalog: Catalog,
     computed: Vec<Computed>,
     timers: BTreeMap<String, TimerSpec>,
+    view_transition: ViewTransitionSpec,
 }
 
 fn parse_i18n(table: &Table) -> Catalog {
@@ -461,6 +472,7 @@ fn build_document(ui: &Table, sections: DocumentSections) -> Document {
         catalog,
         computed,
         timers,
+        view_transition,
     } = sections;
     let expander = Expander {
         components: &components,
@@ -483,6 +495,7 @@ fn build_document(ui: &Table, sections: DocumentSections) -> Document {
     document.set_catalog(catalog);
     document.set_computed(computed);
     document.set_timers(timers);
+    document.set_view_transition(view_transition);
     document.validate_interactions();
     document
 }
@@ -1226,6 +1239,8 @@ const NODE_KEYS: &[&str] = &[
     "flex_basis",
     "flex_line_count",
     "box_sizing",
+    "field_sizing",
+    "starting_style",
     "float",
     "clear",
     "aspect_ratio",
@@ -1318,6 +1333,7 @@ const NODE_KEYS: &[&str] = &[
     "cursor_image",
     "cursor_hotspot_x",
     "cursor_hotspot_y",
+    "view_transition_name",
     "for_each",
     "item_extent",
     "columns",
@@ -1521,10 +1537,17 @@ fn parse_node(table: &Table, scope: Option<&Scope>, name: Option<String>) -> Nod
         ),
         None => BTreeMap::new(),
     };
-    let transition = match table.get("transition") {
+    let (transition, transition_discrete) = match table.get("transition") {
         Some(value) => parse_transition(value.as_table().expect("transition is a table")),
-        None => Transition::Instant,
+        None => (Transition::Instant, false),
     };
+    let starting_style = table.get("starting_style").map(|value| {
+        parse_style_layer(
+            value
+                .as_table()
+                .expect("starting_style is a table of style properties"),
+        )
+    });
     let description = table
         .get("description")
         .map(|value| Template::parse(value.as_str().expect("description is a string template")));
@@ -1689,6 +1712,8 @@ fn parse_node(table: &Table, scope: Option<&Scope>, name: Option<String>) -> Nod
         .with_states(states)
         .with_variants(variants)
         .with_transition(transition)
+        .with_transition_discrete(transition_discrete)
+        .with_starting_style(starting_style)
         .with_visible(visible)
         .with_disabled(disabled)
         .with_validation(validation)
@@ -1977,11 +2002,11 @@ fn parse_node_style(table: &Table) -> StyleLayer {
             | "on_pinch" | "on_rotate" | "on_pan" | "on_double_tap" | "on_key_down"
             | "on_key_up" | "on_animation_end" | "multiselectable" | "sort" | "required"
             | "read_only" | "live" | "spellcheck" | "animation" | "states" | "variants"
-            | "transition" | "children" | "for_each" | "item_extent" | "columns" | "item_key"
-            | "table" | "table_header" | "table_row" | "table_cell" | "table_filter" | "tree"
-            | "on_click" | "on_drop" | "on_reorder" | "reorderable" | "window_action"
-            | "drop_target" | "modal" | "drag_source" | "popover" | "keys" | "menu"
-            | "context_menu" => {}
+            | "transition" | "starting_style" | "children" | "for_each" | "item_extent"
+            | "columns" | "item_key" | "table" | "table_header" | "table_row" | "table_cell"
+            | "table_filter" | "tree" | "on_click" | "on_drop" | "on_reorder" | "reorderable"
+            | "window_action" | "drop_target" | "modal" | "drag_source" | "popover" | "keys"
+            | "menu" | "context_menu" => {}
             _ => parse_style_entry(&mut layer, key, value, is_style_property),
         }
     }
@@ -2301,6 +2326,13 @@ pub(crate) fn apply_style_property(patch: &mut StylePatch, key: &str, value: &Va
                 other => panic!("unknown box_sizing {other:?}"),
             })
         }
+        "field_sizing" => {
+            patch.field_sizing = Some(match parse_name_value(value) {
+                "fixed" => FieldSizing::Fixed,
+                "content" => FieldSizing::Content,
+                other => panic!("unknown field_sizing {other:?}"),
+            })
+        }
         "float" => {
             patch.float = Some(match parse_name_value(value) {
                 "none" => Float::None,
@@ -2350,8 +2382,28 @@ pub(crate) fn apply_style_property(patch: &mut StylePatch, key: &str, value: &Va
             );
             patch.column_gap = Some(gap);
         }
-        "grid_template_columns" => patch.grid_template_columns = Some(parse_grid_tracks(value)),
-        "grid_template_rows" => patch.grid_template_rows = Some(parse_grid_tracks(value)),
+        "grid_template_columns" => {
+            if let Value::Text(text) = value
+                && text.trim().eq_ignore_ascii_case("subgrid")
+            {
+                patch.grid_subgrid_columns = Some(true);
+                patch.grid_template_columns = Some(Vec::new());
+            } else {
+                patch.grid_subgrid_columns = Some(false);
+                patch.grid_template_columns = Some(parse_grid_tracks(value));
+            }
+        }
+        "grid_template_rows" => {
+            if let Value::Text(text) = value
+                && text.trim().eq_ignore_ascii_case("subgrid")
+            {
+                patch.grid_subgrid_rows = Some(true);
+                patch.grid_template_rows = Some(Vec::new());
+            } else {
+                patch.grid_subgrid_rows = Some(false);
+                patch.grid_template_rows = Some(parse_grid_tracks(value));
+            }
+        }
         "grid_auto_columns" => patch.grid_auto_columns = Some(parse_grid_tracks(value)),
         "grid_auto_rows" => patch.grid_auto_rows = Some(parse_grid_tracks(value)),
         "grid_auto_flow" => {
@@ -2645,6 +2697,27 @@ pub(crate) fn apply_style_property(patch: &mut StylePatch, key: &str, value: &Va
         "cursor_image" => patch.cursor_image = Some(parse_cursor_image(value)),
         "cursor_hotspot_x" => patch.cursor_hotspot_x = Some(parse_cursor_hotspot(value)),
         "cursor_hotspot_y" => patch.cursor_hotspot_y = Some(parse_cursor_hotspot(value)),
+        "view_transition_name" => {
+            let name = match value {
+                Value::Null => None,
+                Value::Text(text) => {
+                    let trimmed = text.trim();
+                    if trimmed.eq_ignore_ascii_case("none") || trimmed.is_empty() {
+                        None
+                    } else {
+                        assert!(
+                            trimmed.chars().all(|character| {
+                                character.is_ascii_alphanumeric() || matches!(character, '-' | '_')
+                            }),
+                            "view_transition_name is an identifier, found {trimmed:?}"
+                        );
+                        Some(trimmed.to_string())
+                    }
+                }
+                other => panic!("view_transition_name is a string or none, found {other:?}"),
+            };
+            patch.view_transition_name = Some(name);
+        }
         other => panic!("unknown style property {other:?}"),
     }
 }
@@ -3606,22 +3679,58 @@ fn filter_degrees(argument: &str) -> f32 {
     value
 }
 
+fn parse_view_transition(table: &Table) -> ViewTransitionSpec {
+    for key in table.keys() {
+        assert!(
+            matches!(key.as_str(), "duration_ms" | "easing"),
+            "unknown view_transition property {key:?}"
+        );
+    }
+    let duration_ms = table.get("duration_ms").map_or(250.0, |value| {
+        parse_number(&Value::from_toml(value.clone()))
+    });
+    let easing = match table.get("easing") {
+        Some(value) => parse_easing(value),
+        None => Easing::EaseInOut,
+    };
+    ViewTransitionSpec::new(duration_ms, easing)
+}
+
 fn parse_optional_number(table: &Table, key: &str, default: f32) -> f32 {
     table.get(key).map_or(default, |value| {
         parse_number(&Value::from_toml(value.clone()))
     })
 }
 
-fn parse_transition(table: &Table) -> Transition {
+fn parse_transition(table: &Table) -> (Transition, bool) {
     for key in table.keys() {
         assert!(
             matches!(
                 key.as_str(),
-                "delay_ms" | "duration_ms" | "easing" | "stiffness" | "damping" | "mass"
+                "delay_ms"
+                    | "duration_ms"
+                    | "easing"
+                    | "stiffness"
+                    | "damping"
+                    | "mass"
+                    | "allow_discrete"
+                    | "behavior"
             ),
             "unknown transition property {key:?}"
         );
     }
+    let allow_discrete = match (table.get("allow_discrete"), table.get("behavior")) {
+        (Some(value), None) => value
+            .as_bool()
+            .expect("transition allow_discrete is a bool"),
+        (None, Some(value)) => match value.as_str().expect("transition behavior is a string") {
+            "allow_discrete" => true,
+            "normal" => false,
+            other => panic!("unknown transition behavior {other:?}"),
+        },
+        (Some(_), Some(_)) => panic!("transition declares allow_discrete or behavior, not both"),
+        (None, None) => false,
+    };
     let parse = |key: &str| {
         parse_number(&Value::from_toml(
             table.get(key).expect("transition property exists").clone(),
@@ -3633,7 +3742,7 @@ fn parse_transition(table: &Table) -> Transition {
         "transition delay is finite and non-negative"
     );
     let is_spring = table.contains_key("stiffness") || table.contains_key("damping");
-    if is_spring {
+    let transition = if is_spring {
         let stiffness = parse("stiffness");
         let damping = parse("damping");
         let mass = table
@@ -3666,7 +3775,8 @@ fn parse_transition(table: &Table) -> Transition {
             duration_ms,
             easing,
         }
-    }
+    };
+    (transition, allow_discrete)
 }
 
 fn parse_name(value: &Toml) -> &str {
@@ -3747,8 +3857,9 @@ fn dimension_keyword(text: &str) -> Option<Dimension> {
 
 fn parse_grid_tracks(value: &Value) -> Vec<GridTrack> {
     match value {
+        Value::Text(text) if text.trim().eq_ignore_ascii_case("none") => Vec::new(),
         Value::List(items) => items.iter().map(parse_grid_track).collect(),
-        other => panic!("grid tracks are an array, found {other:?}"),
+        other => panic!("grid tracks are an array, subgrid or none, found {other:?}"),
     }
 }
 

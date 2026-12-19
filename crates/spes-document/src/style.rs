@@ -1,4 +1,4 @@
-use spes_color::Color;
+use spes_color::{Color, ColorScheme};
 use spes_data::{Expression, Path, Scope, Store, Value, path_dependencies, resolve_value};
 use spes_geometry::{Corners, Edges, PathData, Point, Rect};
 use std::borrow::Cow;
@@ -155,6 +155,13 @@ pub enum BoxSizing {
     #[default]
     BorderBox,
     ContentBox,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum FieldSizing {
+    #[default]
+    Fixed,
+    Content,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -596,6 +603,22 @@ impl Role {
     pub fn is_range_interactive(self) -> bool {
         matches!(self, Self::Slider | Self::SpinButton | Self::ComboBox)
     }
+
+    pub fn is_field_control(self) -> bool {
+        matches!(
+            self,
+            Self::TextInput
+                | Self::MultilineTextInput
+                | Self::SearchInput
+                | Self::PasswordInput
+                | Self::Select
+                | Self::DateInput
+                | Self::TimeInput
+                | Self::DateTimeInput
+                | Self::ComboBox
+                | Self::SpinButton
+        )
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -770,6 +793,34 @@ pub struct Spring {
     pub mass: f32,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ViewTransitionSpec {
+    pub duration_ms: f32,
+    pub easing: Easing,
+}
+
+impl Default for ViewTransitionSpec {
+    fn default() -> Self {
+        Self {
+            duration_ms: 250.0,
+            easing: Easing::EaseInOut,
+        }
+    }
+}
+
+impl ViewTransitionSpec {
+    pub fn new(duration_ms: f32, easing: Easing) -> Self {
+        assert!(
+            duration_ms.is_finite() && duration_ms > 0.0,
+            "a view transition duration is positive and finite"
+        );
+        Self {
+            duration_ms,
+            easing,
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub enum Transition {
     #[default]
@@ -926,6 +977,11 @@ pub struct TextStylePatch {
 }
 
 impl TextStylePatch {
+    pub fn resolve_color_scheme(&mut self, scheme: ColorScheme) {
+        self.color = self.color.map(|color| color.resolve(scheme));
+        self.decoration_color = self.decoration_color.map(|color| color.resolve(scheme));
+    }
+
     pub fn apply(&self, text: &mut TextStyle) {
         if let Some(value) = self.color {
             text.color = value;
@@ -1141,6 +1197,7 @@ pub struct Style {
     pub flex_basis: Dimension,
     pub flex_line_count: u16,
     pub box_sizing: BoxSizing,
+    pub field_sizing: FieldSizing,
     pub float: Float,
     pub clear: Clear,
     pub aspect_ratio: Option<f32>,
@@ -1149,6 +1206,8 @@ pub struct Style {
     pub column_gap: Option<f32>,
     pub grid_template_columns: Vec<GridTrack>,
     pub grid_template_rows: Vec<GridTrack>,
+    pub grid_subgrid_columns: bool,
+    pub grid_subgrid_rows: bool,
     pub grid_auto_columns: Vec<GridTrack>,
     pub grid_auto_rows: Vec<GridTrack>,
     pub grid_auto_flow: GridAutoFlow,
@@ -1212,6 +1271,7 @@ pub struct Style {
     pub cursor: CursorStyle,
     pub cursor_image: Option<String>,
     pub cursor_hotspot: CursorHotspot,
+    pub view_transition_name: Option<String>,
 }
 
 impl Style {
@@ -1274,6 +1334,54 @@ impl Style {
             None => true,
         }
     }
+
+    pub fn resolve_color_scheme(&mut self, scheme: ColorScheme) {
+        self.background.resolve_color_scheme(scheme);
+        if let Some(gradient) = &mut self.border_gradient {
+            gradient.resolve_color_scheme(scheme);
+        }
+        if let Some(gradient) = &mut self.mask {
+            gradient.resolve_color_scheme(scheme);
+        }
+        for shadow in &mut self.shadows {
+            shadow.color = shadow.color.resolve(scheme);
+        }
+        self.border_color = BorderColors {
+            top: self.border_color.top.resolve(scheme),
+            right: self.border_color.right.resolve(scheme),
+            bottom: self.border_color.bottom.resolve(scheme),
+            left: self.border_color.left.resolve(scheme),
+        };
+        self.scrollbar_color = self.scrollbar_color.resolve(scheme);
+        self.text.color = self.text.color.resolve(scheme);
+        self.text.decoration_color = self
+            .text
+            .decoration_color
+            .map(|color| color.resolve(scheme));
+        self.focus_ring_color = self.focus_ring_color.resolve(scheme);
+        self.search_highlight_color = self.search_highlight_color.resolve(scheme);
+        self.search_highlight_current_color = self.search_highlight_current_color.resolve(scheme);
+    }
+}
+
+impl Background {
+    pub fn resolve_color_scheme(&mut self, scheme: ColorScheme) {
+        for layer in &mut self.layers {
+            match layer {
+                BackgroundLayer::Solid(color) => *color = color.resolve(scheme),
+                BackgroundLayer::Gradient(gradient) => gradient.resolve_color_scheme(scheme),
+                BackgroundLayer::Image(_) => {}
+            }
+        }
+    }
+}
+
+impl Gradient {
+    pub fn resolve_color_scheme(&mut self, scheme: ColorScheme) {
+        for stop in &mut self.stops {
+            stop.color = stop.color.resolve(scheme);
+        }
+    }
 }
 
 impl Default for Style {
@@ -1291,6 +1399,7 @@ impl Default for Style {
             flex_basis: Dimension::Auto,
             flex_line_count: 1,
             box_sizing: BoxSizing::BorderBox,
+            field_sizing: FieldSizing::Fixed,
             float: Float::None,
             clear: Clear::None,
             aspect_ratio: None,
@@ -1299,6 +1408,8 @@ impl Default for Style {
             column_gap: None,
             grid_template_columns: Vec::new(),
             grid_template_rows: Vec::new(),
+            grid_subgrid_columns: false,
+            grid_subgrid_rows: false,
             grid_auto_columns: Vec::new(),
             grid_auto_rows: Vec::new(),
             grid_auto_flow: GridAutoFlow::Row,
@@ -1362,6 +1473,7 @@ impl Default for Style {
             cursor: CursorStyle::Auto,
             cursor_image: None,
             cursor_hotspot: CursorHotspot::default(),
+            view_transition_name: None,
         }
     }
 }
@@ -1380,6 +1492,7 @@ pub struct StylePatch {
     pub flex_basis: Option<Dimension>,
     pub flex_line_count: Option<u16>,
     pub box_sizing: Option<BoxSizing>,
+    pub field_sizing: Option<FieldSizing>,
     pub float: Option<Float>,
     pub clear: Option<Clear>,
     pub aspect_ratio: Option<f32>,
@@ -1388,6 +1501,8 @@ pub struct StylePatch {
     pub column_gap: Option<f32>,
     pub grid_template_columns: Option<Vec<GridTrack>>,
     pub grid_template_rows: Option<Vec<GridTrack>>,
+    pub grid_subgrid_columns: Option<bool>,
+    pub grid_subgrid_rows: Option<bool>,
     pub grid_auto_columns: Option<Vec<GridTrack>>,
     pub grid_auto_rows: Option<Vec<GridTrack>>,
     pub grid_auto_flow: Option<GridAutoFlow>,
@@ -1454,6 +1569,7 @@ pub struct StylePatch {
     pub cursor_image: Option<Option<String>>,
     pub cursor_hotspot_x: Option<u16>,
     pub cursor_hotspot_y: Option<u16>,
+    pub view_transition_name: Option<Option<String>>,
     pub text_color: Option<Color>,
     pub font_size: Option<f32>,
     pub line_height: Option<f32>,
@@ -1512,6 +1628,9 @@ impl StylePatch {
         if let Some(value) = self.box_sizing {
             style.box_sizing = value;
         }
+        if let Some(value) = self.field_sizing {
+            style.field_sizing = value;
+        }
         if let Some(value) = self.float {
             style.float = value;
         }
@@ -1535,6 +1654,12 @@ impl StylePatch {
         }
         if let Some(value) = &self.grid_template_rows {
             style.grid_template_rows = value.clone();
+        }
+        if let Some(value) = self.grid_subgrid_columns {
+            style.grid_subgrid_columns = value;
+        }
+        if let Some(value) = self.grid_subgrid_rows {
+            style.grid_subgrid_rows = value;
         }
         if let Some(value) = &self.grid_auto_columns {
             style.grid_auto_columns = value.clone();
@@ -1734,6 +1859,9 @@ impl StylePatch {
         if let Some(value) = self.cursor_hotspot_y {
             style.cursor_hotspot.y = value;
         }
+        if let Some(value) = &self.view_transition_name {
+            style.view_transition_name = value.clone();
+        }
         if let Some(value) = self.text_color {
             style.text.color = value;
         }
@@ -1884,6 +2012,7 @@ pub const STYLE_PROPERTIES: &[&str] = &[
     "flex_basis",
     "flex_line_count",
     "box_sizing",
+    "field_sizing",
     "float",
     "clear",
     "aspect_ratio",
@@ -1958,6 +2087,7 @@ pub const STYLE_PROPERTIES: &[&str] = &[
     "cursor_image",
     "cursor_hotspot_x",
     "cursor_hotspot_y",
+    "view_transition_name",
     "color",
     "font_size",
     "line_height",

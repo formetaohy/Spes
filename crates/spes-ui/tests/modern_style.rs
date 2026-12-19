@@ -1,7 +1,27 @@
 use spes_color::Color;
 use spes_data::{Path, Value};
+use spes_document::ColorScheme;
 use spes_geometry::{Rect, Size};
 use spes_ui::Ui;
+
+fn assert_color_close(actual: Color, expected: Color) {
+    assert!(
+        (actual.r - expected.r).abs() < 1e-3,
+        "{actual:?} != {expected:?}"
+    );
+    assert!(
+        (actual.g - expected.g).abs() < 1e-3,
+        "{actual:?} != {expected:?}"
+    );
+    assert!(
+        (actual.b - expected.b).abs() < 1e-3,
+        "{actual:?} != {expected:?}"
+    );
+    assert!(
+        (actual.a - expected.a).abs() < 1e-3,
+        "{actual:?} != {expected:?}"
+    );
+}
 
 #[test]
 fn css_color_syntax_parses_theme_gradients_and_bindings() {
@@ -159,4 +179,295 @@ fn grid_template_areas_bind_and_reposition_named_items() {
         ui.rect(panel).copied(),
         Some(Rect::new(0.0, 0.0, 320.0, 40.0))
     );
+}
+
+#[test]
+fn light_dark_rec2100_and_color_mix_missing_components_resolve_in_ui() {
+    let source = r##"
+        [theme]
+        accent = "light-dark(#ff0000, #0000ff)"
+
+        [ui]
+        width = 240
+        height = 120
+        background = "light-dark(#ffffff, #000000)"
+
+        [[ui.children]]
+        name = "accent"
+        position = "absolute"
+        left = 10
+        top = 10
+        width = 30
+        height = 30
+        background = "$accent"
+
+        [[ui.children]]
+        name = "label"
+        position = "absolute"
+        left = 50
+        top = 10
+        width = 60
+        height = 30
+        text = "Theme"
+        color = "light-dark(#112233, #aabbcc)"
+
+        [[ui.children]]
+        name = "hdr"
+        position = "absolute"
+        left = 120
+        top = 10
+        width = 30
+        height = 30
+        background = "color(rec2100-pq 0.58069 0.58069 0.58069)"
+
+        [[ui.children]]
+        name = "rec2100_red"
+        position = "absolute"
+        left = 160
+        top = 10
+        width = 30
+        height = 30
+        background = "color(rec2100-linear 1 0 0)"
+
+        [[ui.children]]
+        name = "missing"
+        position = "absolute"
+        left = 10
+        top = 60
+        width = 30
+        height = 30
+        background = "color-mix(in srgb, rgb(none 255 0), rgb(255 none 0))"
+    "##;
+    let mut ui = Ui::from_toml(source, Size::new(240.0, 120.0));
+    let accent = ui.document().find("accent").unwrap();
+    let label = ui.document().find("label").unwrap();
+    let hdr = ui.document().find("hdr").unwrap();
+    let rec2100_red = ui.document().find("rec2100_red").unwrap();
+    let missing = ui.document().find("missing").unwrap();
+    let root = ui.document().root();
+    let solid = |ui: &Ui, id| {
+        ui.resolved(id)
+            .unwrap()
+            .style
+            .background
+            .solid_color()
+            .unwrap()
+    };
+    assert_color_close(solid(&ui, root), Color::WHITE);
+    assert_color_close(solid(&ui, accent), Color::parse("red"));
+    assert_color_close(
+        ui.resolved(label).unwrap().style.text.color,
+        Color::parse("#112233"),
+    );
+    assert_color_close(solid(&ui, hdr), Color::WHITE);
+    assert!(solid(&ui, rec2100_red).r > 1.5);
+    assert_color_close(solid(&ui, missing), Color::srgb(1.0, 1.0, 0.0, 1.0));
+    assert!(ui.set_color_scheme(ColorScheme::Dark));
+    assert_color_close(solid(&ui, root), Color::parse("black"));
+    assert_color_close(solid(&ui, accent), Color::parse("blue"));
+    assert_color_close(
+        ui.resolved(label).unwrap().style.text.color,
+        Color::parse("#aabbcc"),
+    );
+    assert!(ui.set_color_scheme(ColorScheme::Light));
+    assert_color_close(solid(&ui, accent), Color::parse("red"));
+}
+
+#[test]
+fn field_sizing_content_tracks_value_changes() {
+    let source = r##"
+        [data]
+        value = "Hi"
+
+        [ui]
+        name = "root"
+        width = 300
+        height = 160
+        direction = "column"
+        align = "start"
+
+        [[ui.children]]
+        name = "fixed"
+        role = "text_input"
+        text = "{value}"
+        width = 160
+        height = 24
+        font_size = 16
+
+        [[ui.children]]
+        name = "field"
+        role = "text_input"
+        text = "{value}"
+        field_sizing = "content"
+        font_size = 16
+
+        [[ui.children]]
+        name = "placeholder"
+        role = "text_input"
+        text = "{value}"
+        placeholder = "A wide placeholder"
+        field_sizing = "content"
+        font_size = 16
+    "##;
+    let mut ui = Ui::from_toml(source, Size::new(300.0, 160.0));
+    let fixed = ui.document().find("fixed").unwrap();
+    let field = ui.document().find("field").unwrap();
+    let placeholder = ui.document().find("placeholder").unwrap();
+    let initial = ui.rect(field).unwrap().size.width;
+    assert!(initial > 0.0);
+    assert_eq!(ui.rect(fixed).unwrap().size.width, 160.0);
+    ui.store_mut().set(
+        &Path::parse("value"),
+        Value::Text("A much longer value".into()),
+    );
+    ui.update();
+    let grown = ui.rect(field).unwrap().size.width;
+    assert!(grown > initial + 20.0, "{initial} -> {grown}");
+    assert_eq!(ui.rect(fixed).unwrap().size.width, 160.0);
+    assert!(ui.rect(placeholder).unwrap().size.width >= grown);
+}
+
+#[test]
+fn starting_style_and_discrete_transitions_animate_entry_and_exit() {
+    let source = r##"
+        [data]
+        open = true
+        opacity = 1.0
+
+        [ui]
+        width = 220
+        height = 120
+
+        [[ui.children]]
+        name = "panel"
+        position = "absolute"
+        left = 10
+        top = 10
+        width = 80
+        height = 40
+        background = "#ff0000"
+        visible = "{open}"
+        opacity = "{opacity}"
+        transition = { duration_ms = 100, easing = "linear", allow_discrete = true }
+        starting_style = { opacity = 0.0, translate_y = 10.0 }
+    "##;
+    let mut ui = Ui::from_toml(source, Size::new(220.0, 120.0));
+    let panel = ui.document().find("panel").unwrap();
+    assert!(ui.rect(panel).unwrap().size.width > 0.0);
+    assert!(ui.is_animating());
+    assert!(ui.resolved(panel).unwrap().style.opacity < 0.05);
+    assert!(ui.resolved(panel).unwrap().style.translate_y > 9.0);
+    ui.advance(0.05);
+    let mid_entry = ui.resolved(panel).unwrap().style.clone();
+    assert!(
+        mid_entry.opacity > 0.4 && mid_entry.opacity < 0.6,
+        "{}",
+        mid_entry.opacity
+    );
+    assert!(mid_entry.translate_y > 4.0 && mid_entry.translate_y < 6.0);
+    ui.advance(0.06);
+    assert!(!ui.is_animating());
+    assert!((ui.resolved(panel).unwrap().style.opacity - 1.0).abs() < 1e-4);
+    assert!(ui.resolved(panel).unwrap().style.translate_y.abs() < 1e-4);
+
+    ui.store_mut().set(&Path::parse("open"), Value::Bool(false));
+    ui.store_mut()
+        .set(&Path::parse("opacity"), Value::Float(0.0));
+    ui.update();
+    assert!(ui.is_animating());
+    assert!(ui.resolved(panel).unwrap().visible);
+    assert!(ui.rect(panel).unwrap().size.width > 0.0);
+    ui.advance(0.05);
+    let mid_exit = ui.resolved(panel).unwrap().style.opacity;
+    assert!(mid_exit > 0.4 && mid_exit < 0.6, "{mid_exit}");
+    assert!(ui.resolved(panel).unwrap().visible);
+    ui.advance(0.06);
+    assert!(!ui.is_animating());
+    assert!(!ui.resolved(panel).unwrap().visible);
+    assert!(ui.rect(panel).unwrap().size.width.abs() < 1e-4);
+
+    ui.store_mut().set(&Path::parse("open"), Value::Bool(true));
+    ui.store_mut()
+        .set(&Path::parse("opacity"), Value::Float(1.0));
+    ui.update();
+    assert!(ui.is_animating());
+    assert!(ui.resolved(panel).unwrap().visible);
+    ui.advance(0.12);
+    assert!(!ui.is_animating());
+    assert!((ui.resolved(panel).unwrap().style.opacity - 1.0).abs() < 1e-4);
+
+    ui.set_reduce_motion(true);
+    ui.store_mut().set(&Path::parse("open"), Value::Bool(false));
+    ui.store_mut()
+        .set(&Path::parse("opacity"), Value::Float(0.0));
+    ui.update();
+    assert!(!ui.is_animating());
+    assert!(!ui.resolved(panel).unwrap().visible);
+}
+
+#[test]
+fn view_transitions_crossfade_snapshots_and_morph_named_nodes() {
+    let source = r##"
+        [view_transition]
+        duration_ms = 100
+        easing = "linear"
+
+        [data]
+        left = 10
+
+        [ui]
+        width = 220
+        height = 120
+        background = "#000000"
+
+        [[ui.children]]
+        name = "card"
+        position = "absolute"
+        left = "{left}"
+        top = 10
+        width = 40
+        height = 20
+        background = "#ff0000"
+        view_transition_name = "card"
+
+        [[ui.children]]
+        name = "other"
+        position = "absolute"
+        left = 140
+        top = 10
+        width = 40
+        height = 20
+        background = "#00ff00"
+    "##;
+    let mut ui = Ui::from_toml(source, Size::new(220.0, 120.0));
+    let card = ui.document().find("card").unwrap();
+    assert_eq!(ui.rect(card).unwrap().origin.x, 10.0);
+    let initial_instances = ui.scene().instances().len();
+    assert!(ui.start_view_transition());
+    ui.store_mut().set(&Path::parse("left"), Value::Int(110));
+    ui.update();
+    assert!(ui.view_transition_active());
+    assert_eq!(ui.view_transition_progress(), Some(0.0));
+    assert!((ui.rect(card).unwrap().origin.x - 10.0).abs() < 0.01);
+    assert!(ui.advance(0.05));
+    assert!(ui.scene().instances().len() > initial_instances);
+    let progress = ui.view_transition_progress().unwrap();
+    assert!((progress - 0.5).abs() < 0.05, "{progress}");
+    let mid_x = ui.rect(card).unwrap().origin.x;
+    assert!((mid_x - 60.0).abs() < 8.0, "{mid_x}");
+    ui.advance(0.06);
+    assert!(!ui.view_transition_active());
+    assert_eq!(ui.view_transition_progress(), None);
+    assert!((ui.rect(card).unwrap().origin.x - 110.0).abs() < 0.01);
+
+    let mut reduced = Ui::from_toml(source, Size::new(220.0, 120.0));
+    reduced.set_reduce_motion(true);
+    let reduced_card = reduced.document().find("card").unwrap();
+    assert!(reduced.start_view_transition());
+    reduced
+        .store_mut()
+        .set(&Path::parse("left"), Value::Int(110));
+    reduced.update();
+    assert!(!reduced.view_transition_active());
+    assert!((reduced.rect(reduced_card).unwrap().origin.x - 110.0).abs() < 0.01);
 }

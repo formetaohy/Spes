@@ -2850,6 +2850,7 @@ mod tests {
             images: &mut images,
             image_atlas: &mut image_atlas,
             image_frames: &std::collections::HashMap::new(),
+            color_scheme: spes_color::ColorScheme::Light,
             scale,
             viewport: Size::new(width, height),
         })

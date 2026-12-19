@@ -3785,6 +3785,7 @@ dependencies = [
 name = "spes-layout"
 version = "0.1.0"
 dependencies = [
+ "spes-color",
  "spes-data",
  "spes-document",
  "spes-geometry",

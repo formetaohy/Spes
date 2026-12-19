@@ -6,7 +6,7 @@ use crate::engine::{
 };
 use parley::editing::{Cursor, Selection};
 use parley::{Affinity, Layout};
-use spes_color::Color;
+use spes_color::{Color, ColorScheme};
 use spes_data::{
     RichBlock, RichCell, RichDocument, RichList, RichParagraph, RichRow, RichRun, RichStyle,
     RichTable, TextAlign as RichAlign, Value, normalize_runs, push_run,
@@ -124,11 +124,11 @@ pub enum RichBlockKind {
     Quote,
 }
 
-fn parse_style_color(value: &Value) -> Option<Color> {
+fn parse_style_color(value: &Value, scheme: ColorScheme) -> Option<Color> {
     let Value::Text(text) = value else {
         return None;
     };
-    Color::try_parse(text)
+    Color::try_parse_with_scheme(text, scheme)
 }
 
 fn style_number(value: &Value) -> Option<f32> {
@@ -188,7 +188,11 @@ fn tag_from_str(text: &str) -> Option<[u8; 4]> {
     (bytes.len() == 4).then_some(tag)
 }
 
-fn rich_format(style: &RichStyle, base: &TextFormat) -> (TextFormat, Option<Color>) {
+fn rich_format(
+    style: &RichStyle,
+    base: &TextFormat,
+    scheme: ColorScheme,
+) -> (TextFormat, Option<Color>) {
     let mut format = base.clone();
     let mut background = None;
     let mut explicit_color = false;
@@ -196,13 +200,13 @@ fn rich_format(style: &RichStyle, base: &TextFormat) -> (TextFormat, Option<Colo
     for (key, value) in style {
         match key.as_str() {
             "color" => {
-                if let Some(color) = parse_style_color(value) {
+                if let Some(color) = parse_style_color(value, scheme) {
                     format.color = Some(color);
                     explicit_color = true;
                 }
             }
             "background_color" => {
-                background = parse_style_color(value);
+                background = parse_style_color(value, scheme);
             }
             "font_family" => {
                 if let Value::Text(family) = value
@@ -293,7 +297,7 @@ fn rich_format(style: &RichStyle, base: &TextFormat) -> (TextFormat, Option<Colo
                 }
             }
             "text_decoration_color" => {
-                if let Some(color) = parse_style_color(value) {
+                if let Some(color) = parse_style_color(value, scheme) {
                     format.decoration_color = Some(color);
                 }
             }
@@ -331,11 +335,15 @@ fn map_align(align: RichAlign) -> TextAlign {
     }
 }
 
-fn paragraph_spans(paragraph: &RichParagraph, base: &TextFormat) -> (String, Vec<RichLeafSpan>) {
+fn paragraph_spans(
+    paragraph: &RichParagraph,
+    base: &TextFormat,
+    scheme: ColorScheme,
+) -> (String, Vec<RichLeafSpan>) {
     let mut text = String::new();
     let mut spans: Vec<RichLeafSpan> = Vec::new();
     for run in &paragraph.runs {
-        let (format, background) = rich_format(&run.style, base);
+        let (format, background) = rich_format(&run.style, base, scheme);
         text.push_str(&run.text);
         if let Some(last) = spans.last_mut()
             && last.format == format
@@ -428,6 +436,7 @@ struct LayoutArea<'a> {
     width: f32,
     base: &'a TextFormat,
     fallback_align: Option<RichAlign>,
+    scheme: ColorScheme,
 }
 
 struct Layouter<'a> {
@@ -659,12 +668,13 @@ impl Layouter<'_> {
             width,
             base,
             fallback_align,
+            scheme,
         } = *area;
         let mut format = base.clone();
         if let Some(align) = paragraph.align.or(fallback_align) {
             format.align = map_align(align);
         }
-        let (text, spans) = paragraph_spans(paragraph, &format);
+        let (text, spans) = paragraph_spans(paragraph, &format, scheme);
         let shaped = self.shape_spans(&spans, width);
         let height = shaped.size.height.max(line_height(&format));
         for (span_index, span) in spans.iter().enumerate() {
@@ -753,6 +763,7 @@ impl Layouter<'_> {
             width,
             base,
             fallback_align,
+            ..
         } = *area;
         let columns = table_dimensions(table).1;
         if columns == 0 {
@@ -798,6 +809,7 @@ impl Layouter<'_> {
                         width: (column_width - padding * 2.0).max(1.0),
                         base: &cell_base,
                         fallback_align,
+                        scheme: area.scheme,
                     };
                     let height =
                         self.layout_blocks(&cell.blocks, Some(cell_outline), cell_key, &cell_area);
@@ -948,6 +960,16 @@ pub fn layout_rich_document(
     base: &TextFormat,
     width: f32,
 ) -> RichDocumentLayout {
+    layout_rich_document_with_scheme(engine, document, base, width, ColorScheme::Light)
+}
+
+pub fn layout_rich_document_with_scheme(
+    engine: &mut TextEngine,
+    document: &RichDocument,
+    base: &TextFormat,
+    width: f32,
+    scheme: ColorScheme,
+) -> RichDocumentLayout {
     assert!(
         width >= 0.0,
         "a rich document layout has a non-negative width"
@@ -968,6 +990,7 @@ pub fn layout_rich_document(
             width,
             base,
             fallback_align: None,
+            scheme,
         };
         layouter.layout_blocks(&document.blocks, None, OUTLINE_ROOT_KEY, &area)
     };
@@ -5535,14 +5558,68 @@ mod tests {
 
     #[test]
     fn rich_style_colors_parse_css_color_four_syntax() {
-        let accent = parse_style_color(&Value::Text("oklch(62.8% 0.2577 29.23deg)".to_string()))
-            .expect("the oklch color parses");
+        let accent = parse_style_color(
+            &Value::Text("oklch(62.8% 0.2577 29.23deg)".to_string()),
+            ColorScheme::Light,
+        )
+        .expect("the oklch color parses");
         assert!(accent.r > 0.9 && accent.g < 0.1 && accent.b < 0.1);
-        let mixed = parse_style_color(&Value::Text("color-mix(in srgb, red, blue)".to_string()))
-            .expect("the mixed color parses");
+        let mixed = parse_style_color(
+            &Value::Text("color-mix(in srgb, red, blue)".to_string()),
+            ColorScheme::Light,
+        )
+        .expect("the mixed color parses");
         assert!((mixed.r - 0.21404114).abs() < 1e-3);
         assert!((mixed.b - 0.21404114).abs() < 1e-3);
-        assert!(parse_style_color(&Value::Text("transparent".to_string())).is_some());
-        assert!(parse_style_color(&Value::Text("not a color".to_string())).is_none());
+        assert!(
+            parse_style_color(&Value::Text("transparent".to_string()), ColorScheme::Light)
+                .is_some()
+        );
+        assert!(
+            parse_style_color(&Value::Text("not a color".to_string()), ColorScheme::Light)
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn rich_style_colors_resolve_light_dark_by_scheme() {
+        let document = RichDocument::new(vec![RichBlock::Paragraph(RichParagraph {
+            align: None,
+            runs: vec![RichRun::new(
+                "Scheme",
+                style(&[
+                    (
+                        "color",
+                        Value::Text("light-dark(#ff0000, #0000ff)".to_string()),
+                    ),
+                    (
+                        "background_color",
+                        Value::Text("light-dark(#112233, #aabbcc)".to_string()),
+                    ),
+                ]),
+            )],
+        })]);
+        let mut engine = TextEngine::new();
+        let base = base_format();
+        let light = layout_rich_document_with_scheme(
+            &mut engine,
+            &document,
+            &base,
+            120.0,
+            ColorScheme::Light,
+        );
+        let dark = layout_rich_document_with_scheme(
+            &mut engine,
+            &document,
+            &base,
+            120.0,
+            ColorScheme::Dark,
+        );
+        let light_span = &light.leaves[0].spans[0];
+        let dark_span = &dark.leaves[0].spans[0];
+        assert_eq!(light_span.format.color, Some(Color::parse("#ff0000")));
+        assert_eq!(dark_span.format.color, Some(Color::parse("#0000ff")));
+        assert_eq!(light_span.background, Some(Color::parse("#112233")));
+        assert_eq!(dark_span.background, Some(Color::parse("#aabbcc")));
     }
 }

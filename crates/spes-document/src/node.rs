@@ -109,6 +109,15 @@ pub struct ResolvedNode {
     pub style: Style,
 }
 
+impl ResolvedNode {
+    pub fn resolve_color_scheme(&mut self, scheme: crate::theme::ColorScheme) {
+        self.style.resolve_color_scheme(scheme);
+        for span in &mut self.spans {
+            span.style.resolve_color_scheme(scheme);
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct SelectOption {
     label: String,
@@ -842,6 +851,8 @@ pub struct Node {
     states: StateStyles,
     variants: BTreeMap<String, StyleLayer>,
     transition: Transition,
+    transition_discrete: bool,
+    starting_style: Option<StyleLayer>,
     animation: Option<String>,
     scope: Option<Scope>,
     list: Option<ListSpec>,
@@ -900,6 +911,8 @@ impl Node {
             states: StateStyles::default(),
             variants: BTreeMap::new(),
             transition: Transition::Instant,
+            transition_discrete: false,
+            starting_style: None,
             animation: None,
             scope: None,
             list: None,
@@ -953,6 +966,16 @@ impl Node {
 
     pub fn with_transition(mut self, transition: Transition) -> Self {
         self.transition = transition;
+        self
+    }
+
+    pub fn with_transition_discrete(mut self, allow: bool) -> Self {
+        self.transition_discrete = allow;
+        self
+    }
+
+    pub fn with_starting_style(mut self, style: Option<StyleLayer>) -> Self {
+        self.starting_style = style;
         self
     }
 
@@ -1557,6 +1580,28 @@ impl Node {
 
     pub fn transition(&self) -> Transition {
         self.transition
+    }
+
+    pub fn transition_discrete(&self) -> bool {
+        self.transition_discrete
+    }
+
+    pub fn starting_style(&self) -> Option<&StyleLayer> {
+        self.starting_style.as_ref()
+    }
+
+    pub fn resolve_starting_style(
+        &self,
+        store: &Store,
+        style: &Style,
+        scheme: crate::theme::ColorScheme,
+    ) -> Style {
+        let mut starting = style.clone();
+        if let Some(layer) = &self.starting_style {
+            crate::parse::apply_style_layer(&mut starting, layer, store, self.scope.as_ref());
+        }
+        starting.resolve_color_scheme(scheme);
+        starting
     }
 
     pub fn animation(&self) -> Option<&str> {

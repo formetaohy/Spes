@@ -5,7 +5,7 @@ use spes_document::{NodeId, TextDecoration, TextStylePatch, UnderlineStyle};
 use spes_geometry::Point;
 use spes_text::{
     EditorMotion, RichBlockKind, RichDocumentLayout, RichDocumentPos, RichOutlineKind,
-    RichOutlineNode, RichTextEditor, layout_rich_document,
+    RichOutlineNode, RichTextEditor,
 };
 use spes_transfer::TransferData;
 
@@ -36,9 +36,10 @@ pub(crate) fn rich_layout(
     document: &RichDocument,
     style: &spes_document::Style,
     width: f32,
+    scheme: spes_document::ColorScheme,
 ) -> RichDocumentLayout {
     let base = spes_layout::text_format(&style.text);
-    layout_rich_document(&mut resources.text, document, &base, width)
+    spes_text::layout_rich_document_with_scheme(&mut resources.text, document, &base, width, scheme)
 }
 
 impl Ui {
@@ -125,6 +126,7 @@ impl Ui {
             editor.document(),
             &resolved.style,
             width,
+            self.color_scheme,
         ))
     }
 
@@ -610,7 +612,13 @@ impl Ui {
             .map(RichTextEditor::document)
             .or(resolved.document.as_ref())?;
         let (_, width) = self.text_input_geometry(id)?;
-        Some(rich_layout(resources, document, &resolved.style, width))
+        Some(rich_layout(
+            resources,
+            document,
+            &resolved.style,
+            width,
+            self.color_scheme,
+        ))
     }
 
     pub(crate) fn rich_semantic_action(

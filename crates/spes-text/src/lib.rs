@@ -21,8 +21,8 @@ pub use engine::{
 pub use rich::{
     RichBlockKind, RichDocumentLayout, RichDocumentPos, RichLayoutRect, RichLeafLayout,
     RichLeafSpan, RichOutlineKind, RichOutlineNode, RichStaticText, RichTableContext,
-    RichTextEditor, layout_rich_document, rich_range_rects, rich_semantic_text,
-    rich_spelling_range_rects, rich_spelling_text,
+    RichTextEditor, layout_rich_document, layout_rich_document_with_scheme, rich_range_rects,
+    rich_semantic_text, rich_spelling_range_rects, rich_spelling_text,
 };
 pub use search::{SearchQuery, TextSearchMatch};
 pub use spell::SpellingIssue;

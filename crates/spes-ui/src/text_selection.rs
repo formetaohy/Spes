@@ -126,7 +126,13 @@ impl Ui {
         let style = resolved.style.clone();
         let width = self.text_input_viewport(id)?.1;
         if let Some(editor) = self.rich_editors.get(&id) {
-            let layout = super::rich::rich_layout(resources, editor.document(), &style, width);
+            let layout = super::rich::rich_layout(
+                resources,
+                editor.document(),
+                &style,
+                width,
+                self.color_scheme,
+            );
             return Some(layout.size.height);
         }
         let editor = self.editors.get_mut(&id)?;
@@ -154,7 +160,13 @@ impl Ui {
             .and_then(|node| node.text.clone())
             .unwrap_or_default();
         let (content_size, caret) = if let Some(editor) = self.rich_editors.get_mut(&id) {
-            let layout = super::rich::rich_layout(resources, editor.document(), &style, width);
+            let layout = super::rich::rich_layout(
+                resources,
+                editor.document(),
+                &style,
+                width,
+                self.color_scheme,
+            );
             let caret = editor.caret_rect(&mut resources.text, &layout);
             (layout.size, caret)
         } else {
@@ -342,7 +354,13 @@ impl Ui {
         let (start, end) = if self.is_rich_node(id) {
             let layout = {
                 let editor = self.rich_editors.get(&id)?;
-                super::rich::rich_layout(resources, editor.document(), &style, width)
+                super::rich::rich_layout(
+                    resources,
+                    editor.document(),
+                    &style,
+                    width,
+                    self.color_scheme,
+                )
             };
             let editor = self.rich_editors.get_mut(&id)?;
             editor.selection_bounds(&mut resources.text, &layout)?
@@ -569,6 +587,7 @@ impl Ui {
                     editor.document(),
                     &style,
                     width,
+                    self.color_scheme,
                 ))
             })() else {
                 return false;
