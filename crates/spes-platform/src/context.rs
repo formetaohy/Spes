@@ -1,5 +1,8 @@
 use crate::clipboard::Clipboard;
-use crate::system::{FileDialogOptions, MessageDialogOptions, SystemRequestId, validate_url};
+use crate::system::{
+    FileDialogOptions, MessageDialogOptions, NotificationOptions, SystemRequestId, TaskbarBadge,
+    TaskbarOperation, TaskbarProgress, validate_url,
+};
 use crate::{AttentionRequest, RuntimeEvent, ViewId, WindowChrome, WindowOptions};
 use spes_image::ImageData;
 use spes_locale::Locale;
@@ -132,6 +135,48 @@ impl RuntimeContext {
             options,
         });
         request
+    }
+
+    pub fn show_notification(&self, view: ViewId, options: NotificationOptions) -> SystemRequestId {
+        let request = self.allocate_system_request();
+        self.send(RuntimeEvent::RequestNotification {
+            request,
+            view,
+            options,
+        });
+        request
+    }
+
+    fn set_taskbar_operation(&self, view: ViewId, operation: TaskbarOperation) -> SystemRequestId {
+        let request = self.allocate_system_request();
+        self.send(RuntimeEvent::RequestTaskbar {
+            request,
+            view,
+            operation,
+        });
+        request
+    }
+
+    pub fn set_taskbar_progress(&self, view: ViewId, progress: TaskbarProgress) -> SystemRequestId {
+        progress.validate();
+        self.set_taskbar_operation(view, TaskbarOperation::Progress(progress))
+    }
+
+    pub fn clear_taskbar_progress(&self, view: ViewId) -> SystemRequestId {
+        self.set_taskbar_progress(view, TaskbarProgress::None)
+    }
+
+    pub fn set_taskbar_badge(&self, view: ViewId, badge: Option<TaskbarBadge>) -> SystemRequestId {
+        self.set_taskbar_operation(view, TaskbarOperation::Badge(badge))
+    }
+
+    pub fn add_recent_document(&self, view: ViewId, path: impl Into<PathBuf>) -> SystemRequestId {
+        let path = path.into();
+        assert!(
+            !path.as_os_str().is_empty(),
+            "a recent document path is not empty"
+        );
+        self.set_taskbar_operation(view, TaskbarOperation::RecentDocument(path))
     }
 
     pub fn request_attention(&self, view: ViewId, attention: AttentionRequest) {

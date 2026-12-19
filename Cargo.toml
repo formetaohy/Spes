@@ -26,6 +26,7 @@ bytemuck = { version = "1", features = ["derive"] }
 fontique = { version = "0.14", default-features = false, features = ["std", "system", "fontconfig-dlopen"] }
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp", "gif", "tiff"] }
 muda = { version = "0.22", default-features = false }
+notify-rust = "4.19"
 opener = { version = "0.9", features = ["reveal"] }
 pollster = "0.4"
 parley = { version = "0.14", features = ["complex-scripts"] }
@@ -33,6 +34,7 @@ regex = "1"
 resvg = { version = "0.51", default-features = false }
 rfd = "0.18"
 rclip-rtf = { version = "0.1", default-features = false, features = ["std"] }
+spellbook = "0.4"
 slotmap = "1"
 swash = "0.2"
 time = { version = "0.3.55", default-features = false, features = ["std"] }

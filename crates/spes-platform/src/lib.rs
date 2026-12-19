@@ -7,11 +7,13 @@ mod drag;
 mod drag_source;
 mod input;
 mod motion;
+mod notification;
 pub mod schedule;
 mod shell;
 mod spelling;
 pub mod state;
 mod system;
+mod taskbar;
 
 pub use chrome::{BackdropMaterial, ThemePreference, WindowChrome};
 pub use clipboard::{Clipboard, ClipboardEvent, ClipboardRequestId};
@@ -25,9 +27,11 @@ pub use spes_image::ImageData;
 pub use spes_locale::{Locale, system_locale};
 pub use state::{MonitorRect, WindowConstraints, WindowState, clamp_position};
 pub use system::{
-    FileDialogFilter, FileDialogKind, FileDialogOptions, FileDialogResult, MessageDialogButtons,
-    MessageDialogLevel, MessageDialogOptions, MessageDialogResult, SystemError, SystemEvent,
-    SystemRequestId,
+    DesktopCapabilities, FileDialogFilter, FileDialogKind, FileDialogOptions, FileDialogResult,
+    MessageDialogButtons, MessageDialogLevel, MessageDialogOptions, MessageDialogResult,
+    NotificationAction, NotificationOptions, NotificationResult, SystemError, SystemEvent,
+    SystemRequestId, TaskbarBadge, TaskbarOperation, TaskbarProgress, TaskbarResult,
+    desktop_capabilities,
 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -113,6 +117,36 @@ pub mod automation {
             self.send(RuntimeEvent::System(SystemEvent::MessageDialog {
                 request,
                 view,
+                result,
+            }));
+            request
+        }
+
+        pub fn inject_notification(
+            &self,
+            view: ViewId,
+            result: crate::NotificationResult,
+        ) -> SystemRequestId {
+            let request = self.allocate_system_request();
+            self.send(RuntimeEvent::System(SystemEvent::Notification {
+                request,
+                view,
+                result,
+            }));
+            request
+        }
+
+        pub fn inject_taskbar(
+            &self,
+            view: ViewId,
+            operation: crate::TaskbarOperation,
+            result: crate::TaskbarResult,
+        ) -> SystemRequestId {
+            let request = self.allocate_system_request();
+            self.send(RuntimeEvent::System(SystemEvent::Taskbar {
+                request,
+                view,
+                operation,
                 result,
             }));
             request
@@ -245,6 +279,16 @@ pub enum RuntimeEvent {
         request: SystemRequestId,
         view: ViewId,
         options: MessageDialogOptions,
+    },
+    RequestNotification {
+        request: SystemRequestId,
+        view: ViewId,
+        options: NotificationOptions,
+    },
+    RequestTaskbar {
+        request: SystemRequestId,
+        view: ViewId,
+        operation: TaskbarOperation,
     },
     RequestAttention {
         view: ViewId,
@@ -1938,6 +1982,36 @@ impl<A: Application> ApplicationHandler<RuntimeEvent> for Runtime<A> {
                     Some(window),
                     self.proxy.clone(),
                 );
+            }
+            RuntimeEvent::RequestNotification {
+                request,
+                view,
+                options,
+            } => {
+                assert!(
+                    self.views.contains_key(&view),
+                    "the notification view {view:?} exists"
+                );
+                notification::show(request, view, options, self.proxy.clone());
+            }
+            RuntimeEvent::RequestTaskbar {
+                request,
+                view,
+                operation,
+            } => {
+                let window = self
+                    .views
+                    .get(&view)
+                    .map(|entry| Arc::clone(&entry.window))
+                    .unwrap_or_else(|| panic!("the taskbar view {view:?} exists"));
+                let result = taskbar::apply(Some(window.as_ref()), &operation);
+                self.context
+                    .send(RuntimeEvent::System(SystemEvent::Taskbar {
+                        request,
+                        view,
+                        operation,
+                        result,
+                    }));
             }
             RuntimeEvent::RequestAttention { view, attention } => {
                 let Some(entry) = self.views.get(&view) else {

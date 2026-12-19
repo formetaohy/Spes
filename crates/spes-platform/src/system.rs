@@ -1,4 +1,5 @@
 use crate::{RuntimeEvent, ViewId};
+use spes_image::ImageData;
 use std::error::Error;
 use std::fmt::{self, Display, Formatter};
 use std::path::PathBuf;
@@ -292,12 +293,202 @@ pub enum MessageDialogResult {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
+pub struct NotificationAction {
+    id: String,
+    label: String,
+}
+
+impl NotificationAction {
+    pub fn new(id: impl Into<String>, label: impl Into<String>) -> Self {
+        let id = id.into();
+        let label = label.into();
+        assert!(!id.is_empty(), "a notification action has a non-empty id");
+        assert!(
+            !label.is_empty(),
+            "a notification action has a non-empty label"
+        );
+        Self { id, label }
+    }
+
+    pub fn id(&self) -> &str {
+        &self.id
+    }
+
+    pub fn label(&self) -> &str {
+        &self.label
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct NotificationOptions {
+    title: String,
+    body: String,
+    icon: Option<ImageData>,
+    actions: Vec<NotificationAction>,
+}
+
+impl NotificationOptions {
+    pub fn new(title: impl Into<String>, body: impl Into<String>) -> Self {
+        let title = title.into();
+        assert!(!title.is_empty(), "a notification has a non-empty title");
+        Self {
+            title,
+            body: body.into(),
+            icon: None,
+            actions: Vec::new(),
+        }
+    }
+
+    pub fn with_icon(mut self, icon: ImageData) -> Self {
+        self.icon = Some(icon);
+        self
+    }
+
+    pub fn with_action(mut self, action: NotificationAction) -> Self {
+        assert!(
+            !self.actions.iter().any(|existing| existing.id == action.id),
+            "notification action ids are unique"
+        );
+        self.actions.push(action);
+        self
+    }
+
+    pub fn title(&self) -> &str {
+        &self.title
+    }
+
+    pub fn body(&self) -> &str {
+        &self.body
+    }
+
+    pub fn icon(&self) -> Option<&ImageData> {
+        self.icon.as_ref()
+    }
+
+    pub fn actions(&self) -> &[NotificationAction] {
+        &self.actions
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum NotificationResult {
+    Activated { action: Option<String> },
+    Dismissed,
+    Cancelled,
+    Unsupported,
+    Failed(SystemError),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum TaskbarProgress {
+    None,
+    Indeterminate,
+    Normal(f32),
+    Paused(f32),
+    Error(f32),
+}
+
+impl TaskbarProgress {
+    pub(crate) fn validate(self) {
+        if let Self::Normal(value) | Self::Paused(value) | Self::Error(value) = self {
+            assert!(
+                value.is_finite() && (0.0..=1.0).contains(&value),
+                "a taskbar progress fraction is finite and within 0..=1, found {value}"
+            );
+        }
+    }
+
+    pub fn fraction(self) -> Option<f32> {
+        match self {
+            Self::Normal(value) | Self::Paused(value) | Self::Error(value) => Some(value),
+            Self::None | Self::Indeterminate => None,
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum TaskbarBadge {
+    Count(u32),
+    Text(String),
+}
+
+impl TaskbarBadge {
+    pub fn count(count: u32) -> Self {
+        Self::Count(count)
+    }
+
+    pub fn text(text: impl Into<String>) -> Self {
+        let text = text.into();
+        assert!(!text.is_empty(), "a taskbar badge has non-empty text");
+        Self::Text(text)
+    }
+
+    pub fn label(&self) -> String {
+        match self {
+            Self::Count(count) => count.to_string(),
+            Self::Text(text) => text.clone(),
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum TaskbarOperation {
+    Progress(TaskbarProgress),
+    Badge(Option<TaskbarBadge>),
+    RecentDocument(PathBuf),
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum TaskbarResult {
+    Applied,
+    Unsupported,
+    Failed(SystemError),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DesktopCapabilities {
+    pub notifications: bool,
+    pub notification_actions: bool,
+    pub notification_icons: bool,
+    pub taskbar_progress: bool,
+    pub taskbar_badge: bool,
+    pub recent_documents: bool,
+}
+
+pub fn desktop_capabilities() -> DesktopCapabilities {
+    DesktopCapabilities {
+        notifications: cfg!(any(
+            target_os = "windows",
+            target_os = "macos",
+            target_os = "linux"
+        )),
+        notification_actions: cfg!(any(
+            target_os = "windows",
+            target_os = "macos",
+            target_os = "linux"
+        )),
+        notification_icons: cfg!(any(
+            target_os = "windows",
+            target_os = "macos",
+            target_os = "linux"
+        )),
+        taskbar_progress: cfg!(any(target_os = "windows", target_os = "macos")),
+        taskbar_badge: cfg!(any(target_os = "windows", target_os = "macos")),
+        recent_documents: cfg!(any(
+            target_os = "windows",
+            target_os = "macos",
+            target_os = "linux"
+        )),
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SystemError {
     message: String,
 }
 
 impl SystemError {
-    fn new(message: impl Into<String>) -> Self {
+    pub(crate) fn new(message: impl Into<String>) -> Self {
         Self {
             message: message.into(),
         }
@@ -349,6 +540,17 @@ pub enum SystemEvent {
         view: ViewId,
         result: MessageDialogResult,
     },
+    Notification {
+        request: SystemRequestId,
+        view: ViewId,
+        result: NotificationResult,
+    },
+    Taskbar {
+        request: SystemRequestId,
+        view: ViewId,
+        operation: TaskbarOperation,
+        result: TaskbarResult,
+    },
 }
 
 impl SystemEvent {
@@ -358,7 +560,9 @@ impl SystemEvent {
             | Self::OpenUrl { request, .. }
             | Self::OpenPath { request, .. }
             | Self::RevealPath { request, .. }
-            | Self::MessageDialog { request, .. } => *request,
+            | Self::MessageDialog { request, .. }
+            | Self::Notification { request, .. }
+            | Self::Taskbar { request, .. } => *request,
         }
     }
 
@@ -368,7 +572,9 @@ impl SystemEvent {
             | Self::OpenUrl { view, .. }
             | Self::OpenPath { view, .. }
             | Self::RevealPath { view, .. }
-            | Self::MessageDialog { view, .. } => *view,
+            | Self::MessageDialog { view, .. }
+            | Self::Notification { view, .. }
+            | Self::Taskbar { view, .. } => *view,
         }
     }
 }
@@ -601,5 +807,76 @@ mod tests {
         assert_eq!(plain.title(), None);
         assert_eq!(plain.level(), MessageDialogLevel::Info);
         assert_eq!(plain.buttons(), MessageDialogButtons::Ok);
+    }
+
+    #[test]
+    fn notification_options_carry_actions_and_icons() {
+        let icon = ImageData::new(1, 1, vec![255, 0, 0, 255]);
+        let options = NotificationOptions::new("Build finished", "All targets succeeded")
+            .with_icon(icon.clone())
+            .with_action(NotificationAction::new("open", "Open"))
+            .with_action(NotificationAction::new("dismiss", "Dismiss"));
+        assert_eq!(options.title(), "Build finished");
+        assert_eq!(options.body(), "All targets succeeded");
+        assert_eq!(options.icon(), Some(&icon));
+        assert_eq!(options.actions().len(), 2);
+        assert_eq!(options.actions()[0].id(), "open");
+        assert_eq!(options.actions()[0].label(), "Open");
+    }
+
+    #[test]
+    #[should_panic]
+    fn notification_action_ids_are_unique() {
+        let _ = NotificationOptions::new("Title", "Body")
+            .with_action(NotificationAction::new("open", "Open"))
+            .with_action(NotificationAction::new("open", "Open again"));
+    }
+
+    #[test]
+    fn taskbar_values_validate_and_describe() {
+        assert_eq!(TaskbarBadge::count(12).label(), "12");
+        assert_eq!(TaskbarBadge::text("new").label(), "new");
+        TaskbarProgress::None.validate();
+        TaskbarProgress::Indeterminate.validate();
+        TaskbarProgress::Normal(0.0).validate();
+        TaskbarProgress::Paused(0.5).validate();
+        TaskbarProgress::Error(1.0).validate();
+        assert_eq!(TaskbarProgress::Error(0.25).fraction(), Some(0.25));
+        assert_eq!(TaskbarProgress::Indeterminate.fraction(), None);
+    }
+
+    #[test]
+    #[should_panic]
+    fn taskbar_progress_rejects_out_of_range_fractions() {
+        TaskbarProgress::Normal(1.25).validate();
+    }
+
+    #[test]
+    fn desktop_capabilities_match_the_platform_backends() {
+        let capabilities = desktop_capabilities();
+        assert_eq!(
+            capabilities.notifications,
+            cfg!(any(
+                target_os = "windows",
+                target_os = "macos",
+                target_os = "linux"
+            ))
+        );
+        assert_eq!(
+            capabilities.taskbar_progress,
+            cfg!(any(target_os = "windows", target_os = "macos"))
+        );
+        assert_eq!(
+            capabilities.taskbar_badge,
+            cfg!(any(target_os = "windows", target_os = "macos"))
+        );
+        assert_eq!(
+            capabilities.recent_documents,
+            cfg!(any(
+                target_os = "windows",
+                target_os = "macos",
+                target_os = "linux"
+            ))
+        );
     }
 }

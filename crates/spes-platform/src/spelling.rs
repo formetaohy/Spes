@@ -320,7 +320,168 @@ mod imp {
     }
 }
 
-#[cfg(not(any(target_os = "windows", target_os = "macos")))]
+#[cfg(target_os = "linux")]
+mod imp {
+    use spellbook::Dictionary;
+    use spes_locale::Locale;
+    use spes_text::SpellingIssue;
+    use std::cell::RefCell;
+    use std::collections::HashMap;
+    use std::path::{Path, PathBuf};
+    use std::rc::Rc;
+
+    thread_local! {
+        static DICTIONARIES: RefCell<HashMap<(PathBuf, PathBuf), Rc<Dictionary>>> =
+            RefCell::new(HashMap::new());
+    }
+
+    fn dictionary_roots() -> Vec<PathBuf> {
+        let mut roots = Vec::new();
+        if let Some(paths) = std::env::var_os("DICPATH") {
+            roots.extend(std::env::split_paths(&paths).filter(|path| !path.as_os_str().is_empty()));
+        }
+        if let Some(data) = std::env::var_os("XDG_DATA_HOME").filter(|value| !value.is_empty()) {
+            roots.push(PathBuf::from(data).join("hunspell"));
+        } else if let Some(home) = std::env::var_os("HOME").filter(|value| !value.is_empty()) {
+            roots.push(
+                PathBuf::from(home)
+                    .join(".local")
+                    .join("share")
+                    .join("hunspell"),
+            );
+        }
+        if let Some(dirs) = std::env::var_os("XDG_DATA_DIRS").filter(|value| !value.is_empty()) {
+            for dir in std::env::split_paths(&dirs) {
+                roots.push(dir.join("hunspell"));
+            }
+        } else {
+            roots.push(PathBuf::from("/usr/local/share/hunspell"));
+            roots.push(PathBuf::from("/usr/share/hunspell"));
+        }
+        roots.push(PathBuf::from("/usr/share/myspell"));
+        roots.push(PathBuf::from("/usr/share/myspell/dicts"));
+        roots.push(PathBuf::from("/usr/local/share/myspell"));
+        roots.push(PathBuf::from("/app/share/hunspell"));
+        roots.push(PathBuf::from("/snap/share/hunspell"));
+        roots.sort();
+        roots.dedup();
+        roots
+    }
+
+    fn normalized_tag(tag: &str) -> String {
+        tag.replace('-', "_").to_ascii_lowercase()
+    }
+
+    fn dictionary_files(roots: &[PathBuf]) -> Vec<(String, PathBuf, PathBuf)> {
+        let mut files = Vec::new();
+        for root in roots {
+            let entries = match std::fs::read_dir(root) {
+                Ok(entries) => entries,
+                Err(_) => continue,
+            };
+            let mut stems: Vec<String> = entries
+                .filter_map(Result::ok)
+                .filter_map(|entry| {
+                    let path = entry.path();
+                    if path.extension().and_then(|ext| ext.to_str()) != Some("aff") {
+                        return None;
+                    }
+                    let stem = path.file_stem()?.to_str()?.to_string();
+                    let dic = path.with_extension("dic");
+                    dic.is_file().then_some(stem)
+                })
+                .collect();
+            stems.sort();
+            for stem in stems {
+                let aff = root.join(format!("{stem}.aff"));
+                let dic = root.join(format!("{stem}.dic"));
+                files.push((stem, aff, dic));
+            }
+        }
+        files
+    }
+
+    fn select_dictionary(locale: &Locale, roots: &[PathBuf]) -> Option<(PathBuf, PathBuf)> {
+        let tag = normalized_tag(locale.as_str());
+        let primary = tag.split('_').next().unwrap_or(&tag);
+        let files = dictionary_files(roots);
+        if let Some((_, aff, dic)) = files
+            .iter()
+            .find(|(stem, _, _)| normalized_tag(stem) == tag)
+        {
+            return Some((aff.clone(), dic.clone()));
+        }
+        files
+            .into_iter()
+            .find(|(stem, _, _)| {
+                let normalized = normalized_tag(stem);
+                normalized == primary || normalized.split('_').next() == Some(primary)
+            })
+            .map(|(_, aff, dic)| (aff, dic))
+    }
+
+    fn load_dictionary(aff_path: &Path, dic_path: &Path) -> Option<Rc<Dictionary>> {
+        let key = (aff_path.to_path_buf(), dic_path.to_path_buf());
+        DICTIONARIES.with(|cache| {
+            if let Some(dictionary) = cache.borrow().get(&key) {
+                return Some(Rc::clone(dictionary));
+            }
+            let aff = std::fs::read_to_string(aff_path).ok()?;
+            let dic = std::fs::read_to_string(dic_path).ok()?;
+            let dictionary = Rc::new(Dictionary::new(&aff, &dic).ok()?);
+            cache.borrow_mut().insert(key, Rc::clone(&dictionary));
+            Some(dictionary)
+        })
+    }
+
+    pub(super) fn check(text: &str, locale: &Locale) -> Vec<SpellingIssue> {
+        let Some((aff, dic)) = select_dictionary(locale, &dictionary_roots()) else {
+            return Vec::new();
+        };
+        let Some(dictionary) = load_dictionary(&aff, &dic) else {
+            return Vec::new();
+        };
+        super::check_words(&dictionary, text)
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        #[test]
+        fn dictionary_selection_prefers_exact_locale_then_primary_language() {
+            let root = std::env::temp_dir().join(format!(
+                "spes-spelling-{}-{}",
+                std::process::id(),
+                std::thread::current().name().unwrap_or("worker").len()
+            ));
+            std::fs::create_dir_all(&root).expect("the fixture dictionary directory is created");
+            for name in ["en_US", "en_GB", "de_DE"] {
+                std::fs::write(root.join(format!("{name}.aff")), "SET UTF-8\n")
+                    .expect("the fixture affix file is written");
+                std::fs::write(root.join(format!("{name}.dic")), "1\nhello\n")
+                    .expect("the fixture dictionary is written");
+            }
+            let roots = vec![root.clone()];
+            let exact = select_dictionary(&Locale::parse("en-GB"), &roots)
+                .expect("the exact locale dictionary is selected");
+            assert_eq!(
+                exact.0.file_stem().and_then(|stem| stem.to_str()),
+                Some("en_GB")
+            );
+            let fallback = select_dictionary(&Locale::parse("en"), &roots)
+                .expect("a primary language dictionary is selected");
+            assert_eq!(
+                fallback.0.file_stem().and_then(|stem| stem.to_str()),
+                Some("en_GB")
+            );
+            assert!(select_dictionary(&Locale::parse("fr"), &roots).is_none());
+            std::fs::remove_dir_all(root).expect("the fixture dictionary directory is removed");
+        }
+    }
+}
+
+#[cfg(not(any(target_os = "windows", target_os = "macos", target_os = "linux")))]
 mod imp {
     use spes_locale::Locale;
     use spes_text::SpellingIssue;
@@ -330,8 +491,49 @@ mod imp {
     }
 }
 
+#[cfg(any(target_os = "linux", test))]
+fn check_words(dictionary: &spellbook::Dictionary, text: &str) -> Vec<SpellingIssue> {
+    use unicode_segmentation::UnicodeSegmentation;
+
+    let mut issues = Vec::new();
+    for (start, word) in text.split_word_bound_indices() {
+        if !word.chars().any(char::is_alphabetic) || dictionary.check(word) {
+            continue;
+        }
+        let mut suggestions = Vec::new();
+        dictionary.suggest(word, &mut suggestions);
+        suggestions.truncate(12);
+        issues.push(SpellingIssue::new(
+            start,
+            start + word.len(),
+            word,
+            suggestions,
+        ));
+    }
+    issues
+}
+
 fn check(text: &str, locale: &Locale) -> Vec<SpellingIssue> {
     imp::check(text, locale)
+}
+
+#[cfg(test)]
+mod hunspell_tests {
+    use super::*;
+
+    #[test]
+    fn hunspell_dictionary_reports_words_and_suggestions() {
+        let aff = "SET UTF-8\nTRY esianrtolcdugmphbyfvkwzESIANRTOLCDUGMPHBYFVKWZ'\n";
+        let dic = "2\nhello\nworld\n";
+        let dictionary =
+            spellbook::Dictionary::new(aff, dic).expect("the fixture dictionary parses");
+        let issues = check_words(&dictionary, "helo world");
+        assert_eq!(issues.len(), 1);
+        assert_eq!(issues[0].start(), 0);
+        assert_eq!(issues[0].end(), 4);
+        assert_eq!(issues[0].word(), "helo");
+        assert!(issues[0].suggestions().iter().any(|word| word == "hello"));
+    }
 }
 
 #[cfg(all(test, any(target_os = "windows", target_os = "macos")))]

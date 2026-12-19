@@ -6,9 +6,10 @@ use spes_image::{ImageData, ImageSource};
 use spes_platform::automation::{SurfaceFault, os_clipboard_available};
 use spes_platform::{
     Application, AttentionRequest, BackdropMaterial, ClipboardEvent, ClipboardRequestId, DragEvent,
-    FileDialogResult, FrameOutcome, MessageDialogResult, RuntimeContext, RuntimeEvent, SystemEvent,
-    SystemRequestId, ThemePreference, TrayOptions, ViewId, WindowChrome, WindowConstraints,
-    WindowOptions, WindowStatus, native_app_menu_supported, run,
+    FileDialogResult, FrameOutcome, MessageDialogResult, NotificationResult, RuntimeContext,
+    RuntimeEvent, SystemEvent, SystemRequestId, TaskbarOperation, TaskbarProgress, TaskbarResult,
+    ThemePreference, TrayOptions, ViewId, WindowChrome, WindowConstraints, WindowOptions,
+    WindowStatus, native_app_menu_supported, run,
 };
 use spes_render::{CapturedFrame, FrameStats};
 use spes_transfer::{DropEffect, TransferData, TransferFormats, TransferImage};
@@ -486,7 +487,7 @@ impl Automation {
 
     fn check_system_events(&mut self, view: ViewId) {
         let requests = self.system_sent.clone();
-        if requests.len() != 5 {
+        if requests.len() != 7 {
             self.check(false, "the automation issues the system requests");
             return;
         }
@@ -535,6 +536,27 @@ impl Automation {
                     result: Ok(()),
                 },
                 "the reveal path callback reports completion",
+            ),
+            (
+                requests[5],
+                SystemEvent::Notification {
+                    request: requests[5],
+                    view,
+                    result: NotificationResult::Activated {
+                        action: Some("open".to_string()),
+                    },
+                },
+                "the notification callback reports the invoked action",
+            ),
+            (
+                requests[6],
+                SystemEvent::Taskbar {
+                    request: requests[6],
+                    view,
+                    operation: TaskbarOperation::Progress(TaskbarProgress::Normal(0.5)),
+                    result: TaskbarResult::Applied,
+                },
+                "the taskbar callback reports the applied operation",
             ),
         ];
         for (request, event, message) in expected {
@@ -1594,6 +1616,17 @@ impl Automation {
         self.system_sent.push(context.inject_open_url(view, Ok(())));
         self.system_sent
             .push(context.inject_reveal_path(view, Ok(())));
+        self.system_sent.push(context.inject_notification(
+            view,
+            NotificationResult::Activated {
+                action: Some("open".to_string()),
+            },
+        ));
+        self.system_sent.push(context.inject_taskbar(
+            view,
+            TaskbarOperation::Progress(TaskbarProgress::Normal(0.5)),
+            TaskbarResult::Applied,
+        ));
         context.request_attention(view, AttentionRequest::Informational);
         context.request_attention(view, AttentionRequest::None);
     }
