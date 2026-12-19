@@ -1,9 +1,9 @@
 use bytemuck::{Pod, Zeroable};
 use spes_color::Color;
 use spes_document::{
-    Background, BlendMode, BoxShadow, Display, Document, FilterMatrix, Gradient, GradientDirection,
-    GradientKind, ImageBackground, ImageFit, NodeId, NodeKind, Overflow, Position, ResolvedNode,
-    ResolvedSpan, Style, TextOverflow,
+    Background, BlendMode, BorderStyle, BorderStyles, BoxShadow, Display, Document, FilterMatrix,
+    Gradient, GradientDirection, GradientKind, ImageBackground, ImageFit, NodeId, NodeKind,
+    Overflow, Position, ResolvedNode, ResolvedSpan, Style, TextOverflow,
 };
 use spes_geometry::{Corners, Edges, Point, Rect, Size, Transform};
 use spes_image::{AtlasImage, ImageAtlas, ImageIntrinsic, ImageStore};
@@ -19,6 +19,7 @@ pub const KIND_RECT: u32 = 0;
 pub const KIND_GLYPH: u32 = 1;
 pub const KIND_IMAGE: u32 = 2;
 pub const KIND_SHADOW: u32 = 3;
+pub const KIND_INSET_SHADOW: u32 = 4;
 pub const FLAG_COLOR_GLYPH: u32 = 1;
 
 #[repr(C)]
@@ -41,7 +42,8 @@ pub struct Instance {
     pub flags: u32,
     pub clip_index: u32,
     pub page: u32,
-    pub pad: [u32; 3],
+    pub border_styles: u32,
+    pub pad: [u32; 2],
     pub bounds: [f32; 4],
     pub transform: [f32; 4],
     pub translate: [f32; 4],
@@ -902,7 +904,8 @@ impl Assembler<'_> {
                             flags: 0,
                             clip_index: 0,
                             page: 0,
-                            pad: [0; 3],
+                            border_styles: 0,
+                            pad: [0; 2],
                             bounds: [0.0; 4],
                             transform: [1.0, 0.0, 0.0, 1.0],
                             translate: [0.0; 4],
@@ -1088,7 +1091,9 @@ fn build_fragment(input: FragmentBuildInput<'_>) -> NodeFragment {
     };
     if !rect.is_empty() {
         for shadow in &style.shadows {
-            builder.emit_shadow(rect, style, shadow);
+            if !shadow.inset {
+                builder.emit_shadow(rect, style, shadow);
+            }
         }
         let has_border = style.border_width.top > 0.0
             || style.border_width.right > 0.0
@@ -1112,6 +1117,11 @@ fn build_fragment(input: FragmentBuildInput<'_>) -> NodeFragment {
                 if has_border {
                     builder.emit_rect(rect, style, None, None);
                 }
+            }
+        }
+        for shadow in &style.shadows {
+            if shadow.inset {
+                builder.emit_inset_shadow(rect, style, shadow);
             }
         }
     }
@@ -1342,7 +1352,8 @@ impl FragmentBuilder<'_> {
                 flags: 0,
                 clip_index: 0,
                 page: 0,
-                pad: [0; 3],
+                border_styles: border_styles(style),
+                pad: [0; 2],
                 bounds: [0.0; 4],
                 transform: [1.0, 0.0, 0.0, 1.0],
                 translate: [0.0; 4],
@@ -1399,7 +1410,47 @@ impl FragmentBuilder<'_> {
                 flags: 0,
                 clip_index: 0,
                 page: 0,
-                pad: [0; 3],
+                border_styles: 0,
+                pad: [0; 2],
+                bounds: [0.0; 4],
+                transform: [1.0, 0.0, 0.0, 1.0],
+                translate: [0.0; 4],
+                inverse: [1.0, 0.0, 0.0, 1.0],
+                inverse_translate: [0.0; 4],
+            },
+            gradient: None,
+        });
+    }
+
+    fn emit_inset_shadow(&mut self, rect: Rect, style: &Style, shadow: &BoxShadow) {
+        if shadow.color.a <= 0.0 {
+            return;
+        }
+        let shape = rect.inset(style.border_width);
+        if shape.is_empty() {
+            return;
+        }
+        self.outer.push(DrawOp {
+            instance: Instance {
+                rect: shape.as_array(),
+                shape: shape.as_array(),
+                clip: [0.0; 4],
+                radii: style.clip_radius().as_array(),
+                color: shadow.color.linear_array(),
+                border_top: [0.0; 4],
+                border_right: [0.0; 4],
+                border_bottom: [0.0; 4],
+                border_left: [0.0; 4],
+                uv: [0.0; 4],
+                params: [shadow.x, shadow.y, shadow.blur, shadow.spread],
+                border_widths: [0.0; 4],
+                kind: KIND_INSET_SHADOW,
+                gradient: 0,
+                flags: 0,
+                clip_index: 0,
+                page: 0,
+                border_styles: 0,
+                pad: [0; 2],
                 bounds: [0.0; 4],
                 transform: [1.0, 0.0, 0.0, 1.0],
                 translate: [0.0; 4],
@@ -1564,7 +1615,8 @@ impl FragmentBuilder<'_> {
                 flags: 0,
                 clip_index: 0,
                 page: 0,
-                pad: [0; 3],
+                border_styles: 0,
+                pad: [0; 2],
                 bounds: [0.0; 4],
                 transform: [1.0, 0.0, 0.0, 1.0],
                 translate: [0.0; 4],
@@ -1583,6 +1635,22 @@ fn border_widths(style: &Style) -> [f32; 4] {
         style.border_width.bottom,
         style.border_width.left,
     ]
+}
+
+fn border_style_code(style: BorderStyle) -> u32 {
+    match style {
+        BorderStyle::Solid => 0,
+        BorderStyle::Dashed => 1,
+        BorderStyle::Dotted => 2,
+    }
+}
+
+fn border_styles(style: &Style) -> u32 {
+    let styles: BorderStyles = style.border_style;
+    border_style_code(styles.top)
+        | (border_style_code(styles.right) << 2)
+        | (border_style_code(styles.bottom) << 4)
+        | (border_style_code(styles.left) << 6)
 }
 
 struct Brush<'a> {
@@ -1777,7 +1845,8 @@ impl Brush<'_> {
                 flags: if entry.color { FLAG_COLOR_GLYPH } else { 0 },
                 clip_index: 0,
                 page: entry.page,
-                pad: [0; 3],
+                border_styles: 0,
+                pad: [0; 2],
                 bounds: [0.0; 4],
                 transform: [1.0, 0.0, 0.0, 1.0],
                 translate: [0.0; 4],
@@ -1808,7 +1877,8 @@ impl Brush<'_> {
                 flags: 0,
                 clip_index: 0,
                 page: 0,
-                pad: [0; 3],
+                border_styles: 0,
+                pad: [0; 2],
                 bounds: [0.0; 4],
                 transform: [1.0, 0.0, 0.0, 1.0],
                 translate: [0.0; 4],

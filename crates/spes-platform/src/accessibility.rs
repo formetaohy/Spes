@@ -10,8 +10,8 @@ use spes_document::{Direction, LiveRegion, NodeId, Role, SortDirection};
 use spes_geometry::{Point, Rect};
 use spes_text::{FontStyle, TextAlign, TextFormat, UnderlineStyle};
 use spes_ui::{
-    PopupKind, RichNavigation, SemanticAction, SemanticId, Semantics, SemanticsNode,
-    SemanticsTextRun,
+    PopupKind, ReorderDirection, RichNavigation, SemanticAction, SemanticId, Semantics,
+    SemanticsNode, SemanticsTextRun,
 };
 use std::collections::HashMap;
 
@@ -28,6 +28,10 @@ const CUSTOM_ACTION_NEXT_TABLE: i32 = 7;
 const CUSTOM_ACTION_PREVIOUS_TABLE: i32 = 8;
 const CUSTOM_ACTION_NEXT_LINK: i32 = 9;
 const CUSTOM_ACTION_PREVIOUS_LINK: i32 = 10;
+const CUSTOM_ACTION_MOVE_UP: i32 = 11;
+const CUSTOM_ACTION_MOVE_DOWN: i32 = 12;
+const CUSTOM_ACTION_MOVE_LEFT: i32 = 13;
+const CUSTOM_ACTION_MOVE_RIGHT: i32 = 14;
 
 #[derive(Clone, Debug)]
 struct RunTarget {
@@ -512,6 +516,21 @@ fn build_node(node: &SemanticsNode, scale: f32) -> (Node, Vec<(AccessNodeId, Nod
             description: "Toggle selection".to_string(),
         });
     }
+    if let Some(reorder) = node.reorder {
+        for (available, id, description) in [
+            (reorder.up, CUSTOM_ACTION_MOVE_UP, "Move up"),
+            (reorder.down, CUSTOM_ACTION_MOVE_DOWN, "Move down"),
+            (reorder.left, CUSTOM_ACTION_MOVE_LEFT, "Move left"),
+            (reorder.right, CUSTOM_ACTION_MOVE_RIGHT, "Move right"),
+        ] {
+            if available {
+                accessibility.push_custom_action(CustomAction {
+                    id,
+                    description: description.to_string(),
+                });
+            }
+        }
+    }
     if node.role.is_header() && !node.disabled {
         accessibility.push_custom_action(CustomAction {
             id: CUSTOM_ACTION_SORT,
@@ -688,6 +707,18 @@ pub fn action(action: Action, data: Option<&ActionData>) -> Option<SemanticActio
             }
             Some(ActionData::CustomAction(CUSTOM_ACTION_PREVIOUS_LINK)) => {
                 Some(SemanticAction::RichNavigate(RichNavigation::PreviousLink))
+            }
+            Some(ActionData::CustomAction(CUSTOM_ACTION_MOVE_UP)) => {
+                Some(SemanticAction::Reorder(ReorderDirection::Up))
+            }
+            Some(ActionData::CustomAction(CUSTOM_ACTION_MOVE_DOWN)) => {
+                Some(SemanticAction::Reorder(ReorderDirection::Down))
+            }
+            Some(ActionData::CustomAction(CUSTOM_ACTION_MOVE_LEFT)) => {
+                Some(SemanticAction::Reorder(ReorderDirection::Left))
+            }
+            Some(ActionData::CustomAction(CUSTOM_ACTION_MOVE_RIGHT)) => {
+                Some(SemanticAction::Reorder(ReorderDirection::Right))
             }
             _ => None,
         },
@@ -2504,5 +2535,94 @@ mod tests {
         assert_eq!(field_node.owns(), &[access(hint)]);
         let combo_node = find(&update, combo);
         assert_eq!(combo_node.active_descendant(), Some(access(option)));
+    }
+
+    #[test]
+    fn exposes_list_reorder_custom_actions_and_dispatches_them() {
+        let mut ui = Ui::from_toml(
+            r##"
+            [data]
+            items = ["a", "b", "c"]
+
+            [ui]
+            width = 160
+            height = 120
+
+            [[ui.children]]
+            name = "list"
+            width = 160
+            height = 120
+            direction = "column"
+            overflow = "scroll"
+            for_each = "items"
+            item_extent = 30
+            reorderable = true
+
+            [[ui.children.children]]
+            role = "list_item"
+            width = "100%"
+            height = 30
+            pointer = true
+            focusable = true
+
+            [[ui.children.children.children]]
+            text = "{item}"
+            "##,
+            Size::new(160.0, 120.0),
+        );
+        let list = ui.document().find("list").unwrap();
+        let content = ui.document().list_content(list).unwrap();
+        let first = ui.document().node(content).children()[0];
+        let semantics = ui.semantics();
+        let (update, snapshot) = update_tree(None, &semantics, 1.0, true);
+        let node = find(&update, first);
+        let custom_ids: Vec<i32> = node
+            .custom_actions()
+            .iter()
+            .map(|custom| custom.id)
+            .collect();
+        assert!(custom_ids.contains(&CUSTOM_ACTION_MOVE_DOWN));
+        assert!(!custom_ids.contains(&CUSTOM_ACTION_MOVE_UP));
+        assert!(!custom_ids.contains(&CUSTOM_ACTION_MOVE_LEFT));
+        assert!(!custom_ids.contains(&CUSTOM_ACTION_MOVE_RIGHT));
+        assert_eq!(
+            action(
+                Action::CustomAction,
+                Some(&ActionData::CustomAction(CUSTOM_ACTION_MOVE_DOWN))
+            ),
+            Some(SemanticAction::Reorder(ReorderDirection::Down))
+        );
+        let access = semantic_access_node_id(first.into());
+        assert_eq!(
+            snapshot.action_request(
+                access,
+                Action::CustomAction,
+                Some(&ActionData::CustomAction(CUSTOM_ACTION_MOVE_DOWN))
+            ),
+            Some((
+                SemanticId::Node(first),
+                SemanticAction::Reorder(ReorderDirection::Down)
+            ))
+        );
+        assert!(
+            ui.semantic_action(first, SemanticAction::Reorder(ReorderDirection::Down))
+                .is_none()
+        );
+        let order: Vec<String> = ui
+            .store()
+            .expect(&spes_data::Path::parse("items"))
+            .as_list()
+            .iter()
+            .map(|item| item.as_text().to_string())
+            .collect();
+        assert_eq!(order, vec!["b", "a", "c"]);
+        assert!(ui.take_events().iter().any(|event| matches!(
+            event,
+            spes_ui::UiEvent::Reorder {
+                node,
+                from: 0,
+                to: 1,
+            } if *node == list
+        )));
     }
 }

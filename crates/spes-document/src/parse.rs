@@ -10,15 +10,15 @@ use crate::node::{Binding, Node, NodeId, NodeKind, NodeRelations, NodeTemplate, 
 use crate::popover::{PopoverPlacement, PopoverSpec};
 use crate::query::SizeQuery;
 use crate::style::{
-    Align, AlignContent, AlignSelf, Background, BlendMode, BorderColors, BoxShadow, CursorStyle,
-    Dimension, Direction, Display, Easing, FilterMatrix, FlexWrap, FontFeature, FontStretch,
-    FontStyle, FontVariation, Gradient, GradientDirection, GradientKind, GradientStop,
-    GridAutoFlow, GridAxisPlacement, GridPlacement, GridTrack, GridTrackBreadth, ImageBackground,
-    ImageFit, Justify, LiveRegion, Overflow, Position, Role, STYLE_PROPERTIES, ScrollSnapAlign,
-    ScrollSnapAxis, ScrollSnapStrictness, ScrollSnapType, SnapAlign, Spring, StateStyles, Style,
-    StyleBinding, StyleLayer, StylePatch, TextAlign, TextDecoration, TextDirection, TextOverflow,
-    TextStylePatch, TextWrap, Transition, UnderlineStyle, VisualStylePatch, is_style_property,
-    is_text_style_property,
+    Align, AlignContent, AlignSelf, Background, BlendMode, BorderColors, BorderStyle, BorderStyles,
+    BoxShadow, CursorStyle, Dimension, Direction, Display, Easing, FilterMatrix, FlexWrap,
+    FontFeature, FontStretch, FontStyle, FontVariation, Gradient, GradientDirection, GradientKind,
+    GradientStop, GridAutoFlow, GridAxisPlacement, GridPlacement, GridTrack, GridTrackBreadth,
+    ImageBackground, ImageFit, Justify, LiveRegion, Overflow, Position, Role, STYLE_PROPERTIES,
+    ScrollSnapAlign, ScrollSnapAxis, ScrollSnapStrictness, ScrollSnapType, SnapAlign, Spring,
+    StateStyles, Style, StyleBinding, StyleLayer, StylePatch, TextAlign, TextDecoration,
+    TextDirection, TextOverflow, TextStylePatch, TextWrap, Transition, UnderlineStyle,
+    VisualStylePatch, is_style_property, is_text_style_property,
 };
 use crate::theme::{ColorScheme, ThemeSet};
 use crate::validation::Validation;
@@ -715,6 +715,7 @@ const NODE_KEYS: &[&str] = &[
     "margin",
     "border_width",
     "border_color",
+    "border_style",
     "scrollbar_color",
     "flex_grow",
     "flex_shrink",
@@ -1559,6 +1560,7 @@ pub(crate) fn apply_style_property(patch: &mut StylePatch, key: &str, value: &Va
         "margin" => patch.margin = Some(parse_edges(value)),
         "border_width" => patch.border_width = Some(parse_edges(value)),
         "border_color" => patch.border_color = Some(parse_border_colors(value)),
+        "border_style" => patch.border_style = Some(parse_border_styles(value)),
         "scrollbar_color" => patch.scrollbar_color = Some(parse_color(value)),
         "flex_grow" => patch.flex_grow = Some(parse_number(value)),
         "flex_shrink" => patch.flex_shrink = Some(parse_number(value)),
@@ -2182,6 +2184,7 @@ fn parse_animation(name: &str, table: &Table, stack: &mut Vec<String>) -> Animat
                         key.as_str(),
                         "background"
                             | "border_color"
+                            | "border_style"
                             | "radius"
                             | "color"
                             | "opacity"
@@ -2834,6 +2837,57 @@ fn parse_border_colors(value: &Value) -> BorderColors {
     }
 }
 
+fn parse_border_style(text: &str) -> BorderStyle {
+    match text {
+        "solid" => BorderStyle::Solid,
+        "dashed" => BorderStyle::Dashed,
+        "dotted" => BorderStyle::Dotted,
+        other => panic!("unknown border style {other:?}"),
+    }
+}
+
+fn parse_border_styles(value: &Value) -> BorderStyles {
+    match value {
+        Value::Text(_) => BorderStyles::all(parse_border_style(value.as_text())),
+        Value::List(items) if items.len() == 2 => {
+            let vertical = parse_border_style(items[0].as_text());
+            let horizontal = parse_border_style(items[1].as_text());
+            BorderStyles {
+                top: vertical,
+                right: horizontal,
+                bottom: vertical,
+                left: horizontal,
+            }
+        }
+        Value::List(items) if items.len() == 4 => BorderStyles {
+            top: parse_border_style(items[0].as_text()),
+            right: parse_border_style(items[1].as_text()),
+            bottom: parse_border_style(items[2].as_text()),
+            left: parse_border_style(items[3].as_text()),
+        },
+        Value::Table(table) => {
+            for key in table.keys() {
+                assert!(
+                    matches!(key.as_str(), "top" | "right" | "bottom" | "left"),
+                    "unknown border_style property {key:?}"
+                );
+            }
+            let side = |key: &str| {
+                table
+                    .get(key)
+                    .unwrap_or_else(|| panic!("border_style table declares {key}"))
+            };
+            BorderStyles {
+                top: parse_border_style(side("top").as_text()),
+                right: parse_border_style(side("right").as_text()),
+                bottom: parse_border_style(side("bottom").as_text()),
+                left: parse_border_style(side("left").as_text()),
+            }
+        }
+        other => panic!("expected a border style or style edges, found {other:?}"),
+    }
+}
+
 fn parse_background(value: &Value) -> Background {
     match value {
         Value::Text(text) if text == "none" => Background::None,
@@ -3050,7 +3104,7 @@ fn parse_box_shadows(value: &Value) -> Vec<BoxShadow> {
             assert!(
                 matches!(
                     key.as_str(),
-                    "x" | "y" | "offset_x" | "offset_y" | "blur" | "spread" | "color"
+                    "x" | "y" | "offset_x" | "offset_y" | "blur" | "spread" | "color" | "inset"
                 ),
                 "unknown box shadow property {key:?}"
             );
@@ -3079,12 +3133,17 @@ fn parse_box_shadows(value: &Value) -> Vec<BoxShadow> {
         );
         assert!(spread.is_finite(), "shadow spread is finite");
         let color = parse_color(table.get("color").expect("a box shadow defines a color"));
+        let inset = table
+            .get("inset")
+            .map(|value| value.as_bool())
+            .unwrap_or(false);
         BoxShadow {
             x,
             y,
             blur,
             spread,
             color,
+            inset,
         }
     };
     match value {

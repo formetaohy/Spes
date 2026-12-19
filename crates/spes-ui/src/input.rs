@@ -99,6 +99,12 @@ pub enum UiEvent {
         from: usize,
         to: usize,
     },
+    MoveItem {
+        from_list: NodeId,
+        from: usize,
+        to_list: NodeId,
+        to: usize,
+    },
     Undo {
         label: String,
     },

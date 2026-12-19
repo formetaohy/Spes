@@ -26,9 +26,9 @@ struct Instance {
     flags: u32,
     clip_index: u32,
     page: u32,
+    border_styles: u32,
     pad0: u32,
     pad1: u32,
-    pad2: u32,
     bounds: vec4<f32>,
     transform: vec4<f32>,
     translate: vec4<f32>,
@@ -170,6 +170,128 @@ fn shape_field(local: vec2<f32>, shape: vec4<f32>, radii_input: vec4<f32>) -> Sh
         gradient = vec2<f32>(0.0, select(-1.0, 1.0, point.y >= 0.0));
     }
     return ShapeField(distance, gradient);
+}
+
+fn border_side_width(widths: vec4<f32>, side: u32) -> f32 {
+    if (side == 0u) {
+        return widths.x;
+    }
+    if (side == 1u) {
+        return widths.y;
+    }
+    if (side == 2u) {
+        return widths.z;
+    }
+    return widths.w;
+}
+
+fn border_perimeter(local: vec2<f32>, shape: vec4<f32>, radii_input: vec4<f32>) -> f32 {
+    let half_size = shape.zw * 0.5;
+    let limit = min(half_size.x, half_size.y);
+    let radii = min(radii_input, vec4<f32>(limit, limit, limit, limit));
+    let x0 = shape.x;
+    let y0 = shape.y;
+    let x1 = shape.x + shape.z;
+    let y1 = shape.y + shape.w;
+    let quarter = 1.5707963267948966;
+    let top_len = max(shape.z - radii.x - radii.y, 0.0);
+    let right_len = max(shape.w - radii.y - radii.z, 0.0);
+    let bottom_len = max(shape.z - radii.z - radii.w, 0.0);
+    let left_len = max(shape.w - radii.w - radii.x, 0.0);
+    let arc_tr = radii.y * quarter;
+    let arc_br = radii.z * quarter;
+    let arc_bl = radii.w * quarter;
+    let arc_tl = radii.x * quarter;
+    let total = top_len + arc_tr + right_len + arc_br + bottom_len + arc_bl + left_len + arc_tl;
+    if (total <= 0.0001) {
+        return 0.0;
+    }
+    if (local.x < x0 + radii.x && local.y < y0 + radii.x) {
+        let corner = vec2<f32>(x0 + radii.x, y0 + radii.x);
+        let delta = local - corner;
+        let t = atan2(delta.x, -delta.y);
+        let progress = clamp((t + quarter) / quarter, 0.0, 1.0);
+        return total - arc_tl + progress * arc_tl;
+    }
+    if (local.x > x1 - radii.y && local.y < y0 + radii.y) {
+        let corner = vec2<f32>(x1 - radii.y, y0 + radii.y);
+        let delta = local - corner;
+        let angle = atan2(delta.y, delta.x);
+        let progress = clamp((angle + quarter) / quarter, 0.0, 1.0);
+        return top_len + progress * arc_tr;
+    }
+    if (local.x > x1 - radii.z && local.y > y1 - radii.z) {
+        let corner = vec2<f32>(x1 - radii.z, y1 - radii.z);
+        let delta = local - corner;
+        let angle = atan2(delta.y, delta.x);
+        let progress = clamp(angle / quarter, 0.0, 1.0);
+        return top_len + arc_tr + right_len + progress * arc_br;
+    }
+    if (local.x < x0 + radii.w && local.y > y1 - radii.w) {
+        let corner = vec2<f32>(x0 + radii.w, y1 - radii.w);
+        let delta = local - corner;
+        let angle = atan2(delta.y, delta.x);
+        let progress = clamp((angle - quarter) / quarter, 0.0, 1.0);
+        return top_len + arc_tr + right_len + arc_br + bottom_len + progress * arc_bl;
+    }
+    let left_d = abs(local.x - x0);
+    let right_d = abs(x1 - local.x);
+    let top_d = abs(local.y - y0);
+    let bottom_d = abs(y1 - local.y);
+    let nearest = min(min(left_d, right_d), min(top_d, bottom_d));
+    if (nearest == top_d) {
+        return clamp(local.x - (x0 + radii.x), 0.0, top_len);
+    }
+    if (nearest == right_d) {
+        return top_len + arc_tr + clamp(local.y - (y0 + radii.y), 0.0, right_len);
+    }
+    if (nearest == bottom_d) {
+        return top_len
+            + arc_tr
+            + right_len
+            + arc_br
+            + clamp((x1 - radii.z) - local.x, 0.0, bottom_len);
+    }
+    return top_len
+        + arc_tr
+        + right_len
+        + arc_br
+        + bottom_len
+        + arc_bl
+        + clamp((y1 - radii.w) - local.y, 0.0, left_len);
+}
+
+fn border_pattern(
+    perimeter: f32,
+    across: f32,
+    widths: vec4<f32>,
+    styles: u32,
+    side: u32,
+    local_pixel: f32,
+) -> f32 {
+    let code = (styles >> (side * 2u)) & 3u;
+    if (code == 0u) {
+        return 1.0;
+    }
+    let width = max(border_side_width(widths, side), 0.0001);
+    if (code == 1u) {
+        let period = width * 4.0;
+        let pos = perimeter - floor(perimeter / period) * period;
+        let dash = width * 3.0;
+        let signed = select(
+            -min(pos - dash, period - pos),
+            min(pos, dash - pos),
+            pos < dash,
+        );
+        let aa = max(local_pixel, 0.0001) * 0.75;
+        return clamp(signed / aa + 0.5, 0.0, 1.0);
+    }
+    let period = width * 2.0;
+    let pos = perimeter - floor(perimeter / period) * period;
+    let along = abs(pos - period * 0.5);
+    let radial = length(vec2<f32>(along, across)) - width * 0.45;
+    let aa = max(local_pixel, 0.0001) * 0.75;
+    return clamp(0.5 - radial / aa, 0.0, 1.0);
 }
 
 fn world_gradient(gradient: vec2<f32>, inverse: vec4<f32>) -> vec2<f32> {
@@ -318,6 +440,42 @@ fn fs_main(input: VertexOut) -> @location(0) vec4<f32> {
         let color = instance.color;
         return vec4<f32>(color.rgb * color.a, color.a) * coverage * clip_cov;
     }
+    if (instance.kind == 4u) {
+        let clip_field = shape_field(local, instance.shape, instance.radii);
+        let inner_mask = field_coverage(clip_field, instance.inverse, 0.0);
+        if (inner_mask <= 0.0) {
+            discard;
+        }
+        let spread = instance.params.w;
+        let hole_size = max(
+            instance.shape.zw - vec2<f32>(spread * 2.0, spread * 2.0),
+            vec2<f32>(0.0, 0.0),
+        );
+        let hole_shape = vec4<f32>(
+            instance.shape.xy + instance.params.xy + vec2<f32>(spread, spread),
+            hole_size.x,
+            hole_size.y,
+        );
+        let hole_radii = max(instance.radii - vec4<f32>(spread), vec4<f32>(0.0));
+        var hole_cov = 0.0;
+        if (hole_size.x > 0.0 && hole_size.y > 0.0) {
+            let hole_field = shape_field(local, hole_shape, hole_radii);
+            let sigma = instance.params.z * 0.5;
+            if (sigma > 0.01) {
+                hole_cov = 0.5
+                    * (1.0
+                        - erf_approx(hole_field.distance / (sigma * 1.41421356)));
+            } else {
+                hole_cov = field_coverage(hole_field, instance.inverse, 0.0);
+            }
+        }
+        let coverage = inner_mask * clamp(1.0 - hole_cov, 0.0, 1.0);
+        if (coverage <= 0.0) {
+            discard;
+        }
+        let color = instance.color;
+        return vec4<f32>(color.rgb * color.a, color.a) * coverage * clip_cov;
+    }
     let field = shape_field(local, instance.shape, instance.radii);
     let outer = field_coverage(field, instance.inverse, 0.0);
     if (outer <= 0.0) {
@@ -353,21 +511,39 @@ fn fs_main(input: VertexOut) -> @location(0) vec4<f32> {
             inner_cov = field_coverage(inner_field, instance.inverse, 0.0);
         }
         var border_color = instance.border_top;
+        var side = 0u;
         if (abs(inner_field.gradient.x) > abs(inner_field.gradient.y)) {
             if (inner_field.gradient.x >= 0.0) {
                 border_color = instance.border_right;
+                side = 1u;
             } else {
                 border_color = instance.border_left;
+                side = 3u;
             }
         } else if (inner_field.gradient.y >= 0.0) {
             border_color = instance.border_bottom;
+            side = 2u;
         }
+        let inverse = instance.inverse;
+        let local_pixel = max(
+            length(vec2<f32>(inverse.x, inverse.z)),
+            length(vec2<f32>(inverse.y, inverse.w)),
+        ) / max(uniforms.scale, 0.0001);
+        let pattern = border_pattern(
+            border_perimeter(local, instance.shape, instance.radii),
+            (inner_field.distance + field.distance) * 0.5,
+            widths,
+            instance.border_styles,
+            side,
+            local_pixel,
+        );
         let border_premultiplied = vec4<f32>(
             border_color.rgb * border_color.a,
             border_color.a,
         );
         let over_fill = border_premultiplied + fill_premultiplied * (1.0 - border_color.a);
-        surface = mix(fill_premultiplied, over_fill, clamp(1.0 - inner_cov, 0.0, 1.0));
+        let border_weight = clamp(1.0 - inner_cov, 0.0, 1.0) * pattern;
+        surface = mix(fill_premultiplied, over_fill, border_weight);
     }
     return surface * outer * clip_cov;
 }

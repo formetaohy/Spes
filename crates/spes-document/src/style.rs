@@ -211,6 +211,7 @@ pub struct BoxShadow {
     pub blur: f32,
     pub spread: f32,
     pub color: Color,
+    pub inset: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -905,6 +906,48 @@ impl From<Color> for BorderColors {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BorderStyle {
+    Solid,
+    Dashed,
+    Dotted,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct BorderStyles {
+    pub top: BorderStyle,
+    pub right: BorderStyle,
+    pub bottom: BorderStyle,
+    pub left: BorderStyle,
+}
+
+impl BorderStyles {
+    pub const fn all(style: BorderStyle) -> Self {
+        Self {
+            top: style,
+            right: style,
+            bottom: style,
+            left: style,
+        }
+    }
+
+    pub fn lerp(self, other: Self, t: f32) -> Self {
+        if t < 0.5 { self } else { other }
+    }
+}
+
+impl Default for BorderStyles {
+    fn default() -> Self {
+        Self::all(BorderStyle::Solid)
+    }
+}
+
+impl From<BorderStyle> for BorderStyles {
+    fn from(style: BorderStyle) -> Self {
+        Self::all(style)
+    }
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct Style {
     pub display: Display,
@@ -960,6 +1003,7 @@ pub struct Style {
     pub shadows: Vec<BoxShadow>,
     pub radius: Corners,
     pub border_color: BorderColors,
+    pub border_style: BorderStyles,
     pub scrollbar_color: Color,
     pub text: TextStyle,
     pub opacity: f32,
@@ -1043,6 +1087,7 @@ impl Default for Style {
             shadows: Vec::new(),
             radius: Corners::ZERO,
             border_color: BorderColors::all(Color::BLACK),
+            border_style: BorderStyles::default(),
             scrollbar_color: Color::from_rgba8(128, 128, 128, 140),
             text: TextStyle::default(),
             opacity: 1.0,
@@ -1093,6 +1138,7 @@ pub struct StylePatch {
     pub margin: Option<Edges>,
     pub border_width: Option<Edges>,
     pub border_color: Option<BorderColors>,
+    pub border_style: Option<BorderStyles>,
     pub scrollbar_color: Option<Color>,
     pub flex_grow: Option<f32>,
     pub flex_shrink: Option<f32>,
@@ -1244,6 +1290,9 @@ impl StylePatch {
         }
         if let Some(value) = self.border_color {
             style.border_color = value;
+        }
+        if let Some(value) = self.border_style {
+            style.border_style = value;
         }
         if let Some(value) = self.scrollbar_color {
             style.scrollbar_color = value;
@@ -1503,6 +1552,7 @@ pub const STYLE_PROPERTIES: &[&str] = &[
     "margin",
     "border_width",
     "border_color",
+    "border_style",
     "scrollbar_color",
     "flex_grow",
     "flex_shrink",
@@ -1606,6 +1656,7 @@ pub struct StateStyles {
 pub struct VisualStylePatch {
     pub background: Option<Background>,
     pub border_color: Option<BorderColors>,
+    pub border_style: Option<BorderStyles>,
     pub radius: Option<Corners>,
     pub text_color: Option<Color>,
     pub opacity: Option<f32>,
@@ -1628,6 +1679,7 @@ impl VisualStylePatch {
         Self {
             background: patch.background.clone(),
             border_color: patch.border_color,
+            border_style: patch.border_style,
             radius: patch.radius,
             text_color: patch.text_color,
             opacity: patch.opacity,
@@ -1649,6 +1701,7 @@ impl VisualStylePatch {
     pub fn is_empty(&self) -> bool {
         self.background.is_none()
             && self.border_color.is_none()
+            && self.border_style.is_none()
             && self.radius.is_none()
             && self.text_color.is_none()
             && self.opacity.is_none()
@@ -1672,6 +1725,9 @@ impl VisualStylePatch {
         }
         if let Some(value) = self.border_color {
             style.border_color = value;
+        }
+        if let Some(value) = self.border_style {
+            style.border_style = value;
         }
         if let Some(value) = self.radius {
             style.radius = value;
@@ -1727,6 +1783,9 @@ impl VisualStylePatch {
         if let Some(value) = other.border_color {
             self.border_color = Some(value);
         }
+        if let Some(value) = other.border_style {
+            self.border_style = Some(value);
+        }
         if let Some(value) = other.radius {
             self.radius = Some(value);
         }
@@ -1778,6 +1837,7 @@ impl VisualStylePatch {
         Self {
             background: self.background.as_ref().map(|_| style.background.clone()),
             border_color: self.border_color.map(|_| style.border_color),
+            border_style: self.border_style.map(|_| style.border_style),
             radius: self.radius.map(|_| style.radius),
             text_color: self.text_color.map(|_| style.text_color),
             opacity: self.opacity.map(|_| style.opacity),
@@ -1801,6 +1861,7 @@ impl VisualStylePatch {
 pub struct VisualStyle {
     pub background: Background,
     pub border_color: BorderColors,
+    pub border_style: BorderStyles,
     pub radius: Corners,
     pub text_color: Color,
     pub opacity: f32,
@@ -1823,6 +1884,7 @@ impl VisualStyle {
         Self {
             background: style.background.clone(),
             border_color: style.border_color,
+            border_style: style.border_style,
             radius: style.radius,
             text_color: style.text.color,
             opacity: style.opacity,
@@ -1844,6 +1906,7 @@ impl VisualStyle {
     pub fn apply(&self, style: &mut Style) {
         style.background = self.background.clone();
         style.border_color = self.border_color;
+        style.border_style = self.border_style;
         style.radius = self.radius;
         style.text.color = self.text_color;
         style.opacity = self.opacity;
@@ -1867,6 +1930,7 @@ impl VisualStyle {
             border_color: self
                 .border_color
                 .lerp(other.border_color, t.clamp(0.0, 1.0)),
+            border_style: self.border_style.lerp(other.border_style, t),
             radius: lerp_corners(self.radius, other.radius, t),
             text_color: self.text_color.lerp(other.text_color, t.clamp(0.0, 1.0)),
             opacity: self.opacity + (other.opacity - self.opacity) * t,
@@ -1891,13 +1955,31 @@ fn lerp_shadows(from: &[BoxShadow], to: &[BoxShadow], t: f32) -> Vec<BoxShadow> 
     let color_t = t.clamp(0.0, 1.0);
     (0..from.len().max(to.len()))
         .map(|index| match (from.get(index), to.get(index)) {
-            (Some(start), Some(end)) => BoxShadow {
-                x: start.x + (end.x - start.x) * t,
-                y: start.y + (end.y - start.y) * t,
-                blur: (start.blur + (end.blur - start.blur) * t).max(0.0),
-                spread: start.spread + (end.spread - start.spread) * t,
-                color: start.color.lerp(end.color, color_t),
-            },
+            (Some(start), Some(end)) => {
+                if start.inset != end.inset {
+                    return if color_t < 0.5 {
+                        BoxShadow {
+                            color: start
+                                .color
+                                .with_alpha(start.color.a * (1.0 - color_t * 2.0)),
+                            ..*start
+                        }
+                    } else {
+                        BoxShadow {
+                            color: end.color.with_alpha(end.color.a * (color_t * 2.0 - 1.0)),
+                            ..*end
+                        }
+                    };
+                }
+                BoxShadow {
+                    x: start.x + (end.x - start.x) * t,
+                    y: start.y + (end.y - start.y) * t,
+                    blur: (start.blur + (end.blur - start.blur) * t).max(0.0),
+                    spread: start.spread + (end.spread - start.spread) * t,
+                    color: start.color.lerp(end.color, color_t),
+                    inset: start.inset,
+                }
+            }
             (Some(start), None) => BoxShadow {
                 color: start.color.with_alpha(start.color.a * (1.0 - color_t)),
                 ..*start

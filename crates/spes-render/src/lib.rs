@@ -3530,6 +3530,127 @@ mod tests {
     }
 
     #[test]
+    fn renders_dashed_dotted_borders_and_inset_shadows() {
+        let source = r##"
+            [ui]
+            width = 180
+            height = 140
+            background = "#000000"
+
+            [[ui.children]]
+            name = "dashed"
+            position = "absolute"
+            left = 10
+            top = 10
+            width = 80
+            height = 40
+            background = "#000000"
+            border_width = 4
+            border_color = "#ffffff"
+            border_style = "dashed"
+
+            [[ui.children]]
+            name = "dotted"
+            position = "absolute"
+            left = 110
+            top = 10
+            width = 60
+            height = 40
+            background = "#000000"
+            border_width = 4
+            border_color = "#ff0000"
+            border_style = "dotted"
+
+            [[ui.children]]
+            name = "inset"
+            position = "absolute"
+            left = 10
+            top = 70
+            width = 80
+            height = 44
+            background = "#ffffff"
+            border_width = 4
+            border_color = "#00ff00"
+            box_shadow = { x = 0, y = 6, blur = 0, spread = 0, color = "#000000ff", inset = true }
+
+            [[ui.children]]
+            name = "rounded"
+            position = "absolute"
+            left = 110
+            top = 70
+            width = 60
+            height = 60
+            radius = 20
+            background = "#000000"
+            border_width = 4
+            border_color = "#00ffff"
+            border_style = "dashed"
+            "##;
+        for backend in Backend::ALL {
+            let Some(gpu) = open_backend(backend) else {
+                continue;
+            };
+            let mut ui = Ui::from_toml(source, Size::new(180.0, 140.0));
+            let pixels = render_ui(&mut ui, &gpu, 180, 140);
+            let dash = pixel(&pixels, 180, 16, 12);
+            let gap = pixel(&pixels, 180, 24, 12);
+            assert!(
+                dash[0] > 200 && dash[1] > 200 && dash[2] > 200,
+                "dashed border dash on {backend:?}: {dash:?}"
+            );
+            assert!(
+                gap[0] < 40 && gap[1] < 40 && gap[2] < 40,
+                "dashed border gap on {backend:?}: {gap:?}"
+            );
+            let dot = pixel(&pixels, 180, 114, 12);
+            let between = pixel(&pixels, 180, 118, 12);
+            assert!(
+                dot[0] > 180 && dot[1] < 60 && dot[2] < 60,
+                "dotted border dot on {backend:?}: {dot:?}"
+            );
+            assert!(
+                between[0] < 40 && between[1] < 40 && between[2] < 40,
+                "dotted border gap on {backend:?}: {between:?}"
+            );
+            let top_border = pixel(&pixels, 180, 50, 72);
+            let shadow = pixel(&pixels, 180, 50, 77);
+            let interior = pixel(&pixels, 180, 50, 95);
+            assert!(
+                top_border[1] > 200 && top_border[0] < 40,
+                "inset border on {backend:?}: {top_border:?}"
+            );
+            assert!(
+                shadow[0] < 40 && shadow[1] < 40 && shadow[2] < 40,
+                "inset shadow band on {backend:?}: {shadow:?}"
+            );
+            assert!(
+                interior[0] > 220 && interior[1] > 220 && interior[2] > 220,
+                "inset shadow interior on {backend:?}: {interior:?}"
+            );
+            let rounded_dash = pixel(&pixels, 180, 132, 72);
+            let rounded_gap = pixel(&pixels, 180, 144, 72);
+            let rounded_arc = pixel(&pixels, 180, 164, 76);
+            let rounded_outside = pixel(&pixels, 180, 112, 72);
+            assert!(
+                rounded_dash[1] > 200 && rounded_dash[2] > 200 && rounded_dash[0] < 60,
+                "rounded dashed stroke on {backend:?}: {rounded_dash:?}"
+            );
+            assert!(
+                rounded_gap[0] < 40 && rounded_gap[1] < 40 && rounded_gap[2] < 40,
+                "rounded dashed gap on {backend:?}: {rounded_gap:?}"
+            );
+            assert!(
+                rounded_arc[1] > 180 && rounded_arc[2] > 180 && rounded_arc[0] < 80,
+                "rounded corner arc dash on {backend:?}: {rounded_arc:?}"
+            );
+            assert!(
+                rounded_outside[0] < 40 && rounded_outside[1] < 40 && rounded_outside[2] < 40,
+                "rounded corner clip on {backend:?}: {rounded_outside:?}"
+            );
+        }
+    }
+
+    #[test]
     fn renders_group_opacity_blur_backdrop_and_blend_modes() {
         let source = r##"
             [ui]

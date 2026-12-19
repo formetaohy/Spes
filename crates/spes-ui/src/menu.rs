@@ -375,6 +375,7 @@ fn build_panel(
             blur: 24.0,
             spread: 0.0,
             color: palette.shadow,
+            inset: false,
         }],
         overflow: Overflow::Hidden,
         position: Position::Absolute,

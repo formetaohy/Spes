@@ -157,6 +157,7 @@ impl Ui {
                 blur: 8.0,
                 spread: 0.0,
                 color: shadow,
+                inset: false,
             }],
             text: text_style,
             pointer: false,

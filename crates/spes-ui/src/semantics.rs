@@ -1,5 +1,6 @@
 use crate::scroll::ScrollState;
 use spes_color::Color;
+use spes_data::{Store, resolve_path};
 use spes_document::{
     Binding, Direction, Display, Document, LiveRegion, NodeId, NodeKind, NumericValue, Overflow,
     PopupKind, ResolvedNode, Role, SortDirection, TextDirection,
@@ -78,6 +79,28 @@ pub enum RichNavigation {
     PreviousLink,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum ReorderDirection {
+    Up,
+    Down,
+    Left,
+    Right,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ReorderOptions {
+    pub up: bool,
+    pub down: bool,
+    pub left: bool,
+    pub right: bool,
+}
+
+impl ReorderOptions {
+    pub fn is_empty(self) -> bool {
+        !self.up && !self.down && !self.left && !self.right
+    }
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub enum SemanticAction {
     Click,
@@ -101,6 +124,7 @@ pub enum SemanticAction {
     Select,
     ToggleSelected,
     Sort,
+    Reorder(ReorderDirection),
     RichNavigate(RichNavigation),
 }
 
@@ -162,6 +186,7 @@ pub struct SemanticsNode {
     pub row_count: Option<u32>,
     pub column_count: Option<u32>,
     pub sort_direction: Option<SortDirection>,
+    pub reorder: Option<ReorderOptions>,
     pub has_popup: Option<PopupKind>,
     pub popup_for: Option<SemanticId>,
     pub access_key: Option<String>,
@@ -188,6 +213,7 @@ pub struct Semantics {
 
 struct Builder<'a> {
     document: &'a Document,
+    store: &'a Store,
     resolved: &'a HashMap<NodeId, ResolvedNode>,
     rank: HashMap<NodeId, usize>,
     layout: &'a LayoutEngine,
@@ -204,6 +230,7 @@ struct Builder<'a> {
 
 pub struct SemanticsInput<'a> {
     pub document: &'a Document,
+    pub store: &'a Store,
     pub resolved: &'a HashMap<NodeId, ResolvedNode>,
     pub layout: &'a LayoutEngine,
     pub focused: Option<NodeId>,
@@ -255,6 +282,7 @@ fn is_within(document: &Document, ancestor: NodeId, id: NodeId) -> bool {
 pub fn build(input: SemanticsInput<'_>, text: &mut TextEngine) -> Semantics {
     let SemanticsInput {
         document,
+        store,
         resolved,
         layout,
         focused,
@@ -279,6 +307,7 @@ pub fn build(input: SemanticsInput<'_>, text: &mut TextEngine) -> Semantics {
     }
     let mut builder = Builder {
         document,
+        store,
         resolved,
         rank,
         layout,
@@ -650,6 +679,34 @@ fn rich_text_runs(
 }
 
 impl Builder<'_> {
+    fn reorder_options(&self, id: NodeId) -> Option<ReorderOptions> {
+        let node = self.document.node(id);
+        let parent = node.parent()?;
+        let list = self.document.node(parent).parent()?;
+        let list_node = self.document.node(list);
+        let source = list_node.list_source()?;
+        if self.document.list_content(list)? != parent || !list_node.reorderable() {
+            return None;
+        }
+        let resolved = self.resolved.get(&list)?;
+        if !resolved.visible || resolved.disabled || resolved.style.display == Display::None {
+            return None;
+        }
+        let index = node.scope()?.index();
+        let path = resolve_path(source, list_node.scope());
+        let count = self.store.expect(&path).as_list().len();
+        if index >= count {
+            return None;
+        }
+        let options = crate::lists::reorder_options(
+            count,
+            index,
+            list_node.list_columns(),
+            resolved.style.direction,
+        );
+        (!options.is_empty()).then_some(options)
+    }
+
     fn visit(
         &mut self,
         id: NodeId,
@@ -906,6 +963,7 @@ impl Builder<'_> {
                     row_count: None,
                     column_count: None,
                     sort_direction: None,
+                    reorder: None,
                     has_popup: None,
                     popup_for: None,
                     access_key: None,
@@ -1011,6 +1069,7 @@ impl Builder<'_> {
             row_count: None,
             column_count: None,
             sort_direction: value.sort_direction,
+            reorder: self.reorder_options(id),
             has_popup: self
                 .popup_kinds
                 .get(&id)

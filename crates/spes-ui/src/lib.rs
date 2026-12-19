@@ -23,8 +23,8 @@ pub use input::{
 pub use resources::UiResources;
 pub use rich::RichCommand;
 pub use semantics::{
-    RichNavigation, SemanticAction, SemanticId, Semantics, SemanticsNode, SemanticsTextRun,
-    SemanticsTextSelection,
+    ReorderDirection, ReorderOptions, RichNavigation, SemanticAction, SemanticId, Semantics,
+    SemanticsNode, SemanticsTextRun, SemanticsTextSelection,
 };
 pub use spes_document::PopupKind;
 pub use spes_input::KeyChord;
@@ -992,6 +992,7 @@ impl Ui {
             self.update_with(resources);
         }
         self.advance_menu_with(resources);
+        self.step_reorder_hold_with(resources, delta.elapsed_ms);
         let ids: Vec<NodeId> = self.animations.keys().copied().collect();
         let font_changed = self.sync_fonts(resources);
         let mut scene_changed = self.sync_shared(resources) || font_changed;
@@ -1030,8 +1031,32 @@ impl Ui {
                 transform_changed = true;
             }
         }
-        let scroll_ids: Vec<NodeId> = self.scrolls.keys().copied().collect();
         let mut scroll_moved = false;
+        if let Some(state) = self.reorder.as_ref()
+            && state.active
+            && state.auto_scroll != Point::ZERO
+        {
+            let list = state.target_list;
+            let speed = state.auto_scroll;
+            let seconds = delta.fixed_steps as f32 * delta.fixed_step;
+            if seconds > 0.0 {
+                let changed = if let Some(scroll) = self.scrolls.get_mut(&list) {
+                    let next = Point::new(
+                        scroll.offset.x + speed.x * seconds,
+                        scroll.offset.y + speed.y * seconds,
+                    );
+                    scroll.scroll_to(next).then_some(scroll.offset)
+                } else {
+                    None
+                };
+                if let Some(offset) = changed
+                    && self.layout.set_scroll_offset(list, offset)
+                {
+                    scroll_moved = true;
+                }
+            }
+        }
+        let scroll_ids: Vec<NodeId> = self.scrolls.keys().copied().collect();
         for id in &scroll_ids {
             let stepped = {
                 let Some(state) = self.scrolls.get_mut(id) else {
@@ -1088,6 +1113,15 @@ impl Ui {
         if scroll_moved || transform_changed || font_changed || layout_animation_changed {
             scene_changed = self.reconcile_layout(resources, font_changed, scene_changed);
         }
+        if scroll_moved
+            && let Some((pointer, position)) = self
+                .reorder
+                .as_ref()
+                .filter(|state| state.active)
+                .map(|state| (state.pointer, state.position))
+        {
+            self.advance_reorder_with(resources, pointer, position);
+        }
         if scene_changed {
             self.paint_scene(resources);
             self.generation += 1;
@@ -1109,6 +1143,9 @@ impl Ui {
             || self.scrolls.values().any(ScrollState::is_active)
             || self.menu_pending()
             || self.tooltip_pending()
+            || self.reorder.as_ref().is_some_and(|state| {
+                (state.touch && !state.active) || state.auto_scroll != Point::ZERO
+            })
     }
 
     pub fn motion_time(&self) -> f32 {
@@ -3478,6 +3515,7 @@ impl Ui {
         semantics::build(
             semantics::SemanticsInput {
                 document: &self.document,
+                store: &self.store,
                 resolved: &self.resolved,
                 layout: &self.layout,
                 focused: self.focused,
@@ -3623,6 +3661,26 @@ impl Ui {
                     return None;
                 }
                 Some(ui.sort_event_with(resources, id))
+            }
+            SemanticAction::Reorder(direction) => {
+                let (list, from) = ui.reorder_candidate_at(id)?;
+                let count = ui.list_item_count(list);
+                let columns = ui.document.node(list).list_columns();
+                let list_direction = ui
+                    .resolved
+                    .get(&list)
+                    .map_or(spes_document::Direction::Column, |resolved| {
+                        resolved.style.direction
+                    });
+                let to = crate::lists::reorder_destination(
+                    count,
+                    from,
+                    columns,
+                    list_direction,
+                    direction,
+                )?;
+                ui.reorder_list_item_with(resources, list, from, to);
+                None
             }
             SemanticAction::ShowContextMenu => {
                 if ui.context_menu_for_node_with(resources, id) {
@@ -10815,5 +10873,552 @@ mod tests {
             .map(|item| item.as_text().to_string())
             .collect();
         assert_eq!(items, vec!["b", "c", "d", "a"]);
+    }
+
+    #[test]
+    fn reorder_drag_auto_scrolls_near_edges_and_tracks_pointer() {
+        let items: Vec<String> = (0..20).map(|index| format!("\"i{index}\"")).collect();
+        let source = format!(
+            r##"
+            [data]
+            items = [{}]
+
+            [ui]
+            width = 120
+            height = 100
+
+            [[ui.children]]
+            name = "list"
+            width = 120
+            height = 100
+            direction = "column"
+            overflow = "scroll"
+            for_each = "items"
+            item_extent = 20
+            reorderable = true
+
+            [[ui.children.children]]
+            width = "100%"
+            height = 20
+            pointer = true
+
+            [[ui.children.children.children]]
+            text = "{{item}}"
+            "##,
+            items.join(", ")
+        );
+        let mut ui = Ui::from_toml(&source, Size::new(120.0, 100.0));
+        let list = ui.document().find("list").unwrap();
+        let content = ui.document().list_content(list).unwrap();
+        let first = ui.document().node(content).children()[0];
+        let initial_slots = ui.document().node(content).children().to_vec();
+        assert_eq!(ui.scroll_offset(list).unwrap().y, 0.0);
+        assert_eq!(ui.pointer_down(Point::new(50.0, 10.0)), Some(first));
+        assert!(!ui.is_animating());
+        ui.pointer_move(Point::new(50.0, 95.0));
+        assert!(ui.is_animating());
+        let root_children = ui.document().node(ui.document().root()).children().to_vec();
+        assert_eq!(root_children.len(), 2);
+        ui.advance(0.1);
+        let offset = ui.scroll_offset(list).unwrap().y;
+        assert!(offset > 20.0, "auto scroll offset {offset}");
+        let scrolled_slots = ui.document().node(content).children().to_vec();
+        assert_ne!(scrolled_slots, initial_slots);
+        ui.pointer_move(Point::new(50.0, 50.0));
+        assert!(!ui.is_animating());
+        let stable = ui.scroll_offset(list).unwrap().y;
+        ui.advance(0.1);
+        assert_eq!(ui.scroll_offset(list).unwrap().y, stable);
+        assert_eq!(ui.pointer_up(Point::new(50.0, 50.0)), None);
+    }
+
+    #[test]
+    fn cross_list_drag_moves_items_in_one_undo_step_and_fires_both_handlers() {
+        let source = r##"
+            [data]
+            left = ["a", "b", "c"]
+            right = ["d", "e"]
+            left_reorders = 0
+            right_reorders = 0
+
+            [actions.left]
+            add = { path = "left_reorders", by = 1 }
+
+            [actions.right]
+            add = { path = "right_reorders", by = 1 }
+
+            [ui]
+            width = 200
+            height = 120
+            direction = "row"
+
+            [[ui.children]]
+            name = "left"
+            width = 100
+            height = 120
+            direction = "column"
+            overflow = "scroll"
+            for_each = "left"
+            item_extent = 30
+            reorderable = true
+            on_reorder = "left"
+
+            [[ui.children.children]]
+            width = "100%"
+            height = 30
+            pointer = true
+
+            [[ui.children.children.children]]
+            text = "{item}"
+
+            [[ui.children]]
+            name = "right"
+            width = 100
+            height = 120
+            direction = "column"
+            overflow = "scroll"
+            for_each = "right"
+            item_extent = 30
+            reorderable = true
+            on_reorder = "right"
+
+            [[ui.children.children]]
+            width = "100%"
+            height = 30
+            pointer = true
+
+            [[ui.children.children.children]]
+            text = "{item}"
+            "##;
+        let mut ui = Ui::from_toml(source, Size::new(200.0, 120.0));
+        let left = ui.document().find("left").unwrap();
+        let right = ui.document().find("right").unwrap();
+        let left_first = ui
+            .document()
+            .node(ui.document().list_content(left).unwrap())
+            .children()[0];
+        let right_content = ui.document().list_content(right).unwrap();
+        let right_initial = ui.document().node(right_content).children().to_vec();
+        let values = |ui: &Ui, key: &str| -> Vec<String> {
+            ui.store()
+                .expect(&Path::parse(key))
+                .as_list()
+                .iter()
+                .map(|item| item.as_text().to_string())
+                .collect()
+        };
+        assert_eq!(ui.pointer_down(Point::new(50.0, 15.0)), Some(left_first));
+        ui.pointer_move(Point::new(150.0, 40.0));
+        assert_eq!(ui.pointer_up(Point::new(150.0, 40.0)), None);
+        assert_eq!(values(&ui, "left"), vec!["b", "c"]);
+        assert_eq!(values(&ui, "right"), vec!["d", "a", "e"]);
+        assert_eq!(ui.store().expect(&Path::parse("left_reorders")).as_int(), 1);
+        assert_eq!(
+            ui.store().expect(&Path::parse("right_reorders")).as_int(),
+            1
+        );
+        assert!(ui.take_events().iter().any(|event| matches!(
+            event,
+            UiEvent::MoveItem {
+                from_list,
+                from: 0,
+                to_list,
+                to: 1,
+            } if *from_list == left && *to_list == right
+        )));
+        assert_eq!(ui.undo_label(), Some("Move item"));
+        let moved_right = ui.document().node(right_content).children().to_vec();
+        assert_ne!(moved_right, right_initial);
+        assert!(ui.undo());
+        assert_eq!(values(&ui, "left"), vec!["a", "b", "c"]);
+        assert_eq!(values(&ui, "right"), vec!["d", "e"]);
+        assert_eq!(ui.store().expect(&Path::parse("left_reorders")).as_int(), 0);
+        assert_eq!(
+            ui.store().expect(&Path::parse("right_reorders")).as_int(),
+            0
+        );
+        assert_eq!(
+            ui.document().node(right_content).children().to_vec(),
+            right_initial
+        );
+        assert!(ui.move_list_item_between(left, 0, right, 2));
+        assert_eq!(values(&ui, "left"), vec!["b", "c"]);
+        assert_eq!(values(&ui, "right"), vec!["d", "e", "a"]);
+        assert!(ui.undo());
+        assert_eq!(values(&ui, "left"), vec!["a", "b", "c"]);
+        assert_eq!(values(&ui, "right"), vec!["d", "e"]);
+    }
+
+    #[test]
+    fn touch_long_press_starts_reorder_and_swipe_still_scrolls() {
+        let source = r##"
+            [data]
+            items = ["a", "b", "c", "d", "e", "f"]
+
+            [ui]
+            width = 180
+            height = 120
+
+            [[ui.children]]
+            name = "list"
+            width = 180
+            height = 120
+            direction = "column"
+            overflow = "scroll"
+            for_each = "items"
+            item_extent = 30
+            reorderable = true
+
+            [[ui.children.children]]
+            width = "100%"
+            height = 30
+            pointer = true
+            focusable = true
+
+            [[ui.children.children.children]]
+            text = "{item}"
+            "##;
+        let items = |ui: &Ui| -> Vec<String> {
+            ui.store()
+                .expect(&Path::parse("items"))
+                .as_list()
+                .iter()
+                .map(|item| item.as_text().to_string())
+                .collect()
+        };
+        let mut ui = Ui::from_toml(source, Size::new(180.0, 120.0));
+        let list = ui.document().find("list").unwrap();
+        let root_children = ui.document().node(ui.document().root()).children().to_vec();
+        assert_eq!(root_children.len(), 1);
+        ui.pointer_event(PointerEvent::touch(
+            9,
+            PointerPhase::Started,
+            Point::new(90.0, 15.0),
+            None,
+            true,
+        ));
+        assert!(ui.is_animating());
+        ui.advance(0.2);
+        let root_children = ui.document().node(ui.document().root()).children().to_vec();
+        assert_eq!(root_children.len(), 1);
+        ui.pointer_event(PointerEvent::touch(
+            9,
+            PointerPhase::Moved,
+            Point::new(91.0, 16.0),
+            None,
+            true,
+        ));
+        ui.advance(0.3);
+        let root_children = ui.document().node(ui.document().root()).children().to_vec();
+        assert_eq!(root_children.len(), 2);
+        let moved = ui.pointer_event(PointerEvent::touch(
+            9,
+            PointerPhase::Moved,
+            Point::new(90.0, 55.0),
+            None,
+            true,
+        ));
+        assert!(
+            moved
+                .iter()
+                .any(|event| matches!(event, UiEvent::Pointer { target: Some(target), .. } if *target == list))
+        );
+        let ended = ui.pointer_event(PointerEvent::touch(
+            9,
+            PointerPhase::Ended,
+            Point::new(90.0, 55.0),
+            None,
+            true,
+        ));
+        assert!(!ended.iter().any(|event| matches!(event, UiEvent::Click(_))));
+        assert_eq!(items(&ui), vec!["b", "a", "c", "d", "e", "f"]);
+        assert!(ui.take_events().iter().any(|event| matches!(
+            event,
+            UiEvent::Reorder {
+                node,
+                from: 0,
+                to: 1,
+            } if *node == list
+        )));
+        let root_children = ui.document().node(ui.document().root()).children().to_vec();
+        assert_eq!(root_children.len(), 1);
+
+        let mut ui = Ui::from_toml(source, Size::new(180.0, 120.0));
+        let list = ui.document().find("list").unwrap();
+        ui.pointer_event(PointerEvent::touch(
+            4,
+            PointerPhase::Started,
+            Point::new(90.0, 100.0),
+            None,
+            true,
+        ));
+        ui.pointer_event(PointerEvent::touch(
+            4,
+            PointerPhase::Moved,
+            Point::new(90.0, 50.0),
+            None,
+            true,
+        ));
+        assert_eq!(items(&ui), vec!["a", "b", "c", "d", "e", "f"]);
+        assert!(ui.scroll_offset(list).unwrap().y > 0.0);
+        let root_children = ui.document().node(ui.document().root()).children().to_vec();
+        assert_eq!(root_children.len(), 1);
+        ui.pointer_event(PointerEvent::touch(
+            4,
+            PointerPhase::Ended,
+            Point::new(90.0, 50.0),
+            None,
+            true,
+        ));
+        assert!(ui.scroll_offset(list).unwrap().y > 0.0);
+    }
+
+    #[test]
+    fn semantic_reorder_actions_follow_list_orientation_and_undo() {
+        let source = r##"
+            [data]
+            items = ["a", "b", "c"]
+
+            [ui]
+            width = 160
+            height = 120
+
+            [[ui.children]]
+            name = "list"
+            width = 160
+            height = 120
+            direction = "column"
+            overflow = "scroll"
+            for_each = "items"
+            item_extent = 30
+            reorderable = true
+
+            [[ui.children.children]]
+            role = "list_item"
+            width = "100%"
+            height = 30
+            pointer = true
+            focusable = true
+
+            [[ui.children.children.children]]
+            text = "{item}"
+            "##;
+        let mut ui = Ui::from_toml(source, Size::new(160.0, 120.0));
+        let list = ui.document().find("list").unwrap();
+        let semantics = ui.semantics();
+        let options: Vec<(Option<String>, crate::ReorderOptions)> = semantics
+            .nodes
+            .iter()
+            .filter_map(|node| node.reorder.map(|reorder| (node.label.clone(), reorder)))
+            .collect();
+        assert_eq!(options.len(), 3);
+        let first = semantics
+            .nodes
+            .iter()
+            .find(|node| node.reorder.is_some() && node.label.as_deref() == Some("a"))
+            .unwrap();
+        let middle = semantics
+            .nodes
+            .iter()
+            .find(|node| node.reorder.is_some() && node.label.as_deref() == Some("b"))
+            .unwrap();
+        assert_eq!(
+            first.reorder,
+            Some(crate::ReorderOptions {
+                up: false,
+                down: true,
+                left: false,
+                right: false,
+            })
+        );
+        assert_eq!(
+            middle.reorder,
+            Some(crate::ReorderOptions {
+                up: true,
+                down: true,
+                left: false,
+                right: false,
+            })
+        );
+        let first_id = first.id.node().unwrap();
+        let middle_id = middle.id.node().unwrap();
+        assert!(
+            ui.semantic_action(first_id, SemanticAction::Reorder(ReorderDirection::Up))
+                .is_none()
+        );
+        assert_eq!(
+            ui.store().expect(&Path::parse("items")).as_list()[0].as_text(),
+            "a"
+        );
+        assert!(
+            ui.semantic_action(middle_id, SemanticAction::Reorder(ReorderDirection::Up))
+                .is_none()
+        );
+        let order: Vec<String> = ui
+            .store()
+            .expect(&Path::parse("items"))
+            .as_list()
+            .iter()
+            .map(|item| item.as_text().to_string())
+            .collect();
+        assert_eq!(order, vec!["b", "a", "c"]);
+        assert!(ui.take_events().iter().any(|event| matches!(
+            event,
+            UiEvent::Reorder {
+                node,
+                from: 1,
+                to: 0,
+            } if *node == list
+        )));
+        assert!(ui.undo());
+        let order: Vec<String> = ui
+            .store()
+            .expect(&Path::parse("items"))
+            .as_list()
+            .iter()
+            .map(|item| item.as_text().to_string())
+            .collect();
+        assert_eq!(order, vec!["a", "b", "c"]);
+    }
+
+    #[test]
+    fn border_styles_inset_shadows_rounding_hit_and_transitions() {
+        let source = r##"
+            [ui]
+            width = 220
+            height = 140
+            background = "#000000"
+
+            [[ui.children]]
+            name = "box"
+            position = "absolute"
+            left = 10
+            top = 10
+            width = 70
+            height = 50
+            background = "#808080"
+            radius = 12
+            border_width = 4
+            border_style = { top = "dashed", right = "dotted", bottom = "dashed", left = "dotted" }
+            box_shadow = { x = 2, y = 3, blur = 4, spread = 1, color = "#112233cc", inset = true }
+
+            [[ui.children]]
+            name = "pair"
+            position = "absolute"
+            left = 150
+            top = 10
+            width = 40
+            height = 30
+            border_width = 2
+            border_style = ["dashed", "dotted"]
+
+            [[ui.children]]
+            name = "clipped"
+            position = "absolute"
+            left = 100
+            top = 70
+            width = 60
+            height = 60
+            pointer = true
+            radius = 24
+            border_width = 6
+            overflow = "hidden"
+            background = "#000000"
+
+            [[ui.children.children]]
+            name = "inner"
+            position = "absolute"
+            left = 0
+            top = 0
+            width = 60
+            height = 60
+            pointer = true
+            background = "#ff0000"
+
+            [[ui.children]]
+            name = "animated"
+            position = "absolute"
+            left = 10
+            top = 80
+            width = 60
+            height = 40
+            pointer = true
+            border_width = 4
+            border_style = "solid"
+            box_shadow = { x = 0, y = 2, blur = 0, spread = 0, color = "#000000ff", inset = false }
+            transition = { duration_ms = 100, easing = "linear" }
+
+            [ui.children.states.hover]
+            border_style = "dashed"
+            box_shadow = { x = 0, y = 2, blur = 0, spread = 0, color = "#ff0000ff", inset = true }
+            "##;
+        let mut ui = Ui::from_toml(source, Size::new(220.0, 140.0));
+        let box_id = ui.document().find("box").unwrap();
+        let pair_id = ui.document().find("pair").unwrap();
+        let clipped = ui.document().find("clipped").unwrap();
+        let inner = ui.document().find("inner").unwrap();
+        let animated = ui.document().find("animated").unwrap();
+        let resolved = ui.resolved(box_id).unwrap();
+        assert_eq!(
+            resolved.style.border_style,
+            spes_document::BorderStyles {
+                top: spes_document::BorderStyle::Dashed,
+                right: spes_document::BorderStyle::Dotted,
+                bottom: spes_document::BorderStyle::Dashed,
+                left: spes_document::BorderStyle::Dotted,
+            }
+        );
+        let pair = ui.resolved(pair_id).unwrap();
+        assert_eq!(
+            pair.style.border_style.top,
+            spes_document::BorderStyle::Dashed
+        );
+        assert_eq!(
+            pair.style.border_style.bottom,
+            spes_document::BorderStyle::Dashed
+        );
+        assert_eq!(
+            pair.style.border_style.right,
+            spes_document::BorderStyle::Dotted
+        );
+        assert_eq!(
+            pair.style.border_style.left,
+            spes_document::BorderStyle::Dotted
+        );
+        let instance = ui
+            .scene()
+            .instances()
+            .iter()
+            .find(|instance| instance.rect == [10.0, 10.0, 70.0, 50.0])
+            .expect("the styled box paints");
+        assert_eq!(instance.border_styles, 153);
+        let inset = ui
+            .scene()
+            .instances()
+            .iter()
+            .find(|instance| instance.kind == spes_paint::KIND_INSET_SHADOW)
+            .expect("the inset shadow paints");
+        assert_eq!(inset.shape, [14.0, 14.0, 62.0, 42.0]);
+        assert_eq!(inset.radii, [8.0, 8.0, 8.0, 8.0]);
+        assert_eq!(inset.params, [2.0, 3.0, 4.0, 1.0]);
+        assert_eq!(ui.hit_test(Point::new(102.0, 72.0)), None);
+        assert_eq!(ui.hit_test(Point::new(109.0, 79.0)), Some(clipped));
+        assert_eq!(ui.hit_test(Point::new(130.0, 100.0)), Some(inner));
+        ui.pointer_move(Point::new(30.0, 100.0));
+        assert!(ui.is_animating());
+        ui.advance(0.04);
+        let early = &ui.resolved(animated).unwrap().style;
+        assert_eq!(early.border_style.top, spes_document::BorderStyle::Solid);
+        assert!(!early.shadows[0].inset);
+        ui.advance(0.03);
+        let middle = &ui.resolved(animated).unwrap().style;
+        assert_eq!(middle.border_style.top, spes_document::BorderStyle::Dashed);
+        assert!(middle.shadows[0].inset);
+        assert!(middle.shadows[0].color.a > 0.2 && middle.shadows[0].color.a < 0.8);
+        assert!(!ui.advance(0.03));
+        let end = &ui.resolved(animated).unwrap().style;
+        assert_eq!(end.border_style.top, spes_document::BorderStyle::Dashed);
+        assert!(end.shadows[0].inset);
+        assert_eq!(end.shadows[0].color.a, 1.0);
     }
 }

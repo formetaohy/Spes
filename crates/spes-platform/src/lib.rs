@@ -2190,6 +2190,7 @@ impl<A: Application> ApplicationHandler<RuntimeEvent> for Runtime<A> {
                         TouchPhase::Started => {
                             if entry.primary_touch.is_none() {
                                 entry.primary_touch = Some(touch.id);
+                                entry.last_frame = std::time::Instant::now();
                             }
                             entry.primary_touch == Some(touch.id)
                         }
