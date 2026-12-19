@@ -539,6 +539,18 @@ impl FilterMatrix {
         self == Self::IDENTITY
     }
 
+    pub fn lerp(self, other: Self, t: f32) -> Self {
+        let t = t.clamp(0.0, 1.0);
+        let mut rows = [[0.0; 4]; 3];
+        for (row, index) in rows.iter_mut().zip(0..3) {
+            for (column, value) in row.iter_mut().enumerate() {
+                *value = self.rows[index][column]
+                    + (other.rows[index][column] - self.rows[index][column]) * t;
+            }
+        }
+        Self { rows }
+    }
+
     pub fn then(self, next: Self) -> Self {
         let mut rows = [[0.0; 4]; 3];
         for (index, row) in rows.iter_mut().enumerate() {
@@ -895,6 +907,10 @@ pub struct Style {
     pub rotate: f32,
     pub scale_x: f32,
     pub scale_y: f32,
+    pub skew_x: f32,
+    pub skew_y: f32,
+    pub transform_origin_x: Dimension,
+    pub transform_origin_y: Dimension,
     pub overflow: Overflow,
     pub scroll_snap_type: ScrollSnapType,
     pub scroll_snap_align: ScrollSnapAlign,
@@ -974,6 +990,10 @@ impl Default for Style {
             rotate: 0.0,
             scale_x: 1.0,
             scale_y: 1.0,
+            skew_x: 0.0,
+            skew_y: 0.0,
+            transform_origin_x: Dimension::Percent(50.0),
+            transform_origin_y: Dimension::Percent(50.0),
             overflow: Overflow::Visible,
             scroll_snap_type: ScrollSnapType::default(),
             scroll_snap_align: ScrollSnapAlign::default(),
@@ -1047,6 +1067,10 @@ pub struct StylePatch {
     pub rotate: Option<f32>,
     pub scale_x: Option<f32>,
     pub scale_y: Option<f32>,
+    pub skew_x: Option<f32>,
+    pub skew_y: Option<f32>,
+    pub transform_origin_x: Option<Dimension>,
+    pub transform_origin_y: Option<Dimension>,
     pub overflow: Option<Overflow>,
     pub scroll_snap_type: Option<ScrollSnapType>,
     pub scroll_snap_align: Option<ScrollSnapAlign>,
@@ -1222,6 +1246,18 @@ impl StylePatch {
         }
         if let Some(value) = self.scale_y {
             style.scale_y = value;
+        }
+        if let Some(value) = self.skew_x {
+            style.skew_x = value;
+        }
+        if let Some(value) = self.skew_y {
+            style.skew_y = value;
+        }
+        if let Some(value) = self.transform_origin_x {
+            style.transform_origin_x = value;
+        }
+        if let Some(value) = self.transform_origin_y {
+            style.transform_origin_y = value;
         }
         if let Some(value) = self.overflow {
             style.overflow = value;
@@ -1441,6 +1477,10 @@ pub const STYLE_PROPERTIES: &[&str] = &[
     "rotate",
     "scale_x",
     "scale_y",
+    "skew_x",
+    "skew_y",
+    "transform_origin_x",
+    "transform_origin_y",
     "overflow",
     "scroll_snap_type",
     "scroll_snap_align",
@@ -1535,6 +1575,12 @@ pub struct VisualStylePatch {
     pub rotate: Option<f32>,
     pub scale_x: Option<f32>,
     pub scale_y: Option<f32>,
+    pub skew_x: Option<f32>,
+    pub skew_y: Option<f32>,
+    pub shadows: Option<Vec<BoxShadow>>,
+    pub filter: Option<FilterMatrix>,
+    pub backdrop_blur: Option<f32>,
+    pub backdrop_filter: Option<FilterMatrix>,
 }
 
 impl VisualStylePatch {
@@ -1551,6 +1597,12 @@ impl VisualStylePatch {
             rotate: patch.rotate,
             scale_x: patch.scale_x,
             scale_y: patch.scale_y,
+            skew_x: patch.skew_x,
+            skew_y: patch.skew_y,
+            shadows: patch.shadows.clone(),
+            filter: patch.filter,
+            backdrop_blur: patch.backdrop_blur,
+            backdrop_filter: patch.backdrop_filter,
         }
     }
 
@@ -1566,6 +1618,12 @@ impl VisualStylePatch {
             && self.rotate.is_none()
             && self.scale_x.is_none()
             && self.scale_y.is_none()
+            && self.skew_x.is_none()
+            && self.skew_y.is_none()
+            && self.shadows.is_none()
+            && self.filter.is_none()
+            && self.backdrop_blur.is_none()
+            && self.backdrop_filter.is_none()
     }
 
     pub fn apply(&self, style: &mut VisualStyle) {
@@ -1601,6 +1659,24 @@ impl VisualStylePatch {
         }
         if let Some(value) = self.scale_y {
             style.scale_y = value;
+        }
+        if let Some(value) = self.skew_x {
+            style.skew_x = value;
+        }
+        if let Some(value) = self.skew_y {
+            style.skew_y = value;
+        }
+        if let Some(value) = &self.shadows {
+            style.shadows = value.clone();
+        }
+        if let Some(value) = self.filter {
+            style.filter = value;
+        }
+        if let Some(value) = self.backdrop_blur {
+            style.backdrop_blur = value;
+        }
+        if let Some(value) = self.backdrop_filter {
+            style.backdrop_filter = value;
         }
     }
 
@@ -1638,6 +1714,24 @@ impl VisualStylePatch {
         if let Some(value) = other.scale_y {
             self.scale_y = Some(value);
         }
+        if let Some(value) = other.skew_x {
+            self.skew_x = Some(value);
+        }
+        if let Some(value) = other.skew_y {
+            self.skew_y = Some(value);
+        }
+        if let Some(value) = &other.shadows {
+            self.shadows = Some(value.clone());
+        }
+        if let Some(value) = other.filter {
+            self.filter = Some(value);
+        }
+        if let Some(value) = other.backdrop_blur {
+            self.backdrop_blur = Some(value);
+        }
+        if let Some(value) = other.backdrop_filter {
+            self.backdrop_filter = Some(value);
+        }
     }
 
     pub fn capture(&self, style: &VisualStyle) -> Self {
@@ -1653,6 +1747,12 @@ impl VisualStylePatch {
             rotate: self.rotate.map(|_| style.rotate),
             scale_x: self.scale_x.map(|_| style.scale_x),
             scale_y: self.scale_y.map(|_| style.scale_y),
+            skew_x: self.skew_x.map(|_| style.skew_x),
+            skew_y: self.skew_y.map(|_| style.skew_y),
+            shadows: self.shadows.as_ref().map(|_| style.shadows.clone()),
+            filter: self.filter.map(|_| style.filter),
+            backdrop_blur: self.backdrop_blur.map(|_| style.backdrop_blur),
+            backdrop_filter: self.backdrop_filter.map(|_| style.backdrop_filter),
         }
     }
 }
@@ -1670,6 +1770,12 @@ pub struct VisualStyle {
     pub rotate: f32,
     pub scale_x: f32,
     pub scale_y: f32,
+    pub skew_x: f32,
+    pub skew_y: f32,
+    pub shadows: Vec<BoxShadow>,
+    pub filter: FilterMatrix,
+    pub backdrop_blur: f32,
+    pub backdrop_filter: FilterMatrix,
 }
 
 impl VisualStyle {
@@ -1686,6 +1792,12 @@ impl VisualStyle {
             rotate: style.rotate,
             scale_x: style.scale_x,
             scale_y: style.scale_y,
+            skew_x: style.skew_x,
+            skew_y: style.skew_y,
+            shadows: style.shadows.clone(),
+            filter: style.filter,
+            backdrop_blur: style.backdrop_blur,
+            backdrop_filter: style.backdrop_filter,
         }
     }
 
@@ -1701,6 +1813,12 @@ impl VisualStyle {
         style.rotate = self.rotate;
         style.scale_x = self.scale_x;
         style.scale_y = self.scale_y;
+        style.skew_x = self.skew_x;
+        style.skew_y = self.skew_y;
+        style.shadows = self.shadows.clone();
+        style.filter = self.filter;
+        style.backdrop_blur = self.backdrop_blur;
+        style.backdrop_filter = self.backdrop_filter;
     }
 
     pub fn lerp(&self, other: &Self, t: f32) -> Self {
@@ -1718,8 +1836,39 @@ impl VisualStyle {
             rotate: self.rotate + (other.rotate - self.rotate) * t,
             scale_x: self.scale_x + (other.scale_x - self.scale_x) * t,
             scale_y: self.scale_y + (other.scale_y - self.scale_y) * t,
+            skew_x: self.skew_x + (other.skew_x - self.skew_x) * t,
+            skew_y: self.skew_y + (other.skew_y - self.skew_y) * t,
+            shadows: lerp_shadows(&self.shadows, &other.shadows, t),
+            filter: self.filter.lerp(other.filter, t),
+            backdrop_blur: (self.backdrop_blur + (other.backdrop_blur - self.backdrop_blur) * t)
+                .max(0.0),
+            backdrop_filter: self.backdrop_filter.lerp(other.backdrop_filter, t),
         }
     }
+}
+
+fn lerp_shadows(from: &[BoxShadow], to: &[BoxShadow], t: f32) -> Vec<BoxShadow> {
+    let color_t = t.clamp(0.0, 1.0);
+    (0..from.len().max(to.len()))
+        .map(|index| match (from.get(index), to.get(index)) {
+            (Some(start), Some(end)) => BoxShadow {
+                x: start.x + (end.x - start.x) * t,
+                y: start.y + (end.y - start.y) * t,
+                blur: (start.blur + (end.blur - start.blur) * t).max(0.0),
+                spread: start.spread + (end.spread - start.spread) * t,
+                color: start.color.lerp(end.color, color_t),
+            },
+            (Some(start), None) => BoxShadow {
+                color: start.color.with_alpha(start.color.a * (1.0 - color_t)),
+                ..*start
+            },
+            (None, Some(end)) => BoxShadow {
+                color: end.color.with_alpha(end.color.a * color_t),
+                ..*end
+            },
+            (None, None) => unreachable!("the shadow index lies within the longer list"),
+        })
+        .collect()
 }
 
 fn lerp_corners(a: Corners, b: Corners, t: f32) -> Corners {

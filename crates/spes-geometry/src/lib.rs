@@ -195,6 +195,23 @@ impl Transform {
         }
     }
 
+    pub fn skew(x_degrees: f32, y_degrees: f32) -> Self {
+        let x = x_degrees.to_radians().tan();
+        let y = y_degrees.to_radians().tan();
+        assert!(
+            x.is_finite() && y.is_finite(),
+            "a skew transform avoids right angles"
+        );
+        Self {
+            m11: 1.0,
+            m12: x,
+            m21: y,
+            m22: 1.0,
+            tx: 0.0,
+            ty: 0.0,
+        }
+    }
+
     pub fn inverse(self) -> Self {
         let determinant = self.m11 * self.m22 - self.m12 * self.m21;
         assert!(

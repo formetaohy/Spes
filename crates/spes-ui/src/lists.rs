@@ -15,7 +15,13 @@ struct ListAnchor {
 }
 
 impl ListAnchor {
-    fn offset(&self, keys: &[Option<String>], sizes: &[Option<f32>], extent: Option<f32>) -> f32 {
+    fn offset(
+        &self,
+        keys: &[Option<String>],
+        sizes: &[Option<f32>],
+        extent: Option<f32>,
+        columns: Option<usize>,
+    ) -> f32 {
         let index = self
             .key
             .as_ref()
@@ -27,6 +33,9 @@ impl ListAnchor {
         if keys.is_empty() {
             return 0.0;
         }
+        if let (Some(columns), Some(extent)) = (columns, extent) {
+            return (index / columns) as f32 * extent + self.intra;
+        }
         let prefix: f32 = (0..index)
             .map(|slot| item_size(sizes, slot, extent, estimate_size(sizes, extent)))
             .sum();
@@ -37,6 +46,7 @@ impl ListAnchor {
 #[derive(Clone, Copy)]
 struct ListGeometry {
     direction: Direction,
+    columns: Option<usize>,
     rect: Rect,
     border: Edges,
     padding: Edges,
@@ -45,6 +55,15 @@ struct ListGeometry {
 }
 
 impl ListGeometry {
+    fn grid(self) -> Option<(usize, f32)> {
+        self.columns.map(|columns| {
+            (
+                columns,
+                self.extent.expect("a grid list declares item_extent"),
+            )
+        })
+    }
+
     fn viewport_main(self) -> f32 {
         match self.direction {
             Direction::Column => (self.rect.size.height - self.border.vertical()).max(0.0),
@@ -53,17 +72,27 @@ impl ListGeometry {
     }
 
     fn padding_start(self) -> f32 {
+        if self.grid().is_some() {
+            return self.padding.top;
+        }
         match self.direction {
             Direction::Column => self.padding.top,
             Direction::Row => self.padding.left,
         }
     }
 
-    fn clamp_offset(self, offset: f32, sizes: &[Option<f32>]) -> f32 {
+    fn total_extent(self, sizes: &[Option<f32>]) -> f32 {
+        if let Some((columns, extent)) = self.grid() {
+            return self.count.div_ceil(columns) as f32 * extent;
+        }
         let estimate = estimate_size(sizes, self.extent);
-        let total: f32 = (0..self.count)
+        (0..self.count)
             .map(|index| item_size(sizes, index, self.extent, estimate))
-            .sum();
+            .sum()
+    }
+
+    fn clamp_offset(self, offset: f32, sizes: &[Option<f32>]) -> f32 {
+        let total = self.total_extent(sizes);
         offset.clamp(
             0.0,
             (total + self.padding_start() - self.viewport_main()).max(0.0),
@@ -78,6 +107,22 @@ impl ListGeometry {
         let viewport = self.viewport_main();
         let start = (offset_main - self.padding_start()).max(0.0);
         let end = start + viewport;
+        if let Some((columns, extent)) = self.grid() {
+            let rows = self.count.div_ceil(columns);
+            let total = rows as f32 * extent;
+            let first_row = ((start / extent).floor() as usize).min(rows);
+            if first_row >= rows {
+                return (self.count, self.count, total, 0.0, total);
+            }
+            let last_row = ((end / extent).ceil() as usize)
+                .min(rows)
+                .max(first_row + 1);
+            let first = first_row * columns;
+            let last = (last_row * columns).min(self.count);
+            let leading = first_row as f32 * extent;
+            let trailing = (rows - last_row) as f32 * extent;
+            return (first, last, leading, trailing, total);
+        }
         let estimate = estimate_size(sizes, self.extent);
         let mut first = self.count;
         let mut last = self.count;
@@ -115,6 +160,7 @@ impl ListGeometry {
 pub(crate) struct ListView {
     slots: BTreeMap<usize, NodeId>,
     direction: Option<Direction>,
+    columns: Option<usize>,
     keys: Vec<Option<String>>,
     sizes: Vec<Option<f32>>,
     key_sizes: std::collections::HashMap<String, f32>,
@@ -126,6 +172,7 @@ impl ListView {
         Self {
             slots: BTreeMap::new(),
             direction: None,
+            columns: None,
             keys: Vec::new(),
             sizes: Vec::new(),
             key_sizes: std::collections::HashMap::new(),
@@ -156,8 +203,11 @@ impl Ui {
             let scope = self.document.node(list_id).scope().cloned();
             let source = resolve_path(&source, scope.as_ref());
             let extent = self.document.node(list_id).list_extent();
+            let columns = self.document.node(list_id).list_columns();
             let count = self.store.expect(&source).as_list().len();
-            let total = if let Some(extent) = extent {
+            let total = if let Some((columns, extent)) = columns.zip(extent) {
+                count.div_ceil(columns) as f32 * extent
+            } else if let Some(extent) = extent {
                 count as f32 * extent
             } else {
                 count as f32 * DEFAULT_ITEM_EXTENT
@@ -187,9 +237,12 @@ impl Ui {
             let scope = self.document.node(list_id).scope().cloned();
             let source = resolve_path(&source, scope.as_ref());
             let extent = self.document.node(list_id).list_extent();
+            let columns = self.document.node(list_id).list_columns();
             let key_field = self.document.node(list_id).list_key().map(str::to_string);
             let count = self.store.expect(&source).as_list().len();
-            let initial_total = if let Some(extent) = extent {
+            let initial_total = if let Some((columns, extent)) = columns.zip(extent) {
+                count.div_ceil(columns) as f32 * extent
+            } else if let Some(extent) = extent {
                 count as f32 * extent
             } else {
                 count as f32 * DEFAULT_ITEM_EXTENT
@@ -217,6 +270,7 @@ impl Ui {
                 &view.keys,
                 &view.sizes,
                 extent,
+                columns,
                 main_offset(old_offset, view.direction),
             );
             let Some(rect) = self.layout.rect(list_id).copied() else {
@@ -232,14 +286,15 @@ impl Ui {
             let direction = resolved.style.direction;
             let geometry = ListGeometry {
                 direction,
+                columns,
                 rect,
                 border: resolved.style.border_width,
                 padding: resolved.style.padding,
                 extent,
                 count,
             };
-            let direction_changed = view.direction != Some(direction);
-            if direction_changed {
+            let mode_changed = view.direction != Some(direction) || view.columns != columns;
+            if mode_changed {
                 let existing: Vec<(usize, NodeId)> = view
                     .slots
                     .iter()
@@ -254,6 +309,7 @@ impl Ui {
                     }
                 }
                 view.direction = Some(direction);
+                view.columns = columns;
                 view.key_sizes.clear();
                 view.sizes = vec![None; count];
             }
@@ -271,10 +327,10 @@ impl Ui {
                 view.sizes.resize(count, None);
             }
             let mut offset = old_offset;
-            if (keys_changed || direction_changed)
+            if (keys_changed || mode_changed)
                 && let Some(anchor) = old_anchor
             {
-                let target = anchor.offset(&view.keys, &view.sizes, extent);
+                let target = anchor.offset(&view.keys, &view.sizes, extent, columns);
                 let target = geometry.clamp_offset(target, &view.sizes);
                 set_main_offset(&mut offset, direction, target);
                 if self.apply_scroll_offset(list_id, offset) {
@@ -352,9 +408,10 @@ impl Ui {
                 view.slots.insert(index, root);
             }
             for root in freed {
-                let nodes = self.document.subtree(root);
-                self.clear_subtree_state(&nodes);
                 if view.recycled.len() < RECYCLE_LIMIT {
+                    self.teardown_nested_lists(root);
+                    let nodes = self.document.subtree(root);
+                    self.clear_subtree_state(&nodes);
                     let nodes = self.document.detach_list_item(root);
                     for id in &nodes {
                         self.forget_node(*id);
@@ -362,6 +419,8 @@ impl Ui {
                     self.layout.remove_subtree(&self.document, content, &nodes);
                     view.recycled.push(root);
                 } else {
+                    let nodes = self.document.subtree(root);
+                    self.clear_subtree_state(&nodes);
                     let nodes = self.document.remove_list_item(root);
                     for id in &nodes {
                         self.forget_node(*id);
@@ -429,6 +488,7 @@ impl Ui {
             &view.keys,
             &view.sizes,
             None,
+            None,
             main_offset(old_offset, Some(direction)),
         );
         for (index, root) in &view.slots {
@@ -461,7 +521,7 @@ impl Ui {
         }
         let mut offset = old_offset;
         if let Some(anchor) = anchor {
-            let target = anchor.offset(&view.keys, &view.sizes, None);
+            let target = anchor.offset(&view.keys, &view.sizes, None, None);
             let target = geometry.clamp_offset(target, &view.sizes);
             set_main_offset(&mut offset, direction, target);
         }
@@ -515,6 +575,47 @@ impl Ui {
                 Some(key)
             })
             .collect()
+    }
+
+    fn teardown_nested_lists(&mut self, root: NodeId) {
+        let ids = self.document.subtree(root);
+        for id in ids {
+            if self.document.contains(id)
+                && self.document.node(id).list_source().is_some()
+                && self.lists.contains_key(&id)
+            {
+                self.clear_list_view_tree(id);
+            }
+        }
+    }
+
+    fn clear_list_view_tree(&mut self, list_id: NodeId) {
+        let Some(mut view) = self.lists.remove(&list_id) else {
+            return;
+        };
+        for root in view.take_recycled() {
+            if self.document.contains(root) {
+                let nodes = self.document.discard_list_item(root);
+                for id in &nodes {
+                    self.forget_node(*id);
+                }
+            }
+        }
+        let slots: Vec<NodeId> = view.slots.into_values().collect();
+        for slot in slots {
+            if !self.document.contains(slot) {
+                continue;
+            }
+            self.teardown_nested_lists(slot);
+            let Some(content) = self.document.list_content(list_id) else {
+                break;
+            };
+            let nodes = self.document.remove_list_item(slot);
+            self.layout.remove_subtree(&self.document, content, &nodes);
+            for id in &nodes {
+                self.forget_node(*id);
+            }
+        }
     }
 
     fn clear_subtree_state(&mut self, nodes: &[NodeId]) {
@@ -586,10 +687,22 @@ fn anchor_at(
     keys: &[Option<String>],
     sizes: &[Option<f32>],
     extent: Option<f32>,
+    columns: Option<usize>,
     offset: f32,
 ) -> Option<ListAnchor> {
     if keys.is_empty() {
         return None;
+    }
+    if let (Some(columns), Some(extent)) = (columns, extent) {
+        let rows = keys.len().div_ceil(columns);
+        let offset = offset.max(0.0);
+        let row = ((offset / extent).floor() as usize).min(rows - 1);
+        let index = row * columns;
+        return Some(ListAnchor {
+            key: keys.get(index).cloned().flatten(),
+            index,
+            intra: offset - row as f32 * extent,
+        });
     }
     let estimate = estimate_size(sizes, extent);
     let offset = offset.max(0.0);

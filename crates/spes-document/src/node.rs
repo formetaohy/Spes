@@ -137,6 +137,7 @@ pub(crate) struct NodeTemplate {
 struct ListSpec {
     source: Path,
     extent: Option<f32>,
+    columns: Option<usize>,
     key: Option<String>,
     template: Box<NodeTemplate>,
 }
@@ -415,6 +416,7 @@ impl Node {
         mut self,
         source: Path,
         extent: Option<f32>,
+        columns: Option<usize>,
         key: Option<String>,
         template: NodeTemplate,
     ) -> Self {
@@ -428,12 +430,25 @@ impl Node {
                 "a list item_extent is a positive finite number"
             );
         }
+        if let Some(columns) = columns {
+            assert!(columns > 0, "a list column count is positive");
+            assert!(
+                extent.is_some(),
+                "a virtualized grid list requires item_extent"
+            );
+            assert_eq!(
+                self.style.direction,
+                crate::style::Direction::Column,
+                "a virtualized grid list scrolls vertically"
+            );
+        }
         if let Some(key) = &key {
             assert!(!key.is_empty(), "a list item_key names a non-empty field");
         }
         self.list = Some(ListSpec {
             source,
             extent,
+            columns,
             key,
             template: Box::new(template),
         });
@@ -655,19 +670,16 @@ impl Node {
         self.list.as_ref().and_then(|list| list.extent)
     }
 
+    pub fn list_columns(&self) -> Option<usize> {
+        self.list.as_ref().and_then(|list| list.columns)
+    }
+
     pub fn list_key(&self) -> Option<&str> {
         self.list.as_ref().and_then(|list| list.key.as_deref())
     }
 
-    pub(crate) fn list_spec(&self) -> Option<(&Path, Option<f32>, Option<&str>, &NodeTemplate)> {
-        self.list.as_ref().map(|list| {
-            (
-                &list.source,
-                list.extent,
-                list.key.as_deref(),
-                list.template.as_ref(),
-            )
-        })
+    pub(crate) fn list_template(&self) -> Option<&NodeTemplate> {
+        self.list.as_ref().map(|list| list.template.as_ref())
     }
 
     pub fn on_click(&self) -> Option<&str> {

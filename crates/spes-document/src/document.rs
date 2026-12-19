@@ -4,11 +4,14 @@ use crate::machine::Machine;
 use crate::menu::{Menu, MenuEntry};
 use crate::node::{Binding, Node, NodeId, NodeKind, NodeTemplate};
 use crate::query::SizeQuery;
-use crate::style::{Align, Dimension, Direction, Insets, Justify, Position, StateStyles, Style};
+use crate::style::{
+    Align, Dimension, Direction, Display, GridAutoFlow, GridTrack, GridTrackBreadth, Insets,
+    Justify, Position, StateStyles, Style,
+};
 use crate::theme::ThemeSet;
 use crate::window::WindowSpec;
 use slotmap::SlotMap;
-use spes_data::{Scope, Template, resolve_path};
+use spes_data::{Scope, Template};
 use spes_geometry::Edges;
 use spes_input::KeyChord;
 use std::collections::{BTreeMap, HashMap};
@@ -342,7 +345,7 @@ impl Document {
                     "the node menu {menu:?} is defined"
                 );
             }
-            if let Some((_, _, _, template)) = node.list_spec() {
+            if let Some(template) = node.list_template() {
                 check_template(document, template);
             }
         }
@@ -400,7 +403,7 @@ impl Document {
                     "the node menu {menu:?} is defined"
                 );
             }
-            if let Some((_, _, _, nested)) = template.node.list_spec() {
+            if let Some(nested) = template.node.list_template() {
                 check_template(document, nested);
             }
             for child in &template.children {
@@ -551,22 +554,71 @@ impl Document {
         if let Some(content) = self.list_content(list_id) {
             return content;
         }
-        let direction = self.node(list_id).style().direction;
         assert!(
             self.node(list_id).list_source().is_some(),
             "node {list_id:?} is a list container"
         );
-        let content = self.insert_silent(
-            list_id,
-            Node::new_container(None).with_style(list_content_style(
-                direction,
-                total_extent,
-                0.0,
-                0.0,
-            )),
-        );
+        let style = self.list_content_style(list_id, total_extent, 0.0, 0.0);
+        let content = self.insert_silent(list_id, Node::new_container(None).with_style(style));
         self.list_contents.insert(list_id, content);
         content
+    }
+
+    fn list_content_style(
+        &self,
+        list_id: NodeId,
+        total_extent: f32,
+        leading: f32,
+        trailing: f32,
+    ) -> Style {
+        let node = self.node(list_id);
+        assert!(
+            node.list_source().is_some(),
+            "node {list_id:?} is a list container"
+        );
+        let direction = node.style().direction;
+        let mut style = Style {
+            direction,
+            justify: Justify::Start,
+            align: Align::Stretch,
+            position: Position::Relative,
+            flex_shrink: 0.0,
+            ..Style::default()
+        };
+        if let Some(columns) = node.list_columns() {
+            let extent = node
+                .list_extent()
+                .expect("a grid list declares item_extent");
+            style.display = Display::Grid;
+            style.justify_items = Some(Align::Stretch);
+            style.width = Dimension::Percent(100.0);
+            style.height = Dimension::Length(total_extent);
+            style.padding = Edges::new(leading, 0.0, trailing, 0.0);
+            style.grid_template_columns = vec![
+                GridTrack::MinMax(
+                    GridTrackBreadth::Length(0.0),
+                    GridTrackBreadth::Fraction(1.0),
+                );
+                columns
+            ];
+            style.grid_auto_rows = vec![GridTrack::Breadth(GridTrackBreadth::Length(extent))];
+            style.grid_auto_flow = GridAutoFlow::Row;
+            return style;
+        }
+        style.display = Display::Flex;
+        match direction {
+            Direction::Column => {
+                style.width = Dimension::Percent(100.0);
+                style.height = Dimension::Length(total_extent);
+                style.padding = Edges::new(leading, 0.0, trailing, 0.0);
+            }
+            Direction::Row => {
+                style.width = Dimension::Length(total_extent);
+                style.height = Dimension::Percent(100.0);
+                style.padding = Edges::new(0.0, trailing, 0.0, leading);
+            }
+        }
+        style
     }
 
     pub fn set_list_layout(
@@ -585,8 +637,7 @@ impl Document {
             .get(&list_id)
             .copied()
             .expect("the list content is initialized");
-        let direction = self.node(list_id).style().direction;
-        let style = list_content_style(direction, total_extent, leading, trailing);
+        let style = self.list_content_style(list_id, total_extent, leading, trailing);
         if self.node(content).style() == &style {
             return false;
         }
@@ -600,16 +651,27 @@ impl Document {
             .get(&list_id)
             .copied()
             .expect("the list content is initialized");
-        let (source, extent, template) = self
+        let source = self
             .node(list_id)
-            .list_spec()
-            .map(|(source, extent, _, template)| (source.clone(), extent, template.clone()))
+            .list_source()
+            .cloned()
             .unwrap_or_else(|| panic!("node {list_id:?} is a list container"));
+        let extent = self.node(list_id).list_extent();
+        let columns = self.node(list_id).list_columns();
+        let template = self
+            .node(list_id)
+            .list_template()
+            .expect("a list container carries a template")
+            .clone();
         let direction = self.node(list_id).style().direction;
-        let concrete = resolve_path(&source, self.node(list_id).scope());
-        let scope = Scope::list(concrete, index);
+        let scope = Scope::list_item(
+            self.node(list_id).scope().cloned(),
+            list_id.as_u64(),
+            source,
+            index,
+        );
         let mut node = template.node.clone().anonymous(Some(&scope));
-        place_list_item(&mut node, direction, extent);
+        place_list_item(&mut node, direction, extent, columns);
         let root = self.insert_silent(content, node);
         for child in &template.children {
             self.instantiate_template(root, child, &scope);
@@ -633,20 +695,17 @@ impl Document {
             "node {list_id:?} is a list container"
         );
         let extent = self.node(list_id).list_extent();
+        let columns = self.node(list_id).list_columns();
         let direction = self.node(list_id).style().direction;
+        let token = list_id.as_u64();
         let ids = self.subtree(root);
-        let old_index = self.nodes[root]
-            .scope()
-            .expect("a list item carries a list scope")
-            .index();
         for id in &ids {
-            let scope = self.nodes[*id]
-                .scope()
-                .expect("a list item node carries a list scope")
-                .rebind_index(old_index, index);
-            self.nodes[*id].set_scope(Some(scope));
+            if let Some(scope) = self.nodes[*id].scope() {
+                let scope = scope.rebind_list(token, index);
+                self.nodes[*id].set_scope(Some(scope));
+            }
         }
-        place_list_item(&mut self.nodes[root], direction, extent);
+        place_list_item(&mut self.nodes[root], direction, extent, columns);
         ids
     }
 
@@ -688,20 +747,17 @@ impl Document {
             "node {list_id:?} is a list container"
         );
         let extent = self.node(list_id).list_extent();
+        let columns = self.node(list_id).list_columns();
         let direction = self.node(list_id).style().direction;
+        let token = list_id.as_u64();
         let ids = self.subtree(root);
-        let old_index = self.nodes[root]
-            .scope()
-            .expect("a list item carries a list scope")
-            .index();
         for id in &ids {
-            let scope = self.nodes[*id]
-                .scope()
-                .expect("a list item node carries a list scope")
-                .rebind_index(old_index, index);
-            self.nodes[*id].set_scope(Some(scope));
+            if let Some(scope) = self.nodes[*id].scope() {
+                let scope = scope.rebind_list(token, index);
+                self.nodes[*id].set_scope(Some(scope));
+            }
         }
-        place_list_item(&mut self.nodes[root], direction, extent);
+        place_list_item(&mut self.nodes[root], direction, extent, columns);
         self.nodes[root].attach(content);
         self.nodes[content].push_child(root);
         ids
@@ -772,41 +828,25 @@ fn collect_subtree(nodes: &SlotMap<NodeId, Node>, id: NodeId, order: &mut Vec<No
     }
 }
 
-fn list_content_style(
+fn place_list_item(
+    node: &mut Node,
     direction: Direction,
-    total_extent: f32,
-    leading: f32,
-    trailing: f32,
-) -> Style {
-    let mut style = Style::default();
-    style.display = crate::style::Display::Flex;
-    style.direction = direction;
-    style.justify = Justify::Start;
-    style.align = Align::Stretch;
-    style.position = Position::Relative;
-    style.flex_shrink = 0.0;
-    match direction {
-        Direction::Column => {
-            style.width = Dimension::Percent(100.0);
-            style.height = Dimension::Length(total_extent);
-            style.padding = Edges::new(leading, 0.0, trailing, 0.0);
-        }
-        Direction::Row => {
-            style.width = Dimension::Length(total_extent);
-            style.height = Dimension::Percent(100.0);
-            style.padding = Edges::new(0.0, trailing, 0.0, leading);
-        }
-    }
-    style
-}
-
-fn place_list_item(node: &mut Node, direction: Direction, extent: Option<f32>) {
+    extent: Option<f32>,
+    columns: Option<usize>,
+) {
     let style = node.style_mut();
     style.position = Position::Relative;
     style.margin = Edges::ZERO;
     style.inset = Insets::default();
     style.flex_grow = 0.0;
     style.flex_shrink = 0.0;
+    if columns.is_some() {
+        style.width = Dimension::Auto;
+        style.height = Dimension::Auto;
+        style.min_width = Dimension::Length(0.0);
+        style.min_height = Dimension::Length(0.0);
+        return;
+    }
     let length = |extent: Option<f32>| match extent {
         Some(value) => Dimension::Length(value),
         None => Dimension::Auto,

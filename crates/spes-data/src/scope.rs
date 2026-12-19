@@ -16,6 +16,7 @@ pub enum ScopeBinding {
 #[derive(Clone, Debug, PartialEq)]
 enum Frame {
     List {
+        token: u64,
         source: Path,
         index: usize,
     },
@@ -40,7 +41,22 @@ impl Scope {
     pub fn list(source: Path, index: usize) -> Self {
         Self {
             parent: None,
-            frame: Frame::List { source, index },
+            frame: Frame::List {
+                token: 0,
+                source,
+                index,
+            },
+        }
+    }
+
+    pub fn list_item(parent: Option<Scope>, token: u64, source: Path, index: usize) -> Self {
+        Self {
+            parent: parent.map(Arc::new),
+            frame: Frame::List {
+                token,
+                source,
+                index,
+            },
         }
     }
 
@@ -92,9 +108,15 @@ impl Scope {
         scope
     }
 
+    pub fn rebind_list(&self, token: u64, to: usize) -> Self {
+        let (scope, changed) = replace_token(self, token, to);
+        assert!(changed, "the scope carries the list token {token}");
+        scope
+    }
+
     fn lookup(&self, head: &str) -> Option<Lookup<'_>> {
         match &self.frame {
-            Frame::List { source, index } => match head {
+            Frame::List { source, index, .. } => match head {
                 "index" => Some(Lookup::ListIndex { index: *index }),
                 "item" => Some(Lookup::ListItem {
                     source,
@@ -127,9 +149,40 @@ fn replace_index(scope: &Scope, from: usize, to: usize) -> (Scope, bool) {
         parent = Some(Arc::new(replaced));
     }
     let frame = match &scope.frame {
-        Frame::List { source, index } if !changed && *index == from => {
+        Frame::List {
+            token,
+            source,
+            index,
+        } if !changed && *index == from => {
             changed = true;
             Frame::List {
+                token: *token,
+                source: source.clone(),
+                index: to,
+            }
+        }
+        other => other.clone(),
+    };
+    (Scope { parent, frame }, changed)
+}
+
+fn replace_token(scope: &Scope, token: u64, to: usize) -> (Scope, bool) {
+    let mut changed = false;
+    let mut parent = None;
+    if let Some(current) = &scope.parent {
+        let (replaced, nested_changed) = replace_token(current, token, to);
+        changed = nested_changed;
+        parent = Some(Arc::new(replaced));
+    }
+    let frame = match &scope.frame {
+        Frame::List {
+            token: frame_token,
+            source,
+            index,
+        } if *frame_token == token => {
+            changed = true;
+            Frame::List {
+                token: *frame_token,
                 source: source.clone(),
                 index: to,
             }
@@ -168,7 +221,12 @@ pub fn concrete_path(path: &Path, scope: Option<&Scope>) -> Option<Path> {
     {
         return match lookup {
             Lookup::ListIndex { .. } => None,
-            Lookup::ListItem { source, index } => Some(append_item(source, index, rest)),
+            Lookup::ListItem { source, index } => {
+                let base = concrete_path(source, scope.parent()).unwrap_or_else(|| {
+                    panic!("the list source path {source} resolves to a data path")
+                });
+                Some(append_item(&base, index, rest))
+            }
             Lookup::Prop(binding) => match binding {
                 ScopeBinding::Literal(_) | ScopeBinding::Template(_) => None,
                 ScopeBinding::Path(outer) => {
@@ -190,7 +248,12 @@ pub fn path_dependencies(path: &Path, scope: Option<&Scope>) -> Vec<Path> {
     {
         return match lookup {
             Lookup::ListIndex { .. } => Vec::new(),
-            Lookup::ListItem { source, index } => vec![append_item(source, index, rest)],
+            Lookup::ListItem { source, index } => {
+                let base = concrete_path(source, scope.parent()).unwrap_or_else(|| {
+                    panic!("the list source path {source} resolves to a data path")
+                });
+                vec![append_item(&base, index, rest)]
+            }
             Lookup::Prop(binding) => match binding {
                 ScopeBinding::Literal(_) => Vec::new(),
                 ScopeBinding::Template(template) => template.dependencies_scoped(scope.parent()),
@@ -232,7 +295,9 @@ fn resolve_owned(store: &Store, path: &Path, scope: Option<&Scope>) -> Value {
             Value::Int(index as i64)
         }
         Lookup::ListItem { source, index } => {
-            let concrete = append_item(source, index, rest);
+            let base = concrete_path(source, scope.parent())
+                .unwrap_or_else(|| panic!("the list source path {source} resolves to a data path"));
+            let concrete = append_item(&base, index, rest);
             store.expect(&concrete).clone()
         }
         Lookup::Prop(ScopeBinding::Literal(value)) => navigate(value.clone(), rest, path),
@@ -326,6 +391,44 @@ mod tests {
             resolve_value(&store, &Path::parse("label"), Some(&rebound)).as_text(),
             "ada #7"
         );
+    }
+
+    #[test]
+    fn nested_list_scopes_resolve_and_rebind_outer_items() {
+        let store = Store::new(Value::parse_toml(
+            r#"
+            groups = [
+                { children = [{ label = "g0c0" }, { label = "g0c1" }] },
+                { children = [{ label = "g1c0" }, { label = "g1c1" }] },
+            ]
+            "#,
+        ));
+        let outer = Scope::list_item(None, 10, Path::parse("groups"), 0);
+        let inner = Scope::list_item(Some(outer.clone()), 20, Path::parse("item.children"), 1);
+        assert_eq!(
+            resolve_value(&store, &Path::parse("item.label"), Some(&inner)).as_text(),
+            "g0c1"
+        );
+        assert_eq!(
+            concrete_path(&Path::parse("item.label"), Some(&inner)),
+            Some(Path::parse("groups.0.children.1.label"))
+        );
+        assert_eq!(
+            path_dependencies(&Path::parse("item.label"), Some(&inner)),
+            vec![Path::parse("groups.0.children.1.label")]
+        );
+        let moved = inner.rebind_list(10, 1);
+        assert_eq!(
+            resolve_value(&store, &Path::parse("item.label"), Some(&moved)).as_text(),
+            "g1c1"
+        );
+        assert_eq!(moved.index(), 1);
+        let inner_moved = moved.rebind_list(20, 0);
+        assert_eq!(
+            resolve_value(&store, &Path::parse("item.label"), Some(&inner_moved)).as_text(),
+            "g1c0"
+        );
+        assert_eq!(outer.index(), 0);
     }
 
     #[test]

@@ -361,6 +361,16 @@ impl Expander<'_> {
                 );
                 extent
             });
+            let columns = table.get("columns").map(|value| {
+                let columns = value
+                    .as_integer()
+                    .expect("a list column count is an integer");
+                assert!(
+                    columns > 0 && columns <= i64::from(u16::MAX),
+                    "a list column count is positive"
+                );
+                usize::try_from(columns).expect("a list column count fits in usize")
+            });
             let key = table.get("item_key").map(|value| {
                 value
                     .as_str()
@@ -377,11 +387,7 @@ impl Expander<'_> {
                 .next()
                 .expect("the list template child exists");
             let template = into_template(child);
-            assert!(
-                !template_contains_list(&template),
-                "a list template cannot nest another list"
-            );
-            let node = node.with_list(source, extent, key, template);
+            let node = node.with_list(source, extent, columns, key, template);
             let style = node.style();
             assert_eq!(
                 style.overflow,
@@ -416,6 +422,7 @@ impl Expander<'_> {
                 !table.contains_key("item_extent"),
                 "item_extent requires for_each"
             );
+            assert!(!table.contains_key("columns"), "columns requires for_each");
             assert!(
                 !table.contains_key("item_key"),
                 "item_key requires for_each"
@@ -586,10 +593,6 @@ fn into_template(parsed: ParsedNode) -> NodeTemplate {
     }
 }
 
-fn template_contains_list(template: &NodeTemplate) -> bool {
-    template.node.list_source().is_some() || template.children.iter().any(template_contains_list)
-}
-
 fn insert_child(document: &mut Document, parent: NodeId, parsed: ParsedNode) {
     let id = document.add_node(parent, parsed.node);
     for child in parsed.children {
@@ -675,6 +678,10 @@ const NODE_KEYS: &[&str] = &[
     "rotate",
     "scale_x",
     "scale_y",
+    "skew_x",
+    "skew_y",
+    "transform_origin_x",
+    "transform_origin_y",
     "overflow",
     "scroll_snap_type",
     "scroll_snap_align",
@@ -714,6 +721,7 @@ const NODE_KEYS: &[&str] = &[
     "cursor",
     "for_each",
     "item_extent",
+    "columns",
     "item_key",
     "on_click",
     "on_drop",
@@ -1108,7 +1116,7 @@ fn parse_node_style(table: &Table) -> StyleLayer {
             | "checked" | "selected" | "expanded" | "value" | "min" | "max" | "step" | "jump"
             | "on_change" | "multiselectable" | "sort" | "required" | "read_only" | "live"
             | "animation" | "states" | "variants" | "transition" | "children" | "for_each"
-            | "item_extent" | "item_key" | "on_click" | "on_drop" | "window_action"
+            | "item_extent" | "columns" | "item_key" | "on_click" | "on_drop" | "window_action"
             | "drop_target" | "modal" | "drag_source" | "popover" | "keys" | "menu"
             | "context_menu" => {}
             _ => parse_style_entry(&mut layer, key, value, is_style_property),
@@ -1498,6 +1506,34 @@ pub(crate) fn apply_style_property(patch: &mut StylePatch, key: &str, value: &Va
                 "scale_y is finite and positive"
             );
             patch.scale_y = Some(scale);
+        }
+        "skew_x" => {
+            let degrees = parse_number(value);
+            assert!(
+                degrees.is_finite() && degrees.to_radians().tan().is_finite(),
+                "skew_x is finite and avoids right angles"
+            );
+            patch.skew_x = Some(degrees);
+        }
+        "skew_y" => {
+            let degrees = parse_number(value);
+            assert!(
+                degrees.is_finite() && degrees.to_radians().tan().is_finite(),
+                "skew_y is finite and avoids right angles"
+            );
+            patch.skew_y = Some(degrees);
+        }
+        "transform_origin_x" | "transform_origin_y" => {
+            let origin = parse_dimension(value);
+            assert!(
+                !matches!(origin, Dimension::Auto),
+                "a transform origin declares a length or percentage"
+            );
+            if key == "transform_origin_x" {
+                patch.transform_origin_x = Some(origin);
+            } else {
+                patch.transform_origin_y = Some(origin);
+            }
         }
         "overflow" => {
             patch.overflow = Some(match parse_name_value(value) {
@@ -2046,6 +2082,12 @@ fn parse_animation(name: &str, table: &Table, stack: &mut Vec<String>) -> Animat
                             | "rotate"
                             | "scale_x"
                             | "scale_y"
+                            | "skew_x"
+                            | "skew_y"
+                            | "box_shadow"
+                            | "filter"
+                            | "backdrop_blur"
+                            | "backdrop_filter"
                     ),
                     "keyframe property {key:?} is not animatable"
                 );

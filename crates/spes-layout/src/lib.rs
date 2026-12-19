@@ -58,6 +58,10 @@ struct StyleTransform {
     rotate: f32,
     scale_x: f32,
     scale_y: f32,
+    skew_x: f32,
+    skew_y: f32,
+    origin_x: DocumentDimension,
+    origin_y: DocumentDimension,
 }
 
 impl StyleTransform {
@@ -68,6 +72,10 @@ impl StyleTransform {
             rotate: style.rotate,
             scale_x: style.scale_x,
             scale_y: style.scale_y,
+            skew_x: style.skew_x,
+            skew_y: style.skew_y,
+            origin_x: style.transform_origin_x,
+            origin_y: style.transform_origin_y,
         }
     }
 
@@ -78,17 +86,30 @@ impl StyleTransform {
                 && self.rotate.is_finite()
                 && self.scale_x.is_finite()
                 && self.scale_y.is_finite()
+                && self.skew_x.is_finite()
+                && self.skew_y.is_finite()
                 && self.scale_x > 0.0
                 && self.scale_y > 0.0,
             "a transform has finite values and positive scale"
         );
-        let center_x = rect.origin.x + rect.size.width * 0.5;
-        let center_y = rect.origin.y + rect.size.height * 0.5;
+        let origin_x = rect.origin.x
+            + match self.origin_x {
+                DocumentDimension::Length(value) => value,
+                DocumentDimension::Percent(value) => rect.size.width * value / 100.0,
+                DocumentDimension::Auto => panic!("a transform origin is a length or percentage"),
+            };
+        let origin_y = rect.origin.y
+            + match self.origin_y {
+                DocumentDimension::Length(value) => value,
+                DocumentDimension::Percent(value) => rect.size.height * value / 100.0,
+                DocumentDimension::Auto => panic!("a transform origin is a length or percentage"),
+            };
         Transform::translation(self.translate_x, self.translate_y)
-            * Transform::translation(center_x, center_y)
+            * Transform::translation(origin_x, origin_y)
             * Transform::rotation(self.rotate)
             * Transform::scale(self.scale_x, self.scale_y)
-            * Transform::translation(-center_x, -center_y)
+            * Transform::skew(self.skew_x, self.skew_y)
+            * Transform::translation(-origin_x, -origin_y)
     }
 }
 

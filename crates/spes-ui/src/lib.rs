@@ -4380,6 +4380,78 @@ mod tests {
     }
 
     #[test]
+    fn transform_origin_skew_and_visual_transitions_complete() {
+        let source = r##"
+            [ui]
+            width = 200
+            height = 200
+            background = "#000000"
+
+            [[ui.children]]
+            name = "card"
+            position = "absolute"
+            left = 100
+            top = 100
+            width = 100
+            height = 50
+            background = "#ffffff"
+            pointer = true
+            transform_origin_x = 0
+            transform_origin_y = 0
+            skew_x = 45
+
+            [[ui.children]]
+            name = "fx"
+            position = "absolute"
+            left = 0
+            top = 100
+            width = 50
+            height = 50
+            background = "#111111"
+            pointer = true
+            filter = "brightness(100%)"
+            box_shadow = { x = 0, y = 2, blur = 4, spread = 0, color = "#000000ff" }
+            backdrop_blur = 0
+            backdrop_filter = "grayscale(0)"
+            transition = { duration_ms = 100, easing = "linear" }
+
+            [ui.children.states.hover]
+            filter = "brightness(0%)"
+            box_shadow = { x = 0, y = 6, blur = 8, spread = 0, color = "#00000000" }
+            backdrop_blur = 8
+            backdrop_filter = "grayscale(1)"
+            skew_y = 30
+            "##;
+        let mut ui = Ui::from_toml(source, Size::new(200.0, 200.0));
+        let card = ui.document().find("card").unwrap();
+        let fx = ui.document().find("fx").unwrap();
+        assert_eq!(ui.hit_test(Point::new(220.0, 125.0)), Some(card));
+        assert_eq!(ui.hit_test(Point::new(220.0, 175.0)), None);
+        assert_eq!(ui.hit_test(Point::new(250.0, 125.0)), None);
+        assert!(ui.resolved(fx).unwrap().style.filter.is_identity());
+        assert!(ui.resolved(fx).unwrap().style.backdrop_filter.is_identity());
+        ui.pointer_move(Point::new(10.0, 110.0));
+        assert!(ui.is_animating());
+        ui.advance(0.05);
+        let mid = &ui.resolved(fx).unwrap().style;
+        assert!((mid.filter.rows()[0][0] - 0.5).abs() < 0.02);
+        assert!((mid.backdrop_filter.rows()[0][0] - 0.5 * (1.0 + 0.213)).abs() < 0.02);
+        assert!((mid.backdrop_blur - 4.0).abs() < 0.1);
+        assert!((mid.shadows[0].y - 4.0).abs() < 0.1);
+        assert!((mid.shadows[0].color.a - 0.5).abs() < 0.02);
+        assert!((mid.skew_y - 15.0).abs() < 0.1);
+        assert!(!ui.advance(0.05));
+        let end = &ui.resolved(fx).unwrap().style;
+        assert!(end.filter.rows()[0][0].abs() < 1e-4);
+        assert!((end.backdrop_filter.rows()[0][0] - 0.213).abs() < 1e-4);
+        assert_eq!(end.backdrop_blur, 8.0);
+        assert_eq!(end.shadows[0].y, 6.0);
+        assert_eq!(end.shadows[0].blur, 8.0);
+        assert_eq!(end.shadows[0].color.a, 0.0);
+        assert_eq!(end.skew_y, 30.0);
+    }
+
+    #[test]
     fn viewport_resize_relayouts_percentages() {
         let mut ui = Ui::from_toml(DOCUMENT, Size::new(200.0, 100.0));
         let root = ui.document().root();
@@ -5687,6 +5759,204 @@ mod tests {
         assert!(ui.rect(slots[0]).unwrap().size.height < 36.0);
         assert_eq!(ui.rect(slots[1]).unwrap().origin.y, 24.0);
         assert!(ui.document().preorder().len() < 30);
+    }
+
+    #[test]
+    fn nested_lists_bind_outer_and_inner_scopes_and_recycle_cleanly() {
+        let mut source = String::from(
+            r##"
+            [data]
+
+            [ui]
+            width = 200
+            height = 200
+
+            [[ui.children]]
+            name = "groups"
+            direction = "column"
+            width = 200
+            height = 200
+            overflow = "scroll"
+            for_each = "groups"
+            item_extent = 100
+
+            [[ui.children.children]]
+            direction = "column"
+            background = "#222222"
+
+            [[ui.children.children.children]]
+            height = 20
+            text = "{item.name} #{index}"
+
+            [[ui.children.children.children]]
+            width = "100%"
+            height = 60
+            direction = "column"
+            overflow = "scroll"
+            for_each = "item.children"
+            item_extent = 20
+
+            [[ui.children.children.children.children]]
+            background = "#333333"
+
+            [[ui.children.children.children.children.children]]
+            text = "{item.name} #{index}"
+            "##,
+        );
+        for group in 0..30 {
+            let children: Vec<String> = (0..10)
+                .map(|child| format!("{{ name = \"G{group}-C{child}\" }}"))
+                .collect();
+            source.push_str(&format!(
+                "\n[[data.groups]]\nname = \"Group {group}\"\nchildren = [{}]\n",
+                children.join(", ")
+            ));
+        }
+        let mut ui = Ui::from_toml(&source, Size::new(200.0, 200.0));
+        let list = ui.document().find("groups").unwrap();
+        let content = ui.document().list_content(list).unwrap();
+        let text_of = |ui: &Ui, root: NodeId| {
+            ui.document()
+                .subtree(root)
+                .into_iter()
+                .filter_map(|id| ui.resolved(id).and_then(|resolved| resolved.text.clone()))
+                .collect::<Vec<_>>()
+                .join("|")
+        };
+        let outer_slots = ui.document().node(content).children().to_vec();
+        assert_eq!(outer_slots.len(), 2);
+        assert_eq!(
+            text_of(&ui, outer_slots[0]),
+            "Group 0 #0|G0-C0 #0|G0-C1 #1|G0-C2 #2"
+        );
+        assert_eq!(
+            text_of(&ui, outer_slots[1]),
+            "Group 1 #1|G1-C0 #0|G1-C1 #1|G1-C2 #2"
+        );
+        let nested = ui.document().node(outer_slots[0]).children()[1];
+        assert!(ui.document().node(nested).list_source().is_some());
+        let nested_content = ui.document().list_content(nested).unwrap();
+        assert_eq!(ui.document().node(nested_content).children().len(), 3);
+        assert!(ui.scroll_to(nested, Point::new(0.0, 100.0)));
+        assert_eq!(
+            text_of(&ui, outer_slots[0]),
+            "Group 0 #0|G0-C5 #5|G0-C6 #6|G0-C7 #7"
+        );
+        let original_roots: HashSet<NodeId> = outer_slots.iter().copied().collect();
+        assert!(ui.scroll_to(list, Point::new(0.0, 2000.0)));
+        ui.update();
+        let outer_slots = ui.document().node(content).children().to_vec();
+        assert_eq!(outer_slots.len(), 2);
+        assert_eq!(
+            outer_slots.iter().copied().collect::<HashSet<_>>(),
+            original_roots
+        );
+        assert_eq!(
+            text_of(&ui, outer_slots[0]),
+            "Group 20 #20|G20-C0 #0|G20-C1 #1|G20-C2 #2"
+        );
+        assert_eq!(
+            text_of(&ui, outer_slots[1]),
+            "Group 21 #21|G21-C0 #0|G21-C1 #1|G21-C2 #2"
+        );
+        assert!(ui.document().preorder().len() < 40);
+        ui.store_mut().set(
+            &Path::parse("groups.20.children.1.name"),
+            Value::Text("Edited".into()),
+        );
+        ui.update();
+        assert!(text_of(&ui, outer_slots[0]).contains("Edited #1"));
+        assert!(!ui.scene().is_empty());
+    }
+
+    #[test]
+    fn grid_list_virtualizes_rows_across_columns() {
+        let items: Vec<String> = (0..1000)
+            .map(|index| format!("{{ title = \"Item {index}\" }}"))
+            .collect();
+        let source = format!(
+            r##"
+            [data]
+            items = [{}]
+
+            [ui]
+            width = 300
+            height = 200
+
+            [[ui.children]]
+            name = "grid"
+            direction = "column"
+            width = 300
+            height = 200
+            overflow = "scroll"
+            for_each = "items"
+            item_extent = 50
+            columns = 3
+
+            [[ui.children.children]]
+            background = "#222222"
+
+            [[ui.children.children.children]]
+            text = "{{item.title}} #{{index}}"
+            "##,
+            items.join(", ")
+        );
+        let mut ui = Ui::from_toml(&source, Size::new(300.0, 200.0));
+        let grid = ui.document().find("grid").unwrap();
+        let content = ui.document().list_content(grid).unwrap();
+        assert_eq!(
+            ui.document().node(content).style().display,
+            spes_document::Display::Grid
+        );
+        assert_eq!(
+            ui.document().node(content).style().height,
+            spes_document::Dimension::Length(16700.0)
+        );
+        let slots = ui.document().node(content).children().to_vec();
+        assert_eq!(slots.len(), 12);
+        let text_of = |ui: &Ui, root: NodeId| {
+            ui.document()
+                .subtree(root)
+                .into_iter()
+                .find_map(|id| ui.resolved(id).and_then(|resolved| resolved.text.clone()))
+                .unwrap()
+        };
+        assert_eq!(text_of(&ui, slots[0]), "Item 0 #0");
+        assert_eq!(text_of(&ui, slots[11]), "Item 11 #11");
+        let first = *ui.rect(slots[0]).unwrap();
+        let second = *ui.rect(slots[1]).unwrap();
+        let third = *ui.rect(slots[2]).unwrap();
+        let fourth = *ui.rect(slots[3]).unwrap();
+        assert!(
+            (first.size.width - 100.0).abs() < 0.5,
+            "cell width {}",
+            first.size.width
+        );
+        assert!(
+            (first.size.height - 50.0).abs() < 0.5,
+            "cell height {}",
+            first.size.height
+        );
+        assert!((second.origin.x - 100.0).abs() < 0.5);
+        assert!((third.origin.x - 200.0).abs() < 0.5);
+        assert!((fourth.origin.y - 50.0).abs() < 0.5);
+        let original: HashSet<NodeId> = slots.iter().copied().collect();
+        assert!(ui.scroll_to(grid, Point::new(0.0, 5000.0)));
+        let slots = ui.document().node(content).children().to_vec();
+        assert_eq!(slots.len(), 12);
+        assert_eq!(slots.iter().copied().collect::<HashSet<_>>(), original);
+        assert_eq!(text_of(&ui, slots[0]), "Item 300 #300");
+        assert_eq!(text_of(&ui, slots[11]), "Item 311 #311");
+        ui.store_mut().set(
+            &Path::parse("items.301.title"),
+            Value::Text("Edited".into()),
+        );
+        ui.update();
+        assert_eq!(
+            text_of(&ui, ui.document().node(content).children()[1]),
+            "Edited #301"
+        );
+        assert!(!ui.scene().is_empty());
     }
 
     #[test]
