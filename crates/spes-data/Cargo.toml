@@ -10,6 +10,7 @@ repository.workspace = true
 workspace = true
 
 [dependencies]
+spes-color = { workspace = true }
 spes-locale = { workspace = true }
 toml = { workspace = true }
 time = { workspace = true }

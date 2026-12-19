@@ -106,6 +106,28 @@ pub struct GridAxisPlacement {
     pub end: GridPlacement,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct GridTemplateArea {
+    pub name: String,
+    pub row_start: u16,
+    pub row_end: u16,
+    pub column_start: u16,
+    pub column_end: u16,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct GridTemplateAreas {
+    pub areas: Vec<GridTemplateArea>,
+    pub row_count: u16,
+    pub column_count: u16,
+}
+
+impl GridTemplateAreas {
+    pub fn is_empty(&self) -> bool {
+        self.row_count == 0
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Dimension {
     Auto,
@@ -1130,8 +1152,10 @@ pub struct Style {
     pub grid_auto_columns: Vec<GridTrack>,
     pub grid_auto_rows: Vec<GridTrack>,
     pub grid_auto_flow: GridAutoFlow,
+    pub grid_template_areas: GridTemplateAreas,
     pub grid_column: GridAxisPlacement,
     pub grid_row: GridAxisPlacement,
+    pub grid_area: Option<String>,
     pub width: Dimension,
     pub height: Dimension,
     pub min_width: Dimension,
@@ -1278,8 +1302,10 @@ impl Default for Style {
             grid_auto_columns: Vec::new(),
             grid_auto_rows: Vec::new(),
             grid_auto_flow: GridAutoFlow::Row,
+            grid_template_areas: GridTemplateAreas::default(),
             grid_column: GridAxisPlacement::default(),
             grid_row: GridAxisPlacement::default(),
+            grid_area: None,
             width: Dimension::Auto,
             height: Dimension::Auto,
             min_width: Dimension::Auto,
@@ -1365,8 +1391,10 @@ pub struct StylePatch {
     pub grid_auto_columns: Option<Vec<GridTrack>>,
     pub grid_auto_rows: Option<Vec<GridTrack>>,
     pub grid_auto_flow: Option<GridAutoFlow>,
+    pub grid_template_areas: Option<GridTemplateAreas>,
     pub grid_column: Option<GridAxisPlacement>,
     pub grid_row: Option<GridAxisPlacement>,
+    pub grid_area: Option<Option<String>>,
     pub width: Option<Dimension>,
     pub height: Option<Dimension>,
     pub min_width: Option<Dimension>,
@@ -1517,11 +1545,17 @@ impl StylePatch {
         if let Some(value) = self.grid_auto_flow {
             style.grid_auto_flow = value;
         }
+        if let Some(value) = &self.grid_template_areas {
+            style.grid_template_areas = value.clone();
+        }
         if let Some(value) = self.grid_column {
             style.grid_column = value;
         }
         if let Some(value) = self.grid_row {
             style.grid_row = value;
+        }
+        if let Some(value) = &self.grid_area {
+            style.grid_area = value.clone();
         }
         if let Some(value) = self.width {
             style.width = value;
@@ -1861,8 +1895,10 @@ pub const STYLE_PROPERTIES: &[&str] = &[
     "grid_auto_columns",
     "grid_auto_rows",
     "grid_auto_flow",
+    "grid_template_areas",
     "grid_column",
     "grid_row",
+    "grid_area",
     "width",
     "height",
     "min_width",

@@ -50,12 +50,12 @@ pub use style::{
     BorderStyle, BorderStyles, BoxShadow, BoxSizing, Clear, CursorHotspot, CursorStyle, Dimension,
     Direction, Display, Easing, FilterMatrix, FlexWrap, Float, FontFeature, FontStretch, FontStyle,
     FontVariation, Gradient, GradientDirection, GradientKind, GradientStop, GridAutoFlow,
-    GridAxisPlacement, GridPlacement, GridTrack, GridTrackBreadth, ImageBackground, ImageFit,
-    Insets, Justify, LiveRegion, MaskMode, Overflow, OverscrollBehavior, Position, Role,
-    ScrollSnapAlign, ScrollSnapAxis, ScrollSnapStrictness, ScrollSnapType, SnapAlign,
-    SortDirection, Spring, StateFlags, StateStyles, StepPosition, Style, StyleBinding, StyleLayer,
-    StylePatch, TextAlign, TextDecoration, TextDirection, TextOverflow, TextStyle, TextStylePatch,
-    TextWrap, Transition, UnderlineStyle, VisualStyle, VisualStylePatch,
+    GridAxisPlacement, GridPlacement, GridTemplateArea, GridTemplateAreas, GridTrack,
+    GridTrackBreadth, ImageBackground, ImageFit, Insets, Justify, LiveRegion, MaskMode, Overflow,
+    OverscrollBehavior, Position, Role, ScrollSnapAlign, ScrollSnapAxis, ScrollSnapStrictness,
+    ScrollSnapType, SnapAlign, SortDirection, Spring, StateFlags, StateStyles, StepPosition, Style,
+    StyleBinding, StyleLayer, StylePatch, TextAlign, TextDecoration, TextDirection, TextOverflow,
+    TextStyle, TextStylePatch, TextWrap, Transition, UnderlineStyle, VisualStyle, VisualStylePatch,
 };
 pub use theme::{ColorScheme, ThemeSet};
 pub use timer::TimerSpec;

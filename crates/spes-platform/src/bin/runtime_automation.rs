@@ -259,6 +259,33 @@ width = 24
 height = 24
 pointer = true
 background = "#ff00ff"
+
+[[ui.children]]
+name = "modern_grid"
+position = "absolute"
+left = 300
+top = 64
+width = 200
+height = 60
+display = "grid"
+grid_template_columns = ["60", "1fr"]
+grid_template_rows = ["20", "1fr"]
+grid_template_areas = ["header header", "sidebar main"]
+
+[[ui.children.children]]
+name = "grid_header"
+grid_area = "header"
+background = "oklch(70% 0.15 180)"
+
+[[ui.children.children]]
+name = "grid_sidebar"
+grid_area = "sidebar"
+background = "#112233"
+
+[[ui.children.children]]
+name = "grid_main"
+grid_area = "main"
+background = "color-mix(in srgb, #ff0000, #0000ff)"
 "##;
 
 const UPDATED_MENUS: &str = r##"
@@ -1621,6 +1648,7 @@ impl Automation {
             timer_count >= 1,
             "a declarative timer fires through the real runtime event loop",
         );
+        self.run_modern_style_checks(view);
         self.check(
             self.actions_seen.iter().any(|name| name == "timer_tick"),
             "timer actions dispatch UiEvent::Action to the application",
@@ -1664,6 +1692,48 @@ impl Automation {
         ));
         context.request_attention(view, AttentionRequest::Informational);
         context.request_attention(view, AttentionRequest::None);
+    }
+
+    fn run_modern_style_checks(&mut self, view: ViewId) {
+        let (layout_ok, header_ok, main_ok) = {
+            let slot = self.views.get(&view).expect("the main view exists");
+            let name = |name: &str| {
+                slot.ui
+                    .document()
+                    .find(name)
+                    .unwrap_or_else(|| panic!("the modern style node {name:?} exists"))
+            };
+            let header = slot.ui.rect(name("grid_header")).copied();
+            let sidebar = slot.ui.rect(name("grid_sidebar")).copied();
+            let main = slot.ui.rect(name("grid_main")).copied();
+            let header_color = slot
+                .ui
+                .resolved(name("grid_header"))
+                .and_then(|resolved| resolved.style.background.solid_color());
+            let main_color = slot
+                .ui
+                .resolved(name("grid_main"))
+                .and_then(|resolved| resolved.style.background.solid_color());
+            (
+                header == Some(spes_geometry::Rect::new(300.0, 64.0, 200.0, 20.0))
+                    && sidebar == Some(spes_geometry::Rect::new(300.0, 84.0, 60.0, 40.0))
+                    && main == Some(spes_geometry::Rect::new(360.0, 84.0, 140.0, 40.0)),
+                header_color == Some(Color::parse("oklch(70% 0.15 180)")),
+                main_color == Some(Color::parse("color-mix(in srgb, #ff0000, #0000ff)")),
+            )
+        };
+        self.check(
+            layout_ok,
+            "grid template areas place named items in the live window layout",
+        );
+        self.check(
+            header_ok,
+            "the live window resolves CSS Color 4 values in node styles",
+        );
+        self.check(
+            main_ok,
+            "the live window resolves color-mix values in node styles",
+        );
     }
 
     fn check_query_variants(&mut self, view: ViewId) {

@@ -1,3 +1,5 @@
+mod css;
+
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Color {
     pub r: f32,
@@ -186,6 +188,14 @@ impl Color {
             f32::from(b) / 255.0,
             f32::from(a) / 255.0,
         )
+    }
+
+    pub fn parse(text: &str) -> Self {
+        Self::try_parse(text).unwrap_or_else(|| panic!("invalid CSS color {text:?}"))
+    }
+
+    pub fn try_parse(text: &str) -> Option<Self> {
+        css::parse(text)
     }
 
     pub fn from_hex(text: &str) -> Self {

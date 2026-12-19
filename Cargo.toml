@@ -11,6 +11,7 @@ repository = "https://github.com/formetaohy/Spes"
 
 [workspace.dependencies]
 accesskit = "0.25"
+csscolorparser = { version = "0.9", default-features = false, features = ["std", "named-colors"] }
 accesskit_winit = "0.34"
 fluent-bundle = "0.16"
 fluent-langneg = "0.13"

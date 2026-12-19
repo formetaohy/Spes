@@ -17,12 +17,13 @@ use crate::style::{
     BorderStyle, BorderStyles, BoxShadow, BoxSizing, Clear, CursorStyle, Dimension, Direction,
     Display, Easing, FilterMatrix, FlexWrap, Float, FontFeature, FontStretch, FontStyle,
     FontVariation, Gradient, GradientDirection, GradientKind, GradientStop, GridAutoFlow,
-    GridAxisPlacement, GridPlacement, GridTrack, GridTrackBreadth, ImageBackground, ImageFit,
-    Justify, LiveRegion, MaskMode, Overflow, OverscrollBehavior, Position, Role, STYLE_PROPERTIES,
-    ScrollSnapAlign, ScrollSnapAxis, ScrollSnapStrictness, ScrollSnapType, SnapAlign, Spring,
-    StateStyles, StepPosition, Style, StyleBinding, StyleLayer, StylePatch, TextAlign,
-    TextDecoration, TextDirection, TextOverflow, TextStylePatch, TextWrap, Transition,
-    UnderlineStyle, VisualStylePatch, is_style_property, is_text_style_property,
+    GridAxisPlacement, GridPlacement, GridTemplateArea, GridTemplateAreas, GridTrack,
+    GridTrackBreadth, ImageBackground, ImageFit, Justify, LiveRegion, MaskMode, Overflow,
+    OverscrollBehavior, Position, Role, STYLE_PROPERTIES, ScrollSnapAlign, ScrollSnapAxis,
+    ScrollSnapStrictness, ScrollSnapType, SnapAlign, Spring, StateStyles, StepPosition, Style,
+    StyleBinding, StyleLayer, StylePatch, TextAlign, TextDecoration, TextDirection, TextOverflow,
+    TextStylePatch, TextWrap, Transition, UnderlineStyle, VisualStylePatch, is_style_property,
+    is_text_style_property,
 };
 use crate::theme::{ColorScheme, ThemeSet};
 use crate::timer::TimerSpec;
@@ -1236,8 +1237,10 @@ const NODE_KEYS: &[&str] = &[
     "grid_auto_columns",
     "grid_auto_rows",
     "grid_auto_flow",
+    "grid_template_areas",
     "grid_column",
     "grid_row",
+    "grid_area",
     "width",
     "height",
     "min_width",
@@ -2360,8 +2363,10 @@ pub(crate) fn apply_style_property(patch: &mut StylePatch, key: &str, value: &Va
                 other => panic!("unknown grid_auto_flow {other:?}"),
             })
         }
+        "grid_template_areas" => patch.grid_template_areas = Some(parse_grid_template_areas(value)),
         "grid_column" => patch.grid_column = Some(parse_grid_axis(value)),
         "grid_row" => patch.grid_row = Some(parse_grid_axis(value)),
+        "grid_area" => patch.grid_area = Some(parse_grid_area(value)),
         "width" => patch.width = Some(parse_dimension(value)),
         "height" => patch.height = Some(parse_dimension(value)),
         "min_width" => patch.min_width = Some(parse_dimension(value)),
@@ -3828,6 +3833,117 @@ fn parse_grid_breadth(text: &str) -> GridTrackBreadth {
     }
 }
 
+fn parse_grid_template_areas(value: &Value) -> GridTemplateAreas {
+    match value {
+        Value::Text(text) if text.trim().eq_ignore_ascii_case("none") => {
+            GridTemplateAreas::default()
+        }
+        Value::List(items) => {
+            assert!(
+                !items.is_empty(),
+                "grid_template_areas declares at least one row"
+            );
+            let rows: Vec<Vec<&str>> = items
+                .iter()
+                .map(|item| item.as_text().split_whitespace().collect())
+                .collect();
+            let column_count = rows[0].len();
+            assert!(
+                column_count > 0,
+                "a grid_template_areas row declares at least one cell"
+            );
+            for row in &rows {
+                assert_eq!(
+                    row.len(),
+                    column_count,
+                    "grid_template_areas rows have the same number of cells"
+                );
+            }
+            let row_count = u16::try_from(rows.len()).expect("grid_template_areas rows fit in u16");
+            let column_count =
+                u16::try_from(column_count).expect("grid_template_areas columns fit in u16");
+            let mut areas: Vec<GridTemplateArea> = Vec::new();
+            for (row_index, row) in rows.iter().enumerate() {
+                for (column_index, cell) in row.iter().enumerate() {
+                    if *cell == "." {
+                        continue;
+                    }
+                    validate_grid_area_name(cell);
+                    let row_start = row_index as u16 + 1;
+                    let row_end = row_index as u16 + 2;
+                    let column_start = column_index as u16 + 1;
+                    let column_end = column_index as u16 + 2;
+                    if let Some(area) = areas.iter_mut().find(|area| area.name == *cell) {
+                        area.row_start = area.row_start.min(row_start);
+                        area.row_end = area.row_end.max(row_end);
+                        area.column_start = area.column_start.min(column_start);
+                        area.column_end = area.column_end.max(column_end);
+                    } else {
+                        areas.push(GridTemplateArea {
+                            name: (*cell).to_string(),
+                            row_start,
+                            row_end,
+                            column_start,
+                            column_end,
+                        });
+                    }
+                }
+            }
+            for area in &areas {
+                for row in &rows[(area.row_start - 1) as usize..(area.row_end - 1) as usize] {
+                    for cell in
+                        &row[(area.column_start - 1) as usize..(area.column_end - 1) as usize]
+                    {
+                        assert_eq!(
+                            *cell,
+                            area.name.as_str(),
+                            "grid area {:?} forms a rectangle",
+                            area.name
+                        );
+                    }
+                }
+            }
+            GridTemplateAreas {
+                areas,
+                row_count,
+                column_count,
+            }
+        }
+        other => {
+            panic!("grid_template_areas is an array of row strings or none, found {other:?}")
+        }
+    }
+}
+
+fn validate_grid_area_name(name: &str) {
+    assert!(
+        !name.is_empty()
+            && name != "."
+            && !name.starts_with("--")
+            && !name.chars().all(|character| character.is_ascii_digit())
+            && name.chars().all(
+                |character| character.is_ascii_alphanumeric() || matches!(character, '-' | '_')
+            ),
+        "invalid grid area name {name:?}"
+    );
+}
+
+fn parse_grid_area(value: &Value) -> Option<String> {
+    match value {
+        Value::Null => None,
+        Value::Text(text) => {
+            let trimmed = text.trim();
+            if trimmed.eq_ignore_ascii_case("none") || trimmed.eq_ignore_ascii_case("auto") {
+                None
+            } else {
+                validate_grid_area_name(trimmed);
+                Some(trimmed.to_string())
+            }
+        }
+        other => panic!("grid_area is a name, auto or none, found {other:?}"),
+    }
+}
+
 fn parse_grid_axis(value: &Value) -> GridAxisPlacement {
     match value {
         Value::Int(line) => GridAxisPlacement {
@@ -3921,7 +4037,7 @@ fn parse_corners(value: &Value) -> Corners {
 }
 
 fn parse_color(value: &Value) -> Color {
-    Color::from_hex(value.as_text())
+    Color::parse(value.as_text())
 }
 
 fn parse_border_colors(value: &Value) -> BorderColors {

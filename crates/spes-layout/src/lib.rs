@@ -4,10 +4,10 @@ use spes_document::{
     Direction as DocumentDirection, Display as DocumentDisplay, Document,
     FlexWrap as DocumentFlexWrap, Float as DocumentFloat, FontStretch, FontStyle,
     GridAutoFlow as DocumentGridAutoFlow, GridAxisPlacement as DocumentGridAxisPlacement,
-    GridPlacement as DocumentGridPlacement, GridTrack, GridTrackBreadth, Insets as DocumentInsets,
-    Justify as DocumentJustify, NodeId, NodeKind, Overflow as DocumentOverflow,
-    Position as DocumentPosition, ResolvedNode, Style, TextAlign, TextDirection, TextStyle,
-    TextStylePatch, TextWrap, UnderlineStyle,
+    GridPlacement as DocumentGridPlacement, GridTemplateAreas as DocumentGridTemplateAreas,
+    GridTrack, GridTrackBreadth, Insets as DocumentInsets, Justify as DocumentJustify, NodeId,
+    NodeKind, Overflow as DocumentOverflow, Position as DocumentPosition, ResolvedNode, Style,
+    TextAlign, TextDirection, TextStyle, TextStylePatch, TextWrap, UnderlineStyle,
 };
 use spes_geometry::{Edges, Point, Rect, Size, Transform};
 use spes_text::{TextEngine, TextFormat, TextOverflow};
@@ -20,9 +20,10 @@ use taffy::style::{
     AlignContent as TaffyAlignContent, AlignItems as TaffyAlignItems, AvailableSpace,
     BoxSizing as TaffyBoxSizing, Clear as TaffyClear, Dimension, Direction as TaffyDirection,
     Display, FlexDirection, FlexWrap as TaffyFlexWrap, Float as TaffyFloat,
-    GridAutoFlow as TaffyGridAutoFlow, GridPlacement as TaffyGridPlacement, GridTemplateComponent,
-    LengthPercentageAuto, MaxTrackSizingFunction, MinTrackSizingFunction, Overflow, Position,
-    Style as TaffyStyle, TrackSizingFunction,
+    GridAutoFlow as TaffyGridAutoFlow, GridPlacement as TaffyGridPlacement,
+    GridTemplateArea as TaffyGridTemplateArea, GridTemplateAreas as TaffyGridTemplateAreas,
+    GridTemplateComponent, LengthPercentageAuto, MaxTrackSizingFunction, MinTrackSizingFunction,
+    Overflow, Position, Style as TaffyStyle, TrackSizingFunction,
 };
 
 pub struct LayoutEngine {
@@ -1352,6 +1353,17 @@ fn depth_of(document: &Document, id: NodeId) -> usize {
 }
 
 fn taffy_style(style: &Style, visible: bool) -> TaffyStyle {
+    let (grid_column, grid_row) = match &style.grid_area {
+        Some(name) => {
+            let placement = TaffyGridPlacement::NamedLine(name.clone(), 0);
+            let line = TaffyLine {
+                start: placement.clone(),
+                end: placement,
+            };
+            (line.clone(), line)
+        }
+        None => (grid_axis(style.grid_column), grid_axis(style.grid_row)),
+    };
     TaffyStyle {
         display: if !visible {
             Display::None
@@ -1499,9 +1511,29 @@ fn taffy_style(style: &Style, visible: bool) -> TaffyStyle {
             DocumentGridAutoFlow::RowDense => TaffyGridAutoFlow::RowDense,
             DocumentGridAutoFlow::ColumnDense => TaffyGridAutoFlow::ColumnDense,
         },
-        grid_column: grid_axis(style.grid_column),
-        grid_row: grid_axis(style.grid_row),
+        grid_column,
+        grid_row,
+        grid_template_areas: (!style.grid_template_areas.is_empty())
+            .then(|| grid_template_areas(&style.grid_template_areas)),
         ..Default::default()
+    }
+}
+
+fn grid_template_areas(areas: &DocumentGridTemplateAreas) -> TaffyGridTemplateAreas<String> {
+    TaffyGridTemplateAreas {
+        areas: areas
+            .areas
+            .iter()
+            .map(|area| TaffyGridTemplateArea {
+                name: area.name.clone(),
+                row_start: area.row_start,
+                row_end: area.row_end,
+                column_start: area.column_start,
+                column_end: area.column_end,
+            })
+            .collect(),
+        row_count: areas.row_count,
+        column_count: areas.column_count,
     }
 }
 
@@ -2008,6 +2040,62 @@ mod tests {
         assert_eq!(a, Rect::new(0.0, 0.0, 100.0, 50.0));
         assert_eq!(b, Rect::new(110.0, 0.0, 210.0, 50.0));
         assert_eq!(wide, Rect::new(0.0, 70.0, 320.0, 130.0));
+    }
+
+    #[test]
+    fn lays_out_grid_template_areas_and_named_area_placement() {
+        let file = parse_document(
+            r##"
+            [ui]
+            name = "root"
+            width = 320
+            height = 200
+            display = "grid"
+            grid_template_columns = ["100", "1fr"]
+            grid_template_rows = ["40", "1fr"]
+            grid_template_areas = ["header header", "sidebar main"]
+
+            [[ui.children]]
+            name = "header"
+            grid_area = "header"
+
+            [[ui.children]]
+            name = "sidebar"
+            grid_area = "sidebar"
+
+            [[ui.children]]
+            name = "main"
+            grid_area = "main"
+            "##,
+        );
+        let store = Store::new(file.data);
+        let resolved = file.document.resolve(&store);
+        let mut text = TextEngine::new();
+        let mut layout = LayoutEngine::new();
+        let rects = layout.rebuild(
+            &file.document,
+            &resolved,
+            &mut text,
+            Size::new(320.0, 200.0),
+        );
+        let header = rects[&file.document.find("header").unwrap()];
+        let sidebar = rects[&file.document.find("sidebar").unwrap()];
+        let main = rects[&file.document.find("main").unwrap()];
+        assert_eq!(header, Rect::new(0.0, 0.0, 320.0, 40.0));
+        assert_eq!(sidebar, Rect::new(0.0, 40.0, 100.0, 160.0));
+        assert_eq!(main, Rect::new(100.0, 40.0, 220.0, 160.0));
+    }
+
+    #[test]
+    #[should_panic(expected = "forms a rectangle")]
+    fn rejects_non_rectangular_grid_areas() {
+        parse_document(
+            r##"
+            [ui]
+            display = "grid"
+            grid_template_areas = ["a a", "a b"]
+            "##,
+        );
     }
 
     #[test]

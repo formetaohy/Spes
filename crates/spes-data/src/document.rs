@@ -449,39 +449,12 @@ pub fn style_link(style: &RichStyle) -> Option<&str> {
 }
 
 pub fn parse_color(value: &str) -> Option<(u8, u8, u8)> {
-    let value = value.trim().to_ascii_lowercase();
-    let named = match value.as_str() {
-        "black" => Some((0, 0, 0)),
-        "white" => Some((255, 255, 255)),
-        "red" => Some((255, 0, 0)),
-        "green" => Some((0, 128, 0)),
-        "blue" => Some((0, 0, 255)),
-        "yellow" => Some((255, 255, 0)),
-        "aqua" | "cyan" => Some((0, 255, 255)),
-        "fuchsia" | "magenta" => Some((255, 0, 255)),
-        "gray" | "grey" => Some((128, 128, 128)),
-        "orange" => Some((255, 165, 0)),
-        "purple" => Some((128, 0, 128)),
-        "transparent" => None,
-        _ => None,
-    };
-    if let Some(color) = named {
-        return Some(color);
+    let color = spes_color::Color::try_parse(value)?;
+    if color.a <= 0.0 {
+        return None;
     }
-    let hex = value.strip_prefix('#')?;
-    let byte = |digits: &str| u8::from_str_radix(digits, 16).ok();
-    match hex.len() {
-        3 => {
-            let mut chars = hex.chars();
-            let red = chars.next()?.to_digit(16)? as u8 * 17;
-            let green = chars.next()?.to_digit(16)? as u8 * 17;
-            let blue = chars.next()?.to_digit(16)? as u8 * 17;
-            Some((red, green, blue))
-        }
-        6 => Some((byte(&hex[0..2])?, byte(&hex[2..4])?, byte(&hex[4..6])?)),
-        8 => Some((byte(&hex[0..2])?, byte(&hex[2..4])?, byte(&hex[4..6])?)),
-        _ => None,
-    }
+    let [red, green, blue, _] = color.to_rgba8();
+    Some((red, green, blue))
 }
 
 pub fn hex_color((red, green, blue): (u8, u8, u8)) -> String {

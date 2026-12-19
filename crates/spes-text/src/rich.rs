@@ -9,7 +9,7 @@ use parley::{Affinity, Layout};
 use spes_color::Color;
 use spes_data::{
     RichBlock, RichCell, RichDocument, RichList, RichParagraph, RichRow, RichRun, RichStyle,
-    RichTable, TextAlign as RichAlign, Value, normalize_runs, parse_color, push_run,
+    RichTable, TextAlign as RichAlign, Value, normalize_runs, push_run,
 };
 use spes_geometry::{Point, Rect, Size};
 use std::cmp::Ordering;
@@ -128,17 +128,7 @@ fn parse_style_color(value: &Value) -> Option<Color> {
     let Value::Text(text) = value else {
         return None;
     };
-    let trimmed = text.trim();
-    if trimmed.starts_with('#') && (trimmed.len() == 7 || trimmed.len() == 9) {
-        return Some(Color::from_hex(trimmed));
-    }
-    let text = trimmed.strip_prefix('#').unwrap_or(trimmed);
-    if (text.len() == 6 || text.len() == 8)
-        && text.chars().all(|character| character.is_ascii_hexdigit())
-    {
-        return Some(Color::from_hex(&format!("#{text}")));
-    }
-    parse_color(trimmed).map(|(red, green, blue)| Color::from_rgba8(red, green, blue, 255))
+    Color::try_parse(text)
 }
 
 fn style_number(value: &Value) -> Option<f32> {
@@ -5541,5 +5531,18 @@ mod tests {
         assert!(editor.insert_text("X"));
         assert!(!editor.has_preedit());
         assert_eq!(editor.document().plain_text(), "a你Xd");
+    }
+
+    #[test]
+    fn rich_style_colors_parse_css_color_four_syntax() {
+        let accent = parse_style_color(&Value::Text("oklch(62.8% 0.2577 29.23deg)".to_string()))
+            .expect("the oklch color parses");
+        assert!(accent.r > 0.9 && accent.g < 0.1 && accent.b < 0.1);
+        let mixed = parse_style_color(&Value::Text("color-mix(in srgb, red, blue)".to_string()))
+            .expect("the mixed color parses");
+        assert!((mixed.r - 0.21404114).abs() < 1e-3);
+        assert!((mixed.b - 0.21404114).abs() < 1e-3);
+        assert!(parse_style_color(&Value::Text("transparent".to_string())).is_some());
+        assert!(parse_style_color(&Value::Text("not a color".to_string())).is_none());
     }
 }
