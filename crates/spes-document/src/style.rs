@@ -364,6 +364,12 @@ impl CursorStyle {
     }
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct CursorHotspot {
+    pub x: u16,
+    pub y: u16,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Role {
     Generic,
@@ -1072,6 +1078,8 @@ pub struct Style {
     pub search_highlight_current_color: Color,
     pub pointer: bool,
     pub cursor: CursorStyle,
+    pub cursor_image: Option<String>,
+    pub cursor_hotspot: CursorHotspot,
 }
 
 impl Style {
@@ -1213,6 +1221,8 @@ impl Default for Style {
             search_highlight_current_color: Color::from_rgba8(255, 153, 0, 170),
             pointer: false,
             cursor: CursorStyle::Auto,
+            cursor_image: None,
+            cursor_hotspot: CursorHotspot::default(),
         }
     }
 }
@@ -1295,6 +1305,9 @@ pub struct StylePatch {
     pub search_highlight_current_color: Option<Color>,
     pub pointer: Option<bool>,
     pub cursor: Option<CursorStyle>,
+    pub cursor_image: Option<Option<String>>,
+    pub cursor_hotspot_x: Option<u16>,
+    pub cursor_hotspot_y: Option<u16>,
     pub text_color: Option<Color>,
     pub font_size: Option<f32>,
     pub line_height: Option<f32>,
@@ -1545,6 +1558,15 @@ impl StylePatch {
         if let Some(value) = self.cursor {
             style.cursor = value;
         }
+        if let Some(value) = &self.cursor_image {
+            style.cursor_image = value.clone();
+        }
+        if let Some(value) = self.cursor_hotspot_x {
+            style.cursor_hotspot.x = value;
+        }
+        if let Some(value) = self.cursor_hotspot_y {
+            style.cursor_hotspot.y = value;
+        }
         if let Some(value) = self.text_color {
             style.text.color = value;
         }
@@ -1759,6 +1781,9 @@ pub const STYLE_PROPERTIES: &[&str] = &[
     "search_highlight_current_color",
     "pointer",
     "cursor",
+    "cursor_image",
+    "cursor_hotspot_x",
+    "cursor_hotspot_y",
     "color",
     "font_size",
     "line_height",
@@ -1810,15 +1835,17 @@ pub struct StateFlags {
     pub focused: bool,
     pub disabled: bool,
     pub invalid: bool,
+    pub dragover: bool,
 }
 
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct StateStyles {
-    pub hover: Option<StyleLayer>,
-    pub active: Option<StyleLayer>,
-    pub focus: Option<StyleLayer>,
-    pub disabled: Option<StyleLayer>,
-    pub invalid: Option<StyleLayer>,
+    pub hover: Option<Box<StyleLayer>>,
+    pub active: Option<Box<StyleLayer>>,
+    pub focus: Option<Box<StyleLayer>>,
+    pub disabled: Option<Box<StyleLayer>>,
+    pub invalid: Option<Box<StyleLayer>>,
+    pub dragover: Option<Box<StyleLayer>>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq)]

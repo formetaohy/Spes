@@ -1306,6 +1306,9 @@ const NODE_KEYS: &[&str] = &[
     "text_overflow",
     "pointer",
     "cursor",
+    "cursor_image",
+    "cursor_hotspot_x",
+    "cursor_hotspot_y",
     "for_each",
     "item_extent",
     "columns",
@@ -1915,11 +1918,12 @@ fn parse_states(table: &Table) -> StateStyles {
                 .unwrap_or_else(|| panic!("state {key:?} must be a table")),
         );
         match key.as_str() {
-            "hover" => states.hover = Some(layer),
-            "active" => states.active = Some(layer),
-            "focus" => states.focus = Some(layer),
-            "disabled" => states.disabled = Some(layer),
-            "invalid" => states.invalid = Some(layer),
+            "hover" => states.hover = Some(Box::new(layer)),
+            "active" => states.active = Some(Box::new(layer)),
+            "focus" => states.focus = Some(Box::new(layer)),
+            "disabled" => states.disabled = Some(Box::new(layer)),
+            "invalid" => states.invalid = Some(Box::new(layer)),
+            "dragover" => states.dragover = Some(Box::new(layer)),
             other => panic!("unknown interaction state {other:?}"),
         }
     }
@@ -2589,7 +2593,33 @@ pub(crate) fn apply_style_property(patch: &mut StylePatch, key: &str, value: &Va
         }
         "pointer" => patch.pointer = Some(value.as_bool()),
         "cursor" => patch.cursor = Some(CursorStyle::parse(parse_name_value(value))),
+        "cursor_image" => patch.cursor_image = Some(parse_cursor_image(value)),
+        "cursor_hotspot_x" => patch.cursor_hotspot_x = Some(parse_cursor_hotspot(value)),
+        "cursor_hotspot_y" => patch.cursor_hotspot_y = Some(parse_cursor_hotspot(value)),
         other => panic!("unknown style property {other:?}"),
+    }
+}
+
+fn parse_cursor_image(value: &Value) -> Option<String> {
+    match value {
+        Value::Null => None,
+        Value::Text(text) if text == "none" => None,
+        Value::Text(text) => {
+            assert!(
+                !text.is_empty(),
+                "a cursor image names a non-empty image resource"
+            );
+            Some(text.clone())
+        }
+        other => panic!("expected a cursor image name or none, found {other:?}"),
+    }
+}
+
+fn parse_cursor_hotspot(value: &Value) -> u16 {
+    match value {
+        Value::Int(value) => u16::try_from(*value)
+            .unwrap_or_else(|_| panic!("cursor hotspot coordinates fit in 16 bits, found {value}")),
+        other => panic!("expected an integer cursor hotspot, found {other:?}"),
     }
 }
 

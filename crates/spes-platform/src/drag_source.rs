@@ -521,12 +521,20 @@ mod windows {
 
     fn build_formats(data: &TransferData) -> Vec<StoredFormat> {
         let mut formats = Vec::new();
-        let rich = data.raw_html().is_some() || data.raw_markdown().is_some();
+        let rich =
+            data.raw_html().is_some() || data.raw_markdown().is_some() || data.raw_rtf().is_some();
         if rich && let Some(html) = data.html() {
             let format = register_format("HTML Format");
             formats.push(stored_format(
                 u16::try_from(format).expect("the HTML clipboard format fits in u16"),
                 wrap_html(&html).into_bytes(),
+            ));
+        }
+        if rich && let Some(rtf) = data.rtf() {
+            let format = register_format("Rich Text Format");
+            formats.push(stored_format(
+                u16::try_from(format).expect("the RTF clipboard format fits in u16"),
+                rtf.into_bytes(),
             ));
         }
         if let Some(markdown) = data.raw_markdown() {
@@ -614,13 +622,13 @@ mod windows {
                 Some("hello".to_string()),
                 Some("<b>hello</b>".to_string()),
                 None,
-                None,
+                Some("{\\rtf1 hello}".to_string()),
                 vec![std::path::PathBuf::from("a.txt")],
                 None,
             )
             .expect("the drag payload exists");
             let formats = build_formats(&data);
-            assert_eq!(formats.len(), 3);
+            assert_eq!(formats.len(), 4);
             let source = Box::new(DragSourceData {
                 refcount: AtomicUsize::new(1),
                 data_object: ComHeader {
@@ -676,13 +684,13 @@ mod windows {
                 unsafe { data_enum_format_etc(object, DATADIR_GET as u32, &mut enumerator) },
                 S_OK
             );
-            let mut formats: [FORMATETC; 3] = unsafe { std::mem::zeroed() };
+            let mut formats: [FORMATETC; 4] = unsafe { std::mem::zeroed() };
             let mut fetched = 0u32;
             assert_eq!(
-                unsafe { enum_next(enumerator, 3, formats.as_mut_ptr(), &mut fetched) },
+                unsafe { enum_next(enumerator, 4, formats.as_mut_ptr(), &mut fetched) },
                 S_OK
             );
-            assert_eq!(fetched, 3);
+            assert_eq!(fetched, 4);
             assert_eq!(unsafe { enum_release(enumerator) }, 0);
             assert_eq!(unsafe { drag_release(object) }, 0);
         }

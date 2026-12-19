@@ -13,8 +13,8 @@ use spes_document::{
 };
 use spes_geometry::{Corners, Edges, Point, Rect, Size};
 use spes_locale::{
-    MESSAGE_EDIT_COPY, MESSAGE_EDIT_CUT, MESSAGE_EDIT_PASTE, MESSAGE_EDIT_REDO,
-    MESSAGE_EDIT_SELECT_ALL, MESSAGE_EDIT_UNDO,
+    MESSAGE_EDIT_COPY, MESSAGE_EDIT_CUT, MESSAGE_EDIT_NO_SUGGESTIONS, MESSAGE_EDIT_PASTE,
+    MESSAGE_EDIT_REDO, MESSAGE_EDIT_SELECT_ALL, MESSAGE_EDIT_UNDO,
 };
 
 const PANEL_WIDTH: f32 = 240.0;
@@ -246,20 +246,20 @@ fn clamp_panel(x: f32, y: f32, height: f32, viewport: Size) -> (f32, f32) {
 
 fn state_layer(background: Color) -> StateStyles {
     StateStyles {
-        hover: Some(StyleLayer {
+        hover: Some(Box::new(StyleLayer {
             patch: StylePatch {
                 background: Some(Background::Solid(background)),
                 ..StylePatch::default()
             },
             bindings: Vec::new(),
-        }),
-        focus: Some(StyleLayer {
+        })),
+        focus: Some(Box::new(StyleLayer {
             patch: StylePatch {
                 background: Some(Background::Solid(background)),
                 ..StylePatch::default()
             },
             bindings: Vec::new(),
-        }),
+        })),
         ..StateStyles::default()
     }
 }
@@ -1048,47 +1048,77 @@ impl Ui {
                 checked: None,
             })
         };
-        ResolvedMenu {
-            items: vec![
-                item(
-                    MESSAGE_EDIT_UNDO,
-                    "undo",
-                    self.can_undo(),
-                    Some(Self::editing_command_shortcut("z")),
-                ),
-                item(
-                    MESSAGE_EDIT_REDO,
-                    "redo",
-                    self.can_redo(),
-                    Some(Self::editing_command_shortcut("y")),
-                ),
-                ResolvedMenuEntry::Separator,
-                item(
-                    MESSAGE_EDIT_CUT,
-                    "cut",
-                    !password && has_selection,
-                    Some(Self::editing_command_shortcut("x")),
-                ),
-                item(
-                    MESSAGE_EDIT_COPY,
-                    "copy",
-                    !password && has_selection,
-                    Some(Self::editing_command_shortcut("c")),
-                ),
-                item(
-                    MESSAGE_EDIT_PASTE,
-                    "paste",
-                    true,
-                    Some(Self::editing_command_shortcut("v")),
-                ),
-                item(
-                    MESSAGE_EDIT_SELECT_ALL,
-                    "select_all",
-                    true,
-                    Some(Self::editing_command_shortcut("a")),
-                ),
-            ],
+        let mut items = Vec::new();
+        if let Some(issue_index) = self.spelling_issue_index_at_caret(id)
+            && let Some(issue) = self
+                .spell_issues
+                .get(&id)
+                .and_then(|issues| issues.get(issue_index))
+        {
+            if issue.suggestions().is_empty() {
+                items.push(item(
+                    MESSAGE_EDIT_NO_SUGGESTIONS,
+                    &format!("{}{issue_index}:", crate::spell::MENU_SPELL_ACTION_PREFIX),
+                    false,
+                    None,
+                ));
+            } else {
+                for (suggestion_index, suggestion) in issue.suggestions().iter().enumerate() {
+                    items.push(ResolvedMenuEntry::Item(ResolvedMenuItem {
+                        label: suggestion.clone(),
+                        icon: None,
+                        action: format!(
+                            "{}{issue_index}:{suggestion_index}",
+                            crate::spell::MENU_SPELL_ACTION_PREFIX
+                        ),
+                        shortcut: None,
+                        enabled: true,
+                        checked: None,
+                    }));
+                }
+            }
+            items.push(ResolvedMenuEntry::Separator);
         }
+        items.extend([
+            item(
+                MESSAGE_EDIT_UNDO,
+                "undo",
+                self.can_undo(),
+                Some(Self::editing_command_shortcut("z")),
+            ),
+            item(
+                MESSAGE_EDIT_REDO,
+                "redo",
+                self.can_redo(),
+                Some(Self::editing_command_shortcut("y")),
+            ),
+            ResolvedMenuEntry::Separator,
+            item(
+                MESSAGE_EDIT_CUT,
+                "cut",
+                !password && has_selection,
+                Some(Self::editing_command_shortcut("x")),
+            ),
+            item(
+                MESSAGE_EDIT_COPY,
+                "copy",
+                !password && has_selection,
+                Some(Self::editing_command_shortcut("c")),
+            ),
+            item(
+                MESSAGE_EDIT_PASTE,
+                "paste",
+                true,
+                Some(Self::editing_command_shortcut("v")),
+            ),
+            item(
+                MESSAGE_EDIT_SELECT_ALL,
+                "select_all",
+                true,
+                Some(Self::editing_command_shortcut("a")),
+            ),
+        ]);
+        ResolvedMenu { items }
     }
 
     fn open_editing_menu_with(

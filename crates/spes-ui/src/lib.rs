@@ -1,4 +1,5 @@
 mod animation;
+mod cursor;
 mod date;
 mod dependencies;
 mod events;
@@ -26,6 +27,7 @@ mod timer;
 mod tooltip;
 mod trees;
 
+pub use cursor::{CursorImage, CursorRequest};
 pub use input::{
     GestureEvent, GestureInput, GestureKind, GesturePhase, ImeEvent, Key, KeyInput, KeyState,
     Modifiers, NamedKey, PointerEvent, PointerId, PointerKind, PointerPhase, ScrollInput,
@@ -59,7 +61,7 @@ use spes_layout::{LayoutEngine, text_format, text_format_with_patch};
 use spes_locale::{Locale, Localizer};
 use spes_paint::{PaintInput, Scene, ScenePainter};
 use spes_text::{RichTextEditor, TextEditor};
-use spes_transfer::{DropEffect, TransferData};
+use spes_transfer::{DropEffect, TransferData, TransferImage};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::PathBuf;
 use std::rc::Rc;
@@ -1521,6 +1523,7 @@ impl Ui {
             focused: self.focused == Some(id),
             disabled: false,
             invalid: false,
+            dragover: self.drag_target == Some(id),
         }
     }
 
@@ -2764,36 +2767,11 @@ impl Ui {
     }
 
     pub fn cursor_at(&mut self, point: Point) -> CursorStyle {
-        self.with_resources(|ui, resources| {
-            ui.update_with(resources);
-            if ui.reorder.as_ref().is_some_and(|state| state.active) {
-                return CursorStyle::Grabbing;
-            }
-            if ui.scrollbar_hit(point).is_some() {
-                return CursorStyle::Default;
-            }
-            let Some(hit) = ui.hit_node_any(point) else {
-                return CursorStyle::Default;
-            };
-            let mut current = Some(hit);
-            while let Some(candidate) = current {
-                let resolved = ui
-                    .resolved
-                    .get(&candidate)
-                    .unwrap_or_else(|| panic!("cursor hit node {candidate:?} is resolved"));
-                if resolved.style.cursor != CursorStyle::Auto {
-                    return resolved.style.cursor;
-                }
-                if ui.is_editable(candidate) {
-                    return CursorStyle::Text;
-                }
-                if ui.document.node(candidate).role().is_link() && resolved.href.is_some() {
-                    return CursorStyle::Pointer;
-                }
-                current = ui.document.node(candidate).parent();
-            }
-            CursorStyle::Default
-        })
+        self.cursor_request_at(point).icon_style()
+    }
+
+    pub fn drag_target(&self) -> Option<NodeId> {
+        self.drag_target
     }
 
     fn drop_target_current(&self, point: Point) -> Option<NodeId> {
@@ -2862,7 +2840,12 @@ impl Ui {
             } else {
                 DropEffect::NONE
             };
-            ui.drag_target = target.filter(|_| !effect.is_none());
+            let previous = ui.drag_target;
+            let next = target.filter(|_| !effect.is_none());
+            ui.drag_target = next;
+            if previous != next {
+                ui.apply_state_change(resources, &[previous, next]);
+            }
             ui.events.push(UiEvent::DragOver { target, effect });
             if ui.tooltip.is_some() {
                 ui.update_with(resources);
@@ -2874,7 +2857,10 @@ impl Ui {
     pub fn drag_leave(&mut self) {
         self.with_resources(|ui, resources| {
             ui.update_with(resources);
-            ui.drag_target = None;
+            let previous = ui.drag_target.take();
+            if previous.is_some() {
+                ui.apply_state_change(resources, &[previous]);
+            }
             ui.events.push(UiEvent::DragLeave);
             if ui.tooltip.is_some() {
                 ui.update_with(resources);
@@ -2913,6 +2899,32 @@ impl Ui {
                         .markdown()
                         .map(|template| template.resolve_scoped(&ui.store, scope))
                         .filter(|value| !value.is_empty());
+                    let rtf = spec
+                        .rtf()
+                        .map(|template| template.resolve_scoped(&ui.store, scope))
+                        .filter(|value| !value.is_empty());
+                    let image = spec.image().and_then(|template| {
+                        let name = template.resolve_scoped(&ui.store, scope);
+                        if name.is_empty() {
+                            return None;
+                        }
+                        assert!(
+                            resources.images.contains(&name),
+                            "drag source image {name:?} is a registered image resource"
+                        );
+                        if let Some(intrinsic) = resources.images.intrinsic(&name) {
+                            assert!(
+                                !intrinsic.vector,
+                                "drag source image {name:?} is a raster image resource"
+                            );
+                        }
+                        let data = resources.images.image_data(&name)?;
+                        Some(TransferImage::from_rgba(
+                            data.width(),
+                            data.height(),
+                            data.pixels().to_vec(),
+                        ))
+                    });
                     let files = match spec.files() {
                         None => Vec::new(),
                         Some(binding) => match binding.resolve_scoped(&ui.store, scope).as_ref() {
@@ -2926,7 +2938,8 @@ impl Ui {
                             ),
                         },
                     };
-                    let data = TransferData::from_parts(text, html, markdown, None, files, None)?;
+                    let data =
+                        TransferData::from_parts(text, html, markdown, rtf, files, image)?;
                     if data.validate().is_err() {
                         return None;
                     }
@@ -2964,7 +2977,10 @@ impl Ui {
             } else {
                 DropEffect::NONE
             };
-            ui.drag_target = None;
+            let previous = ui.drag_target.take();
+            if previous.is_some() {
+                ui.apply_state_change(resources, &[previous]);
+            }
             let action = if !effect.is_none() && drop_target.is_some() {
                 let mut current = target;
                 let mut action = None;

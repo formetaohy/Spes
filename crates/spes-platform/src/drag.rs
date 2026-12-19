@@ -522,8 +522,20 @@ mod platform {
             release_medium(&mut medium);
             decode_cf_html(&bytes)
         });
+        let rtf = get_medium(
+            data,
+            u16::try_from(crate::clipboard::windows::register_format(
+                "Rich Text Format",
+            ))
+            .expect("the RTF clipboard format fits in u16"),
+        )
+        .and_then(|mut medium| {
+            let bytes = medium_bytes(&medium);
+            release_medium(&mut medium);
+            spes_transfer::rtf_from_bytes(&bytes)
+        });
         let image = extract_image(data);
-        TransferData::from_parts(text, html, None, None, files, image)
+        TransferData::from_parts(text, html, None, rtf, files, image)
     }
 
     fn preferred(allowed: DropEffect) -> DropEffect {

@@ -170,13 +170,13 @@ fn palette(color_scheme: ColorScheme, high_contrast: bool) -> DatePalette {
 
 fn hover_states(background: Color) -> StateStyles {
     StateStyles {
-        hover: Some(StyleLayer {
+        hover: Some(Box::new(StyleLayer {
             patch: StylePatch {
                 background: Some(Background::Solid(background)),
                 ..StylePatch::default()
             },
             bindings: Vec::new(),
-        }),
+        })),
         ..StateStyles::default()
     }
 }

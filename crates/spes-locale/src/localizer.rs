@@ -33,6 +33,7 @@ pub const MESSAGE_EDIT_CUT: &str = "spes-edit-cut";
 pub const MESSAGE_EDIT_COPY: &str = "spes-edit-copy";
 pub const MESSAGE_EDIT_PASTE: &str = "spes-edit-paste";
 pub const MESSAGE_EDIT_SELECT_ALL: &str = "spes-edit-select-all";
+pub const MESSAGE_EDIT_NO_SUGGESTIONS: &str = "spes-edit-no-suggestions";
 
 const BUILTIN_MESSAGES: &str = "\
 spes-validation-selection-required = selection is required
@@ -55,6 +56,7 @@ spes-edit-cut = Cut
 spes-edit-copy = Copy
 spes-edit-paste = Paste
 spes-edit-select-all = Select all
+spes-edit-no-suggestions = No suggestions
 ";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

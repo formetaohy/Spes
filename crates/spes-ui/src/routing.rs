@@ -53,6 +53,22 @@ impl Ui {
         payload: Option<Value>,
         record_history: bool,
     ) -> bool {
+        if let Some(rest) = name.strip_prefix(crate::spell::MENU_SPELL_ACTION_PREFIX) {
+            let mut parts = rest.split(':');
+            let issue_index: usize = parts
+                .next()
+                .and_then(|value| value.parse().ok())
+                .expect("a spelling menu action names its issue index");
+            let suggestion_index: usize = parts
+                .next()
+                .and_then(|value| value.parse().ok())
+                .expect("a spelling menu action names its suggestion index");
+            assert!(
+                parts.next().is_none(),
+                "a spelling menu action carries issue and suggestion indices"
+            );
+            return self.apply_spelling_menu_action(resources, issue_index, suggestion_index);
+        }
         if !self.document.has_action(name) {
             let command = Command::parse(name).unwrap_or_else(|| panic!("unknown action {name:?}"));
             self.finish_edit_session();

@@ -6,7 +6,9 @@ pub struct DragSourceSpec {
     text: Option<Template>,
     html: Option<Template>,
     markdown: Option<Template>,
+    rtf: Option<Template>,
     files: Option<Binding>,
+    image: Option<Template>,
 }
 
 impl DragSourceSpec {
@@ -14,17 +16,26 @@ impl DragSourceSpec {
         text: Option<Template>,
         html: Option<Template>,
         markdown: Option<Template>,
+        rtf: Option<Template>,
         files: Option<Binding>,
+        image: Option<Template>,
     ) -> Self {
         assert!(
-            text.is_some() || html.is_some() || markdown.is_some() || files.is_some(),
+            text.is_some()
+                || html.is_some()
+                || markdown.is_some()
+                || rtf.is_some()
+                || files.is_some()
+                || image.is_some(),
             "a drag source declares at least one payload field"
         );
         Self {
             text,
             html,
             markdown,
+            rtf,
             files,
+            image,
         }
     }
 
@@ -40,15 +51,26 @@ impl DragSourceSpec {
         self.markdown.as_ref()
     }
 
+    pub fn rtf(&self) -> Option<&Template> {
+        self.rtf.as_ref()
+    }
+
     pub fn files(&self) -> Option<&Binding> {
         self.files.as_ref()
+    }
+
+    pub fn image(&self) -> Option<&Template> {
+        self.image.as_ref()
     }
 }
 
 pub(crate) fn parse_drag_source(table: &toml::map::Map<String, toml::Value>) -> DragSourceSpec {
     for key in table.keys() {
         assert!(
-            matches!(key.as_str(), "text" | "html" | "markdown" | "files"),
+            matches!(
+                key.as_str(),
+                "text" | "html" | "markdown" | "rtf" | "files" | "image"
+            ),
             "unknown drag source property {key:?}"
         );
     }
@@ -64,6 +86,8 @@ pub(crate) fn parse_drag_source(table: &toml::map::Map<String, toml::Value>) -> 
     let text = template("text");
     let html = template("html");
     let markdown = template("markdown");
+    let rtf = template("rtf");
     let files = table.get("files").map(Binding::parse_toml);
-    DragSourceSpec::new(text, html, markdown, files)
+    let image = template("image");
+    DragSourceSpec::new(text, html, markdown, rtf, files, image)
 }

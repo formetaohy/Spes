@@ -200,7 +200,9 @@ use winit::dpi::{LogicalSize, PhysicalPosition, PhysicalSize};
 use winit::event::{ElementState, MouseButton, TouchPhase, WindowEvent};
 use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop, EventLoopProxy};
 use winit::keyboard::{Key as WinitKey, ModifiersState};
-use winit::window::{CursorIcon, Fullscreen, ResizeDirection, Window, WindowId, WindowLevel};
+use winit::window::{
+    Cursor, CursorIcon, CustomCursor, Fullscreen, ResizeDirection, Window, WindowId, WindowLevel,
+};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct ViewId(u32);
@@ -439,6 +441,17 @@ struct PendingDrag {
     data: TransferData,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum CursorKey {
+    Icon(CursorIcon),
+    Custom {
+        name: String,
+        image_revision: u64,
+        hotspot_x: u16,
+        hotspot_y: u16,
+    },
+}
+
 struct ViewEntry {
     _drop_target: Option<drag::DropTarget>,
     window: Arc<Window>,
@@ -465,7 +478,10 @@ struct ViewEntry {
     icon: Option<ImageData>,
     icon_override: Option<Option<ImageData>>,
     metadata_revision: Option<(u64, u64, u64)>,
-    cursor_icon: CursorIcon,
+    cursor_key: Option<CursorKey>,
+    custom_cursor: Option<(CursorKey, Cursor)>,
+    cursor_inside: bool,
+    cursor_generation: (u64, u64),
     windowed_state: WindowState,
     window_status: Option<WindowStatus>,
     last_title_click: Option<Instant>,
@@ -935,7 +951,10 @@ impl<A: Application> Runtime<A> {
             icon: options.icon.clone(),
             icon_override: None,
             metadata_revision: None,
-            cursor_icon: CursorIcon::Default,
+            cursor_key: Some(CursorKey::Icon(CursorIcon::Default)),
+            custom_cursor: None,
+            cursor_inside: false,
+            cursor_generation: (0, 0),
             windowed_state,
             window_status: None,
             last_title_click: None,
@@ -1799,6 +1818,104 @@ impl<A: Application> Runtime<A> {
         self.application.clipboard(event, &mut self.context);
     }
 
+    fn reset_window_cursor(&mut self, id: ViewId) {
+        let Some(entry) = self.views.get_mut(&id) else {
+            return;
+        };
+        let key = CursorKey::Icon(CursorIcon::Default);
+        if entry.cursor_key.as_ref() != Some(&key) {
+            entry.window.set_cursor(CursorIcon::Default);
+            entry.cursor_key = Some(key);
+        }
+    }
+
+    fn refresh_window_cursor(&mut self, event_loop: &ActiveEventLoop, id: ViewId) {
+        let Some(entry) = self.views.get(&id) else {
+            return;
+        };
+        if !entry.cursor_inside
+            || entry.cursor_generation == {
+                let ui = self.application.ui(id);
+                (ui.generation(), ui.image_revision())
+            }
+        {
+            return;
+        }
+        self.sync_window_cursor(event_loop, id);
+    }
+
+    fn sync_window_cursor(&mut self, event_loop: &ActiveEventLoop, id: ViewId) {
+        if !self.views.contains_key(&id) {
+            return;
+        }
+        if let Some(direction) = self.resize_direction(id) {
+            let icon = CursorIcon::from(direction);
+            let key = CursorKey::Icon(icon);
+            let Some(entry) = self.views.get_mut(&id) else {
+                return;
+            };
+            if entry.cursor_key.as_ref() != Some(&key) {
+                entry.window.set_cursor(icon);
+                entry.cursor_key = Some(key);
+            }
+            return;
+        }
+        let point = self.cursor_point(id);
+        let request = self.application.ui(id).cursor_request_at(point);
+        let generation = {
+            let ui = self.application.ui(id);
+            (ui.generation(), ui.image_revision())
+        };
+        let key = match request.image() {
+            Some(image) => CursorKey::Custom {
+                name: image.name().to_string(),
+                image_revision: image.image_revision(),
+                hotspot_x: image.hotspot_x(),
+                hotspot_y: image.hotspot_y(),
+            },
+            None => CursorKey::Icon(input::cursor(request.icon_style())),
+        };
+        let Some(entry) = self.views.get_mut(&id) else {
+            return;
+        };
+        entry.cursor_generation = generation;
+        if entry.cursor_key.as_ref() == Some(&key) {
+            return;
+        }
+        match request.image() {
+            Some(image) => {
+                let cached = entry
+                    .custom_cursor
+                    .as_ref()
+                    .filter(|(cached_key, _)| *cached_key == key)
+                    .map(|(_, cursor)| cursor.clone());
+                let cursor = cached.unwrap_or_else(|| {
+                    let data = image.data();
+                    let width = u16::try_from(data.width())
+                        .expect("the cursor image width fits in 16 bits");
+                    let height = u16::try_from(data.height())
+                        .expect("the cursor image height fits in 16 bits");
+                    let source = CustomCursor::from_rgba(
+                        data.pixels().to_vec(),
+                        width,
+                        height,
+                        image.hotspot_x(),
+                        image.hotspot_y(),
+                    )
+                    .expect("the cursor image dimensions and hotspot are valid");
+                    let cursor: Cursor = event_loop.create_custom_cursor(source).into();
+                    entry.custom_cursor = Some((key.clone(), cursor.clone()));
+                    cursor
+                });
+                entry.window.set_cursor(cursor);
+            }
+            None => {
+                entry.window.set_cursor(input::cursor(request.icon_style()));
+            }
+        }
+        entry.cursor_key = Some(key);
+    }
+
     fn resize_direction(&self, id: ViewId) -> Option<ResizeDirection> {
         let entry = self.views.get(&id)?;
         if entry.chrome.decorations || !entry.constraints.resizable {
@@ -2255,10 +2372,19 @@ impl<A: Application> ApplicationHandler<RuntimeEvent> for Runtime<A> {
                     window.request_redraw();
                 }
             }
-            WindowEvent::RedrawRequested => self.render(window_id),
+            WindowEvent::RedrawRequested => {
+                self.render(window_id);
+                self.refresh_window_cursor(event_loop, id);
+            }
+            WindowEvent::CursorEntered { .. } => {
+                if let Some(entry) = self.views.get_mut(&id) {
+                    entry.cursor_inside = true;
+                }
+            }
             WindowEvent::CursorMoved { position, .. } => {
                 if let Some(entry) = self.views.get_mut(&id) {
                     entry.cursor = position;
+                    entry.cursor_inside = true;
                 }
                 let drag_point = self.cursor_point(id);
                 let drag_trigger = self
@@ -2302,28 +2428,14 @@ impl<A: Application> ApplicationHandler<RuntimeEvent> for Runtime<A> {
                         .with_modifiers(input::modifiers(modifiers)),
                 );
                 self.emit_many(id, produced);
-                let icon = match self.resize_direction(id) {
-                    Some(direction) => CursorIcon::from(direction),
-                    None if self.views.contains_key(&id) => {
-                        input::cursor(self.application.ui(id).cursor_at(point))
-                    }
-                    None => CursorIcon::Default,
-                };
-                if let Some(entry) = self.views.get_mut(&id)
-                    && entry.cursor_icon != icon
-                {
-                    entry.window.set_cursor(icon);
-                    entry.cursor_icon = icon;
-                }
+                self.sync_window_cursor(event_loop, id);
             }
             WindowEvent::CursorLeft { .. } => {
                 self.application.ui(id).pointer_leave();
-                if let Some(entry) = self.views.get_mut(&id)
-                    && entry.cursor_icon != CursorIcon::Default
-                {
-                    entry.window.set_cursor(CursorIcon::Default);
-                    entry.cursor_icon = CursorIcon::Default;
+                if let Some(entry) = self.views.get_mut(&id) {
+                    entry.cursor_inside = false;
                 }
+                self.reset_window_cursor(id);
                 self.emit(id, None);
             }
             WindowEvent::MouseWheel { delta, phase, .. } => {
@@ -2578,10 +2690,9 @@ impl<A: Application> ApplicationHandler<RuntimeEvent> for Runtime<A> {
                     entry.primary_touch = None;
                     entry.alt_armed = false;
                     entry.pending_drag = None;
-                    if entry.cursor_icon != CursorIcon::Default {
-                        entry.window.set_cursor(CursorIcon::Default);
-                        entry.cursor_icon = CursorIcon::Default;
-                    }
+                    entry.cursor_inside = false;
+                    entry.window.set_cursor(CursorIcon::Default);
+                    entry.cursor_key = Some(CursorKey::Icon(CursorIcon::Default));
                 }
                 self.application.ui(id).window_blur();
                 if self.application.ui(id).menu_open() {

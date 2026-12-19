@@ -4,6 +4,8 @@ use spes_locale::Locale;
 use spes_text::{SpellingIssue, rich_spelling_text};
 use std::collections::HashSet;
 
+pub(crate) const MENU_SPELL_ACTION_PREFIX: &str = "\0spes-spell:";
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SpellRequest {
     pub node: NodeId,
@@ -142,6 +144,20 @@ impl Ui {
         true
     }
 
+    pub(crate) fn spelling_issue_index_at_caret(&self, node: NodeId) -> Option<usize> {
+        let issues = self.spell_issues.get(&node)?;
+        let focus = if self.is_rich_node(node) {
+            let (_, focus) = self.rich_editors.get(&node)?.selection_plain_offsets();
+            focus
+        } else {
+            let (_, focus) = self.editors.get(&node)?.selection_offsets();
+            focus
+        };
+        issues
+            .iter()
+            .position(|issue| issue.start() <= focus && focus <= issue.end())
+    }
+
     pub fn apply_spelling_suggestion(
         &mut self,
         node: NodeId,
@@ -149,52 +165,83 @@ impl Ui {
         replacement: &str,
     ) -> bool {
         self.with_resources(|ui, resources| {
-            ui.update_with(resources);
-            let Some(issue) = ui
-                .spell_issues
-                .get(&node)
-                .and_then(|issues| issues.get(index))
-                .cloned()
-            else {
-                return false;
-            };
-            if !ui.is_editable_enabled(node) {
-                return false;
-            }
-            ui.finish_edit_session();
-            if ui.is_rich_node(node) {
-                if !ui.rich_editors.contains_key(&node) {
-                    let Some(document) = ui
-                        .resolved
-                        .get(&node)
-                        .and_then(|resolved| resolved.document.clone())
-                    else {
-                        return false;
-                    };
-                    ui.rich_editors
-                        .insert(node, spes_text::RichTextEditor::new(document));
-                }
-                let editor = ui
-                    .rich_editors
-                    .get_mut(&node)
-                    .expect("the rich editor exists");
-                editor.set_selection_offsets(issue.start(), issue.end());
-                if !editor.insert_text(replacement) {
-                    return false;
-                }
-                ui.commit_rich_editor_isolated(resources, node);
-                return true;
-            }
-            let Some(editor) = ui.editors.get_mut(&node) else {
-                return false;
-            };
-            editor.set_selection_offsets(issue.start(), issue.end());
-            if !editor.insert(replacement) {
-                return false;
-            }
-            ui.commit_editor_isolated(resources, node);
-            true
+            ui.apply_spelling_suggestion_with(resources, node, index, replacement)
         })
+    }
+
+    pub(crate) fn apply_spelling_suggestion_with(
+        &mut self,
+        resources: &mut UiResources,
+        node: NodeId,
+        index: usize,
+        replacement: &str,
+    ) -> bool {
+        self.update_with(resources);
+        let Some(issue) = self
+            .spell_issues
+            .get(&node)
+            .and_then(|issues| issues.get(index))
+            .cloned()
+        else {
+            return false;
+        };
+        if !self.is_editable_enabled(node) {
+            return false;
+        }
+        self.finish_edit_session();
+        if self.is_rich_node(node) {
+            if !self.rich_editors.contains_key(&node) {
+                let Some(document) = self
+                    .resolved
+                    .get(&node)
+                    .and_then(|resolved| resolved.document.clone())
+                else {
+                    return false;
+                };
+                self.rich_editors
+                    .insert(node, spes_text::RichTextEditor::new(document));
+            }
+            let editor = self
+                .rich_editors
+                .get_mut(&node)
+                .expect("the rich editor exists");
+            editor.set_selection_offsets(issue.start(), issue.end());
+            if !editor.insert_text(replacement) {
+                return false;
+            }
+            self.commit_rich_editor_isolated(resources, node);
+            return true;
+        }
+        let Some(editor) = self.editors.get_mut(&node) else {
+            return false;
+        };
+        editor.set_selection_offsets(issue.start(), issue.end());
+        if !editor.insert(replacement) {
+            return false;
+        }
+        self.commit_editor_isolated(resources, node);
+        true
+    }
+
+    pub(crate) fn apply_spelling_menu_action(
+        &mut self,
+        resources: &mut UiResources,
+        issue_index: usize,
+        suggestion_index: usize,
+    ) -> bool {
+        let Some(node) = self.command_target_node() else {
+            return false;
+        };
+        let Some(replacement) = self
+            .spell_issues
+            .get(&node)
+            .and_then(|issues| issues.get(issue_index))
+            .and_then(|issue| issue.suggestions().get(suggestion_index))
+            .cloned()
+        else {
+            return false;
+        };
+        self.apply_spelling_suggestion_with(resources, node, issue_index, &replacement)
     }
 }
 

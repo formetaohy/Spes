@@ -1756,6 +1756,11 @@ impl Node {
         {
             apply(&mut style, layer);
         }
+        if flags.dragover
+            && let Some(layer) = &self.states.dragover
+        {
+            apply(&mut style, layer);
+        }
         if flags.active
             && let Some(layer) = &self.states.active
         {
@@ -2260,6 +2265,7 @@ impl Node {
             &self.states.focus,
             &self.states.disabled,
             &self.states.invalid,
+            &self.states.dragover,
         ]
         .into_iter()
         .flatten()

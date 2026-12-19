@@ -175,6 +175,19 @@ pointer = true
 focusable = true
 
 [[ui.children]]
+name = "cursor_probe"
+position = "absolute"
+left = 220
+top = 64
+width = 40
+height = 28
+pointer = true
+cursor = "pointer"
+cursor_image = "app-icon"
+cursor_hotspot_x = 3
+cursor_hotspot_y = 5
+
+[[ui.children]]
 name = "query_card"
 width = "60%"
 height = 24
@@ -940,7 +953,7 @@ impl Automation {
                         ui.viewport(),
                     )
                 };
-                let (editor_point, source_point, drop_point) = {
+                let (editor_point, source_point, drop_point, cursor_point) = {
                     let ui = &self.views.get(&view).expect("the main view exists").ui;
                     let center = |name: &str| {
                         let node = ui
@@ -955,15 +968,33 @@ impl Automation {
                             rect.origin.y + rect.size.height * 0.5,
                         )
                     };
-                    (center("editor"), center("source"), center("drop"))
-                };
-                let cursors = {
-                    let slot = self.views.get_mut(&view).expect("the main view exists");
                     (
-                        slot.ui.cursor_at(editor_point),
-                        slot.ui.cursor_at(source_point),
-                        slot.ui.cursor_at(drop_point),
-                        slot.ui.cursor_at(Point::new(10.0, 10.0)),
+                        center("editor"),
+                        center("source"),
+                        center("drop"),
+                        center("cursor_probe"),
+                    )
+                };
+                let (cursors, custom_cursor) = {
+                    let slot = self.views.get_mut(&view).expect("the main view exists");
+                    let custom = slot.ui.cursor_request_at(cursor_point);
+                    let custom = custom.image().map(|image| {
+                        (
+                            image.name().to_string(),
+                            image.data().width(),
+                            image.data().height(),
+                            image.hotspot_x(),
+                            image.hotspot_y(),
+                        )
+                    });
+                    (
+                        (
+                            slot.ui.cursor_at(editor_point),
+                            slot.ui.cursor_at(source_point),
+                            slot.ui.cursor_at(drop_point),
+                            slot.ui.cursor_at(Point::new(10.0, 10.0)),
+                        ),
+                        custom,
                     )
                 };
                 let expected_title = format!("Spes {}", self.count(view));
@@ -1002,6 +1033,10 @@ impl Automation {
                 self.check(
                     cursors.2 == CursorStyle::Copy,
                     "an explicit copy cursor applies to the configured node",
+                );
+                self.check(
+                    custom_cursor == Some(("app-icon".to_string(), 16, 16, 3, 5)),
+                    "a node custom cursor resolves its registered image and hotspot",
                 );
                 self.check_system_events(view);
                 self.initial_size = Some((status.inner_size.width, status.inner_size.height));
