@@ -22,9 +22,27 @@ pub use shell::TrayOptions;
 pub use spes_image::ImageData;
 pub use state::{MonitorRect, WindowConstraints, WindowState, clamp_position};
 pub use system::{
-    FileDialogFilter, FileDialogKind, FileDialogOptions, FileDialogResult, SystemError,
-    SystemEvent, SystemRequestId,
+    FileDialogFilter, FileDialogKind, FileDialogOptions, FileDialogResult, MessageDialogButtons,
+    MessageDialogLevel, MessageDialogOptions, MessageDialogResult, SystemError, SystemEvent,
+    SystemRequestId,
 };
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AttentionRequest {
+    None,
+    Informational,
+    Critical,
+}
+
+impl AttentionRequest {
+    fn winit(self) -> Option<winit::window::UserAttentionType> {
+        match self {
+            Self::None => None,
+            Self::Informational => Some(winit::window::UserAttentionType::Informational),
+            Self::Critical => Some(winit::window::UserAttentionType::Critical),
+        }
+    }
+}
 
 pub fn native_app_menu_supported() -> bool {
     shell::Shell::native_app_menu_supported()
@@ -33,8 +51,8 @@ pub fn native_app_menu_supported() -> bool {
 #[cfg(feature = "automation")]
 pub mod automation {
     use crate::{
-        FileDialogResult, FrameOutcome, RuntimeContext, RuntimeEvent, SystemError, SystemEvent,
-        SystemRequestId, ViewId,
+        FileDialogResult, FrameOutcome, MessageDialogResult, RuntimeContext, RuntimeEvent,
+        SystemError, SystemEvent, SystemRequestId, ViewId,
     };
 
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -76,6 +94,20 @@ pub mod automation {
         ) -> SystemRequestId {
             let request = self.allocate_system_request();
             self.send(RuntimeEvent::System(SystemEvent::Dialog {
+                request,
+                view,
+                result,
+            }));
+            request
+        }
+
+        pub fn inject_message_dialog(
+            &self,
+            view: ViewId,
+            result: MessageDialogResult,
+        ) -> SystemRequestId {
+            let request = self.allocate_system_request();
+            self.send(RuntimeEvent::System(SystemEvent::MessageDialog {
                 request,
                 view,
                 result,
@@ -197,6 +229,15 @@ pub enum RuntimeEvent {
         request: SystemRequestId,
         view: ViewId,
         options: FileDialogOptions,
+    },
+    RequestMessageDialog {
+        request: SystemRequestId,
+        view: ViewId,
+        options: MessageDialogOptions,
+    },
+    RequestAttention {
+        view: ViewId,
+        attention: AttentionRequest,
     },
     RequestOpenUrl {
         request: SystemRequestId,
@@ -1817,6 +1858,30 @@ impl<A: Application> ApplicationHandler<RuntimeEvent> for Runtime<A> {
                     .unwrap_or_else(|| panic!("the file dialog parent view {view:?} exists"));
                 system::spawn_file_dialog(request, view, options, Some(window), self.proxy.clone());
             }
+            RuntimeEvent::RequestMessageDialog {
+                request,
+                view,
+                options,
+            } => {
+                let window = self
+                    .views
+                    .get(&view)
+                    .map(|entry| Arc::clone(&entry.window))
+                    .unwrap_or_else(|| panic!("the message dialog parent view {view:?} exists"));
+                system::spawn_message_dialog(
+                    request,
+                    view,
+                    options,
+                    Some(window),
+                    self.proxy.clone(),
+                );
+            }
+            RuntimeEvent::RequestAttention { view, attention } => {
+                let Some(entry) = self.views.get(&view) else {
+                    return;
+                };
+                entry.window.request_user_attention(attention.winit());
+            }
             RuntimeEvent::RequestOpenUrl { request, view, url } => {
                 assert!(
                     self.views.contains_key(&view),
@@ -2377,6 +2442,7 @@ impl<A: Application> ApplicationHandler<RuntimeEvent> for Runtime<A> {
             WindowEvent::Focused(true) => {
                 if let Some(entry) = self.views.get_mut(&id) {
                     entry.ime_allowed = false;
+                    entry.window.request_user_attention(None);
                 }
                 if self.active_view != Some(id) {
                     self.active_view = Some(id);

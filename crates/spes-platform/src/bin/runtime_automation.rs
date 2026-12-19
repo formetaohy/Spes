@@ -5,10 +5,10 @@ use spes_geometry::{Point, Size};
 use spes_image::{ImageData, ImageSource};
 use spes_platform::automation::{SurfaceFault, os_clipboard_available};
 use spes_platform::{
-    Application, BackdropMaterial, ClipboardEvent, ClipboardRequestId, DragEvent, FileDialogResult,
-    FrameOutcome, RuntimeContext, RuntimeEvent, SystemEvent, SystemRequestId, ThemePreference,
-    TrayOptions, ViewId, WindowChrome, WindowConstraints, WindowOptions, WindowStatus,
-    native_app_menu_supported, run,
+    Application, AttentionRequest, BackdropMaterial, ClipboardEvent, ClipboardRequestId, DragEvent,
+    FileDialogResult, FrameOutcome, MessageDialogResult, RuntimeContext, RuntimeEvent, SystemEvent,
+    SystemRequestId, ThemePreference, TrayOptions, ViewId, WindowChrome, WindowConstraints,
+    WindowOptions, WindowStatus, native_app_menu_supported, run,
 };
 use spes_render::{CapturedFrame, FrameStats};
 use spes_transfer::{DropEffect, TransferData, TransferFormats, TransferImage};
@@ -479,7 +479,7 @@ impl Automation {
 
     fn check_system_events(&mut self, view: ViewId) {
         let requests = self.system_sent.clone();
-        if requests.len() != 4 {
+        if requests.len() != 5 {
             self.check(false, "the automation issues the system requests");
             return;
         }
@@ -504,17 +504,26 @@ impl Automation {
             ),
             (
                 requests[2],
-                SystemEvent::OpenUrl {
+                SystemEvent::MessageDialog {
                     request: requests[2],
+                    view,
+                    result: MessageDialogResult::Yes,
+                },
+                "the message dialog callback returns the pressed button",
+            ),
+            (
+                requests[3],
+                SystemEvent::OpenUrl {
+                    request: requests[3],
                     view,
                     result: Ok(()),
                 },
                 "the external open URL callback reports completion",
             ),
             (
-                requests[3],
+                requests[4],
                 SystemEvent::RevealPath {
-                    request: requests[3],
+                    request: requests[4],
                     view,
                     result: Ok(()),
                 },
@@ -1557,9 +1566,13 @@ impl Automation {
         ));
         self.system_sent
             .push(context.inject_file_dialog(view, FileDialogResult::Cancelled));
+        self.system_sent
+            .push(context.inject_message_dialog(view, MessageDialogResult::Yes));
         self.system_sent.push(context.inject_open_url(view, Ok(())));
         self.system_sent
             .push(context.inject_reveal_path(view, Ok(())));
+        context.request_attention(view, AttentionRequest::Informational);
+        context.request_attention(view, AttentionRequest::None);
     }
 
     fn check_query_variants(&mut self, view: ViewId) {

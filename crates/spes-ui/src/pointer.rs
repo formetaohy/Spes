@@ -1,5 +1,5 @@
 use super::{Ui, UiEvent, UiResources};
-use spes_document::{Display, NodeId, Overflow};
+use spes_document::{Display, NodeEvent, NodeId, Overflow};
 use spes_geometry::Point;
 use spes_input::{
     GestureKind, GesturePhase, PointerEvent, PointerId, PointerKind, PointerPhase, ScrollInput,
@@ -230,6 +230,26 @@ impl Ui {
         self.with_resources(|ui, resources| ui.pointer_event_with(resources, event).events)
     }
 
+    fn has_pointer_handler(&self, id: NodeId) -> bool {
+        let mut current = Some(id);
+        while let Some(candidate) = current {
+            let node = self.document.node(candidate);
+            if [
+                NodeEvent::PointerDown,
+                NodeEvent::PointerMove,
+                NodeEvent::PointerUp,
+                NodeEvent::PointerCancel,
+            ]
+            .into_iter()
+            .any(|event| node.handler(event).is_some())
+            {
+                return true;
+            }
+            current = node.parent();
+        }
+        false
+    }
+
     pub(super) fn pointer_event_with(
         &mut self,
         resources: &mut UiResources,
@@ -241,6 +261,10 @@ impl Ui {
             "a pointer event kind matches its pointer id"
         );
         self.update_with(resources);
+        let previous = self
+            .pointers
+            .get(&event.pointer)
+            .map(|state| state.position);
         if event.phase == PointerPhase::Started {
             self.dismiss_popovers_outside_with(resources, event.position);
         }
@@ -250,7 +274,7 @@ impl Ui {
             PointerPhase::Ended => self.pointer_ended(resources, event, false),
             PointerPhase::Cancelled => self.pointer_ended(resources, event, true),
         };
-        if self.menu_overlay.is_some() {
+        let outcome = if self.menu_overlay.is_some() {
             self.handle_menu_pointer(resources, event, outcome)
         } else if self.select_overlay.is_some() {
             self.handle_select_pointer(resources, event, outcome)
@@ -258,7 +282,22 @@ impl Ui {
             self.handle_date_pointer(resources, event, outcome)
         } else {
             self.handle_menu_trigger(resources, outcome)
+        };
+        let delta = if event.phase == PointerPhase::Started {
+            Point::ZERO
+        } else {
+            previous.map_or(Point::ZERO, |previous| {
+                Point::new(event.position.x - previous.x, event.position.y - previous.y)
+            })
+        };
+        self.queue_pointer_event(&event, outcome.target, delta);
+        for gesture in outcome.events.iter().filter_map(|event| match event {
+            UiEvent::Gesture(gesture) => Some(gesture),
+            _ => None,
+        }) {
+            self.queue_gesture_event(gesture);
         }
+        outcome
     }
 
     fn pointer_started_scrollbar(
@@ -483,6 +522,7 @@ impl Ui {
         if !is_touch && let Some(scrollbar) = self.scrollbar_hit(event.position) {
             return self.pointer_started_scrollbar(resources, event, scrollbar);
         }
+        let declarative_pointer = hit.is_some_and(|id| self.has_pointer_handler(id));
         let (old_hovered, old_pressed) = match self.pointers.entry(event.pointer) {
             Entry::Occupied(mut entry) => {
                 let state = entry.get_mut();
@@ -515,6 +555,9 @@ impl Ui {
                 (None, None)
             }
         };
+        if declarative_pointer && let Some(hit) = hit {
+            self.set_pointer_capture(event.pointer, hit);
+        }
         events.push(UiEvent::Pointer { event, target: hit });
         if is_touch {
             let active_touches = self
@@ -603,6 +646,7 @@ impl Ui {
         if let Some(hit) = hit
             && !editor_used
             && !self.is_slider_writable(hit)
+            && !declarative_pointer
         {
             self.begin_reorder_candidate(event.pointer, event.position, hit);
         }
@@ -778,9 +822,11 @@ impl Ui {
         }
 
         let down_editable = old_down.is_some_and(|id| self.is_editable(id));
+        let down_declarative = old_down.is_some_and(|id| self.has_pointer_handler(id));
         if active
             && !multi_touch
             && !down_editable
+            && !down_declarative
             && magnitude(difference(touch_start, event.position)) > TOUCH_SLOP
             && let Some(scroll_id) = self.scroll_target(touch_start)
         {
@@ -1064,6 +1110,7 @@ impl Ui {
                 target,
                 kind,
                 phase: GesturePhase::Started,
+                position: centroid,
             }));
         }
     }
@@ -1097,6 +1144,7 @@ impl Ui {
                 target,
                 kind: GestureKind::Pinch { scale },
                 phase: GesturePhase::Moved,
+                position: centroid,
             }));
         }
         if rotation.abs() > 0.0001 {
@@ -1104,6 +1152,7 @@ impl Ui {
                 target,
                 kind: GestureKind::Rotate { radians: rotation },
                 phase: GesturePhase::Moved,
+                position: centroid,
             }));
         }
         if pan.x != 0.0 || pan.y != 0.0 {
@@ -1111,6 +1160,7 @@ impl Ui {
                 target,
                 kind: GestureKind::Pan { delta: pan },
                 phase: GesturePhase::Moved,
+                position: centroid,
             }));
         }
     }
@@ -1157,6 +1207,7 @@ impl Ui {
                 target: gesture.target,
                 kind,
                 phase,
+                position: gesture.last_centroid,
             }));
         }
     }
@@ -1177,11 +1228,14 @@ impl Ui {
             } else {
                 ui.focused.or_else(|| ui.hit_test_current(point))
             };
-            Some(UiEvent::Gesture(super::GestureEvent {
+            let gesture = super::GestureEvent {
                 target,
                 kind: input.kind,
                 phase: input.phase,
-            }))
+                position: point,
+            };
+            ui.queue_gesture_event(&gesture);
+            Some(UiEvent::Gesture(gesture))
         })
     }
 

@@ -1,7 +1,7 @@
 use super::{Ui, UiEvent, UiResources, sanitize_single_line};
 use crate::input::{Key, KeyInput, KeyState, Modifiers, NamedKey};
 use spes_data::{Path, Scope, ScopeBinding, Value};
-use spes_document::{ActionOp, Command, NodeId};
+use spes_document::{ActionOp, Command, NodeEvent, NodeId};
 use spes_text::{EditorMotion, RichTextEditor};
 use std::collections::BTreeMap;
 
@@ -255,6 +255,18 @@ impl Ui {
         self.with_resources(|ui, resources| ui.key_with(resources, input))
     }
 
+    fn key_event_handler_with(&mut self, input: &KeyInput, event: NodeEvent) -> bool {
+        let Some(focused) = self.focused else {
+            return false;
+        };
+        if !self.document.contains(focused) || self.resolve_handler(focused, event).is_none() {
+            return false;
+        }
+        let payload = self.key_event_payload(event, focused, input);
+        self.queue_callback(focused, event, payload);
+        true
+    }
+
     fn key_with(&mut self, resources: &mut UiResources, input: KeyInput) -> Option<UiEvent> {
         self.update_with(resources);
         if self.menu_overlay.is_some() {
@@ -296,6 +308,9 @@ impl Ui {
             return event;
         }
         if input.state == KeyState::Released {
+            if self.key_event_handler_with(&input, NodeEvent::KeyUp) {
+                return None;
+            }
             let active = self.key_pressed.take()?;
             self.apply_state_change(resources, &[Some(active)]);
             if self.focused == Some(active)
@@ -361,6 +376,9 @@ impl Ui {
             return event;
         }
         if input.state == KeyState::Pressed && self.scroll_key_with(resources, &input) {
+            return None;
+        }
+        if self.key_event_handler_with(&input, NodeEvent::KeyDown) {
             return None;
         }
         if input.repeat {

@@ -1,6 +1,6 @@
 use crate::clipboard::Clipboard;
-use crate::system::{FileDialogOptions, SystemRequestId, validate_url};
-use crate::{RuntimeEvent, ViewId, WindowChrome, WindowOptions};
+use crate::system::{FileDialogOptions, MessageDialogOptions, SystemRequestId, validate_url};
+use crate::{AttentionRequest, RuntimeEvent, ViewId, WindowChrome, WindowOptions};
 use spes_image::ImageData;
 use spes_render::RenderDiagnosticsConfig;
 use std::path::PathBuf;
@@ -106,6 +106,24 @@ impl RuntimeContext {
             options,
         });
         request
+    }
+
+    pub fn show_message_dialog(
+        &self,
+        view: ViewId,
+        options: MessageDialogOptions,
+    ) -> SystemRequestId {
+        let request = self.allocate_system_request();
+        self.send(RuntimeEvent::RequestMessageDialog {
+            request,
+            view,
+            options,
+        });
+        request
+    }
+
+    pub fn request_attention(&self, view: ViewId, attention: AttentionRequest) {
+        self.send(RuntimeEvent::RequestAttention { view, attention });
     }
 
     pub fn open_url(&self, view: ViewId, url: &str) -> SystemRequestId {

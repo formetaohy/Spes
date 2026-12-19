@@ -701,10 +701,20 @@ pub enum NodeEvent {
     Leave,
     Scroll,
     Submit,
+    PointerDown,
+    PointerMove,
+    PointerUp,
+    PointerCancel,
+    Pinch,
+    Rotate,
+    Pan,
+    DoubleTap,
+    KeyDown,
+    KeyUp,
 }
 
 impl NodeEvent {
-    pub const ALL: [Self; 10] = [
+    pub const ALL: [Self; 20] = [
         Self::Click,
         Self::Change,
         Self::Drop,
@@ -715,6 +725,16 @@ impl NodeEvent {
         Self::Leave,
         Self::Scroll,
         Self::Submit,
+        Self::PointerDown,
+        Self::PointerMove,
+        Self::PointerUp,
+        Self::PointerCancel,
+        Self::Pinch,
+        Self::Rotate,
+        Self::Pan,
+        Self::DoubleTap,
+        Self::KeyDown,
+        Self::KeyUp,
     ];
 
     pub fn property(self) -> &'static str {
@@ -729,6 +749,16 @@ impl NodeEvent {
             Self::Leave => "on_leave",
             Self::Scroll => "on_scroll",
             Self::Submit => "on_submit",
+            Self::PointerDown => "on_pointer_down",
+            Self::PointerMove => "on_pointer_move",
+            Self::PointerUp => "on_pointer_up",
+            Self::PointerCancel => "on_pointer_cancel",
+            Self::Pinch => "on_pinch",
+            Self::Rotate => "on_rotate",
+            Self::Pan => "on_pan",
+            Self::DoubleTap => "on_double_tap",
+            Self::KeyDown => "on_key_down",
+            Self::KeyUp => "on_key_up",
         }
     }
 
@@ -744,6 +774,16 @@ impl NodeEvent {
             Self::Leave => "leave",
             Self::Scroll => "scroll",
             Self::Submit => "submit",
+            Self::PointerDown => "pointer_down",
+            Self::PointerMove => "pointer_move",
+            Self::PointerUp => "pointer_up",
+            Self::PointerCancel => "pointer_cancel",
+            Self::Pinch => "pinch",
+            Self::Rotate => "rotate",
+            Self::Pan => "pan",
+            Self::DoubleTap => "double_tap",
+            Self::KeyDown => "key_down",
+            Self::KeyUp => "key_up",
         }
     }
 }

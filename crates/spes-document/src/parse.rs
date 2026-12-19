@@ -1063,6 +1063,16 @@ const NODE_KEYS: &[&str] = &[
     "on_leave",
     "on_scroll",
     "on_submit",
+    "on_pointer_down",
+    "on_pointer_move",
+    "on_pointer_up",
+    "on_pointer_cancel",
+    "on_pinch",
+    "on_rotate",
+    "on_pan",
+    "on_double_tap",
+    "on_key_down",
+    "on_key_up",
     "multiselectable",
     "sort",
     "required",
@@ -1767,12 +1777,14 @@ fn parse_node_style(table: &Table) -> StyleLayer {
             | "error_message" | "checked" | "selected" | "expanded" | "value" | "week_start"
             | "options" | "min" | "max" | "step" | "jump" | "on_change" | "on_focus"
             | "on_blur" | "on_hover" | "on_leave" | "on_scroll" | "on_submit"
-            | "multiselectable" | "sort" | "required" | "read_only" | "live" | "animation"
-            | "states" | "variants" | "transition" | "children" | "for_each" | "item_extent"
-            | "columns" | "item_key" | "table" | "table_header" | "table_row" | "table_cell"
-            | "table_filter" | "tree" | "on_click" | "on_drop" | "on_reorder" | "reorderable"
-            | "window_action" | "drop_target" | "modal" | "drag_source" | "popover" | "keys"
-            | "menu" | "context_menu" => {}
+            | "on_pointer_down" | "on_pointer_move" | "on_pointer_up" | "on_pointer_cancel"
+            | "on_pinch" | "on_rotate" | "on_pan" | "on_double_tap" | "on_key_down"
+            | "on_key_up" | "multiselectable" | "sort" | "required" | "read_only" | "live"
+            | "animation" | "states" | "variants" | "transition" | "children" | "for_each"
+            | "item_extent" | "columns" | "item_key" | "table" | "table_header" | "table_row"
+            | "table_cell" | "table_filter" | "tree" | "on_click" | "on_drop" | "on_reorder"
+            | "reorderable" | "window_action" | "drop_target" | "modal" | "drag_source"
+            | "popover" | "keys" | "menu" | "context_menu" => {}
             _ => parse_style_entry(&mut layer, key, value, is_style_property),
         }
     }

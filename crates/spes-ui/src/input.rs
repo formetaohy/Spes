@@ -24,6 +24,7 @@ pub struct GestureEvent {
     pub target: Option<NodeId>,
     pub kind: GestureKind,
     pub phase: GesturePhase,
+    pub position: Point,
 }
 
 #[derive(Clone, Debug, PartialEq)]

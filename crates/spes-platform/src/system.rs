@@ -209,6 +209,88 @@ impl FileDialogResult {
     }
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum MessageDialogLevel {
+    #[default]
+    Info,
+    Warning,
+    Error,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum MessageDialogButtons {
+    #[default]
+    Ok,
+    OkCancel,
+    YesNo,
+    YesNoCancel,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MessageDialogOptions {
+    title: Option<String>,
+    description: String,
+    level: MessageDialogLevel,
+    buttons: MessageDialogButtons,
+}
+
+impl MessageDialogOptions {
+    pub fn new(description: impl Into<String>) -> Self {
+        let description = description.into();
+        assert!(
+            !description.is_empty(),
+            "a message dialog has a non-empty description"
+        );
+        Self {
+            title: None,
+            description,
+            level: MessageDialogLevel::default(),
+            buttons: MessageDialogButtons::default(),
+        }
+    }
+
+    pub fn with_title(mut self, title: impl Into<String>) -> Self {
+        let title = title.into();
+        assert!(!title.is_empty(), "a message dialog title is not empty");
+        self.title = Some(title);
+        self
+    }
+
+    pub fn with_level(mut self, level: MessageDialogLevel) -> Self {
+        self.level = level;
+        self
+    }
+
+    pub fn with_buttons(mut self, buttons: MessageDialogButtons) -> Self {
+        self.buttons = buttons;
+        self
+    }
+
+    pub fn title(&self) -> Option<&str> {
+        self.title.as_deref()
+    }
+
+    pub fn description(&self) -> &str {
+        &self.description
+    }
+
+    pub fn level(&self) -> MessageDialogLevel {
+        self.level
+    }
+
+    pub fn buttons(&self) -> MessageDialogButtons {
+        self.buttons
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MessageDialogResult {
+    Ok,
+    Cancel,
+    Yes,
+    No,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SystemError {
     message: String,
@@ -262,6 +344,11 @@ pub enum SystemEvent {
         view: ViewId,
         result: Result<(), SystemError>,
     },
+    MessageDialog {
+        request: SystemRequestId,
+        view: ViewId,
+        result: MessageDialogResult,
+    },
 }
 
 impl SystemEvent {
@@ -270,7 +357,8 @@ impl SystemEvent {
             Self::Dialog { request, .. }
             | Self::OpenUrl { request, .. }
             | Self::OpenPath { request, .. }
-            | Self::RevealPath { request, .. } => *request,
+            | Self::RevealPath { request, .. }
+            | Self::MessageDialog { request, .. } => *request,
         }
     }
 
@@ -279,7 +367,8 @@ impl SystemEvent {
             Self::Dialog { view, .. }
             | Self::OpenUrl { view, .. }
             | Self::OpenPath { view, .. }
-            | Self::RevealPath { view, .. } => *view,
+            | Self::RevealPath { view, .. }
+            | Self::MessageDialog { view, .. } => *view,
         }
     }
 }
@@ -363,6 +452,79 @@ pub(crate) fn spawn_file_dialog(
         .expect("the file dialog worker starts");
 }
 
+fn message_level(level: MessageDialogLevel) -> rfd::MessageLevel {
+    match level {
+        MessageDialogLevel::Info => rfd::MessageLevel::Info,
+        MessageDialogLevel::Warning => rfd::MessageLevel::Warning,
+        MessageDialogLevel::Error => rfd::MessageLevel::Error,
+    }
+}
+
+fn message_buttons(buttons: MessageDialogButtons) -> rfd::MessageButtons {
+    match buttons {
+        MessageDialogButtons::Ok => rfd::MessageButtons::Ok,
+        MessageDialogButtons::OkCancel => rfd::MessageButtons::OkCancel,
+        MessageDialogButtons::YesNo => rfd::MessageButtons::YesNo,
+        MessageDialogButtons::YesNoCancel => rfd::MessageButtons::YesNoCancel,
+    }
+}
+
+fn build_message_dialog(
+    window: Option<&Window>,
+    options: &MessageDialogOptions,
+) -> rfd::MessageDialog {
+    let mut dialog = rfd::MessageDialog::new()
+        .set_description(options.description())
+        .set_level(message_level(options.level()))
+        .set_buttons(message_buttons(options.buttons()));
+    if let Some(title) = options.title() {
+        dialog = dialog.set_title(title);
+    }
+    if let Some(window) = window {
+        dialog = dialog.set_parent(window);
+    }
+    dialog
+}
+
+fn run_message_dialog(dialog: rfd::MessageDialog) -> MessageDialogResult {
+    match dialog.show() {
+        rfd::MessageDialogResult::Ok => MessageDialogResult::Ok,
+        rfd::MessageDialogResult::Cancel => MessageDialogResult::Cancel,
+        rfd::MessageDialogResult::Yes => MessageDialogResult::Yes,
+        rfd::MessageDialogResult::No => MessageDialogResult::No,
+        rfd::MessageDialogResult::Custom(label) => {
+            panic!("standard message dialog buttons do not produce the custom result {label:?}")
+        }
+    }
+}
+
+pub(crate) fn spawn_message_dialog(
+    request: SystemRequestId,
+    view: ViewId,
+    options: MessageDialogOptions,
+    window: Option<Arc<Window>>,
+    proxy: EventLoopProxy<RuntimeEvent>,
+) {
+    let dialog = build_message_dialog(window.as_deref(), &options);
+    std::thread::Builder::new()
+        .name("spes-message-dialog".to_string())
+        .spawn(move || {
+            let _parent = window;
+            let result = run_message_dialog(dialog);
+            if proxy
+                .send_event(RuntimeEvent::System(SystemEvent::MessageDialog {
+                    request,
+                    view,
+                    result,
+                }))
+                .is_err()
+            {
+                panic!("the event loop accepts message dialog results");
+            }
+        })
+        .expect("the message dialog worker starts");
+}
+
 pub(crate) fn spawn_external(
     request: SystemRequestId,
     view: ViewId,
@@ -423,5 +585,21 @@ mod tests {
             FileDialogResult::Selected(vec![PathBuf::from("a.txt")]).paths(),
             [PathBuf::from("a.txt")]
         );
+    }
+
+    #[test]
+    fn message_dialog_options_build_valid_requests() {
+        let options = MessageDialogOptions::new("Discard unsaved changes?")
+            .with_title("Confirm")
+            .with_level(MessageDialogLevel::Warning)
+            .with_buttons(MessageDialogButtons::YesNoCancel);
+        assert_eq!(options.title(), Some("Confirm"));
+        assert_eq!(options.description(), "Discard unsaved changes?");
+        assert_eq!(options.level(), MessageDialogLevel::Warning);
+        assert_eq!(options.buttons(), MessageDialogButtons::YesNoCancel);
+        let plain = MessageDialogOptions::new("Saved");
+        assert_eq!(plain.title(), None);
+        assert_eq!(plain.level(), MessageDialogLevel::Info);
+        assert_eq!(plain.buttons(), MessageDialogButtons::Ok);
     }
 }

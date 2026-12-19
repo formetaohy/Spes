@@ -7501,6 +7501,7 @@ mod tests {
                 target: Some(target),
                 kind: GestureKind::Pinch { .. },
                 phase: GesturePhase::Started,
+                ..
             }) if *target == pad
         )));
         let moved = ui.pointer_event(PointerEvent::touch(
@@ -7736,6 +7737,7 @@ mod tests {
                 target: Some(canvas),
                 kind: GestureKind::Pinch { scale: 1.25 },
                 phase: GesturePhase::Moved,
+                position: Point::new(20.0, 20.0),
             }))
         );
     }

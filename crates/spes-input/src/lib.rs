@@ -154,6 +154,12 @@ pub enum NamedKey {
     ArrowDown,
 }
 
+impl NamedKey {
+    pub fn name(self) -> &'static str {
+        named_name(self)
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub enum Key {
     Named(NamedKey),
