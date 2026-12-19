@@ -10,7 +10,7 @@ pub(crate) fn parse(text: &str) -> Option<Color> {
         return None;
     }
     let lowered = text.to_ascii_lowercase();
-    if lowered.contains("light-dark") {
+    if lowered.contains("light-dark") || lowered.contains("contrast-color") {
         let light = parse_with_scheme(text, ColorScheme::Light)?;
         let dark = parse_with_scheme(text, ColorScheme::Dark)?;
         Some(Color::from_pair(light, dark))
@@ -38,7 +38,30 @@ pub(crate) fn parse_with_scheme(text: &str, scheme: ColorScheme) -> Option<Color
     if let Some(arguments) = function_arguments(text, "color-mix") {
         return parse_color_mix(arguments, scheme);
     }
+    if let Some(arguments) = function_arguments(text, "contrast-color") {
+        let parts = split_top_level(arguments)?;
+        if parts.len() != 1 {
+            return None;
+        }
+        let background = parse_with_scheme(parts[0], scheme)?.resolve(scheme);
+        return Some(contrast_color(background));
+    }
     parse_operand(text, scheme).map(|parsed| parsed.to_color())
+}
+
+fn contrast_color(background: Color) -> Color {
+    let luminance = relative_luminance(background);
+    let white = (relative_luminance(Color::WHITE) + 0.05) / (luminance + 0.05);
+    let black = (luminance + 0.05) / (relative_luminance(Color::BLACK) + 0.05);
+    if white >= black {
+        Color::WHITE
+    } else {
+        Color::BLACK
+    }
+}
+
+fn relative_luminance(color: Color) -> f32 {
+    0.2126 * color.r + 0.7152 * color.g + 0.0722 * color.b
 }
 
 fn function_arguments<'a>(text: &'a str, name: &str) -> Option<&'a str> {
@@ -975,6 +998,14 @@ fn parse_operand(text: &str, scheme: ColorScheme) -> Option<ParsedColor> {
         let color = parse_color_mix(arguments, scheme)?;
         return Some(ParsedColor::from_linear(color));
     }
+    if let Some(arguments) = function_arguments(text, "contrast-color") {
+        let parts = split_top_level(arguments)?;
+        if parts.len() != 1 {
+            return None;
+        }
+        let background = parse_with_scheme(parts[0], scheme)?.resolve(scheme);
+        return Some(ParsedColor::from_linear(contrast_color(background)));
+    }
     if let Some((name, arguments)) = function_name_arguments(text) {
         let lower = name.trim().to_ascii_lowercase();
         if matches!(
@@ -1494,5 +1525,43 @@ mod tests {
             Color::linear(0.5, 0.0, 0.5, 1.0),
             1e-4,
         );
+    }
+
+    #[test]
+    fn contrast_color_picks_black_or_white_for_scheme_dependent_backgrounds() {
+        assert_eq!(
+            Color::parse("contrast-color(#ffffff)").to_rgba8(),
+            [0, 0, 0, 255]
+        );
+        assert_eq!(
+            Color::parse("contrast-color(#ff0000)").to_rgba8(),
+            [0, 0, 0, 255]
+        );
+        assert_eq!(
+            Color::parse("contrast-color(#008000)").to_rgba8(),
+            [255, 255, 255, 255]
+        );
+        assert_eq!(
+            Color::parse("contrast-color(#767676)").to_rgba8(),
+            [0, 0, 0, 255]
+        );
+        assert_eq!(
+            Color::parse("contrast-color(#757575)").to_rgba8(),
+            [255, 255, 255, 255]
+        );
+        let adaptive = Color::parse("contrast-color(light-dark(#ffffff, #000000))");
+        assert!(adaptive.is_scheme_dependent());
+        assert_eq!(
+            adaptive.resolve(ColorScheme::Light).to_rgba8(),
+            [0, 0, 0, 255]
+        );
+        assert_eq!(
+            adaptive.resolve(ColorScheme::Dark).to_rgba8(),
+            [255, 255, 255, 255]
+        );
+        let mixed = Color::parse("color-mix(in srgb, contrast-color(white), black 50%)");
+        assert_eq!(mixed.to_rgba8(), [0, 0, 0, 255]);
+        let invalid = Color::try_parse("contrast-color(red, blue)");
+        assert!(invalid.is_none());
     }
 }

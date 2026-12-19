@@ -63,7 +63,7 @@ struct GradientInfo {
     angle: f32,
     center: vec2<f32>,
     radius: f32,
-    pad: u32,
+    repeating: u32,
 };
 
 struct GradientStopData {
@@ -408,6 +408,14 @@ fn gradient_color(index: u32, local: vec2<f32>, shape: vec4<f32>) -> vec4<f32> {
     let first = gradient_stops[info.first_stop];
     if (info.stop_count <= 1u) {
         return first.color;
+    }
+    if (info.repeating != 0u) {
+        let last = gradient_stops[info.first_stop + info.stop_count - 1u];
+        let period = last.position - first.position;
+        if (period > 0.000001 && period < 0.999999) {
+            let offset = t - first.position;
+            t = first.position + (offset - floor(offset / period) * period);
+        }
     }
     var previous = first;
     var step = 1u;

@@ -6,10 +6,10 @@ use spes_document::{
     FieldSizing as DocumentFieldSizing, FlexWrap as DocumentFlexWrap, Float as DocumentFloat,
     FontStretch, FontStyle, GridAutoFlow as DocumentGridAutoFlow,
     GridAxisPlacement as DocumentGridAxisPlacement, GridPlacement as DocumentGridPlacement,
-    GridTemplateAreas as DocumentGridTemplateAreas, GridTrack, GridTrackBreadth,
+    GridRepeat, GridTemplateAreas as DocumentGridTemplateAreas, GridTrack, GridTrackBreadth,
     Insets as DocumentInsets, Justify as DocumentJustify, NodeId, NodeKind,
-    Overflow as DocumentOverflow, Position as DocumentPosition, ResolvedNode, Style, TextAlign,
-    TextDirection, TextStyle, TextStylePatch, TextWrap, UnderlineStyle,
+    Overflow as DocumentOverflow, Position as DocumentPosition, ResolvedNode, StuckState, Style,
+    TextAlign, TextDirection, TextStyle, TextStylePatch, TextWrap, UnderlineStyle,
 };
 use spes_geometry::{Edges, Point, Rect, Size, Transform};
 use spes_text::{TextEngine, TextFormat, TextOverflow};
@@ -24,9 +24,9 @@ use taffy::style::{
     Display, FlexDirection, FlexWrap as TaffyFlexWrap, Float as TaffyFloat,
     GridAutoFlow as TaffyGridAutoFlow, GridPlacement as TaffyGridPlacement,
     GridTemplateArea as TaffyGridTemplateArea, GridTemplateAreas as TaffyGridTemplateAreas,
-    GridTemplateComponent, LengthPercentage as TaffyLengthPercentage, LengthPercentageAuto,
-    MaxTrackSizingFunction, MinTrackSizingFunction, Overflow, Position, Style as TaffyStyle,
-    TrackSizingFunction,
+    GridTemplateComponent, GridTemplateRepetition, LengthPercentage as TaffyLengthPercentage,
+    LengthPercentageAuto, MaxTrackSizingFunction, MinTrackSizingFunction, Overflow, Position,
+    RepetitionCount, Style as TaffyStyle, TrackSizingFunction,
 };
 use taffy::tree::DetailedLayoutInfo;
 
@@ -45,6 +45,7 @@ pub struct LayoutEngine {
     subtree_bounds: HashMap<NodeId, Rect>,
     transform_specs: HashMap<NodeId, StyleTransform>,
     meta: HashMap<NodeId, LayoutMeta>,
+    sticky_states: HashMap<NodeId, StuckState>,
     transform_dirty: HashSet<NodeId>,
     scroll_offsets: HashMap<NodeId, Point>,
     scroll_ranges: HashMap<NodeId, Size>,
@@ -259,6 +260,16 @@ fn sticky_shift(meta: &LayoutMeta, base: Rect, block: Rect, scope: &StickyScope)
     )
 }
 
+fn sticky_edges(meta: &LayoutMeta, scope: &StickyScope, shift: Point) -> StuckState {
+    let viewport = scope.viewport;
+    StuckState {
+        top: sticky_inset(meta.inset.top, viewport.size.height).is_some() && shift.y > 0.0,
+        right: sticky_inset(meta.inset.right, viewport.size.width).is_some() && shift.x < 0.0,
+        bottom: sticky_inset(meta.inset.bottom, viewport.size.height).is_some() && shift.y < 0.0,
+        left: sticky_inset(meta.inset.left, viewport.size.width).is_some() && shift.x > 0.0,
+    }
+}
+
 fn effect_rect(rect: Rect, style: &Style) -> Rect {
     let shape = style.shape_rect(rect);
     if shape.is_empty() {
@@ -340,6 +351,7 @@ impl LayoutEngine {
             subtree_bounds: HashMap::new(),
             transform_specs: HashMap::new(),
             meta: HashMap::new(),
+            sticky_states: HashMap::new(),
             transform_dirty: HashSet::new(),
             scroll_offsets: HashMap::new(),
             scroll_ranges: HashMap::new(),
@@ -400,6 +412,7 @@ impl LayoutEngine {
         self.subtree_bounds.clear();
         self.transform_specs.clear();
         self.meta.clear();
+        self.sticky_states.clear();
         self.transform_dirty.clear();
         self.scroll_offsets.clear();
         self.scroll_ranges.clear();
@@ -501,6 +514,7 @@ impl LayoutEngine {
             self.subtree_bounds.remove(id);
             self.transform_specs.remove(id);
             self.meta.remove(id);
+            self.sticky_states.remove(id);
             self.transform_dirty.remove(id);
             self.scroll_offsets.remove(id);
             self.scroll_ranges.remove(id);
@@ -753,6 +767,7 @@ impl LayoutEngine {
         if full {
             let old_local = std::mem::take(&mut self.local_rects);
             self.rects.clear();
+            self.sticky_states.clear();
             let mut walk = RectWalk {
                 tree: &self.tree,
                 mapping: &self.nodes,
@@ -760,6 +775,7 @@ impl LayoutEngine {
                 local: &mut self.local_rects,
                 overrides: &self.local_overrides,
                 world: &mut self.rects,
+                sticky: &mut self.sticky_states,
                 scroll_offsets: &self.scroll_offsets,
                 scroll_ranges: &self.scroll_ranges,
                 scroll_nodes: &self.scroll_nodes,
@@ -1063,6 +1079,10 @@ impl LayoutEngine {
             let shift = sticky_shift(&meta, rect, block, &scope);
             rect.origin.x += shift.x;
             rect.origin.y += shift.y;
+            self.sticky_states
+                .insert(id, sticky_edges(&meta, &scope, shift));
+        } else {
+            self.sticky_states.remove(&id);
         }
         if self.rects.get(&id) != Some(&rect) {
             self.changed_rects.insert(id);
@@ -1193,6 +1213,10 @@ impl LayoutEngine {
 
     pub fn rect(&self, id: NodeId) -> Option<&Rect> {
         self.rects.get(&id)
+    }
+
+    pub fn stuck_state(&self, id: NodeId) -> StuckState {
+        self.sticky_states.get(&id).copied().unwrap_or_default()
     }
 
     pub fn transform(&self, id: NodeId) -> Transform {
@@ -1548,6 +1572,7 @@ struct RectWalk<'a> {
     local: &'a mut HashMap<NodeId, Rect>,
     overrides: &'a HashMap<NodeId, Rect>,
     world: &'a mut HashMap<NodeId, Rect>,
+    sticky: &'a mut HashMap<NodeId, StuckState>,
     scroll_offsets: &'a HashMap<NodeId, Point>,
     scroll_ranges: &'a HashMap<NodeId, Size>,
     scroll_nodes: &'a HashSet<NodeId>,
@@ -1599,6 +1624,9 @@ impl RectWalk<'_> {
             let shift = sticky_shift(&meta, rect, block, &scope);
             rect.origin.x += shift.x;
             rect.origin.y += shift.y;
+            self.sticky.insert(id, sticky_edges(&meta, &scope, shift));
+        } else {
+            self.sticky.remove(&id);
         }
         self.world.insert(id, rect);
         let is_scroll = self.scroll_nodes.contains(&id);
@@ -1765,12 +1793,7 @@ fn taffy_style(style: &Style, visible: bool) -> TaffyStyle {
                 placement_span(style.grid_column.start, style.grid_column.end)
             ]
         } else {
-            style
-                .grid_template_columns
-                .iter()
-                .copied()
-                .map(|track| GridTemplateComponent::Single(track_sizing(track)))
-                .collect()
+            grid_template_components(&style.grid_template_columns)
         },
         grid_template_rows: if style.grid_subgrid_rows {
             vec![
@@ -1781,25 +1804,10 @@ fn taffy_style(style: &Style, visible: bool) -> TaffyStyle {
                 placement_span(style.grid_row.start, style.grid_row.end)
             ]
         } else {
-            style
-                .grid_template_rows
-                .iter()
-                .copied()
-                .map(|track| GridTemplateComponent::Single(track_sizing(track)))
-                .collect()
+            grid_template_components(&style.grid_template_rows)
         },
-        grid_auto_columns: style
-            .grid_auto_columns
-            .iter()
-            .copied()
-            .map(track_sizing)
-            .collect(),
-        grid_auto_rows: style
-            .grid_auto_rows
-            .iter()
-            .copied()
-            .map(track_sizing)
-            .collect(),
+        grid_auto_columns: style.grid_auto_columns.iter().map(track_sizing).collect(),
+        grid_auto_rows: style.grid_auto_rows.iter().map(track_sizing).collect(),
         grid_auto_flow: match style.grid_auto_flow {
             DocumentGridAutoFlow::Row => TaffyGridAutoFlow::Row,
             DocumentGridAutoFlow::Column => TaffyGridAutoFlow::Column,
@@ -1877,16 +1885,39 @@ fn align_self(value: Option<DocumentAlignSelf>) -> Option<TaffyAlignItems> {
     }
 }
 
-fn track_sizing(track: GridTrack) -> TrackSizingFunction {
+fn grid_template_components(tracks: &[GridTrack]) -> Vec<GridTemplateComponent<String>> {
+    tracks
+        .iter()
+        .map(|track| match track {
+            GridTrack::Repeat { count, tracks } => {
+                GridTemplateComponent::Repeat(GridTemplateRepetition {
+                    count: match count {
+                        GridRepeat::Count(count) => RepetitionCount::Count(*count),
+                        GridRepeat::AutoFill => RepetitionCount::AutoFill,
+                        GridRepeat::AutoFit => RepetitionCount::AutoFit,
+                    },
+                    tracks: tracks.iter().map(track_sizing).collect(),
+                    line_names: Vec::new(),
+                })
+            }
+            other => GridTemplateComponent::Single(track_sizing(other)),
+        })
+        .collect()
+}
+
+fn track_sizing(track: &GridTrack) -> TrackSizingFunction {
     match track {
         GridTrack::Breadth(breadth) => TrackSizingFunction {
-            min: track_minimum(breadth),
-            max: track_maximum(breadth),
+            min: track_minimum(*breadth),
+            max: track_maximum(*breadth),
         },
         GridTrack::MinMax(minimum, maximum) => TrackSizingFunction {
-            min: track_minimum(minimum),
-            max: track_maximum(maximum),
+            min: track_minimum(*minimum),
+            max: track_maximum(*maximum),
         },
+        GridTrack::Repeat { .. } => {
+            panic!("a grid repeat is not valid in grid_auto_columns or grid_auto_rows")
+        }
     }
 }
 
@@ -2058,6 +2089,8 @@ pub fn text_format(style: &TextStyle) -> TextFormat {
             TextWrap::Word => spes_text::TextWrap::Word,
             TextWrap::Glyph => spes_text::TextWrap::Glyph,
             TextWrap::WordOrGlyph => spes_text::TextWrap::WordOrGlyph,
+            TextWrap::Balance => spes_text::TextWrap::Balance,
+            TextWrap::Pretty => spes_text::TextWrap::Pretty,
         },
         align: match style.align {
             TextAlign::Left => spes_text::TextAlign::Left,

@@ -11,19 +11,19 @@ use crate::node::{
     TableSpec, TableSpecBuilder, TableTemplates, TextSpan, TreeSpec,
 };
 use crate::popover::{PopoverPlacement, PopoverSpec};
-use crate::query::SizeQuery;
+use crate::query::ContainerQuery;
 use crate::style::{
     Align, AlignContent, AlignSelf, Background, BackgroundLayer, BlendMode, BorderColors,
     BorderStyle, BorderStyles, BoxShadow, BoxSizing, Clear, CursorStyle, Dimension, Direction,
     Display, Easing, FieldSizing, FilterMatrix, FlexWrap, Float, FontFeature, FontStretch,
     FontStyle, FontVariation, Gradient, GradientDirection, GradientKind, GradientStop,
-    GridAutoFlow, GridAxisPlacement, GridPlacement, GridTemplateArea, GridTemplateAreas, GridTrack,
-    GridTrackBreadth, ImageBackground, ImageFit, Justify, LiveRegion, MaskMode, Overflow,
-    OverscrollBehavior, Position, Role, STYLE_PROPERTIES, ScrollSnapAlign, ScrollSnapAxis,
-    ScrollSnapStrictness, ScrollSnapType, SnapAlign, Spring, StateStyles, StepPosition, Style,
-    StyleBinding, StyleLayer, StylePatch, TextAlign, TextDecoration, TextDirection, TextOverflow,
-    TextStylePatch, TextWrap, Transition, UnderlineStyle, ViewTransitionSpec, VisualStylePatch,
-    is_style_property, is_text_style_property,
+    GridAutoFlow, GridAxisPlacement, GridPlacement, GridRepeat, GridTemplateArea,
+    GridTemplateAreas, GridTrack, GridTrackBreadth, ImageBackground, ImageFit, Justify, LiveRegion,
+    MaskMode, Overflow, OverscrollBehavior, Position, Role, STYLE_PROPERTIES, ScrollSnapAlign,
+    ScrollSnapAxis, ScrollSnapStrictness, ScrollSnapType, SnapAlign, Spring, StateStyles,
+    StepPosition, Style, StyleBinding, StyleLayer, StylePatch, TextAlign, TextDecoration,
+    TextDirection, TextOverflow, TextStylePatch, TextWrap, Transition, UnderlineStyle,
+    ViewTransitionSpec, VisualStylePatch, is_style_property, is_text_style_property,
 };
 use crate::theme::{ColorScheme, ThemeSet};
 use crate::timer::TimerSpec;
@@ -197,7 +197,7 @@ pub fn parse_document(text: &str) -> DocumentFile {
                 let table = value
                     .as_table()
                     .unwrap_or_else(|| panic!("query {name:?} is a table"));
-                (name.clone(), SizeQuery::parse(table))
+                (name.clone(), ContainerQuery::parse(table))
             })
             .collect(),
         Some(other) => panic!("queries must be a table, found {other:?}"),
@@ -409,7 +409,7 @@ struct DocumentSections {
     keymap: HashMap<KeyChord, String>,
     machines: HashMap<String, Machine>,
     animations: HashMap<String, Animation>,
-    queries: BTreeMap<String, SizeQuery>,
+    queries: BTreeMap<String, ContainerQuery>,
     theme: ThemeSet,
     menus: HashMap<String, crate::menu::Menu>,
     app_menu: Option<String>,
@@ -2390,7 +2390,7 @@ pub(crate) fn apply_style_property(patch: &mut StylePatch, key: &str, value: &Va
                 patch.grid_template_columns = Some(Vec::new());
             } else {
                 patch.grid_subgrid_columns = Some(false);
-                patch.grid_template_columns = Some(parse_grid_tracks(value));
+                patch.grid_template_columns = Some(parse_grid_tracks(value, true));
             }
         }
         "grid_template_rows" => {
@@ -2401,11 +2401,11 @@ pub(crate) fn apply_style_property(patch: &mut StylePatch, key: &str, value: &Va
                 patch.grid_template_rows = Some(Vec::new());
             } else {
                 patch.grid_subgrid_rows = Some(false);
-                patch.grid_template_rows = Some(parse_grid_tracks(value));
+                patch.grid_template_rows = Some(parse_grid_tracks(value, true));
             }
         }
-        "grid_auto_columns" => patch.grid_auto_columns = Some(parse_grid_tracks(value)),
-        "grid_auto_rows" => patch.grid_auto_rows = Some(parse_grid_tracks(value)),
+        "grid_auto_columns" => patch.grid_auto_columns = Some(parse_grid_tracks(value, false)),
+        "grid_auto_rows" => patch.grid_auto_rows = Some(parse_grid_tracks(value, false)),
         "grid_auto_flow" => {
             patch.grid_auto_flow = Some(match parse_name_value(value) {
                 "row" => GridAutoFlow::Row,
@@ -2689,6 +2689,8 @@ pub(crate) fn apply_style_property(patch: &mut StylePatch, key: &str, value: &Va
                 "word" => TextWrap::Word,
                 "glyph" => TextWrap::Glyph,
                 "word_or_glyph" => TextWrap::WordOrGlyph,
+                "balance" => TextWrap::Balance,
+                "pretty" => TextWrap::Pretty,
                 other => panic!("unknown wrap {other:?}"),
             })
         }
@@ -3855,15 +3857,44 @@ fn dimension_keyword(text: &str) -> Option<Dimension> {
     None
 }
 
-fn parse_grid_tracks(value: &Value) -> Vec<GridTrack> {
-    match value {
+fn parse_grid_tracks(value: &Value, allow_repeat: bool) -> Vec<GridTrack> {
+    let tracks = match value {
         Value::Text(text) if text.trim().eq_ignore_ascii_case("none") => Vec::new(),
-        Value::List(items) => items.iter().map(parse_grid_track).collect(),
+        Value::List(items) => items
+            .iter()
+            .map(|item| parse_grid_track_value(item, allow_repeat))
+            .collect(),
         other => panic!("grid tracks are an array, subgrid or none, found {other:?}"),
+    };
+    if allow_repeat {
+        let auto_repeats = tracks.iter().filter(|track| track.is_auto_repeat()).count();
+        assert!(
+            auto_repeats <= 1,
+            "a grid template declares at most one auto-fill or auto-fit repeat"
+        );
+        if auto_repeats == 1 {
+            for track in &tracks {
+                match track {
+                    GridTrack::Repeat { tracks, .. } => {
+                        for inner in tracks {
+                            assert!(
+                                inner.is_fixed_size(),
+                                "an auto-repeated grid track has a fixed size"
+                            );
+                        }
+                    }
+                    other => assert!(
+                        other.is_fixed_size(),
+                        "a grid template with an auto repeat contains only fixed sizes"
+                    ),
+                }
+            }
+        }
     }
+    tracks
 }
 
-fn parse_grid_track(value: &Value) -> GridTrack {
+fn parse_grid_track_value(value: &Value, allow_repeat: bool) -> GridTrack {
     match value {
         Value::Int(_) | Value::Float(_) => {
             let length = parse_number(value);
@@ -3873,28 +3904,104 @@ fn parse_grid_track(value: &Value) -> GridTrack {
             );
             GridTrack::Breadth(GridTrackBreadth::Length(length))
         }
-        Value::Text(text) => {
-            let trimmed = text.trim();
-            if let Some(inner) = trimmed
-                .strip_prefix("minmax(")
-                .and_then(|rest| rest.strip_suffix(')'))
-            {
-                let (minimum, maximum) = inner
-                    .split_once(',')
-                    .unwrap_or_else(|| panic!("a grid minmax track declares two bounds: {text:?}"));
-                let minimum = parse_grid_breadth(minimum.trim());
-                let maximum = parse_grid_breadth(maximum.trim());
-                assert!(
-                    !matches!(minimum, GridTrackBreadth::Fraction(_)),
-                    "a grid minmax lower bound cannot be a fraction: {text:?}"
-                );
-                GridTrack::MinMax(minimum, maximum)
-            } else {
-                GridTrack::Breadth(parse_grid_breadth(trimmed))
-            }
-        }
+        Value::Text(text) => parse_grid_track_text(text, allow_repeat),
         other => panic!("expected a grid track, found {other:?}"),
     }
+}
+
+fn parse_grid_track_text(text: &str, allow_repeat: bool) -> GridTrack {
+    let trimmed = text.trim();
+    if let Some(inner) = trimmed
+        .strip_prefix("repeat(")
+        .and_then(|rest| rest.strip_suffix(')'))
+    {
+        assert!(
+            allow_repeat,
+            "a grid repeat is only valid in grid_template_columns or grid_template_rows: {text:?}"
+        );
+        return parse_grid_repeat(inner);
+    }
+    if let Some(inner) = trimmed
+        .strip_prefix("minmax(")
+        .and_then(|rest| rest.strip_suffix(')'))
+    {
+        let (minimum, maximum) = inner
+            .split_once(',')
+            .unwrap_or_else(|| panic!("a grid minmax track declares two bounds: {text:?}"));
+        let minimum = parse_grid_breadth(minimum.trim());
+        let maximum = parse_grid_breadth(maximum.trim());
+        assert!(
+            !matches!(minimum, GridTrackBreadth::Fraction(_)),
+            "a grid minmax lower bound cannot be a fraction: {text:?}"
+        );
+        GridTrack::MinMax(minimum, maximum)
+    } else {
+        GridTrack::Breadth(parse_grid_breadth(trimmed))
+    }
+}
+
+fn parse_grid_repeat(inner: &str) -> GridTrack {
+    let (count_text, tracks_text) = inner
+        .split_once(',')
+        .unwrap_or_else(|| panic!("a grid repeat declares a count and tracks: {inner:?}"));
+    let count_text = count_text.trim();
+    let count = match count_text {
+        "auto-fill" => GridRepeat::AutoFill,
+        "auto-fit" => GridRepeat::AutoFit,
+        other => {
+            let count: u16 = other
+                .parse()
+                .unwrap_or_else(|_| panic!("invalid grid repeat count {other:?}"));
+            assert!(count > 0, "a grid repeat count is positive");
+            GridRepeat::Count(count)
+        }
+    };
+    let tokens = split_grid_track_tokens(tracks_text);
+    assert!(
+        !tokens.is_empty(),
+        "a grid repeat declares at least one track: {inner:?}"
+    );
+    let tracks = tokens
+        .into_iter()
+        .map(|token| parse_grid_track_text(token, false))
+        .collect();
+    GridTrack::Repeat { count, tracks }
+}
+
+fn split_grid_track_tokens(source: &str) -> Vec<&str> {
+    let mut tokens = Vec::new();
+    let mut depth = 0u32;
+    let mut start = None;
+    for (index, character) in source.char_indices() {
+        match character {
+            '(' => {
+                depth += 1;
+                start.get_or_insert(index);
+            }
+            ')' => {
+                depth = depth
+                    .checked_sub(1)
+                    .expect("grid track parentheses balance");
+                start.get_or_insert(index);
+            }
+            c if c.is_whitespace() && depth == 0 => {
+                if let Some(begin) = start.take() {
+                    tokens.push(source[begin..index].trim());
+                }
+            }
+            _ => {
+                start.get_or_insert(index);
+            }
+        }
+    }
+    assert_eq!(depth, 0, "grid track parentheses balance: {source:?}");
+    if let Some(begin) = start {
+        tokens.push(source[begin..].trim());
+    }
+    tokens
+        .into_iter()
+        .filter(|token| !token.is_empty())
+        .collect()
 }
 
 fn parse_grid_breadth(text: &str) -> GridTrackBreadth {
@@ -4353,6 +4460,11 @@ fn parse_gradient(table: &BTreeMap<String, Value>) -> Gradient {
         );
     }
     let kind_name = table.get("kind").map_or("linear", parse_name_value);
+    let (kind_name, repeating) = if let Some(base) = kind_name.strip_prefix("repeating_") {
+        (base, true)
+    } else {
+        (kind_name, false)
+    };
     let kind = match kind_name {
         "linear" => {
             assert!(
@@ -4473,7 +4585,11 @@ fn parse_gradient(table: &BTreeMap<String, Value>) -> Gradient {
             ]
         }
     };
-    Gradient { stops, kind }
+    Gradient {
+        stops,
+        kind,
+        repeating,
+    }
 }
 
 fn parse_gradient_center(value: &Value) -> [f32; 2] {

@@ -53,8 +53,9 @@ use scroll::ScrollState;
 use spes_data::{Path, RichText, RichTextSpan, Store, Template, Value, resolve_path};
 use spes_document::{
     AnimationTimeline, ColorScheme, CursorStyle, Display, Document, DocumentChange, NodeId,
-    Overflow, ResolvedNode, Role, ScrollSnapAlign, ScrollSnapAxis, ScrollSnapStrictness, SnapAlign,
-    StateFlags, TimelineAxis, Transition, VisualStyle, WindowAction,
+    Overflow, QuerySnapAxis, ResolvedNode, Role, ScrollEdge, ScrollSnapAlign, ScrollSnapAxis,
+    ScrollSnapStrictness, SnapAlign, StateFlags, TimelineAxis, Transition, VisualStyle,
+    WindowAction,
 };
 use spes_geometry::{Corners, Edges, Point, Rect, Size};
 use spes_image::{ImageSource, ImageStore};
@@ -567,17 +568,64 @@ impl Ui {
                 .queries()
                 .get(name)
                 .unwrap_or_else(|| panic!("the variant query {name:?} is defined"));
-            let size = match query.container() {
-                None => Some(self.viewport),
-                Some(container) => self.query_container_size(container),
-            };
-            if let Some(size) = size
-                && query.matches(size.width, size.height)
-            {
-                active.push(name.clone());
+            if query.has_size() {
+                let size = match query.container() {
+                    None => Some(self.viewport),
+                    Some(container) => self.query_container_size(container),
+                };
+                let Some(size) = size else {
+                    continue;
+                };
+                if !query.matches(size.width, size.height) {
+                    continue;
+                }
             }
+            if let Some(edge) = query.stuck() {
+                let container = self.query_container(query.container(), name);
+                if !self.layout.stuck_state(container).matches(edge) {
+                    continue;
+                }
+            }
+            if let Some(axis) = query.snapped() {
+                let container = self.query_container(query.container(), name);
+                if !self.query_snapped(container, axis) {
+                    continue;
+                }
+            }
+            if let Some(edge) = query.scrollable() {
+                let container = self.query_container(query.container(), name);
+                let Some(state) = self.scrolls.get(&container) else {
+                    continue;
+                };
+                if !scrollable_matches(state, edge) {
+                    continue;
+                }
+            }
+            active.push(name.clone());
         }
         active
+    }
+
+    fn query_container(&self, container: Option<&str>, name: &str) -> NodeId {
+        let container = container
+            .unwrap_or_else(|| panic!("the scroll-state query {name:?} names a container node"));
+        self.document
+            .find(container)
+            .unwrap_or_else(|| panic!("the query {name:?} container node {container:?} is defined"))
+    }
+
+    fn query_snapped(&self, id: NodeId, axis: QuerySnapAxis) -> bool {
+        let Some(state) = self.scrolls.get(&id) else {
+            return false;
+        };
+        let (x, y) = self.snap_axis_targets(id, state.offset, state.limit);
+        let x = x.is_some_and(|target| (target - state.offset.x).abs() <= 0.5);
+        let y = y.is_some_and(|target| (target - state.offset.y).abs() <= 0.5);
+        match axis {
+            QuerySnapAxis::X => x,
+            QuerySnapAxis::Y => y,
+            QuerySnapAxis::Both => x && y,
+        }
     }
 
     fn query_container_size(&self, name: &str) -> Option<Size> {
@@ -931,6 +979,10 @@ impl Ui {
                 self.layout.refresh_scrolled(&self.document);
                 scene_changed = true;
                 self.mark_lists_for_rects();
+            }
+            if self.sync_queries(resources) {
+                layout_changed = true;
+                scene_changed = true;
             }
             let outcome = self.sync_lists(resources);
             layout_changed |= outcome.layout_changed;
@@ -4200,13 +4252,22 @@ impl Ui {
         }
     }
 
-    fn snap_target_for(&self, id: NodeId, offset: Point, limit: Size) -> Option<Point> {
-        let style = &self.resolved.get(&id)?.style;
+    fn snap_axis_targets(
+        &self,
+        id: NodeId,
+        offset: Point,
+        limit: Size,
+    ) -> (Option<f32>, Option<f32>) {
+        let Some(style) = self.resolved.get(&id).map(|resolved| &resolved.style) else {
+            return (None, None);
+        };
         let snap = style.scroll_snap_type;
         if snap.axis == ScrollSnapAxis::None {
-            return None;
+            return (None, None);
         }
-        let rect = *self.layout.rect(id)?;
+        let Some(rect) = self.layout.rect(id).copied() else {
+            return (None, None);
+        };
         let border = style.border_width;
         let viewport = Rect::new(
             rect.origin.x + border.left,
@@ -4215,7 +4276,7 @@ impl Ui {
             (rect.size.height - border.top - border.bottom).max(0.0),
         );
         if viewport.is_empty() {
-            return None;
+            return (None, None);
         }
         let padding = style.scroll_padding;
         let mut screens: Vec<(Rect, ScrollSnapAlign, Edges)> = Vec::new();
@@ -4248,25 +4309,24 @@ impl Ui {
                 stack.push(*child);
             }
         }
-        let mut target = offset;
+        let mut x = None;
+        let mut y = None;
         if snap.snaps_x() {
             let candidates =
                 axis_snap_candidates(&screens, true, viewport, padding, offset.x, limit.width);
-            if let Some(value) =
-                select_snap(&candidates, offset.x, viewport.size.width, snap.strictness)
-            {
-                target.x = value;
-            }
+            x = select_snap(&candidates, offset.x, viewport.size.width, snap.strictness);
         }
         if snap.snaps_y() {
             let candidates =
                 axis_snap_candidates(&screens, false, viewport, padding, offset.y, limit.height);
-            if let Some(value) =
-                select_snap(&candidates, offset.y, viewport.size.height, snap.strictness)
-            {
-                target.y = value;
-            }
+            y = select_snap(&candidates, offset.y, viewport.size.height, snap.strictness);
         }
+        (x, y)
+    }
+
+    fn snap_target_for(&self, id: NodeId, offset: Point, limit: Size) -> Option<Point> {
+        let (x, y) = self.snap_axis_targets(id, offset, limit);
+        let target = Point::new(x.unwrap_or(offset.x), y.unwrap_or(offset.y));
         ((target.x - offset.x).abs() > 0.01 || (target.y - offset.y).abs() > 0.01).then_some(target)
     }
 
@@ -5256,6 +5316,16 @@ fn select_snap(
             let threshold = (viewport_extent * 0.25).max(24.0);
             ((best - current).abs() <= threshold).then_some(best)
         }
+    }
+}
+
+fn scrollable_matches(state: &ScrollState, edge: ScrollEdge) -> bool {
+    const EPSILON: f32 = 0.01;
+    match edge {
+        ScrollEdge::Top => state.offset.y > EPSILON,
+        ScrollEdge::Bottom => state.offset.y < state.limit.height - EPSILON,
+        ScrollEdge::Left => state.offset.x > EPSILON,
+        ScrollEdge::Right => state.offset.x < state.limit.width - EPSILON,
     }
 }
 

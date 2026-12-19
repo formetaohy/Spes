@@ -1,7 +1,7 @@
 use spes_color::Color;
 use spes_data::{Path, Value};
 use spes_document::ColorScheme;
-use spes_geometry::{Rect, Size};
+use spes_geometry::{Point, Rect, Size};
 use spes_ui::Ui;
 
 fn assert_color_close(actual: Color, expected: Color) {
@@ -470,4 +470,272 @@ fn view_transitions_crossfade_snapshots_and_morph_named_nodes() {
     reduced.update();
     assert!(!reduced.view_transition_active());
     assert!((reduced.rect(reduced_card).unwrap().origin.x - 110.0).abs() < 0.01);
+}
+
+#[test]
+fn contrast_color_repeating_gradients_and_text_wrap_resolve_in_ui() {
+    let source = r##"
+        [ui]
+        name = "root"
+        width = 220
+        height = 120
+        background = { kind = "repeating_linear", direction = "horizontal", stops = [
+            { position = 0.0, color = "#ff0000" },
+            { position = 0.25, color = "#0000ff" },
+        ] }
+
+        [[ui.children]]
+        name = "adaptive"
+        position = "absolute"
+        left = 10
+        top = 10
+        width = 60
+        height = 20
+        color = "contrast-color(light-dark(#ffffff, #000000))"
+
+        [[ui.children]]
+        name = "balanced"
+        position = "absolute"
+        left = 10
+        top = 40
+        width = 100
+        height = 20
+        text = "balanced heading words wrap evenly"
+        wrap = "balance"
+
+        [[ui.children]]
+        name = "pretty"
+        position = "absolute"
+        left = 10
+        top = 70
+        width = 100
+        height = 20
+        text = "a long paragraph with words"
+        wrap = "pretty"
+    "##;
+    let mut ui = Ui::from_toml(source, Size::new(220.0, 120.0));
+    let root = ui.document().root();
+    let adaptive = ui.document().find("adaptive").unwrap();
+    let balanced = ui.document().find("balanced").unwrap();
+    let pretty = ui.document().find("pretty").unwrap();
+    let layers = ui
+        .resolved(root)
+        .unwrap()
+        .style
+        .background
+        .layers()
+        .to_vec();
+    let gradient = match layers.as_slice() {
+        [spes_document::BackgroundLayer::Gradient(gradient)] => gradient.clone(),
+        other => panic!("expected one repeating gradient, found {other:?}"),
+    };
+    assert!(gradient.repeating);
+    assert_eq!(
+        gradient.kind,
+        spes_document::GradientKind::Linear(spes_document::GradientDirection::Horizontal)
+    );
+    assert!(
+        ui.scene()
+            .gradients()
+            .iter()
+            .any(|gradient| gradient.repeating == 1)
+    );
+    assert_eq!(
+        ui.resolved(adaptive).unwrap().style.text.color,
+        Color::BLACK
+    );
+    assert!(ui.set_color_scheme(ColorScheme::Dark));
+    assert_eq!(
+        ui.resolved(adaptive).unwrap().style.text.color,
+        Color::WHITE
+    );
+    assert_eq!(
+        ui.resolved(balanced).unwrap().style.text.wrap,
+        spes_document::TextWrap::Balance
+    );
+    assert_eq!(
+        ui.resolved(pretty).unwrap().style.text.wrap,
+        spes_document::TextWrap::Pretty
+    );
+}
+
+#[test]
+fn grid_repeat_supports_fixed_and_auto_repetition() {
+    let source = r##"
+        [data]
+        fit_width = 500
+
+        [ui]
+        name = "root"
+        width = 620
+        height = 400
+        direction = "column"
+        align = "start"
+
+        [[ui.children]]
+        name = "fixed"
+        width = 320
+        height = 60
+        display = "grid"
+        grid_template_columns = ["repeat(3, 1fr)"]
+        column_gap = 10
+
+        [[ui.children.children]]
+        name = "f1"
+        height = 20
+        [[ui.children.children]]
+        name = "f2"
+        height = 20
+        [[ui.children.children]]
+        name = "f3"
+        height = 20
+
+        [[ui.children]]
+        name = "fill"
+        width = 500
+        height = 60
+        display = "grid"
+        grid_template_columns = ["repeat(auto-fill, minmax(100px, 1fr))"]
+
+        [[ui.children.children]]
+        name = "fill1"
+        height = 20
+        [[ui.children.children]]
+        name = "fill2"
+        height = 20
+
+        [[ui.children]]
+        name = "fit"
+        width = "{fit_width}"
+        height = 60
+        display = "grid"
+        grid_template_columns = ["repeat(auto-fit, minmax(100px, 1fr))"]
+
+        [[ui.children.children]]
+        name = "fit1"
+        height = 20
+        [[ui.children.children]]
+        name = "fit2"
+        height = 20
+    "##;
+    let mut ui = Ui::from_toml(source, Size::new(620.0, 400.0));
+    let find = |ui: &Ui, name: &str| ui.document().find(name).unwrap();
+    let f1 = find(&ui, "f1");
+    let f2 = find(&ui, "f2");
+    let f3 = find(&ui, "f3");
+    assert!((ui.rect(f1).unwrap().size.width - 100.0).abs() < 0.01);
+    assert!((ui.rect(f2).unwrap().origin.x - 110.0).abs() < 0.01);
+    assert!((ui.rect(f2).unwrap().size.width - 100.0).abs() < 0.01);
+    assert!((ui.rect(f3).unwrap().origin.x - 220.0).abs() < 0.01);
+    let fill1 = find(&ui, "fill1");
+    let fill2 = find(&ui, "fill2");
+    assert!((ui.rect(fill1).unwrap().size.width - 100.0).abs() < 0.01);
+    assert!((ui.rect(fill2).unwrap().origin.x - 100.0).abs() < 0.01);
+    let fit1 = find(&ui, "fit1");
+    let fit2 = find(&ui, "fit2");
+    assert!((ui.rect(fit1).unwrap().size.width - 250.0).abs() < 0.01);
+    assert!((ui.rect(fit2).unwrap().origin.x - 250.0).abs() < 0.01);
+    ui.store_mut()
+        .set(&Path::parse("fit_width"), Value::Int(300));
+    ui.update();
+    assert!((ui.rect(fit1).unwrap().size.width - 150.0).abs() < 0.01);
+    assert!((ui.rect(fit2).unwrap().origin.x - 150.0).abs() < 0.01);
+}
+
+#[test]
+fn scroll_state_queries_react_to_sticky_scrollable_and_snapped_states() {
+    let source = r##"
+        [queries.stuck_top]
+        container = "header"
+        stuck = "top"
+
+        [queries.scrollable_bottom]
+        container = "viewport"
+        scrollable = "bottom"
+
+        [queries.snapped_y]
+        container = "viewport"
+        snapped = "y"
+
+        [ui]
+        name = "root"
+        width = 200
+        height = 100
+
+        [[ui.children]]
+        name = "viewport"
+        width = 200
+        height = 100
+        direction = "column"
+        overflow = "scroll"
+        scroll_snap_type = "y mandatory"
+
+        [[ui.children.children]]
+        name = "header"
+        width = 200
+        height = 20
+        flex_shrink = 0
+        position = "sticky"
+        top = 0
+        background = "#ff0000"
+
+        [ui.children.children.variants.stuck_top]
+        background = "#00ff00"
+
+        [[ui.children.children]]
+        name = "content"
+        width = 200
+        height = 300
+        flex_shrink = 0
+        background = "#0000ff"
+        scroll_snap_align = "start"
+
+        [ui.children.children.variants.snapped_y]
+        background = "#ffff00"
+
+        [[ui.children.children]]
+        name = "indicator"
+        position = "fixed"
+        left = 0
+        top = 0
+        width = 10
+        height = 10
+        background = "#000000"
+
+        [ui.children.children.variants.scrollable_bottom]
+        background = "#00ffff"
+    "##;
+    let mut ui = Ui::from_toml(source, Size::new(200.0, 100.0));
+    let find = |ui: &Ui, name: &str| ui.document().find(name).unwrap();
+    let viewport = find(&ui, "viewport");
+    let header = find(&ui, "header");
+    let content = find(&ui, "content");
+    let indicator = find(&ui, "indicator");
+    assert_eq!(ui.scroll_limit(viewport).unwrap().height, 220.0);
+    assert_eq!(ui.rect(content).unwrap().origin.y, 20.0);
+    let color = |ui: &Ui, id| {
+        ui.resolved(id)
+            .unwrap()
+            .style
+            .background
+            .solid_color()
+            .unwrap()
+    };
+    assert_eq!(color(&ui, header), Color::parse("#ff0000"));
+    assert_eq!(color(&ui, content), Color::parse("#0000ff"));
+    assert_eq!(color(&ui, indicator), Color::parse("#00ffff"));
+    assert!(ui.scroll_to(viewport, Point::new(0.0, 30.0)));
+    assert_eq!(color(&ui, header), Color::parse("#00ff00"));
+    assert_eq!(color(&ui, content), Color::parse("#0000ff"));
+    assert_eq!(color(&ui, indicator), Color::parse("#00ffff"));
+    assert!(ui.scroll_to(viewport, Point::new(0.0, 220.0)));
+    assert_eq!(color(&ui, header), Color::parse("#00ff00"));
+    assert_eq!(color(&ui, indicator), Color::parse("#000000"));
+    assert!(ui.scroll_to(viewport, Point::new(0.0, 20.0)));
+    assert_eq!(color(&ui, header), Color::parse("#00ff00"));
+    assert_eq!(color(&ui, content), Color::parse("#ffff00"));
+    assert_eq!(color(&ui, indicator), Color::parse("#00ffff"));
+    assert!(ui.scroll_to(viewport, Point::ZERO));
+    assert_eq!(color(&ui, header), Color::parse("#ff0000"));
+    assert_eq!(color(&ui, content), Color::parse("#0000ff"));
 }

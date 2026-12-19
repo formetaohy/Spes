@@ -28,6 +28,8 @@ pub enum TextWrap {
     Word,
     Glyph,
     WordOrGlyph,
+    Balance,
+    Pretty,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -1030,7 +1032,177 @@ fn build_raw_layout(
     layout
 }
 
-pub(crate) fn build_layout(
+struct WrappedLayout {
+    layout: Layout<ShapeBrush>,
+    fit_width: Option<f32>,
+}
+
+fn build_wrapped_layout(
+    font: &mut FontContext,
+    layout_context: &mut LayoutContext<ShapeBrush>,
+    spans: &[(&str, &TextFormat)],
+    max_width: Option<f32>,
+) -> WrappedLayout {
+    let Some(limit) = max_width else {
+        return WrappedLayout {
+            layout: build_layout(font, layout_context, spans, None),
+            fit_width: None,
+        };
+    };
+    let format = spans[0].1;
+    let balance = format.wrap == TextWrap::Balance;
+    let pretty = format.wrap == TextWrap::Pretty;
+    if (!balance && !pretty)
+        || format.align == TextAlign::Justify
+        || spans.iter().any(|(text, _)| text.contains('\n'))
+    {
+        return WrappedLayout {
+            layout: build_layout(font, layout_context, spans, max_width),
+            fit_width: None,
+        };
+    }
+    let full = build_layout(font, layout_context, spans, max_width);
+    let lines = full.len();
+    if lines <= 1 {
+        return WrappedLayout {
+            layout: full,
+            fit_width: None,
+        };
+    }
+    if balance {
+        if lines > 6 {
+            return WrappedLayout {
+                layout: full,
+                fit_width: None,
+            };
+        }
+        let mut low = 1.0_f32;
+        let mut high = limit;
+        let mut best: Option<Layout<ShapeBrush>> = None;
+        for _ in 0..12 {
+            if high - low < 0.5 {
+                break;
+            }
+            let middle = (low + high) * 0.5;
+            let candidate = build_layout(font, layout_context, spans, Some(middle));
+            if candidate.len() <= lines {
+                high = middle;
+                best = Some(candidate);
+            } else {
+                low = middle;
+            }
+        }
+        let Some(layout) = best else {
+            return WrappedLayout {
+                layout: full,
+                fit_width: None,
+            };
+        };
+        let effective = high;
+        return WrappedLayout {
+            layout,
+            fit_width: Some(effective),
+        };
+    }
+    let flat: String = spans.iter().map(|(text, _)| *text).collect();
+    let orphan = full.lines().next_back().is_some_and(|line| {
+        let words = flat
+            .get(line.text_range())
+            .unwrap_or("")
+            .split_whitespace()
+            .count();
+        words <= 1 || line.metrics().advance < limit * 0.33
+    });
+    if !orphan {
+        return WrappedLayout {
+            layout: full,
+            fit_width: None,
+        };
+    }
+    let original_start = full
+        .lines()
+        .next_back()
+        .map(|line| line.text_range().start)
+        .unwrap_or(0);
+    let mut low = limit * 0.34;
+    let mut high = limit;
+    let mut best: Option<Layout<ShapeBrush>> = None;
+    for _ in 0..12 {
+        if high - low < 0.5 {
+            break;
+        }
+        let middle = (low + high) * 0.5;
+        let candidate = build_layout(font, layout_context, spans, Some(middle));
+        let improved = candidate.len() == lines
+            && candidate
+                .lines()
+                .next_back()
+                .is_some_and(|line| line.text_range().start < original_start);
+        if improved {
+            low = middle;
+            best = Some(candidate);
+        } else {
+            high = middle;
+        }
+    }
+    let Some(layout) = best else {
+        return WrappedLayout {
+            layout: full,
+            fit_width: None,
+        };
+    };
+    WrappedLayout {
+        layout,
+        fit_width: Some(low),
+    }
+}
+
+fn align_balanced_text(
+    shaped: &mut ShapedText,
+    layout: &Layout<ShapeBrush>,
+    format: &TextFormat,
+    limit: f32,
+    effective: f32,
+) {
+    let delta = (limit - effective).max(0.0);
+    let rtl = layout.is_rtl();
+    let shift = match format.align {
+        TextAlign::Center => delta * 0.5,
+        TextAlign::Left => {
+            if rtl {
+                delta
+            } else {
+                0.0
+            }
+        }
+        TextAlign::Right => {
+            if rtl {
+                0.0
+            } else {
+                delta
+            }
+        }
+        TextAlign::Justify => 0.0,
+    };
+    if shift == 0.0 {
+        return;
+    }
+    for glyph in &mut shaped.glyphs {
+        glyph.x += shift;
+    }
+    for decoration in &mut shaped.decorations {
+        decoration.rect.origin.x += shift;
+    }
+    for line in &mut shaped.lines {
+        line.x += shift;
+        for cluster in &mut line.clusters {
+            cluster.x += shift;
+        }
+    }
+    shaped.size.width = limit;
+}
+
+fn build_layout(
     font: &mut FontContext,
     layout_context: &mut LayoutContext<ShapeBrush>,
     spans: &[(&str, &TextFormat)],
@@ -1098,7 +1270,7 @@ fn push_wrap_defaults(builder: &mut parley::RangedBuilder<'_, ShapeBrush>, wrap:
             WordBreak::BreakAll,
             OverflowWrap::Normal,
         ),
-        TextWrap::WordOrGlyph => (
+        TextWrap::WordOrGlyph | TextWrap::Balance | TextWrap::Pretty => (
             TextWrapMode::Wrap,
             WordBreak::Normal,
             OverflowWrap::BreakWord,
@@ -1240,8 +1412,19 @@ fn shape_with(
         (overflow == TextOverflow::Ellipsis && spans[0].1.wrap == TextWrap::None).then_some(1)
     });
     let Some(max_lines) = effective_lines else {
-        let layout = build_layout(font, layout_context, spans, max_width);
-        return convert_layout(&layout);
+        let wrapped = build_wrapped_layout(font, layout_context, spans, max_width);
+        let layout = wrapped.layout;
+        let mut shaped = convert_layout(&layout);
+        if let Some(effective) = wrapped.fit_width {
+            align_balanced_text(
+                &mut shaped,
+                &layout,
+                spans[0].1,
+                max_width.expect("balanced text has a maximum width"),
+                effective,
+            );
+        }
+        return shaped;
     };
     let full = build_layout(font, layout_context, spans, max_width);
     let overflows = full.len() > max_lines as usize
@@ -1661,6 +1844,87 @@ mod tests {
         };
         let justified = engine.shape(text, &justify, Some(96.0));
         assert_eq!(justified.lines.len(), full.lines.len());
+    }
+
+    #[test]
+    fn text_wrap_balance_and_pretty_improve_line_breaking() {
+        fn width_list(shaped: &ShapedText) -> Vec<f32> {
+            shaped
+                .lines
+                .iter()
+                .map(|line| {
+                    let first = line.clusters.first().expect("a line has clusters");
+                    let last = line.clusters.last().expect("a line has clusters");
+                    last.x + last.width - first.x
+                })
+                .collect()
+        }
+        let mut engine = TextEngine::new();
+        let word = TextFormat {
+            size: 20.0,
+            wrap: TextWrap::Word,
+            ..TextFormat::default()
+        };
+        let text = "one two three four five six";
+        let measure = TextFormat {
+            wrap: TextWrap::None,
+            ..word.clone()
+        };
+        let limit = engine
+            .shape("one two three four", &measure, None)
+            .size
+            .width
+            + 0.5;
+        let greedy = engine.shape(text, &word, Some(limit));
+        let balance = TextFormat {
+            wrap: TextWrap::Balance,
+            ..word.clone()
+        };
+        let balanced = engine.shape(text, &balance, Some(limit));
+        assert_eq!(balanced.lines.len(), greedy.lines.len());
+        assert_eq!(balanced.lines.len(), 2);
+        let widest = |shaped: &ShapedText| {
+            shaped
+                .lines
+                .iter()
+                .map(|line| {
+                    let first = line.clusters.first().expect("a line has clusters");
+                    let last = line.clusters.last().expect("a line has clusters");
+                    last.x + last.width - first.x
+                })
+                .fold(0.0_f32, f32::max)
+        };
+        assert!(
+            widest(&balanced) < widest(&greedy) - 1.0,
+            "balanced {:?} greedy {:?}",
+            width_list(&balanced),
+            width_list(&greedy)
+        );
+        let long_text = "one two three four five six ".repeat(4);
+        let six_lines = engine.shape(&long_text, &balance, Some(70.0));
+        assert!(six_lines.lines.len() > 6);
+        assert_eq!(
+            six_lines.lines.len(),
+            engine.shape(&long_text, &word, Some(70.0)).lines.len()
+        );
+
+        let orphan_text = "one two three four five six seven";
+        let full = engine.shape(orphan_text, &measure, None);
+        let orphan_limit = full.size.width - 1.0;
+        let greedy = engine.shape(orphan_text, &word, Some(orphan_limit));
+        assert_eq!(greedy.lines.len(), 2);
+        let last_line_words = |shaped: &ShapedText| {
+            let line = shaped.lines.last().expect("a layout has a line");
+            orphan_text[line.range.clone()].split_whitespace().count()
+        };
+        assert_eq!(last_line_words(&greedy), 1);
+        let pretty = TextFormat {
+            wrap: TextWrap::Pretty,
+            ..word.clone()
+        };
+        let prettied = engine.shape(orphan_text, &pretty, Some(orphan_limit));
+        assert_eq!(prettied.lines.len(), 2);
+        assert!(last_line_words(&prettied) >= 2);
     }
 
     #[test]

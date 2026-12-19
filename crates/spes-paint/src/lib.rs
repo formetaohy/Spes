@@ -132,7 +132,7 @@ pub struct GradientInfo {
     pub angle: f32,
     pub center: [f32; 2],
     pub radius: f32,
-    pub pad: u32,
+    pub repeating: u32,
 }
 
 #[repr(C)]
@@ -487,7 +487,7 @@ fn push_gradient(scene: &mut Scene, gradient: &Gradient) -> u32 {
         angle,
         center,
         radius,
-        pad: 0,
+        repeating: u32::from(gradient.repeating),
     });
     index
 }

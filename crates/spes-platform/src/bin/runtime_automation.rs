@@ -111,6 +111,14 @@ max_width = 680
 container = "query_card"
 max_width = 400
 
+[queries.auto_stuck]
+container = "auto_header"
+stuck = "top"
+
+[queries.auto_scrollable]
+container = "auto_scroll"
+scrollable = "bottom"
+
 [menus.main]
 items = [
     { label = "Increment", action = "increment", shortcut = "Ctrl+I", enabled = true },
@@ -387,6 +395,89 @@ height = 20
 background = "#abcdef"
 view_transition_name = "card"
 pointer = true
+
+[[ui.children]]
+name = "repeat_grid"
+position = "absolute"
+left = 300
+top = 270
+width = 210
+height = 20
+display = "grid"
+grid_template_columns = ["repeat(3, 1fr)"]
+
+[[ui.children.children]]
+name = "repeat_a"
+height = 20
+
+[[ui.children.children]]
+name = "repeat_b"
+height = 20
+
+[[ui.children.children]]
+name = "repeat_c"
+height = 20
+
+[[ui.children]]
+name = "repeating_swatch"
+position = "absolute"
+left = 520
+top = 270
+width = 40
+height = 20
+background = { kind = "repeating_linear", direction = "horizontal", stops = [
+    { position = 0.0, color = "#ff0000" },
+    { position = 0.25, color = "#0000ff" },
+] }
+
+[[ui.children]]
+name = "contrast_probe"
+position = "absolute"
+left = 570
+top = 270
+width = 40
+height = 20
+text = "x"
+color = "contrast-color(light-dark(#ffffff, #000000))"
+
+[[ui.children]]
+name = "balance_probe"
+position = "absolute"
+left = 620
+top = 270
+width = 80
+height = 40
+text = "balanced heading words"
+wrap = "balance"
+
+[[ui.children]]
+name = "auto_scroll"
+position = "absolute"
+left = 570
+top = 310
+width = 120
+height = 60
+direction = "column"
+overflow = "scroll"
+
+[[ui.children.children]]
+name = "auto_header"
+width = 120
+height = 20
+flex_shrink = 0
+position = "sticky"
+top = 0
+background = "#ff0000"
+
+[ui.children.children.variants.auto_stuck]
+background = "#00ff00"
+
+[[ui.children.children]]
+name = "auto_body"
+width = 120
+height = 120
+flex_shrink = 0
+background = "#0000ff"
 "##;
 
 const UPDATED_MENUS: &str = r##"
@@ -1750,6 +1841,7 @@ impl Automation {
             "a declarative timer fires through the real runtime event loop",
         );
         self.run_modern_style_checks(view);
+        self.run_modern_css_checks(view);
         self.check(
             self.actions_seen.iter().any(|name| name == "timer_tick"),
             "timer actions dispatch UiEvent::Action to the application",
@@ -2042,6 +2134,80 @@ impl Automation {
         self.check(
             moved_ok,
             "a named view transition item morphs toward its new layout position",
+        );
+    }
+
+    fn run_modern_css_checks(&mut self, view: ViewId) {
+        let (repeat_ok, gradient_ok, contrast_ok, wrap_ok, scroll_state_ok) = {
+            let slot = self.views.get_mut(&view).expect("the main view exists");
+            let rect = |ui: &Ui, name: &str| ui.rect(name_of(ui, name)).copied();
+            fn name_of(ui: &Ui, name: &str) -> spes_document::NodeId {
+                ui.document()
+                    .find(name)
+                    .unwrap_or_else(|| panic!("the modern CSS node {name:?} exists"))
+            }
+            let repeat_ok = rect(&slot.ui, "repeat_a")
+                == Some(spes_geometry::Rect::new(300.0, 270.0, 70.0, 20.0))
+                && rect(&slot.ui, "repeat_b")
+                    == Some(spes_geometry::Rect::new(370.0, 270.0, 70.0, 20.0))
+                && rect(&slot.ui, "repeat_c")
+                    == Some(spes_geometry::Rect::new(440.0, 270.0, 70.0, 20.0));
+            let gradient_ok = slot
+                .ui
+                .scene()
+                .gradients()
+                .iter()
+                .any(|gradient| gradient.repeating == 1);
+            let contrast = name_of(&slot.ui, "contrast_probe");
+            let original_scheme = slot.ui.color_scheme();
+            slot.ui.set_color_scheme(ColorScheme::Light);
+            let light = slot
+                .ui
+                .resolved(contrast)
+                .map(|resolved| resolved.style.text.color);
+            slot.ui.set_color_scheme(ColorScheme::Dark);
+            let dark = slot
+                .ui
+                .resolved(contrast)
+                .map(|resolved| resolved.style.text.color);
+            slot.ui.set_color_scheme(original_scheme);
+            let contrast_ok = light == Some(Color::BLACK) && dark == Some(Color::WHITE);
+            let balance = name_of(&slot.ui, "balance_probe");
+            let wrap_ok = slot.ui.resolved(balance).is_some_and(|resolved| {
+                resolved.style.text.wrap == spes_document::TextWrap::Balance
+            });
+            let scroll = name_of(&slot.ui, "auto_scroll");
+            let header = name_of(&slot.ui, "auto_header");
+            let header_color = |ui: &Ui| {
+                ui.resolved(header)
+                    .and_then(|resolved| resolved.style.background.solid_color())
+            };
+            let initial = header_color(&slot.ui) == Some(Color::from_hex("#ff0000"));
+            let moved = slot.ui.scroll_to(scroll, Point::new(0.0, 40.0));
+            let stuck = header_color(&slot.ui) == Some(Color::from_hex("#00ff00"));
+            slot.ui.scroll_to(scroll, Point::ZERO);
+            let reset = header_color(&slot.ui) == Some(Color::from_hex("#ff0000"));
+            (
+                repeat_ok,
+                gradient_ok,
+                contrast_ok,
+                wrap_ok,
+                initial && moved && stuck && reset,
+            )
+        };
+        self.check(
+            repeat_ok,
+            "grid repeat distributes a fixed number of live window tracks",
+        );
+        self.check(
+            gradient_ok,
+            "a repeating gradient reaches the live window scene",
+        );
+        self.check(contrast_ok, "contrast-color follows the live color scheme");
+        self.check(wrap_ok, "the live window resolves balanced text wrapping");
+        self.check(
+            scroll_state_ok,
+            "a sticky scroll-state container query reacts to live scrolling",
         );
     }
 

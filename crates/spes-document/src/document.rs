@@ -5,7 +5,7 @@ use crate::menu::{Menu, MenuEntry};
 use crate::node::{
     Binding, Node, NodeEvent, NodeId, NodeKind, NodeTemplate, SemanticMode, TableColumn,
 };
-use crate::query::SizeQuery;
+use crate::query::ContainerQuery;
 use crate::style::{
     Align, Dimension, Direction, Display, GridAutoFlow, GridTrack, GridTrackBreadth, Insets,
     Justify, Overflow, Position, Role, StateStyles, Style, ViewTransitionSpec,
@@ -75,7 +75,7 @@ pub struct Document {
     keymap: HashMap<KeyChord, String>,
     machines: HashMap<String, Machine>,
     animations: HashMap<String, Animation>,
-    queries: BTreeMap<String, SizeQuery>,
+    queries: BTreeMap<String, ContainerQuery>,
     list_contents: HashMap<NodeId, NodeId>,
     table_overlays: HashMap<NodeId, TableOverlay>,
     theme: ThemeSet,
@@ -274,11 +274,11 @@ impl Document {
         self.animations = animations;
     }
 
-    pub fn set_queries(&mut self, queries: BTreeMap<String, SizeQuery>) {
+    pub fn set_queries(&mut self, queries: BTreeMap<String, ContainerQuery>) {
         self.queries = queries;
     }
 
-    pub fn queries(&self) -> &BTreeMap<String, SizeQuery> {
+    pub fn queries(&self) -> &BTreeMap<String, ContainerQuery> {
         &self.queries
     }
 

@@ -86,10 +86,55 @@ pub enum GridTrackBreadth {
     Fraction(f32),
 }
 
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum GridRepeat {
+    Count(u16),
+    AutoFill,
+    AutoFit,
+}
+
+#[derive(Clone, Debug, PartialEq)]
 pub enum GridTrack {
     Breadth(GridTrackBreadth),
     MinMax(GridTrackBreadth, GridTrackBreadth),
+    Repeat {
+        count: GridRepeat,
+        tracks: Vec<GridTrack>,
+    },
+}
+
+impl GridTrack {
+    pub fn is_auto_repeat(&self) -> bool {
+        matches!(
+            self,
+            Self::Repeat {
+                count: GridRepeat::AutoFill | GridRepeat::AutoFit,
+                ..
+            }
+        )
+    }
+
+    pub fn is_fixed_size(&self) -> bool {
+        match self {
+            Self::Breadth(GridTrackBreadth::Length(_) | GridTrackBreadth::Percent(_)) => true,
+            Self::MinMax(minimum, maximum) => {
+                matches!(
+                    minimum,
+                    GridTrackBreadth::Length(_) | GridTrackBreadth::Percent(_)
+                ) || matches!(
+                    maximum,
+                    GridTrackBreadth::Length(_) | GridTrackBreadth::Percent(_)
+                )
+            }
+            Self::Breadth(
+                GridTrackBreadth::Auto
+                | GridTrackBreadth::MinContent
+                | GridTrackBreadth::MaxContent
+                | GridTrackBreadth::Fraction(_),
+            )
+            | Self::Repeat { .. } => false,
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -273,6 +318,7 @@ pub struct GradientStop {
 pub struct Gradient {
     pub stops: Vec<GradientStop>,
     pub kind: GradientKind,
+    pub repeating: bool,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -389,6 +435,8 @@ pub enum TextWrap {
     Word,
     Glyph,
     WordOrGlyph,
+    Balance,
+    Pretty,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -2665,10 +2713,12 @@ fn lerp_gradient_option(
             &GradientView {
                 stops: from.stops.clone(),
                 kind: from.kind,
+                repeating: from.repeating,
             },
             &GradientView {
                 stops: to.stops.clone(),
                 kind: to.kind,
+                repeating: to.repeating,
             },
             color_t,
         )),
@@ -2685,10 +2735,12 @@ fn lerp_mask(from: &Option<Gradient>, to: &Option<Gradient>, t: f32) -> Option<G
             &GradientView {
                 stops: from.stops.clone(),
                 kind: from.kind,
+                repeating: from.repeating,
             },
             &GradientView {
                 stops: to.stops.clone(),
                 kind: to.kind,
+                repeating: to.repeating,
             },
             color_t,
         )),
@@ -2719,12 +2771,18 @@ fn lerp_gradient(a: &GradientView, b: &GradientView, color_t: f32) -> Gradient {
         } else {
             b.kind
         },
+        repeating: if a.repeating == b.repeating || color_t < 0.5 {
+            a.repeating
+        } else {
+            b.repeating
+        },
     }
 }
 
 struct GradientView {
     stops: Vec<GradientStop>,
     kind: GradientKind,
+    repeating: bool,
 }
 
 fn as_gradient(background: &BackgroundLayer) -> GradientView {
@@ -2741,10 +2799,12 @@ fn as_gradient(background: &BackgroundLayer) -> GradientView {
                 },
             ],
             kind: GradientKind::Linear(GradientDirection::Vertical),
+            repeating: false,
         },
         BackgroundLayer::Gradient(gradient) => GradientView {
             stops: gradient.stops.clone(),
             kind: gradient.kind,
+            repeating: gradient.repeating,
         },
         BackgroundLayer::Image(_) => panic!("expected a solid or gradient background layer"),
     }
@@ -2761,6 +2821,7 @@ fn fade_gradient(gradient: &Gradient, alpha: f32) -> Gradient {
             })
             .collect(),
         kind: gradient.kind,
+        repeating: gradient.repeating,
     }
 }
 
@@ -2828,6 +2889,7 @@ mod tests {
                 },
             ],
             kind: GradientKind::Linear(GradientDirection::Horizontal),
+            repeating: false,
         };
         let faded = lerp_gradient_option(&Some(gradient), &None, 0.25)
             .expect("fading a border gradient keeps it present");
