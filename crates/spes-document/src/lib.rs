@@ -30,7 +30,7 @@ pub use menu::{
 };
 pub use node::{
     Binding, Node, NodeId, NodeKind, ResolvedNode, ResolvedSpan, SemanticMode, TableColumn,
-    TableSpec, TextSpan,
+    TableSpec, TextSpan, TreeSpec,
 };
 pub use parse::{
     DocumentFile, parse_document, text_style_patch_from_properties, text_style_patch_to_properties,

@@ -16,6 +16,7 @@ mod semantics;
 mod tables;
 mod text_selection;
 mod tooltip;
+mod trees;
 
 pub use input::{
     GestureEvent, GestureInput, GestureKind, GesturePhase, ImeEvent, Key, KeyInput, KeyState,
@@ -116,6 +117,11 @@ pub struct Ui {
     tables: HashMap<NodeId, tables::TableView>,
     table_states: HashMap<NodeId, tables::TableState>,
     table_nodes: HashMap<NodeId, tables::TableNodeKind>,
+    table_edit: Option<tables::TableEdit>,
+    table_drag: Option<tables::TableDrag>,
+    trees: HashMap<NodeId, trees::TreeView>,
+    tree_states: HashMap<NodeId, trees::TreeState>,
+    tree_nodes: HashMap<NodeId, trees::TreeNodeMeta>,
     editor_scroll_limits: HashMap<NodeId, f32>,
     events: Vec<UiEvent>,
     ime_preedit: Option<(String, Option<(usize, usize)>)>,
@@ -211,6 +217,11 @@ impl Ui {
             tables: HashMap::new(),
             table_states: HashMap::new(),
             table_nodes: HashMap::new(),
+            table_edit: None,
+            table_drag: None,
+            trees: HashMap::new(),
+            tree_states: HashMap::new(),
+            tree_nodes: HashMap::new(),
             editor_scroll_limits: HashMap::new(),
             events: Vec::new(),
             ime_preedit: None,
@@ -333,6 +344,8 @@ impl Ui {
             let node = self.document.node(id);
             let mut resolved =
                 node.resolve_with_flags_and_variants(&self.store, StateFlags::default(), &active);
+            self.apply_table_node_meta(id, &mut resolved, StateFlags::default(), &active);
+            self.apply_tree_node_meta(id, &mut resolved);
             if let Some(name) = node.animation() {
                 let specification = self
                     .document
@@ -390,6 +403,11 @@ impl Ui {
         self.tables.clear();
         self.table_states.clear();
         self.table_nodes.clear();
+        self.table_edit = None;
+        self.table_drag = None;
+        self.trees.clear();
+        self.tree_states.clear();
+        self.tree_nodes.clear();
         self.editor_scroll_limits.clear();
         self.events.clear();
         self.ime_preedit = None;
@@ -695,6 +713,29 @@ impl Ui {
         self.tables.remove(&id);
         self.table_states.remove(&id);
         self.table_nodes.remove(&id);
+        if self
+            .table_edit
+            .as_ref()
+            .is_some_and(|edit| edit.editor == id || edit.cell == id)
+        {
+            self.table_edit = None;
+        }
+        self.tree_nodes.remove(&id);
+        if let Some(mut view) = self.trees.remove(&id) {
+            for root in view.take_recycled() {
+                if self.document.contains(root) {
+                    self.document.discard_list_item(root);
+                }
+            }
+        }
+        self.tree_states.remove(&id);
+        if self
+            .table_drag
+            .as_ref()
+            .is_some_and(|drag| drag.target() == id)
+        {
+            self.table_drag = None;
+        }
         self.editor_scroll_limits.remove(&id);
         self.scene_painter.forget(id);
         if let Some(mut view) = self.lists.remove(&id) {
@@ -1359,7 +1400,8 @@ impl Ui {
                     .insert(id, NodeAnimation::Keyframes(Box::new(animation)));
             }
         }
-        self.apply_table_node_meta(id, &mut resolved);
+        self.apply_table_node_meta(id, &mut resolved, flags, &active);
+        self.apply_tree_node_meta(id, &mut resolved);
         if is_text_input {
             self.editable_nodes.insert(id);
             self.pending_editable.insert(id);
@@ -1400,7 +1442,8 @@ impl Ui {
                 node.list_source().is_some(),
             )
         };
-        self.apply_table_node_meta(id, &mut resolved);
+        self.apply_table_node_meta(id, &mut resolved, flags, &active);
+        self.apply_tree_node_meta(id, &mut resolved);
         let target_visual = VisualStyle::of(&resolved.style);
         let current_visual = VisualStyle::of(&old.style);
         let animatable = match transition {
@@ -1517,6 +1560,9 @@ impl Ui {
         let mut layout_changed = false;
         let mut scene_changed = std::mem::take(&mut self.focus_ring_dirty);
         for id in ids {
+            if !self.document.contains(id) {
+                continue;
+            }
             let outcome = self.recompute_node(resources, id);
             layout_changed |= outcome.layout_changed;
             scene_changed |= outcome.scene_changed;
@@ -2114,7 +2160,7 @@ impl Ui {
             self.last_click = None;
             return 1;
         };
-        if !self.is_editable(node) {
+        if !self.is_editable(node) && !self.tree_nodes.contains_key(&node) {
             self.last_click = None;
             return 1;
         }
@@ -2589,6 +2635,13 @@ impl Ui {
         {
             self.clear_touch_selection(resources);
         }
+        if self
+            .table_edit
+            .as_ref()
+            .is_some_and(|edit| Some(edit.editor) != focus)
+        {
+            self.close_table_edit();
+        }
         let next_visible = focus.is_some();
         if self.focused != focus || self.focus_visible != next_visible {
             let old = self.focused;
@@ -2723,6 +2776,9 @@ impl Ui {
         if self.document.node(id).role().is_password() {
             return None;
         }
+        if let Some(text) = self.table_copy_selection() {
+            return Some(text);
+        }
         self.rich_copy_selection().or_else(|| {
             self.editors
                 .get(&id)
@@ -2737,6 +2793,9 @@ impl Ui {
     pub(crate) fn cut_selection_with(&mut self, resources: &mut UiResources) -> Option<String> {
         self.update_with(resources);
         let id = self.focused?;
+        if self.table_cell_focus(id).is_some() {
+            return self.table_cut_selection_with(resources);
+        }
         if !self.is_editable_enabled(id) || self.document.node(id).role().is_password() {
             return None;
         }
@@ -2836,6 +2895,9 @@ impl Ui {
     pub fn paste_text(&mut self, text: &str) -> bool {
         self.with_resources(|ui, resources| {
             ui.update_with(resources);
+            if ui.table_focus_active() {
+                return ui.table_paste_transfer_with(resources, text);
+            }
             let Some(id) = ui.focused.filter(|id| ui.is_editable_enabled(*id)) else {
                 return false;
             };
@@ -2871,6 +2933,9 @@ impl Ui {
         let plain = data.paste_text()?;
         self.with_resources(|ui, resources| {
             ui.update_with(resources);
+            if ui.table_focus_active() {
+                return Ok(ui.table_paste_transfer_with(resources, &plain));
+            }
             let Some(id) = ui.focused.filter(|id| ui.is_editable_enabled(*id)) else {
                 return Ok(false);
             };
@@ -2933,6 +2998,9 @@ impl Ui {
         let id = self.focused?;
         if self.document.node(id).role().is_password() {
             return None;
+        }
+        if let Some(transfer) = self.table_selection_transfer() {
+            return Some(transfer);
         }
         if let Some(transfer) = self.rich_selection_transfer() {
             return Some(transfer);
@@ -3013,6 +3081,13 @@ impl Ui {
     }
 
     pub(crate) fn select_all_with(&mut self, resources: &mut UiResources) -> bool {
+        if self.table_focus_active() {
+            let table = self
+                .focused
+                .and_then(|id| self.table_cell_focus(id))
+                .expect("the table focus resolves its table");
+            return self.table_select_all_with(resources, table);
+        }
         let Some(id) = self
             .focused
             .filter(|id| self.document.contains(*id) && self.is_editable_enabled(*id))
@@ -3347,6 +3422,9 @@ impl Ui {
         let Some(focused) = self.focused else {
             return false;
         };
+        if self.tree_nodes.contains_key(&focused) {
+            return false;
+        }
         let mut target = None;
         let mut current = Some(focused);
         while let Some(id) = current {
@@ -3456,6 +3534,10 @@ impl Ui {
 
     pub fn is_editing(&self) -> bool {
         self.focused.is_some_and(|id| self.is_editable_enabled(id))
+    }
+
+    pub fn is_clipboard_active(&self) -> bool {
+        self.is_editing() || self.table_focus_active()
     }
 
     pub fn wants_ime(&self) -> bool {
@@ -3739,11 +3821,17 @@ impl Ui {
                 if let Some(event) = ui.table_semantic_select_with(resources, id, false) {
                     return Some(event);
                 }
+                if let Some(event) = ui.table_semantic_row_select_with(resources, id, false) {
+                    return Some(event);
+                }
                 ui.select_item_with(resources, id, false)
                     .map(|(node, selected)| UiEvent::SelectionChanged { node, selected })
             }
             SemanticAction::ToggleSelected => {
                 if let Some(event) = ui.table_semantic_select_with(resources, id, true) {
+                    return Some(event);
+                }
+                if let Some(event) = ui.table_semantic_row_select_with(resources, id, true) {
                     return Some(event);
                 }
                 ui.select_item_with(resources, id, true)
@@ -4280,6 +4368,13 @@ fn node_dependencies(node: &spes_document::Node) -> Vec<Path> {
     let mut dependencies = node.dependencies();
     if let Some(source) = node.list_source() {
         dependencies.push(resolve_path(source, node.scope()));
+    }
+    if let Some(table) = node.table() {
+        for column in table.columns() {
+            if let Some(filter) = column.filter() {
+                dependencies.push(resolve_path(filter, node.scope()));
+            }
+        }
     }
     dependencies
 }

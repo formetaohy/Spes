@@ -7,6 +7,17 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 
 #[derive(Clone, Debug, PartialEq)]
+pub struct TreeItemScope {
+    pub token: u64,
+    pub list: Path,
+    pub index: usize,
+    pub depth: usize,
+    pub size: usize,
+    pub has_children: bool,
+    pub expanded: bool,
+}
+
+#[derive(Clone, Debug, PartialEq)]
 pub enum ScopeBinding {
     Literal(Value),
     Path(Path),
@@ -20,6 +31,15 @@ enum Frame {
         source: Path,
         index: usize,
     },
+    TreeItem {
+        token: u64,
+        list: Path,
+        index: usize,
+        depth: usize,
+        size: usize,
+        has_children: bool,
+        expanded: bool,
+    },
     Props {
         token: Option<u64>,
         bindings: BTreeMap<String, ScopeBinding>,
@@ -29,6 +49,8 @@ enum Frame {
 enum Lookup<'a> {
     ListIndex { index: usize },
     ListItem { source: &'a Path, index: usize },
+    ConcreteItem { list: &'a Path, index: usize },
+    Value(Value),
     Prop(&'a ScopeBinding),
 }
 
@@ -63,6 +85,21 @@ impl Scope {
 
     pub fn new(source: Path, index: usize) -> Self {
         Self::list(source, index)
+    }
+
+    pub fn tree_item(parent: Option<Scope>, item: TreeItemScope) -> Self {
+        Self {
+            parent: parent.map(Arc::new),
+            frame: Frame::TreeItem {
+                token: item.token,
+                list: item.list,
+                index: item.index,
+                depth: item.depth,
+                size: item.size,
+                has_children: item.has_children,
+                expanded: item.expanded,
+            },
+        }
     }
 
     pub fn props(parent: Option<Scope>, bindings: BTreeMap<String, ScopeBinding>) -> Self {
@@ -107,6 +144,7 @@ impl Scope {
     pub fn source(&self) -> &Path {
         match &self.frame {
             Frame::List { source, .. } => source,
+            Frame::TreeItem { list, .. } => list,
             Frame::Props { .. } => self
                 .parent()
                 .expect("a props scope without a list ancestor")
@@ -116,10 +154,10 @@ impl Scope {
 
     pub fn index(&self) -> usize {
         match &self.frame {
-            Frame::List { index, .. } => *index,
+            Frame::List { index, .. } | Frame::TreeItem { index, .. } => *index,
             Frame::Props { .. } => self
                 .parent()
-                .expect("a props scope without a list ancestor")
+                .expect("a props scope without a tree ancestor")
                 .index(),
         }
     }
@@ -143,6 +181,16 @@ impl Scope {
         scope
     }
 
+    pub fn rebind_tree(&self, item: &TreeItemScope) -> Self {
+        let (scope, changed) = replace_tree(self, item);
+        assert!(
+            changed,
+            "the scope chain carries the tree item {}",
+            item.token
+        );
+        scope
+    }
+
     fn lookup(&self, head: &str) -> Option<Lookup<'_>> {
         match &self.frame {
             Frame::List { source, index, .. } => match head {
@@ -153,8 +201,64 @@ impl Scope {
                 }),
                 _ => None,
             },
+            Frame::TreeItem {
+                list,
+                index,
+                depth,
+                size,
+                has_children,
+                expanded,
+                ..
+            } => match head {
+                "index" => Some(Lookup::ListIndex { index: *index }),
+                "item" => Some(Lookup::ConcreteItem {
+                    list,
+                    index: *index,
+                }),
+                "depth" => Some(Lookup::Value(Value::Int(*depth as i64))),
+                "size" => Some(Lookup::Value(Value::Int(*size as i64))),
+                "has_children" => Some(Lookup::Value(Value::Bool(*has_children))),
+                "expanded" => Some(Lookup::Value(Value::Bool(*expanded))),
+                _ => None,
+            },
             Frame::Props { bindings, .. } => bindings.get(head).map(Lookup::Prop),
         }
+    }
+}
+
+fn replace_tree(scope: &Scope, item: &TreeItemScope) -> (Scope, bool) {
+    let mut changed = false;
+    let mut next_parent = None;
+    if let Some(current) = &scope.parent {
+        let (replaced, nested_changed) = replace_tree(current, item);
+        changed = nested_changed;
+        next_parent = Some(Arc::new(replaced));
+    }
+    match &scope.frame {
+        Frame::TreeItem {
+            token: frame_token, ..
+        } if *frame_token == item.token => (
+            Scope {
+                parent: next_parent,
+                frame: Frame::TreeItem {
+                    token: item.token,
+                    list: item.list.clone(),
+                    index: item.index,
+                    depth: item.depth,
+                    size: item.size,
+                    has_children: item.has_children,
+                    expanded: item.expanded,
+                },
+            },
+            true,
+        ),
+        _ => (
+            Scope {
+                parent: next_parent,
+                frame: scope.frame.clone(),
+            },
+            changed,
+        ),
     }
 }
 
@@ -227,6 +331,26 @@ fn replace_index(scope: &Scope, from: usize, to: usize) -> (Scope, bool) {
                 index: to,
             }
         }
+        Frame::TreeItem {
+            token,
+            list,
+            index,
+            depth,
+            size,
+            has_children,
+            expanded,
+        } if !changed && *index == from => {
+            changed = true;
+            Frame::TreeItem {
+                token: *token,
+                list: list.clone(),
+                index: to,
+                depth: *depth,
+                size: *size,
+                has_children: *has_children,
+                expanded: *expanded,
+            }
+        }
         other => other.clone(),
     };
     (Scope { parent, frame }, changed)
@@ -251,6 +375,26 @@ fn replace_token(scope: &Scope, token: u64, to: usize) -> (Scope, bool) {
                 token: *frame_token,
                 source: source.clone(),
                 index: to,
+            }
+        }
+        Frame::TreeItem {
+            token: frame_token,
+            list,
+            depth,
+            size,
+            has_children,
+            expanded,
+            ..
+        } if *frame_token == token => {
+            changed = true;
+            Frame::TreeItem {
+                token: *frame_token,
+                list: list.clone(),
+                index: to,
+                depth: *depth,
+                size: *size,
+                has_children: *has_children,
+                expanded: *expanded,
             }
         }
         other => other.clone(),
@@ -286,13 +430,14 @@ pub fn concrete_path(path: &Path, scope: Option<&Scope>) -> Option<Path> {
         && let Some(lookup) = scope.lookup(head)
     {
         return match lookup {
-            Lookup::ListIndex { .. } => None,
+            Lookup::ListIndex { .. } | Lookup::Value(_) => None,
             Lookup::ListItem { source, index } => {
                 let base = concrete_path(source, scope.parent()).unwrap_or_else(|| {
                     panic!("the list source path {source} resolves to a data path")
                 });
                 Some(append_item(&base, index, rest))
             }
+            Lookup::ConcreteItem { list, index } => Some(append_item(list, index, rest)),
             Lookup::Prop(binding) => match binding {
                 ScopeBinding::Literal(_) | ScopeBinding::Template(_) => None,
                 ScopeBinding::Path(outer) => {
@@ -313,13 +458,14 @@ pub fn path_dependencies(path: &Path, scope: Option<&Scope>) -> Vec<Path> {
         && let Some(lookup) = scope.lookup(head)
     {
         return match lookup {
-            Lookup::ListIndex { .. } => Vec::new(),
+            Lookup::ListIndex { .. } | Lookup::Value(_) => Vec::new(),
             Lookup::ListItem { source, index } => {
                 let base = concrete_path(source, scope.parent()).unwrap_or_else(|| {
                     panic!("the list source path {source} resolves to a data path")
                 });
                 vec![append_item(&base, index, rest)]
             }
+            Lookup::ConcreteItem { list, index } => vec![append_item(list, index, rest)],
             Lookup::Prop(binding) => match binding {
                 ScopeBinding::Literal(_) => Vec::new(),
                 ScopeBinding::Template(template) => template.dependencies_scoped(scope.parent()),
@@ -366,6 +512,11 @@ fn resolve_owned(store: &Store, path: &Path, scope: Option<&Scope>) -> Value {
             let concrete = append_item(&base, index, rest);
             store.expect(&concrete).clone()
         }
+        Lookup::ConcreteItem { list, index } => {
+            let concrete = append_item(list, index, rest);
+            store.expect(&concrete).clone()
+        }
+        Lookup::Value(value) => navigate(value, rest, path),
         Lookup::Prop(ScopeBinding::Literal(value)) => navigate(value.clone(), rest, path),
         Lookup::Prop(ScopeBinding::Template(template)) => {
             let text = template.resolve_scoped(store, scope.parent());
@@ -495,6 +646,54 @@ mod tests {
             "g1c0"
         );
         assert_eq!(outer.index(), 0);
+    }
+
+    #[test]
+    fn tree_item_scope_resolves_nested_items_and_rebinds() {
+        let store = Store::new(Value::parse_toml(
+            r#"
+            nodes = [
+                { id = 1, open = true, children = [
+                    { id = 11, label = "child-a" },
+                    { id = 12, label = "child-b" },
+                ] },
+            ]
+            "#,
+        ));
+        let item = TreeItemScope {
+            token: 7,
+            list: Path::parse("nodes.0.children"),
+            index: 1,
+            depth: 1,
+            size: 2,
+            has_children: false,
+            expanded: false,
+        };
+        let scope = Scope::tree_item(None, item.clone());
+        assert_eq!(
+            resolve_value(&store, &Path::parse("item.label"), Some(&scope)).as_text(),
+            "child-b"
+        );
+        assert_eq!(
+            concrete_path(&Path::parse("item.id"), Some(&scope)),
+            Some(Path::parse("nodes.0.children.1.id"))
+        );
+        assert_eq!(
+            resolve_value(&store, &Path::parse("depth"), Some(&scope)).as_int(),
+            1
+        );
+        assert_eq!(
+            resolve_value(&store, &Path::parse("size"), Some(&scope)).as_int(),
+            2
+        );
+        assert!(!resolve_value(&store, &Path::parse("has_children"), Some(&scope)).as_bool());
+        assert_eq!(scope.index(), 1);
+        let moved = scope.rebind_tree(&TreeItemScope { index: 0, ..item });
+        assert_eq!(
+            resolve_value(&store, &Path::parse("item.label"), Some(&moved)).as_text(),
+            "child-a"
+        );
+        assert_eq!(moved.index(), 0);
     }
 
     #[test]

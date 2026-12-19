@@ -10,6 +10,16 @@ pub struct Validation {
     message: Option<String>,
 }
 
+impl PartialEq for Validation {
+    fn eq(&self, other: &Self) -> bool {
+        self.required == other.required
+            && self.min_length == other.min_length
+            && self.max_length == other.max_length
+            && self.regex.as_ref().map(Regex::as_str) == other.regex.as_ref().map(Regex::as_str)
+            && self.message == other.message
+    }
+}
+
 impl Validation {
     pub fn parse(value: &Value) -> Self {
         let table = value.as_table();
@@ -55,6 +65,10 @@ impl Validation {
             regex,
             message,
         }
+    }
+
+    pub fn required(&self) -> bool {
+        self.required
     }
 
     pub fn validate(&self, text: &str) -> Option<String> {

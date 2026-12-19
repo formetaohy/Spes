@@ -11,7 +11,7 @@ use crate::style::{
 use crate::theme::ThemeSet;
 use crate::window::WindowSpec;
 use slotmap::SlotMap;
-use spes_data::{Path, Scope, ScopeBinding, Template, Value};
+use spes_data::{Path, Scope, ScopeBinding, Template, TreeItemScope, Value};
 use spes_geometry::Edges;
 use spes_input::KeyChord;
 use std::collections::{BTreeMap, HashMap};
@@ -21,6 +21,7 @@ pub struct TableOverlay {
     table: NodeId,
     root: NodeId,
     header: NodeId,
+    filter: NodeId,
     body: NodeId,
 }
 
@@ -35,6 +36,10 @@ impl TableOverlay {
 
     pub fn header(&self) -> NodeId {
         self.header
+    }
+
+    pub fn filter(&self) -> NodeId {
+        self.filter
     }
 
     pub fn body(&self) -> NodeId {
@@ -428,6 +433,7 @@ impl Document {
                 check_template(document, table.header_template());
                 check_template(document, table.row_template());
                 check_template(document, table.cell_template());
+                check_template(document, table.filter_template());
             }
         }
         fn check_template(document: &Document, template: &NodeTemplate) {
@@ -508,6 +514,7 @@ impl Document {
                 check_template(document, table.header_template());
                 check_template(document, table.row_template());
                 check_template(document, table.cell_template());
+                check_template(document, table.filter_template());
             }
             for child in &template.children {
                 check_template(document, child);
@@ -669,7 +676,11 @@ impl Document {
             "node {list_id:?} is a list container"
         );
         let style = self.list_content_style(list_id, total_extent, 0.0, 0.0);
-        let content = self.insert_silent(list_id, Node::new_container(None).with_style(style));
+        let mut node = Node::new_container(None).with_style(style);
+        if self.node(list_id).list_tree().is_some() {
+            node = node.with_semantic_mode(SemanticMode::Transparent);
+        }
+        let content = self.insert_silent(list_id, node);
         self.list_contents.insert(list_id, content);
         content
     }
@@ -755,6 +766,34 @@ impl Document {
             .copied()
             .expect("the list content is initialized");
         let style = self.list_content_style(list_id, total_extent, leading, trailing);
+        if self.node(content).style() == &style {
+            return false;
+        }
+        self.nodes[content].set_style(style);
+        true
+    }
+
+    pub fn set_table_content_layout(
+        &mut self,
+        table_id: NodeId,
+        total_width: f32,
+        total_extent: f32,
+    ) -> bool {
+        assert!(
+            total_width >= 0.0 && total_extent >= 0.0,
+            "table layout dimensions are non-negative"
+        );
+        assert!(
+            self.node(table_id).list_table().is_some(),
+            "node {table_id:?} is a table container"
+        );
+        let content = self
+            .list_contents
+            .get(&table_id)
+            .copied()
+            .expect("the table content is initialized");
+        let mut style = self.list_content_style(table_id, total_extent, 0.0, 0.0);
+        style.width = Dimension::Length(total_width);
         if self.node(content).style() == &style {
             return false;
         }
@@ -917,6 +956,114 @@ impl Document {
         ids
     }
 
+    pub fn spawn_tree_item(&mut self, list_id: NodeId, item: &TreeItemScope) -> NodeId {
+        let content = self
+            .list_contents
+            .get(&list_id)
+            .copied()
+            .expect("the tree content is initialized");
+        let template = self
+            .node(list_id)
+            .list_template()
+            .expect("a tree carries an item template")
+            .clone();
+        let indent = self
+            .node(list_id)
+            .list_tree()
+            .expect("node is a tree container")
+            .indent();
+        let extent = self
+            .node(list_id)
+            .list_extent()
+            .expect("a tree declares item_extent");
+        let mut scope = item.clone();
+        scope.token = list_id.as_u64();
+        let scope = Scope::tree_item(self.node(list_id).scope().cloned(), scope);
+        let base_padding = template.node.style().padding;
+        let mut node = template.node.clone().anonymous(Some(&scope));
+        node.set_role(Role::TreeItem);
+        node.set_focusable(true);
+        node.style_mut().pointer = true;
+        place_list_item(
+            &mut node,
+            crate::style::Direction::Column,
+            Some(extent),
+            None,
+        );
+        node.style_mut().padding.left = base_padding.left + item.depth as f32 * indent;
+        let root = self.insert_silent(content, node);
+        for child in &template.children {
+            self.instantiate_template(root, child, &scope);
+        }
+        root
+    }
+
+    pub fn rebind_tree_item(
+        &mut self,
+        list_id: NodeId,
+        root: NodeId,
+        item: &TreeItemScope,
+    ) -> Vec<NodeId> {
+        let content = self
+            .list_contents
+            .get(&list_id)
+            .copied()
+            .expect("the tree content is initialized");
+        assert_eq!(
+            self.node(root).parent(),
+            Some(content),
+            "the tree item root is attached to the tree content"
+        );
+        let template = self
+            .node(list_id)
+            .list_template()
+            .expect("a tree carries an item template")
+            .clone();
+        let indent = self
+            .node(list_id)
+            .list_tree()
+            .expect("node is a tree container")
+            .indent();
+        let extent = self
+            .node(list_id)
+            .list_extent()
+            .expect("a tree declares item_extent");
+        let mut resolved = item.clone();
+        resolved.token = list_id.as_u64();
+        let ids = self.subtree(root);
+        for id in &ids {
+            if let Some(scope) = self.nodes[*id].scope() {
+                let rebound = scope.rebind_tree(&resolved);
+                self.nodes[*id].set_scope(Some(rebound));
+            }
+        }
+        let base_padding = template.node.style().padding;
+        let node = &mut self.nodes[root];
+        node.style_mut().padding.left = base_padding.left + item.depth as f32 * indent;
+        place_list_item(node, crate::style::Direction::Column, Some(extent), None);
+        ids
+    }
+
+    pub fn attach_tree_item(
+        &mut self,
+        list_id: NodeId,
+        root: NodeId,
+        item: &TreeItemScope,
+    ) -> Vec<NodeId> {
+        let content = self
+            .list_contents
+            .get(&list_id)
+            .copied()
+            .expect("the tree content is initialized");
+        assert!(
+            self.node(root).parent().is_none(),
+            "a detached tree item root has no parent"
+        );
+        self.nodes[root].attach(content);
+        self.nodes[content].push_child(root);
+        self.rebind_tree_item(list_id, root, item)
+    }
+
     pub fn table_overlay(&self, table_id: NodeId) -> Option<TableOverlay> {
         self.table_overlays.get(&table_id).copied()
     }
@@ -971,10 +1118,26 @@ impl Document {
                 .with_style(header_style)
                 .with_role(Some(Role::Row)),
         );
+        let filter_style = Style {
+            display: Display::Flex,
+            direction: Direction::Row,
+            position: Position::Absolute,
+            overflow: Overflow::Hidden,
+            z_index: Some(2),
+            pointer: false,
+            ..Style::default()
+        };
+        let filter = self.insert_silent(
+            root,
+            Node::new_container(None)
+                .with_style(filter_style)
+                .with_semantic_mode(SemanticMode::Transparent),
+        );
         let overlay = TableOverlay {
             table: table_id,
             root,
             header,
+            filter,
             body,
         };
         self.table_overlays.insert(table_id, overlay);
@@ -987,6 +1150,12 @@ impl Document {
         fields.insert("title".to_string(), Value::Text(column.title().to_string()));
         fields.insert("width".to_string(), Value::Float(f64::from(column.width())));
         fields.insert("sortable".to_string(), Value::Bool(column.sortable()));
+        fields.insert("editable".to_string(), Value::Bool(column.editable()));
+        fields.insert("read_only".to_string(), Value::Bool(!column.editable()));
+        fields.insert(
+            "filterable".to_string(),
+            Value::Bool(column.filter().is_some()),
+        );
         fields.insert("index".to_string(), Value::Int(index as i64));
         let mut bindings = BTreeMap::new();
         bindings.insert(
@@ -997,6 +1166,14 @@ impl Document {
             "column_index".to_string(),
             ScopeBinding::Literal(Value::Int(index as i64)),
         );
+        bindings
+    }
+
+    fn table_filter_bindings(column: &TableColumn, index: usize) -> BTreeMap<String, ScopeBinding> {
+        let mut bindings = Self::table_column_bindings(column, index);
+        if let Some(filter) = column.filter() {
+            bindings.insert("filter".to_string(), ScopeBinding::Path(filter.clone()));
+        }
         bindings
     }
 
@@ -1051,7 +1228,12 @@ impl Document {
         root
     }
 
-    pub fn spawn_table_row(&mut self, table_id: NodeId, row_index: usize) -> NodeId {
+    pub fn spawn_table_row(
+        &mut self,
+        table_id: NodeId,
+        row_index: usize,
+        row_selectable: bool,
+    ) -> NodeId {
         let overlay = self
             .table_overlay(table_id)
             .expect("the table overlay is initialized");
@@ -1072,7 +1254,11 @@ impl Document {
             row_index,
         );
         let template = table.row_template().clone();
-        let node = Self::table_root_node(template.node.clone(), &scope, Role::Row);
+        let mut node = Self::table_root_node(template.node.clone(), &scope, Role::Row);
+        if row_selectable {
+            node.set_focusable(true);
+            node.style_mut().pointer = true;
+        }
         let root = self.insert_silent(overlay.body(), node);
         for child in &template.children {
             self.instantiate_template(root, child, &scope);
@@ -1104,9 +1290,12 @@ impl Document {
             bindings,
         );
         let template = table.cell_template().clone();
+        let interactive = table.selectable()
+            || table.row_selectable()
+            || table.columns().iter().any(TableColumn::editable);
         let mut node = Self::table_root_node(template.node.clone(), &scope, Role::Cell);
-        node.set_focusable(table.selectable());
-        if table.selectable() {
+        node.set_focusable(interactive);
+        if interactive {
             node.style_mut().pointer = true;
         }
         let root = self.insert_silent(row_root, node);
@@ -1114,6 +1303,19 @@ impl Document {
             self.instantiate_template(root, child, &scope);
         }
         root
+    }
+
+    pub fn spawn_table_editor(&mut self, cell: NodeId, style: Style) -> NodeId {
+        let scope = self
+            .node(cell)
+            .scope()
+            .cloned()
+            .expect("a table cell carries a scope");
+        let mut node = Node::new_text(None, Template::parse("{value}")).with_style(style);
+        node.set_role(Role::TextInput);
+        node.set_focusable(true);
+        node.set_scope(Some(scope));
+        self.insert_silent(cell, node)
     }
 
     pub fn rebind_table_header_cell(
@@ -1129,6 +1331,57 @@ impl Document {
             .clone();
         let column = &table.columns()[column_index];
         let bindings = Self::table_header_bindings(column, column_index);
+        let parent = self.node(table_id).scope().cloned();
+        let ids = self.subtree(cell_root);
+        for id in &ids {
+            if let Some(scope) = self.nodes[*id].scope().cloned() {
+                let scope = scope.rebind_table_props(table_id.as_u64(), parent.as_ref(), &bindings);
+                self.nodes[*id].set_scope(Some(scope));
+            }
+        }
+        ids
+    }
+
+    pub fn spawn_table_filter_cell(&mut self, table_id: NodeId, column_index: usize) -> NodeId {
+        let overlay = self
+            .table_overlay(table_id)
+            .expect("the table overlay is initialized");
+        let table = self
+            .node(table_id)
+            .list_table()
+            .expect("the node is a table")
+            .clone();
+        let column = &table.columns()[column_index];
+        let bindings = Self::table_filter_bindings(column, column_index);
+        let scope = Scope::table_props(
+            self.node(table_id).scope().cloned(),
+            table_id.as_u64(),
+            bindings,
+        );
+        let template = table.filter_template().clone();
+        let mut node = Self::table_root_node(template.node.clone(), &scope, Role::SearchInput);
+        node.set_focusable(true);
+        node.style_mut().pointer = true;
+        let root = self.insert_silent(overlay.filter(), node);
+        for child in &template.children {
+            self.instantiate_template(root, child, &scope);
+        }
+        root
+    }
+
+    pub fn rebind_table_filter_cell(
+        &mut self,
+        table_id: NodeId,
+        cell_root: NodeId,
+        column_index: usize,
+    ) -> Vec<NodeId> {
+        let table = self
+            .node(table_id)
+            .list_table()
+            .expect("the node is a table")
+            .clone();
+        let column = &table.columns()[column_index];
+        let bindings = Self::table_filter_bindings(column, column_index);
         let parent = self.node(table_id).scope().cloned();
         let ids = self.subtree(cell_root);
         for id in &ids {
@@ -1278,6 +1531,29 @@ impl Document {
         height: f32,
     ) -> bool {
         self.place_table_absolute(header, left, top, width, height, None)
+    }
+
+    pub fn place_table_filter_row(
+        &mut self,
+        filter: NodeId,
+        left: f32,
+        top: f32,
+        width: f32,
+        height: f32,
+    ) -> bool {
+        self.place_table_absolute(filter, left, top, width, height, None)
+    }
+
+    pub fn place_table_filter_cell(
+        &mut self,
+        cell: NodeId,
+        left: f32,
+        top: f32,
+        width: f32,
+        height: f32,
+        frozen: bool,
+    ) -> bool {
+        self.place_table_absolute(cell, left, top, width, height, Some(frozen))
     }
 
     pub fn place_table_body(

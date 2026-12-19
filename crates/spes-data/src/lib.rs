@@ -15,7 +15,8 @@ pub use document::{
 pub use path::{Path, Segment};
 pub use rich::{RichText, RichTextSpan};
 pub use scope::{
-    Scope, ScopeBinding, concrete_path, path_dependencies, resolve_path, resolve_value,
+    Scope, ScopeBinding, TreeItemScope, concrete_path, path_dependencies, resolve_path,
+    resolve_value,
 };
 pub use store::Store;
 pub use template::Template;

@@ -1153,7 +1153,7 @@ impl<A: Application> Runtime<A> {
     }
 
     fn request_paste(&mut self, id: ViewId) {
-        if !self.views.contains_key(&id) || !self.application.ui(id).is_editing() {
+        if !self.views.contains_key(&id) || !self.application.ui(id).is_clipboard_active() {
             return;
         }
         let request = self.context.clipboard().read(
@@ -1191,7 +1191,7 @@ impl<A: Application> Runtime<A> {
         if event.state == ElementState::Pressed
             && (modifiers.control_key() || modifiers.super_key())
             && !modifiers.alt_key()
-            && self.application.ui(id).is_editing()
+            && self.application.ui(id).is_clipboard_active()
             && let WinitKey::Character(character) = &event.logical_key
         {
             match character.to_ascii_lowercase().as_str() {

@@ -419,7 +419,7 @@ fn annotate(nodes: &mut [SemanticsNode]) {
         .map(|(position, node)| (node.id, position))
         .collect();
     for position in 0..nodes.len() {
-        if nodes[position].role == Role::TreeItem {
+        if nodes[position].role == Role::TreeItem && nodes[position].level.is_none() {
             let mut level = 0u32;
             let mut parent = nodes[position].parent;
             while let Some(id) = parent {
@@ -459,10 +459,14 @@ fn annotate(nodes: &mut [SemanticsNode]) {
         }
     }
     for (position, size) in sizes {
-        nodes[position].size_of_set = Some(size);
+        if nodes[position].size_of_set.is_none() {
+            nodes[position].size_of_set = Some(size);
+        }
     }
     for (position, item_position) in positions {
-        nodes[position].position_in_set = Some(item_position);
+        if nodes[position].position_in_set.is_none() {
+            nodes[position].position_in_set = Some(item_position);
+        }
     }
     let mut row_updates: Vec<(usize, u32)> = Vec::new();
     let mut cell_updates: Vec<(usize, u32, u32)> = Vec::new();
@@ -1125,24 +1129,12 @@ impl Builder<'_> {
         } else {
             Vec::new()
         };
-        let (row_index, column_index, row_count, column_count) = if let Some(spec) = node.table() {
-            let source = node.list_source().unwrap();
-            let source = resolve_path(source, node.scope());
-            let rows = self.store.expect(&source).as_list().len() as u32;
-            (
-                value.row_index,
-                value.column_index,
-                Some(rows + 1),
-                Some(spec.columns().len() as u32),
-            )
-        } else {
-            (
-                value.row_index,
-                value.column_index,
-                value.row_count,
-                value.column_count,
-            )
-        };
+        let (row_index, column_index, row_count, column_count) = (
+            value.row_index,
+            value.column_index,
+            value.row_count,
+            value.column_count,
+        );
         self.nodes.push(SemanticsNode {
             id: self_id,
             parent,
@@ -1177,9 +1169,9 @@ impl Builder<'_> {
             orientation,
             multiselectable: value.multiselectable,
             selectable,
-            position_in_set: None,
-            size_of_set: None,
-            level: None,
+            position_in_set: value.position_in_set,
+            size_of_set: value.size_of_set,
+            level: value.level,
             row_index,
             column_index,
             row_count,

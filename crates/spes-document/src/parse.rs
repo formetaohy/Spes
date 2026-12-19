@@ -8,7 +8,7 @@ use crate::machine::Machine;
 use crate::menu::parse_menu;
 use crate::node::{
     Binding, Node, NodeId, NodeKind, NodeRelations, NodeTemplate, TableColumn, TableSpec,
-    TableTemplates, TextSpan,
+    TableSpecBuilder, TableTemplates, TextSpan, TreeSpec,
 };
 use crate::popover::{PopoverPlacement, PopoverSpec};
 use crate::query::SizeQuery;
@@ -369,6 +369,14 @@ struct ParsedNode {
     children: Vec<ParsedNode>,
 }
 
+struct ListBase {
+    node: Node,
+    children: Vec<ParsedNode>,
+    source: Path,
+    extent: Option<f32>,
+    key: Option<String>,
+}
+
 #[derive(Clone)]
 enum Naming {
     Keep,
@@ -415,169 +423,18 @@ impl Expander<'_> {
                     .expect("item_key is a string field name")
                     .to_string()
             });
-            if let Some(table_config) = table.get("table") {
-                assert!(
-                    !table.contains_key("columns"),
-                    "a table declares its columns inside the table section"
-                );
-                assert!(
-                    children.is_empty(),
-                    "a table declares table_header, table_row and table_cell templates instead of children"
-                );
-                let extent = extent.expect("a virtualized table requires item_extent");
-                let config = table_config
-                    .as_table()
-                    .expect("the table section is a table");
-                for config_key in config.keys() {
-                    assert!(
-                        matches!(
-                            config_key.as_str(),
-                            "columns"
-                                | "header_height"
-                                | "frozen_columns"
-                                | "selectable"
-                                | "column_width"
-                        ),
-                        "unknown table property {config_key:?}"
-                    );
-                }
-                let default_width = config
-                    .get("column_width")
-                    .map(|value| parse_number(&Value::from_toml(value.clone())))
-                    .unwrap_or(160.0);
-                assert!(
-                    default_width > 0.0 && default_width.is_finite(),
-                    "a table column width is positive and finite"
-                );
-                let Toml::Array(column_items) =
-                    config.get("columns").expect("a table declares its columns")
-                else {
-                    panic!("table columns is an array of column tables");
-                };
-                assert!(
-                    !column_items.is_empty(),
-                    "a table declares at least one column"
-                );
-                let columns: Vec<TableColumn> = column_items
-                    .iter()
-                    .map(|item| {
-                        let column = item.as_table().expect("a table column is a table");
-                        for column_key in column.keys() {
-                            assert!(
-                                matches!(
-                                    column_key.as_str(),
-                                    "field" | "title" | "width" | "sortable"
-                                ),
-                                "unknown table column property {column_key:?}"
-                            );
-                        }
-                        let field = column
-                            .get("field")
-                            .expect("a table column names its field")
-                            .as_str()
-                            .expect("a table column field is a string")
-                            .to_string();
-                        let title = column
-                            .get("title")
-                            .map(|value| {
-                                value
-                                    .as_str()
-                                    .expect("a table column title is a string")
-                                    .to_string()
-                            })
-                            .unwrap_or_else(|| field.clone());
-                        let width = column
-                            .get("width")
-                            .map(|value| parse_number(&Value::from_toml(value.clone())))
-                            .unwrap_or(default_width);
-                        let sortable = column
-                            .get("sortable")
-                            .map(|value| value.as_bool().expect("column sortable is a bool"))
-                            .unwrap_or(false);
-                        TableColumn::new(field, title, width, sortable)
-                    })
-                    .collect();
-                let header_height = config
-                    .get("header_height")
-                    .map(|value| parse_number(&Value::from_toml(value.clone())))
-                    .unwrap_or(extent);
-                let frozen_columns = config
-                    .get("frozen_columns")
-                    .map(|value| {
-                        let frozen = value.as_integer().expect("frozen_columns is an integer");
-                        assert!(frozen >= 0, "frozen_columns is non-negative");
-                        usize::try_from(frozen).expect("frozen_columns fits in usize")
-                    })
-                    .unwrap_or(0);
-                let selectable = config
-                    .get("selectable")
-                    .map(|value| value.as_bool().expect("table selectable is a bool"))
-                    .unwrap_or(true);
-                let default_header = || NodeTemplate {
-                    node: Node::new_text(None, Template::parse("{column.title}")),
-                    children: Vec::new(),
-                };
-                let default_row = || NodeTemplate {
-                    node: Node::new_container(None),
-                    children: Vec::new(),
-                };
-                let default_cell = || NodeTemplate {
-                    node: Node::new_text(None, Template::parse("{value}")),
-                    children: Vec::new(),
-                };
-                let header = match table.get("table_header") {
-                    Some(value) => {
-                        self.template_from_toml(value, "table_header", scope, slots, stack)
-                    }
-                    None => default_header(),
-                };
-                let row = match table.get("table_row") {
-                    Some(value) => self.template_from_toml(value, "table_row", scope, slots, stack),
-                    None => default_row(),
-                };
-                let cell = match table.get("table_cell") {
-                    Some(value) => {
-                        self.template_from_toml(value, "table_cell", scope, slots, stack)
-                    }
-                    None => default_cell(),
-                };
-                assert_eq!(
-                    row.node.kind(),
-                    NodeKind::Container,
-                    "a table row template is a container node"
-                );
-                let spec = TableSpec::new(
-                    columns,
-                    TableTemplates::new(header, row, cell),
-                    header_height,
-                    extent,
-                    frozen_columns,
-                    selectable,
-                );
-                let node = node.with_table(source, extent, key, spec);
-                let style = node.style();
-                assert_eq!(
-                    style.overflow,
-                    Overflow::Scroll,
-                    "a table is a scroll container"
-                );
-                assert_eq!(style.display, Display::Flex, "a table uses flex layout");
-                assert_eq!(
-                    style.direction,
-                    Direction::Column,
-                    "a table scrolls vertically"
-                );
-                assert_eq!(
-                    style.justify,
-                    Justify::Start,
-                    "a table starts its content at the origin"
-                );
-                assert_eq!(style.align, Align::Stretch, "a table stretches its content");
-                assert_eq!(style.gap, 0.0, "a table has no gap between children");
-                assert_eq!(style.padding, Edges::ZERO, "a table uses no outer padding");
-                return ParsedNode {
+            if table.contains_key("tree") || table.contains_key("table") {
+                let base = ListBase {
                     node,
-                    children: vec![],
+                    children,
+                    source,
+                    extent,
+                    key,
+                };
+                return if table.contains_key("tree") {
+                    self.tree_for_each(table, base, scope, slots, stack)
+                } else {
+                    self.table_for_each(table, base, scope, slots, stack)
                 };
             }
             let columns = table.get("columns").map(|value| {
@@ -636,10 +493,12 @@ impl Expander<'_> {
                 "item_extent requires for_each"
             );
             assert!(!table.contains_key("table"), "table requires for_each");
+            assert!(!table.contains_key("tree"), "tree requires for_each");
             assert!(
                 !table.contains_key("table_header")
                     && !table.contains_key("table_row")
-                    && !table.contains_key("table_cell"),
+                    && !table.contains_key("table_cell")
+                    && !table.contains_key("table_filter"),
                 "table templates require a table"
             );
             assert!(!table.contains_key("columns"), "columns requires for_each");
@@ -648,6 +507,338 @@ impl Expander<'_> {
                 "item_key requires for_each"
             );
             ParsedNode { node, children }
+        }
+    }
+
+    fn tree_for_each(
+        &self,
+        table: &Table,
+        base: ListBase,
+        scope: Option<&Scope>,
+        slots: Option<&HashMap<String, Vec<ParsedNode>>>,
+        stack: &mut Vec<String>,
+    ) -> ParsedNode {
+        let ListBase {
+            node,
+            children,
+            source,
+            extent,
+            key,
+        } = base;
+        let tree_config = table.get("tree").expect("the tree section exists");
+        assert_eq!(
+            children.len(),
+            1,
+            "a for_each tree declares exactly one item template child"
+        );
+        let child = children
+            .into_iter()
+            .next()
+            .expect("the tree template child exists");
+        let extent = extent.expect("a virtualized tree requires item_extent");
+        assert!(
+            !table.contains_key("table"),
+            "a for_each list declares either a table or a tree"
+        );
+        assert!(
+            !table.contains_key("columns"),
+            "a tree does not declare grid columns"
+        );
+        assert!(
+            !table.contains_key("reorderable"),
+            "a tree does not declare reorderable"
+        );
+        let config = tree_config.as_table().expect("the tree section is a table");
+        for config_key in config.keys() {
+            assert!(
+                matches!(
+                    config_key.as_str(),
+                    "children" | "indent" | "default_expanded"
+                ),
+                "unknown tree property {config_key:?}"
+            );
+        }
+        let children_field = config
+            .get("children")
+            .expect("a tree names its child list field")
+            .as_str()
+            .expect("the tree children field is a string")
+            .to_string();
+        let indent = config
+            .get("indent")
+            .map(|value| parse_number(&Value::from_toml(value.clone())))
+            .unwrap_or(16.0);
+        let default_expanded = config
+            .get("default_expanded")
+            .map(|value| value.as_bool().expect("default_expanded is a bool"))
+            .unwrap_or(true);
+        let template = into_template(child);
+        let spec = TreeSpec::new(children_field, indent, default_expanded);
+        let node = node.with_tree(source, extent, key, spec, template);
+        let style = node.style();
+        assert_eq!(
+            style.overflow,
+            Overflow::Scroll,
+            "a tree is a scroll container"
+        );
+        assert_eq!(style.display, Display::Flex, "a tree uses flex layout");
+        assert_eq!(
+            style.direction,
+            Direction::Column,
+            "a tree scrolls vertically"
+        );
+        assert_eq!(
+            style.justify,
+            Justify::Start,
+            "a tree starts its content at the origin"
+        );
+        assert_eq!(style.align, Align::Stretch, "a tree stretches its rows");
+        assert_eq!(style.gap, 0.0, "a tree has no gap between rows");
+        assert_eq!(style.padding, Edges::ZERO, "a tree uses no outer padding");
+        let _ = (scope, slots, stack);
+        ParsedNode {
+            node,
+            children: vec![],
+        }
+    }
+
+    fn table_for_each(
+        &self,
+        table: &Table,
+        base: ListBase,
+        scope: Option<&Scope>,
+        slots: Option<&HashMap<String, Vec<ParsedNode>>>,
+        stack: &mut Vec<String>,
+    ) -> ParsedNode {
+        let ListBase {
+            node,
+            children,
+            source,
+            extent,
+            key,
+        } = base;
+        let table_config = table.get("table").expect("the table section exists");
+        assert!(
+            !table.contains_key("columns"),
+            "a table declares its columns inside the table section"
+        );
+        assert!(
+            children.is_empty(),
+            "a table declares table_header, table_row and table_cell templates instead of children"
+        );
+        let extent = extent.expect("a virtualized table requires item_extent");
+        let config = table_config
+            .as_table()
+            .expect("the table section is a table");
+        for config_key in config.keys() {
+            assert!(
+                matches!(
+                    config_key.as_str(),
+                    "columns"
+                        | "header_height"
+                        | "frozen_columns"
+                        | "selectable"
+                        | "column_width"
+                        | "filter_height"
+                        | "resizable_columns"
+                        | "reorderable_columns"
+                        | "row_selectable"
+                ),
+                "unknown table property {config_key:?}"
+            );
+        }
+        let default_width = config
+            .get("column_width")
+            .map(|value| parse_number(&Value::from_toml(value.clone())))
+            .unwrap_or(160.0);
+        assert!(
+            default_width > 0.0 && default_width.is_finite(),
+            "a table column width is positive and finite"
+        );
+        let Toml::Array(column_items) =
+            config.get("columns").expect("a table declares its columns")
+        else {
+            panic!("table columns is an array of column tables");
+        };
+        assert!(
+            !column_items.is_empty(),
+            "a table declares at least one column"
+        );
+        let columns: Vec<TableColumn> = column_items
+            .iter()
+            .map(|item| {
+                let column = item.as_table().expect("a table column is a table");
+                for column_key in column.keys() {
+                    assert!(
+                        matches!(
+                            column_key.as_str(),
+                            "field"
+                                | "title"
+                                | "width"
+                                | "min_width"
+                                | "max_width"
+                                | "sortable"
+                                | "editable"
+                                | "filter"
+                                | "validate"
+                        ),
+                        "unknown table column property {column_key:?}"
+                    );
+                }
+                let field = column
+                    .get("field")
+                    .expect("a table column names its field")
+                    .as_str()
+                    .expect("a table column field is a string")
+                    .to_string();
+                let title = column
+                    .get("title")
+                    .map(|value| {
+                        value
+                            .as_str()
+                            .expect("a table column title is a string")
+                            .to_string()
+                    })
+                    .unwrap_or_else(|| field.clone());
+                let width = column
+                    .get("width")
+                    .map(|value| parse_number(&Value::from_toml(value.clone())))
+                    .unwrap_or(default_width);
+                let min_width = column
+                    .get("min_width")
+                    .map(|value| parse_number(&Value::from_toml(value.clone())))
+                    .unwrap_or_else(|| width.clamp(1.0, 32.0));
+                let max_width = column
+                    .get("max_width")
+                    .map(|value| parse_number(&Value::from_toml(value.clone())));
+                let sortable = column
+                    .get("sortable")
+                    .map(|value| value.as_bool().expect("column sortable is a bool"))
+                    .unwrap_or(false);
+                let editable = column
+                    .get("editable")
+                    .map(|value| value.as_bool().expect("column editable is a bool"))
+                    .unwrap_or(false);
+                let filter = column.get("filter").map(|value| {
+                    Path::parse(value.as_str().expect("a column filter names a data path"))
+                });
+                let validation = column
+                    .get("validate")
+                    .map(|value| Validation::parse(&Value::from_toml(value.clone())));
+                TableColumn::new(field, title, width, sortable)
+                    .with_width_limits(min_width, max_width)
+                    .with_editable(editable)
+                    .with_filter(filter)
+                    .with_validation(validation)
+            })
+            .collect();
+        let header_height = config
+            .get("header_height")
+            .map(|value| parse_number(&Value::from_toml(value.clone())))
+            .unwrap_or(extent);
+        let filter_height = config
+            .get("filter_height")
+            .map(|value| parse_number(&Value::from_toml(value.clone())))
+            .unwrap_or(header_height);
+        let frozen_columns = config
+            .get("frozen_columns")
+            .map(|value| {
+                let frozen = value.as_integer().expect("frozen_columns is an integer");
+                assert!(frozen >= 0, "frozen_columns is non-negative");
+                usize::try_from(frozen).expect("frozen_columns fits in usize")
+            })
+            .unwrap_or(0);
+        let selectable = config
+            .get("selectable")
+            .map(|value| value.as_bool().expect("table selectable is a bool"))
+            .unwrap_or(true);
+        let resizable_columns = config
+            .get("resizable_columns")
+            .map(|value| value.as_bool().expect("resizable_columns is a bool"))
+            .unwrap_or(true);
+        let reorderable_columns = config
+            .get("reorderable_columns")
+            .map(|value| value.as_bool().expect("reorderable_columns is a bool"))
+            .unwrap_or(true);
+        let row_selectable = config
+            .get("row_selectable")
+            .map(|value| value.as_bool().expect("row_selectable is a bool"))
+            .unwrap_or(false);
+        let default_header = || NodeTemplate {
+            node: Node::new_text(None, Template::parse("{column.title}")),
+            children: Vec::new(),
+        };
+        let default_row = || NodeTemplate {
+            node: Node::new_container(None),
+            children: Vec::new(),
+        };
+        let default_cell = || NodeTemplate {
+            node: Node::new_text(None, Template::parse("{value}")),
+            children: Vec::new(),
+        };
+        let default_filter = || NodeTemplate {
+            node: Node::new_text(None, Template::parse("{filter}"))
+                .with_role(Some(Role::SearchInput)),
+            children: Vec::new(),
+        };
+        let header = match table.get("table_header") {
+            Some(value) => self.template_from_toml(value, "table_header", scope, slots, stack),
+            None => default_header(),
+        };
+        let row = match table.get("table_row") {
+            Some(value) => self.template_from_toml(value, "table_row", scope, slots, stack),
+            None => default_row(),
+        };
+        let cell = match table.get("table_cell") {
+            Some(value) => self.template_from_toml(value, "table_cell", scope, slots, stack),
+            None => default_cell(),
+        };
+        let filter = match table.get("table_filter") {
+            Some(value) => self.template_from_toml(value, "table_filter", scope, slots, stack),
+            None => default_filter(),
+        };
+        assert_eq!(
+            row.node.kind(),
+            NodeKind::Container,
+            "a table row template is a container node"
+        );
+        let spec = TableSpec::new(TableSpecBuilder {
+            columns,
+            templates: TableTemplates::new(header, row, cell),
+            filter,
+            header_height,
+            row_extent: extent,
+            frozen_columns,
+            selectable,
+            resizable_columns,
+            reorderable_columns,
+            row_selectable,
+            filter_height,
+        });
+        let node = node.with_table(source, extent, key, spec);
+        let style = node.style();
+        assert_eq!(
+            style.overflow,
+            Overflow::Scroll,
+            "a table is a scroll container"
+        );
+        assert_eq!(style.display, Display::Flex, "a table uses flex layout");
+        assert_eq!(
+            style.direction,
+            Direction::Column,
+            "a table scrolls vertically"
+        );
+        assert_eq!(
+            style.justify,
+            Justify::Start,
+            "a table starts its content at the origin"
+        );
+        assert_eq!(style.align, Align::Stretch, "a table stretches its content");
+        assert_eq!(style.gap, 0.0, "a table has no gap between children");
+        assert_eq!(style.padding, Edges::ZERO, "a table uses no outer padding");
+        ParsedNode {
+            node,
+            children: vec![],
         }
     }
 
@@ -969,6 +1160,8 @@ const NODE_KEYS: &[&str] = &[
     "table_header",
     "table_row",
     "table_cell",
+    "table_filter",
+    "tree",
     "on_click",
     "on_drop",
     "on_reorder",
@@ -1138,8 +1331,8 @@ fn parse_node(table: &Table, scope: Option<&Scope>, name: Option<String>) -> Nod
         .unwrap_or(false);
     let read_only = table
         .get("read_only")
-        .map(|value| value.as_bool().expect("read_only is a bool"))
-        .unwrap_or(false);
+        .map(Binding::parse_toml)
+        .unwrap_or(Binding::Literal(Value::Bool(false)));
     let live = match table.get("live") {
         None => LiveRegion::Off,
         Some(value) => match value.as_str().expect("live is a string") {
@@ -1232,7 +1425,7 @@ fn parse_node(table: &Table, scope: Option<&Scope>, name: Option<String>) -> Nod
         .with_multiselectable(multiselectable)
         .with_sort(sort)
         .with_required(required)
-        .with_read_only(read_only)
+        .with_read_only_binding(read_only)
         .with_live(live)
         .with_animation(animation)
         .with_on_click(on_click)
@@ -1420,9 +1613,10 @@ fn parse_node_style(table: &Table) -> StyleLayer {
             | "step" | "jump" | "on_change" | "multiselectable" | "sort" | "required"
             | "read_only" | "live" | "animation" | "states" | "variants" | "transition"
             | "children" | "for_each" | "item_extent" | "columns" | "item_key" | "table"
-            | "table_header" | "table_row" | "table_cell" | "on_click" | "on_drop"
-            | "on_reorder" | "reorderable" | "window_action" | "drop_target" | "modal"
-            | "drag_source" | "popover" | "keys" | "menu" | "context_menu" => {}
+            | "table_header" | "table_row" | "table_cell" | "table_filter" | "tree"
+            | "on_click" | "on_drop" | "on_reorder" | "reorderable" | "window_action"
+            | "drop_target" | "modal" | "drag_source" | "popover" | "keys" | "menu"
+            | "context_menu" => {}
             _ => parse_style_entry(&mut layer, key, value, is_style_property),
         }
     }

@@ -47,7 +47,9 @@ impl Ui {
                     }
                 }
                 Command::Paste => {
-                    if self.focused.is_some_and(|id| self.is_editable_enabled(id)) {
+                    if self.focused.is_some_and(|id| {
+                        self.is_editable_enabled(id) || self.table_cell_focus(id).is_some()
+                    }) {
                         self.events.push(UiEvent::PasteRequested);
                         true
                     } else {
@@ -163,6 +165,13 @@ impl Ui {
             return self.sort_event_with(resources, id);
         }
         if self.table_cell_select_with(resources, id, modifiers) {
+            self.invoke_click_action_with(resources, id);
+            return UiEvent::Click(id);
+        }
+        if self
+            .table_row_select_with(resources, id, modifiers)
+            .is_some()
+        {
             self.invoke_click_action_with(resources, id);
             return UiEvent::Click(id);
         }
@@ -395,8 +404,27 @@ impl Ui {
             return self.key_rich_editable(resources, id, input);
         }
         match &input.key {
-            Key::Named(NamedKey::Tab) => EditableOutcome::Unhandled,
+            Key::Named(NamedKey::Tab) => {
+                if self
+                    .table_edit
+                    .as_ref()
+                    .is_some_and(|edit| edit.editor == id)
+                {
+                    self.end_table_edit_with(resources, true);
+                }
+                EditableOutcome::Unhandled
+            }
             Key::Named(NamedKey::Escape) => {
+                if self
+                    .table_edit
+                    .as_ref()
+                    .is_some_and(|edit| edit.editor == id)
+                {
+                    let cell = self.end_table_edit_with(resources, true);
+                    return EditableOutcome::Consumed(
+                        cell.map(|cell| UiEvent::FocusChanged(Some(cell))),
+                    );
+                }
                 let has_preedit = self
                     .editors
                     .get(&id)
@@ -421,6 +449,16 @@ impl Ui {
             }
             Key::Named(NamedKey::Enter) => {
                 if !self.is_multiline_node(id) {
+                    if self
+                        .table_edit
+                        .as_ref()
+                        .is_some_and(|edit| edit.editor == id)
+                    {
+                        let cell = self.end_table_edit_with(resources, true);
+                        return EditableOutcome::Consumed(
+                            cell.map(|cell| UiEvent::FocusChanged(Some(cell))),
+                        );
+                    }
                     return EditableOutcome::Consumed(None);
                 }
                 self.cancel_preedit_for(Some(id));

@@ -2708,4 +2708,103 @@ mod tests {
             } if *node == list
         )));
     }
+
+    #[test]
+    fn virtual_tree_accessibility_exposes_levels_expansion_and_updates() {
+        let mut ui = Ui::from_toml(
+            r##"
+            [data]
+            nodes = [
+                { id = 1, name = "Root", children = [
+                    { id = 2, name = "First" },
+                    { id = 3, name = "Second" },
+                ] },
+                { id = 4, name = "Other" },
+            ]
+
+            [ui]
+            width = 240
+            height = 180
+
+            [[ui.children]]
+            name = "tree"
+            for_each = "nodes"
+            item_extent = 28
+            item_key = "id"
+            overflow = "scroll"
+            direction = "column"
+            width = 240
+            height = 140
+            tree = { children = "children", indent = 14, default_expanded = true }
+
+            [[ui.children.children]]
+            role = "tree_item"
+
+            [[ui.children.children.children]]
+            text = "{item.name}"
+            "##,
+            Size::new(240.0, 180.0),
+        );
+        let semantics = ui.semantics();
+        let tree_id = ui.document().find("tree").unwrap();
+        let root = semantics
+            .nodes
+            .iter()
+            .find(|node| node.role == Role::TreeItem && node.level == Some(0))
+            .and_then(|node| node.id.node())
+            .expect("the tree root item exists");
+        let child = semantics
+            .nodes
+            .iter()
+            .find(|node| node.role == Role::TreeItem && node.level == Some(1))
+            .and_then(|node| node.id.node())
+            .expect("the tree child item exists");
+        let (update, snapshot) = update_tree(None, &semantics, 1.0, true);
+        let tree = find(&update, tree_id);
+        assert_eq!(tree.role(), AccessRole::Tree);
+        let root_node = find(&update, root);
+        assert_eq!(root_node.role(), AccessRole::TreeItem);
+        assert_eq!(root_node.level(), Some(0));
+        assert_eq!(root_node.position_in_set(), Some(0));
+        assert_eq!(root_node.size_of_set(), Some(2));
+        assert_eq!(root_node.is_expanded(), Some(true));
+        assert!(root_node.supports_action(Action::Collapse));
+        let child_node = find(&update, child);
+        assert_eq!(child_node.level(), Some(1));
+        assert_eq!(child_node.position_in_set(), Some(0));
+        assert_eq!(child_node.size_of_set(), Some(2));
+        assert_eq!(child_node.is_expanded(), None);
+        let event = ui
+            .semantic_action(root, SemanticAction::Collapse)
+            .expect("collapsing the tree item emits an event");
+        assert!(matches!(
+            event,
+            spes_ui::UiEvent::ExpandChanged {
+                node,
+                expanded: false
+            } if node == root
+        ));
+        let semantics = ui.semantics();
+        assert!(
+            !semantics
+                .nodes
+                .iter()
+                .any(|node| node.id.node() == Some(child))
+        );
+        let (update, _) = update_tree(Some(&snapshot), &semantics, 1.0, false);
+        let root_node = find(&update, root);
+        assert_eq!(root_node.is_expanded(), Some(false));
+        assert!(root_node.supports_action(Action::Expand));
+        assert_eq!(action(Action::Expand, None), Some(SemanticAction::Expand));
+        let _ = ui.semantic_action(root, SemanticAction::Expand);
+        let semantics = ui.semantics();
+        let (update, _) = update_tree(None, &semantics, 1.0, true);
+        assert_eq!(find(&update, root).is_expanded(), Some(true));
+        assert!(
+            semantics
+                .nodes
+                .iter()
+                .any(|node| node.id.node() == Some(child))
+        );
+    }
 }

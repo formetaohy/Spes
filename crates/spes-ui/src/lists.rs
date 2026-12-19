@@ -385,7 +385,7 @@ pub(crate) struct ListView {
 }
 
 #[derive(Clone, Copy)]
-enum ListAlignment {
+pub(crate) enum ListAlignment {
     Start,
     End,
     Nearest,
@@ -533,6 +533,12 @@ impl Ui {
         for list_id in list_ids {
             if self.document.node(list_id).table().is_some() {
                 let outcome = self.sync_table(resources, list_id);
+                layout_changed |= outcome.layout_changed;
+                scene_changed |= outcome.scene_changed;
+                continue;
+            }
+            if self.document.node(list_id).tree().is_some() {
+                let outcome = self.sync_tree(resources, list_id);
                 layout_changed |= outcome.layout_changed;
                 scene_changed |= outcome.scene_changed;
                 continue;
@@ -872,6 +878,9 @@ impl Ui {
             self.document.contains(list) && self.document.node(list).list_source().is_some(),
             "the scroll target {list:?} is a list container"
         );
+        if self.document.node(list).tree().is_some() {
+            return self.scroll_tree_item_with(resources, list, index, alignment);
+        }
         let source = self
             .document
             .node(list)
@@ -955,7 +964,7 @@ impl Ui {
         true
     }
 
-    fn apply_scroll_offset(&mut self, list_id: NodeId, offset: Point) -> bool {
+    pub(crate) fn apply_scroll_offset(&mut self, list_id: NodeId, offset: Point) -> bool {
         let Some(state) = self.scrolls.get_mut(&list_id) else {
             return false;
         };

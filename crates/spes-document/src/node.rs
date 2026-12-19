@@ -91,6 +91,9 @@ pub struct ResolvedNode {
     pub column_index: Option<u32>,
     pub row_count: Option<u32>,
     pub column_count: Option<u32>,
+    pub level: Option<u32>,
+    pub position_in_set: Option<u32>,
+    pub size_of_set: Option<u32>,
     pub style: Style,
 }
 
@@ -150,7 +153,12 @@ pub struct TableColumn {
     field: String,
     title: String,
     width: f32,
+    min_width: f32,
+    max_width: Option<f32>,
     sortable: bool,
+    editable: bool,
+    filter: Option<Path>,
+    validation: Option<Validation>,
 }
 
 impl TableColumn {
@@ -160,12 +168,56 @@ impl TableColumn {
             width > 0.0 && width.is_finite(),
             "a table column width is a positive finite number"
         );
+        let min_width = width.min(32.0);
         Self {
             field,
             title,
             width,
+            min_width,
+            max_width: None,
             sortable,
+            editable: false,
+            filter: None,
+            validation: None,
         }
+    }
+
+    pub(crate) fn with_width_limits(mut self, min_width: f32, max_width: Option<f32>) -> Self {
+        assert!(
+            min_width > 0.0 && min_width.is_finite(),
+            "a table column minimum width is a positive finite number"
+        );
+        if let Some(max_width) = max_width {
+            assert!(
+                max_width >= min_width && max_width.is_finite(),
+                "a table column maximum width covers its minimum width"
+            );
+        }
+        self.width = min_width.max(self.width);
+        self.min_width = min_width;
+        self.max_width = max_width;
+        self
+    }
+
+    pub(crate) fn with_editable(mut self, editable: bool) -> Self {
+        self.editable = editable;
+        self
+    }
+
+    pub(crate) fn with_filter(mut self, filter: Option<Path>) -> Self {
+        if let Some(filter) = &filter {
+            assert!(
+                !filter.is_empty(),
+                "a filterable table column names a data path"
+            );
+        }
+        self.filter = filter;
+        self
+    }
+
+    pub(crate) fn with_validation(mut self, validation: Option<Validation>) -> Self {
+        self.validation = validation;
+        self
     }
 
     pub fn field(&self) -> &str {
@@ -180,8 +232,28 @@ impl TableColumn {
         self.width
     }
 
+    pub fn min_width(&self) -> f32 {
+        self.min_width
+    }
+
+    pub fn max_width(&self) -> Option<f32> {
+        self.max_width
+    }
+
     pub fn sortable(&self) -> bool {
         self.sortable
+    }
+
+    pub fn editable(&self) -> bool {
+        self.editable
+    }
+
+    pub fn filter(&self) -> Option<&Path> {
+        self.filter.as_ref()
+    }
+
+    pub fn validation(&self) -> Option<&Validation> {
+        self.validation.as_ref()
     }
 }
 
@@ -204,26 +276,55 @@ pub struct TableSpec {
     header: Box<NodeTemplate>,
     row: Box<NodeTemplate>,
     cell: Box<NodeTemplate>,
+    filter: Box<NodeTemplate>,
     header_height: f32,
     row_extent: f32,
     frozen_columns: usize,
     selectable: bool,
+    resizable_columns: bool,
+    reorderable_columns: bool,
+    row_selectable: bool,
+    filter_height: f32,
+}
+
+pub struct TableSpecBuilder {
+    pub columns: Vec<TableColumn>,
+    pub templates: TableTemplates,
+    pub filter: NodeTemplate,
+    pub header_height: f32,
+    pub row_extent: f32,
+    pub frozen_columns: usize,
+    pub selectable: bool,
+    pub resizable_columns: bool,
+    pub reorderable_columns: bool,
+    pub row_selectable: bool,
+    pub filter_height: f32,
 }
 
 impl TableSpec {
-    pub(crate) fn new(
-        columns: Vec<TableColumn>,
-        templates: TableTemplates,
-        header_height: f32,
-        row_extent: f32,
-        frozen_columns: usize,
-        selectable: bool,
-    ) -> Self {
+    pub(crate) fn new(builder: TableSpecBuilder) -> Self {
+        let TableSpecBuilder {
+            columns,
+            templates,
+            filter,
+            header_height,
+            row_extent,
+            frozen_columns,
+            selectable,
+            resizable_columns,
+            reorderable_columns,
+            row_selectable,
+            filter_height,
+        } = builder;
         let TableTemplates { header, row, cell } = templates;
         assert!(!columns.is_empty(), "a table declares at least one column");
         assert!(
             header_height > 0.0 && header_height.is_finite(),
             "a table header height is positive and finite"
+        );
+        assert!(
+            filter_height > 0.0 && filter_height.is_finite(),
+            "a table filter height is positive and finite"
         );
         assert!(
             row_extent > 0.0 && row_extent.is_finite(),
@@ -238,10 +339,15 @@ impl TableSpec {
             header: Box::new(header),
             row: Box::new(row),
             cell: Box::new(cell),
+            filter: Box::new(filter),
             header_height,
             row_extent,
             frozen_columns,
             selectable,
+            resizable_columns,
+            reorderable_columns,
+            row_selectable,
+            filter_height,
         }
     }
 
@@ -265,6 +371,26 @@ impl TableSpec {
         self.selectable
     }
 
+    pub fn resizable_columns(&self) -> bool {
+        self.resizable_columns
+    }
+
+    pub fn reorderable_columns(&self) -> bool {
+        self.reorderable_columns
+    }
+
+    pub fn row_selectable(&self) -> bool {
+        self.row_selectable
+    }
+
+    pub fn filter_height(&self) -> f32 {
+        self.filter_height
+    }
+
+    pub fn filterable(&self) -> bool {
+        self.columns.iter().any(|column| column.filter().is_some())
+    }
+
     pub(crate) fn header_template(&self) -> &NodeTemplate {
         &self.header
     }
@@ -276,6 +402,47 @@ impl TableSpec {
     pub(crate) fn cell_template(&self) -> &NodeTemplate {
         &self.cell
     }
+
+    pub(crate) fn filter_template(&self) -> &NodeTemplate {
+        &self.filter
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct TreeSpec {
+    children: String,
+    indent: f32,
+    default_expanded: bool,
+}
+
+impl TreeSpec {
+    pub(crate) fn new(children: String, indent: f32, default_expanded: bool) -> Self {
+        assert!(
+            !children.is_empty(),
+            "a tree names the field holding its child list"
+        );
+        assert!(
+            indent >= 0.0 && indent.is_finite(),
+            "a tree indentation is a non-negative finite number"
+        );
+        Self {
+            children,
+            indent,
+            default_expanded,
+        }
+    }
+
+    pub fn children(&self) -> &str {
+        &self.children
+    }
+
+    pub fn indent(&self) -> f32 {
+        self.indent
+    }
+
+    pub fn default_expanded(&self) -> bool {
+        self.default_expanded
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -286,6 +453,7 @@ struct ListSpec {
     key: Option<String>,
     template: Option<Box<NodeTemplate>>,
     table: Option<Box<TableSpec>>,
+    tree: Option<Box<TreeSpec>>,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -336,7 +504,7 @@ pub struct Node {
     multiselectable: bool,
     sort: Option<Template>,
     required: bool,
-    read_only: bool,
+    read_only: Binding,
     live: LiveRegion,
     validation: Option<Validation>,
     focusable: bool,
@@ -391,7 +559,7 @@ impl Node {
             multiselectable: false,
             sort: None,
             required: false,
-            read_only: false,
+            read_only: Binding::Literal(Value::Bool(false)),
             live: LiveRegion::Off,
             validation: None,
             focusable: false,
@@ -538,6 +706,11 @@ impl Node {
     }
 
     pub fn with_read_only(mut self, read_only: bool) -> Self {
+        self.read_only = Binding::Literal(Value::Bool(read_only));
+        self
+    }
+
+    pub(crate) fn with_read_only_binding(mut self, read_only: Binding) -> Self {
         self.read_only = read_only;
         self
     }
@@ -645,6 +818,45 @@ impl Node {
             key,
             template: Some(Box::new(template)),
             table: None,
+            tree: None,
+        });
+        self
+    }
+
+    pub(crate) fn with_tree(
+        mut self,
+        source: Path,
+        extent: f32,
+        key: Option<String>,
+        tree: TreeSpec,
+        template: NodeTemplate,
+    ) -> Self {
+        assert!(
+            self.kind == NodeKind::Container,
+            "only a container node can declare a tree"
+        );
+        assert!(
+            extent > 0.0 && extent.is_finite(),
+            "a virtualized tree item extent is a positive finite number"
+        );
+        if let Some(key) = &key {
+            assert!(!key.is_empty(), "a tree item_key names a non-empty field");
+        }
+        if self.role.is_none() {
+            self.role = Some(Role::Tree);
+        }
+        assert!(
+            self.role == Some(Role::Tree),
+            "a tree carries the tree role"
+        );
+        self.list = Some(ListSpec {
+            source,
+            extent: Some(extent),
+            columns: None,
+            key,
+            template: Some(Box::new(template)),
+            table: None,
+            tree: Some(Box::new(tree)),
         });
         self
     }
@@ -681,6 +893,7 @@ impl Node {
             key,
             template: None,
             table: Some(Box::new(table)),
+            tree: None,
         });
         self
     }
@@ -939,6 +1152,23 @@ impl Node {
         self.list.as_ref().and_then(|list| list.table.as_deref())
     }
 
+    pub fn tree(&self) -> Option<&TreeSpec> {
+        self.list.as_ref().and_then(|list| list.tree.as_deref())
+    }
+
+    pub(crate) fn list_tree(&self) -> Option<&TreeSpec> {
+        self.list.as_ref().and_then(|list| list.tree.as_deref())
+    }
+
+    pub fn list_expanded_binding(&self) -> Option<&Binding> {
+        self.list
+            .as_ref()?
+            .template
+            .as_ref()?
+            .node
+            .expanded_binding()
+    }
+
     pub fn on_click(&self) -> Option<&str> {
         self.on_click.as_deref()
     }
@@ -1188,6 +1418,7 @@ impl Node {
             SortDirection::parse(&text)
                 .unwrap_or_else(|| panic!("sort direction {text:?} names a sorted state"))
         });
+        let read_only = self.read_only.resolve_scoped(store, scope).as_bool();
         let validation_error = self.validate(text.as_deref().unwrap_or(""));
         flags.disabled = disabled;
         flags.invalid = validation_error.is_some();
@@ -1212,7 +1443,7 @@ impl Node {
             multiselectable: self.multiselectable,
             sort_direction,
             required: self.required,
-            read_only: self.read_only,
+            read_only,
             live: self.live,
             visible,
             disabled,
@@ -1223,6 +1454,9 @@ impl Node {
             column_index: None,
             row_count: None,
             column_count: None,
+            level: None,
+            position_in_set: None,
+            size_of_set: None,
             style,
         }
     }
@@ -1255,6 +1489,7 @@ impl Node {
         let scope = self.scope.as_ref();
         let mut paths = self.visible.dependencies_scoped(scope);
         paths.extend(self.disabled.dependencies_scoped(scope));
+        paths.extend(self.read_only.dependencies_scoped(scope));
         for binding in [&self.checked, &self.selected, &self.expanded]
             .into_iter()
             .flatten()

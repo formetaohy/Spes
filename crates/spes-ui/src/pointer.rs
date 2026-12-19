@@ -86,6 +86,7 @@ impl Ui {
         self.selection_handles = None;
         self.touch_selection = None;
         self.touch_selection_hold = None;
+        self.table_drag = None;
     }
 
     fn begin_pointer_history(&mut self, pointer: PointerId) {
@@ -531,6 +532,13 @@ impl Ui {
         }
         let next_focus = hit.and_then(|id| self.focus_target(id));
         let old_focused = self.focused;
+        if self
+            .table_edit
+            .as_ref()
+            .is_some_and(|edit| Some(edit.editor) != next_focus)
+        {
+            self.close_table_edit();
+        }
         let cancelled = if old_focused != next_focus {
             self.cancel_preedit_for(old_focused)
         } else {
@@ -581,6 +589,18 @@ impl Ui {
         {
             self.begin_reorder_candidate(event.pointer, event.position, hit);
         }
+        if !is_touch
+            && click_count == 2
+            && let Some(hit) = hit
+            && let Some(meta) = self.tree_nodes.get(&hit).cloned()
+            && meta.has_children
+            && let Some(event) = self.expand_tree_node_with(resources, hit, !meta.expanded)
+        {
+            events.push(event);
+        }
+        if let Some(hit) = hit {
+            self.begin_table_pointer_drag_with(&event, hit);
+        }
         if (old_focused != next_focus || cancelled) && !editor_used {
             self.refresh_editor_scene(resources);
         }
@@ -625,6 +645,10 @@ impl Ui {
             state.position = event.position;
         }
         let mut events = Vec::new();
+
+        if let Some(outcome) = self.table_pointer_moved_with(resources, &event) {
+            return outcome;
+        }
 
         if let Some(drag) = self
             .pointers
@@ -789,6 +813,7 @@ impl Ui {
             return outcome;
         }
         self.cancel_touch_selection_hold(event.pointer);
+        let table_drag_consumed = self.table_drag_finished_with(resources, &event, cancelled);
         let is_touch = event.kind == PointerKind::Touch;
         if self
             .reorder
@@ -939,6 +964,7 @@ impl Ui {
         }
         let moved = magnitude(difference(touch_start, event.position));
         if (!is_touch || has_capture || moved <= TOUCH_SLOP)
+            && !table_drag_consumed
             && let (Some(pressed), Some(touched)) = (old_down, effective)
             && pressed == touched
             && !self.is_slider_writable(pressed)

@@ -215,6 +215,9 @@ impl Ui {
         if !self.document.contains(id) || !is_visible_enabled(self, id) {
             return None;
         }
+        if self.tree_nodes.contains_key(&id) {
+            return self.expand_tree_node_with(resources, id, expanded);
+        }
         self.document.node(id).expanded_binding()?;
         if self
             .resolved
@@ -392,6 +395,9 @@ impl Ui {
             return None;
         }
         let focused = self.focused?;
+        if self.tree_nodes.contains_key(&focused) {
+            return self.virtual_tree_key_with(resources, input);
+        }
         let (collection, container) = self.collection_of(focused)?;
         let items = self.list_items(collection, container);
         if matches!(
