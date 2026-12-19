@@ -1218,7 +1218,7 @@ impl Ui {
             let done;
             {
                 let animation = self.animations.get_mut(&id).expect("the animation exists");
-                if animation.is_driven() {
+                if animation.is_driven() || animation.is_paused_keyframe() {
                     continue;
                 }
                 let before = animation.current();
@@ -1361,9 +1361,7 @@ impl Ui {
         if self.paused {
             return false;
         }
-        self.animations
-            .values()
-            .any(|animation| !animation.is_driven())
+        self.animations.values().any(NodeAnimation::is_animating)
             || !self.layout_animations.is_empty()
             || self.scrolls.values().any(ScrollState::is_active)
             || self.menu_pending()
@@ -1420,8 +1418,12 @@ impl Ui {
         self.update_with(resources);
         let animation_ids: Vec<NodeId> = self.animations.keys().copied().collect();
         let mut changed = false;
+        let mut completed = Vec::new();
         for id in animation_ids {
             let mut animation = self.animations.remove(&id).expect("the animation exists");
+            if let Some(name) = animation.finite_keyframe_name() {
+                completed.push((id, name.to_string()));
+            }
             animation.finish();
             let style = animation.end_style();
             if let Some(resolved) = self.resolved.get_mut(&id) {
@@ -1439,6 +1441,9 @@ impl Ui {
                     }),
                 );
             }
+        }
+        for (id, name) in completed {
+            self.queue_animation_end(id, &name);
         }
         if self.clear_layout_animations() {
             changed = true;
@@ -1489,6 +1494,7 @@ impl Ui {
             specification.is_time_based(),
             "a timeline-driven animation is controlled by its timeline"
         );
+        let finite = specification.total_duration_ms().is_some();
         let Some(resolved) = self.resolved.get(&node) else {
             return false;
         };
@@ -1513,6 +1519,121 @@ impl Ui {
         self.reconcile_layout(resources, false, true);
         self.paint_scene(resources);
         self.generation += 1;
+        if self.reduce_motion && finite {
+            self.queue_animation_end(node, name);
+        }
+        true
+    }
+
+    pub fn pause_animation(&mut self, node: NodeId) -> bool {
+        self.set_animation_paused(node, true)
+    }
+
+    pub fn resume_animation(&mut self, node: NodeId) -> bool {
+        self.set_animation_paused(node, false)
+    }
+
+    fn set_animation_paused(&mut self, node: NodeId, paused: bool) -> bool {
+        let Some(NodeAnimation::Keyframes(animation)) = self.animations.get_mut(&node) else {
+            return false;
+        };
+        animation.set_paused(paused)
+    }
+
+    pub fn animation_paused(&self, node: NodeId) -> Option<bool> {
+        match self.animations.get(&node)? {
+            NodeAnimation::Keyframes(animation) if !animation.is_driven() => {
+                Some(animation.is_paused())
+            }
+            _ => None,
+        }
+    }
+
+    pub fn set_animation_rate(&mut self, node: NodeId, rate: f32) -> bool {
+        assert!(
+            rate.is_finite() && rate > 0.0,
+            "animation playback rate is finite and positive"
+        );
+        let Some(NodeAnimation::Keyframes(animation)) = self.animations.get_mut(&node) else {
+            return false;
+        };
+        animation.set_rate(rate)
+    }
+
+    pub fn animation_rate(&self, node: NodeId) -> Option<f32> {
+        match self.animations.get(&node)? {
+            NodeAnimation::Keyframes(animation) if !animation.is_driven() => Some(animation.rate()),
+            _ => None,
+        }
+    }
+
+    pub fn animation_time(&self, node: NodeId) -> Option<f32> {
+        match self.animations.get(&node)? {
+            NodeAnimation::Keyframes(animation) if !animation.is_driven() => {
+                Some(animation.elapsed_ms())
+            }
+            _ => None,
+        }
+    }
+
+    pub fn seek_animation(&mut self, node: NodeId, elapsed_ms: f32) -> bool {
+        self.with_resources(|ui, resources| ui.seek_animation_with(resources, node, elapsed_ms))
+    }
+
+    fn seek_animation_with(
+        &mut self,
+        resources: &mut UiResources,
+        node: NodeId,
+        elapsed_ms: f32,
+    ) -> bool {
+        assert!(
+            elapsed_ms.is_finite() && elapsed_ms >= 0.0,
+            "animation seek time is finite and non-negative"
+        );
+        self.update_with(resources);
+        let eligible = matches!(
+            self.animations.get(&node),
+            Some(NodeAnimation::Keyframes(animation)) if !animation.is_driven()
+        );
+        if !eligible {
+            return false;
+        }
+        let Some(NodeAnimation::Keyframes(mut animation)) = self.animations.remove(&node) else {
+            unreachable!("the eligible keyframe animation exists");
+        };
+        let name = animation.name().to_string();
+        let before = animation.current();
+        let before_time = animation.elapsed_ms();
+        let completed = animation.seek(elapsed_ms);
+        let moved = animation.elapsed_ms() != before_time;
+        let after = if completed {
+            animation.end_style()
+        } else {
+            animation.current()
+        };
+        if !moved && !completed {
+            self.animations
+                .insert(node, NodeAnimation::Keyframes(animation));
+            return false;
+        }
+        if completed {
+            self.queue_animation_end(node, &name);
+        } else {
+            self.animations
+                .insert(node, NodeAnimation::Keyframes(animation));
+        }
+        let visual_changed = before != after;
+        if visual_changed {
+            if let Some(resolved) = self.resolved.get_mut(&node) {
+                after.apply(&mut resolved.style);
+                self.scene_painter.invalidate(node);
+            }
+            self.layout.update_node(&self.resolved, node, false);
+            self.mark_containing_list(node);
+            self.reconcile_layout(resources, false, true);
+            self.paint_scene(resources);
+            self.generation += 1;
+        }
         true
     }
 
@@ -1614,7 +1735,7 @@ impl Ui {
         let animatable = match transition {
             Transition::Instant => false,
             Transition::Tween { duration_ms, .. } => duration_ms > 0.0,
-            Transition::Spring(_) => true,
+            Transition::Spring { .. } => true,
         };
         if let Some(animation) = self.animations.get_mut(&id) {
             let keep = animation.set_keyframe_base(target_visual.clone())
@@ -8889,6 +9010,304 @@ mod tests {
     }
 
     #[test]
+    fn keyframe_animation_controls_pause_resume_seek_and_rate() {
+        let source = r##"
+            [data]
+            ended = 0
+            last = ""
+
+            [actions.finished]
+            add = { path = "ended", by = 1 }
+            set = { path = "last", value = "{event.name}" }
+
+            [animations.slide]
+            duration_ms = 200
+            easing = "linear"
+            keyframes = [
+                { at = 0.0, opacity = 0.0 },
+                { at = 1.0, opacity = 1.0 },
+            ]
+
+            [ui]
+            width = 100
+            height = 100
+            direction = "column"
+
+            [[ui.children]]
+            name = "target"
+            width = 40
+            height = 20
+            opacity = 1
+            background = "#000000"
+            on_animation_end = "finished"
+        "##;
+        let mut ui = Ui::from_toml(source, Size::new(100.0, 100.0));
+        let target = ui.document().find("target").unwrap();
+        assert!(!ui.pause_animation(target));
+        assert!(!ui.resume_animation(target));
+        assert_eq!(ui.animation_paused(target), None);
+        assert_eq!(ui.animation_rate(target), None);
+        assert_eq!(ui.animation_time(target), None);
+        assert!(ui.play_animation(target, "slide"));
+        assert_eq!(ui.resolved(target).unwrap().style.opacity, 0.0);
+        assert_eq!(ui.animation_paused(target), Some(false));
+        assert_eq!(ui.animation_rate(target), Some(1.0));
+        assert_eq!(ui.animation_time(target), Some(0.0));
+        ui.advance(0.05);
+        assert!((ui.resolved(target).unwrap().style.opacity - 0.25).abs() < 0.002);
+        assert!(ui.pause_animation(target));
+        assert!(!ui.pause_animation(target));
+        assert_eq!(ui.animation_paused(target), Some(true));
+        assert!(!ui.is_animating());
+        assert!(!ui.advance(0.1));
+        assert!((ui.resolved(target).unwrap().style.opacity - 0.25).abs() < 0.002);
+        assert!((ui.animation_time(target).unwrap() - 50.0).abs() < 1e-3);
+        assert!(ui.resume_animation(target));
+        assert!(!ui.resume_animation(target));
+        assert!(ui.is_animating());
+        assert!(ui.set_animation_rate(target, 2.0));
+        assert!(!ui.set_animation_rate(target, 2.0));
+        assert_eq!(ui.animation_rate(target), Some(2.0));
+        ui.advance(0.05);
+        assert!((ui.animation_time(target).unwrap() - 150.0).abs() < 1e-3);
+        assert!((ui.resolved(target).unwrap().style.opacity - 0.75).abs() < 0.002);
+        assert!(ui.seek_animation(target, 50.0));
+        assert!((ui.resolved(target).unwrap().style.opacity - 0.25).abs() < 0.002);
+        assert!(ui.pause_animation(target));
+        assert!(!ui.seek_animation(target, 50.0));
+        assert!(ui.seek_animation(target, 400.0));
+        assert_eq!(ui.resolved(target).unwrap().style.opacity, 1.0);
+        assert_eq!(ui.animation_time(target), None);
+        assert_eq!(ui.animation_paused(target), None);
+        assert_eq!(ui.animation_rate(target), None);
+        assert!(!ui.is_animating());
+        assert_eq!(ui.store().expect(&Path::parse("ended")).as_int(), 1);
+        assert_eq!(ui.store().expect(&Path::parse("last")).as_text(), "slide");
+        assert!(!ui.seek_animation(target, 0.0));
+        assert!(!ui.set_animation_rate(target, 2.0));
+        assert!(!ui.pause_animation(target));
+    }
+
+    #[test]
+    fn reduced_motion_converges_keyframe_controls_and_fires_finite_end_events() {
+        let source = r##"
+            [data]
+            ended = 0
+            last = ""
+
+            [actions.finished]
+            add = { path = "ended", by = 1 }
+            set = { path = "last", value = "{event.name}" }
+
+            [animations.finite]
+            duration_ms = 200
+            easing = "linear"
+            keyframes = [
+                { at = 0.0, opacity = 0.0 },
+                { at = 1.0, opacity = 1.0 },
+            ]
+
+            [animations.loop]
+            duration_ms = 100
+            easing = "linear"
+            iterations = "infinite"
+            keyframes = [
+                { at = 0.0, translate_x = 0.0 },
+                { at = 1.0, translate_x = 40.0 },
+            ]
+
+            [ui]
+            width = 100
+            height = 100
+            direction = "column"
+
+            [[ui.children]]
+            name = "finite"
+            width = 40
+            height = 20
+            opacity = 1
+            background = "#000000"
+            animation = "finite"
+            on_animation_end = "finished"
+
+            [[ui.children]]
+            name = "loop"
+            width = 40
+            height = 20
+            background = "#000000"
+            animation = "loop"
+            on_animation_end = "finished"
+        "##;
+        let mut ui = Ui::from_toml(source, Size::new(100.0, 100.0));
+        let finite = ui.document().find("finite").unwrap();
+        let looping = ui.document().find("loop").unwrap();
+        assert_eq!(ui.resolved(finite).unwrap().style.opacity, 0.0);
+        assert_eq!(ui.resolved(looping).unwrap().style.translate_x, 0.0);
+        assert!(ui.pause_animation(finite));
+        ui.advance(0.05);
+        assert_eq!(ui.resolved(finite).unwrap().style.opacity, 0.0);
+        assert!(ui.animation_time(finite).unwrap().abs() < 1e-3);
+        assert!(ui.is_animating());
+        ui.set_reduce_motion(true);
+        assert_eq!(ui.resolved(finite).unwrap().style.opacity, 1.0);
+        assert_eq!(ui.resolved(looping).unwrap().style.translate_x, 40.0);
+        assert!(!ui.is_animating());
+        assert_eq!(ui.store().expect(&Path::parse("ended")).as_int(), 1);
+        assert_eq!(ui.store().expect(&Path::parse("last")).as_text(), "finite");
+        assert_eq!(ui.animation_time(finite), None);
+        ui.set_reduce_motion(false);
+        assert!(!ui.is_animating());
+        assert_eq!(ui.store().expect(&Path::parse("ended")).as_int(), 1);
+        ui.set_reduce_motion(true);
+        assert!(ui.play_animation(finite, "finite"));
+        assert_eq!(ui.resolved(finite).unwrap().style.opacity, 1.0);
+        assert_eq!(ui.store().expect(&Path::parse("ended")).as_int(), 2);
+        assert_eq!(ui.store().expect(&Path::parse("last")).as_text(), "finite");
+        assert!(!ui.is_animating());
+        ui.set_reduce_motion(false);
+        assert!(ui.play_animation(looping, "loop"));
+        ui.advance(0.05);
+        assert!((ui.resolved(looping).unwrap().style.translate_x - 20.0).abs() < 0.01);
+        ui.set_reduce_motion(true);
+        assert_eq!(ui.resolved(looping).unwrap().style.translate_x, 40.0);
+        assert_eq!(ui.store().expect(&Path::parse("ended")).as_int(), 2);
+        assert!(!ui.is_animating());
+    }
+
+    #[test]
+    fn cubic_bezier_steps_and_transition_delay_apply_across_controls() {
+        let source = r##"
+            [animations.curved]
+            duration_ms = 100
+            easing = "cubic_bezier(0.25, 0.1, 0.25, 1.0)"
+            keyframes = [
+                { at = 0.0, translate_x = 0.0 },
+                { at = 1.0, translate_x = 100.0 },
+            ]
+
+            [animations.stepped]
+            duration_ms = 100
+            easing = { steps = 4, position = "jump_start" }
+            keyframes = [
+                { at = 0.0, translate_x = 0.0 },
+                { at = 1.0, translate_x = 100.0 },
+            ]
+
+            [animations.linear_table]
+            duration_ms = 100
+            easing = { cubic_bezier = [0.0, 0.0, 1.0, 1.0] }
+            keyframes = [
+                { at = 0.0, translate_x = 0.0 },
+                { at = 1.0, translate_x = 100.0 },
+            ]
+
+            [ui]
+            width = 100
+            height = 100
+            direction = "column"
+
+            [[ui.children]]
+            name = "curve"
+            width = 40
+            height = 20
+            background = "#000000"
+
+            [[ui.children]]
+            name = "step"
+            width = 40
+            height = 20
+            background = "#000000"
+
+            [[ui.children]]
+            name = "linear"
+            width = 40
+            height = 20
+            background = "#000000"
+
+            [[ui.children]]
+            name = "button"
+            width = 80
+            height = 20
+            pointer = true
+            transition = { delay_ms = 50, duration_ms = 100, easing = "linear" }
+            background = "#000000"
+
+            [ui.children.states.hover]
+            background = "#ffffff"
+        "##;
+        let mut ui = Ui::from_toml(source, Size::new(100.0, 100.0));
+        let curve = ui.document().find("curve").unwrap();
+        let step = ui.document().find("step").unwrap();
+        let linear = ui.document().find("linear").unwrap();
+        let button = ui.document().find("button").unwrap();
+        assert!(ui.play_animation(curve, "curved"));
+        ui.advance(0.05);
+        assert!((ui.resolved(curve).unwrap().style.translate_x - 80.2403).abs() < 0.01);
+        ui.advance(0.05);
+        assert_eq!(ui.resolved(curve).unwrap().style.translate_x, 100.0);
+        assert!(!ui.is_animating());
+        assert!(ui.play_animation(step, "stepped"));
+        assert_eq!(ui.resolved(step).unwrap().style.translate_x, 0.0);
+        ui.advance(0.024);
+        assert!((ui.resolved(step).unwrap().style.translate_x - 25.0).abs() < 0.01);
+        ui.advance(0.001);
+        assert!((ui.resolved(step).unwrap().style.translate_x - 50.0).abs() < 0.01);
+        ui.advance(0.1);
+        assert_eq!(ui.resolved(step).unwrap().style.translate_x, 100.0);
+        assert!(ui.play_animation(linear, "linear_table"));
+        ui.advance(0.05);
+        assert!((ui.resolved(linear).unwrap().style.translate_x - 50.0).abs() < 0.01);
+        ui.advance(0.05);
+        assert!(!ui.is_animating());
+        ui.pointer_move(Point::new(10.0, 70.0));
+        assert_eq!(ui.hovered(), Some(button));
+        assert!(ui.is_animating());
+        let black = ui
+            .resolved(button)
+            .unwrap()
+            .style
+            .background
+            .solid_color()
+            .unwrap()
+            .to_rgba8();
+        assert_eq!(black[0], 0);
+        ui.advance(0.04);
+        assert_eq!(
+            ui.resolved(button)
+                .unwrap()
+                .style
+                .background
+                .solid_color()
+                .unwrap()
+                .to_rgba8()[0],
+            0
+        );
+        ui.advance(0.06);
+        let middle = ui
+            .resolved(button)
+            .unwrap()
+            .style
+            .background
+            .solid_color()
+            .unwrap()
+            .to_rgba8()[0];
+        assert!(middle > 0 && middle < 255);
+        assert!(ui.is_animating());
+        ui.advance(0.05);
+        assert_eq!(
+            ui.resolved(button)
+                .unwrap()
+                .style
+                .background
+                .solid_color()
+                .unwrap()
+                .to_rgba8(),
+            [255, 255, 255, 255]
+        );
+        assert!(!ui.is_animating());
+    }
+
+    #[test]
     fn keyboard_focus_ring_renders_and_pointer_hides_it() {
         let source = r##"
             [ui]
@@ -11388,7 +11807,7 @@ mod tests {
 
             [[ui.children]]
             name = "card"
-            transition = { duration_ms = 100, easing = "linear" }
+            transition = { delay_ms = 50, duration_ms = 100, easing = "linear" }
             position = "absolute"
             left = "{x}"
             top = 10
@@ -11409,7 +11828,7 @@ mod tests {
 
             [[ui.children.children]]
             name = "content"
-            transition = { duration_ms = 100, easing = "linear" }
+            transition = { delay_ms = 50, duration_ms = 100, easing = "linear" }
             width = 200
             height = "{height}"
             flex_shrink = 0
@@ -11441,6 +11860,18 @@ mod tests {
         let card_semantics = semantics.nodes.iter().find(|node| node.id == card).unwrap();
         assert_eq!(card_semantics.bounds, *ui.bounds(card).unwrap());
 
+        ui.advance(0.04);
+        assert_eq!(
+            ui.rect(card).copied(),
+            Some(Rect::new(10.0, 10.0, 50.0, 20.0))
+        );
+        assert_eq!(ui.rect(content).unwrap().size.height, 40.0);
+        ui.advance(0.01);
+        assert_eq!(
+            ui.rect(card).copied(),
+            Some(Rect::new(10.0, 10.0, 50.0, 20.0))
+        );
+        assert_eq!(ui.rect(content).unwrap().size.height, 40.0);
         ui.advance(0.05);
         let mid_card = *ui.rect(card).unwrap();
         assert!((mid_card.origin.x - 50.0).abs() < 0.01);
@@ -11484,7 +11915,7 @@ mod tests {
 
             [[ui.children]]
             name = "box"
-            transition = { stiffness = 400, damping = 20, mass = 1 }
+            transition = { delay_ms = 50, stiffness = 400, damping = 20, mass = 1 }
             width = "{w}"
             height = 20
             pointer = true
@@ -11494,6 +11925,8 @@ mod tests {
         let node = ui.document().find("box").unwrap();
         ui.store_mut().set(&Path::parse("w"), Value::Int(100));
         ui.update();
+        assert_eq!(ui.rect(node).unwrap().size.width, 40.0);
+        ui.advance(1.0 / 60.0);
         assert_eq!(ui.rect(node).unwrap().size.width, 40.0);
         let mut saw_intermediate = false;
         for _ in 0..240 {

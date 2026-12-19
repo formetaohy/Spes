@@ -1,4 +1,4 @@
-use spes_document::{Animation, Easing, Spring, Transition, VisualStyle};
+use spes_document::{Animation, Spring, Transition, VisualStyle, ease};
 use spes_geometry::Rect;
 
 pub(crate) const FIXED_STEP_SECONDS: f64 = 1.0 / 240.0;
@@ -49,6 +49,7 @@ impl MotionClock {
 
 pub(crate) struct MotionCurve {
     spec: Transition,
+    delay_remaining_ms: f32,
     elapsed_ms: f32,
     progress: f32,
     velocity: f32,
@@ -57,14 +58,25 @@ pub(crate) struct MotionCurve {
 
 impl MotionCurve {
     pub fn new(spec: Transition, settled: bool) -> Self {
+        let delay_remaining_ms = match spec {
+            Transition::Instant => 0.0,
+            Transition::Tween { delay_ms, .. } | Transition::Spring { delay_ms, .. } => {
+                assert!(
+                    delay_ms.is_finite() && delay_ms >= 0.0,
+                    "transition delay is finite and non-negative"
+                );
+                delay_ms
+            }
+        };
         let done = settled
             || match spec {
                 Transition::Instant => true,
                 Transition::Tween { duration_ms, .. } => duration_ms <= 0.0,
-                Transition::Spring(_) => false,
+                Transition::Spring { .. } => false,
             };
         Self {
             spec,
+            delay_remaining_ms,
             elapsed_ms: 0.0,
             progress: 0.0,
             velocity: 0.0,
@@ -81,7 +93,11 @@ impl MotionCurve {
             Transition::Tween {
                 duration_ms,
                 easing,
+                ..
             } => {
+                if self.delay_remaining_ms > 0.0 {
+                    return 0.0;
+                }
                 let raw = if duration_ms <= 0.0 {
                     1.0
                 } else {
@@ -89,7 +105,7 @@ impl MotionCurve {
                 };
                 ease(easing, raw)
             }
-            Transition::Spring(_) => self.progress.clamp(0.0, 1.0),
+            Transition::Spring { .. } => self.progress.clamp(0.0, 1.0),
         }
     }
 
@@ -102,14 +118,42 @@ impl MotionCurve {
                 self.done = true;
             }
             Transition::Tween { duration_ms, .. } => {
-                self.elapsed_ms += delta.elapsed_ms;
+                let mut active_ms = delta.elapsed_ms;
+                if self.delay_remaining_ms > 0.0 {
+                    let consumed = active_ms.min(self.delay_remaining_ms);
+                    self.delay_remaining_ms -= consumed;
+                    active_ms -= consumed;
+                    if self.delay_remaining_ms > 0.0 {
+                        return;
+                    }
+                    self.delay_remaining_ms = 0.0;
+                }
+                self.elapsed_ms += active_ms;
                 if self.elapsed_ms >= duration_ms {
                     self.elapsed_ms = duration_ms;
                     self.done = true;
                 }
             }
-            Transition::Spring(spring) => {
-                for _ in 0..delta.fixed_steps {
+            Transition::Spring { spring, .. } => {
+                let mut steps = delta.fixed_steps;
+                if self.delay_remaining_ms > 0.0 && delta.fixed_steps > 0 {
+                    let step_ms = delta.fixed_step * 1000.0;
+                    let delay_steps =
+                        ((self.delay_remaining_ms / step_ms) - 1e-4).ceil().max(0.0) as u32;
+                    if steps < delay_steps {
+                        self.delay_remaining_ms -= steps as f32 * step_ms;
+                        return;
+                    }
+                    if delay_steps > 0 {
+                        self.delay_remaining_ms -= delay_steps as f32 * step_ms;
+                    }
+                    self.delay_remaining_ms = 0.0;
+                    steps -= delay_steps;
+                }
+                if self.delay_remaining_ms > 0.0 {
+                    return;
+                }
+                for _ in 0..steps {
                     self.step_spring(spring, delta.fixed_step);
                     if self.done {
                         break;
@@ -137,6 +181,7 @@ impl MotionCurve {
 
     pub fn finish(&mut self) {
         self.done = true;
+        self.delay_remaining_ms = 0.0;
         self.progress = 1.0;
         self.velocity = 0.0;
         if let Transition::Tween { duration_ms, .. } = self.spec {
@@ -238,6 +283,8 @@ pub(crate) struct KeyframeAnimation {
     base: VisualStyle,
     elapsed_ms: f32,
     progress: f32,
+    rate: f32,
+    paused: bool,
     driven: bool,
     done: bool,
 }
@@ -255,6 +302,8 @@ impl KeyframeAnimation {
             base,
             elapsed_ms: 0.0,
             progress: 0.0,
+            rate: 1.0,
+            paused: false,
             driven,
             done,
         }
@@ -266,6 +315,65 @@ impl KeyframeAnimation {
 
     pub fn is_driven(&self) -> bool {
         self.driven
+    }
+
+    pub fn is_paused(&self) -> bool {
+        self.paused
+    }
+
+    pub fn set_paused(&mut self, paused: bool) -> bool {
+        if self.driven || self.paused == paused {
+            return false;
+        }
+        self.paused = paused;
+        true
+    }
+
+    pub fn rate(&self) -> f32 {
+        self.rate
+    }
+
+    pub fn set_rate(&mut self, rate: f32) -> bool {
+        assert!(
+            rate.is_finite() && rate > 0.0,
+            "animation playback rate is finite and positive"
+        );
+        if self.driven || self.rate == rate {
+            return false;
+        }
+        self.rate = rate;
+        true
+    }
+
+    pub fn elapsed_ms(&self) -> f32 {
+        self.elapsed_ms
+    }
+
+    pub fn seek(&mut self, elapsed_ms: f32) -> bool {
+        assert!(
+            !self.driven,
+            "only a time-based keyframe animation seeks by time"
+        );
+        assert!(
+            elapsed_ms.is_finite() && elapsed_ms >= 0.0,
+            "animation seek time is finite and non-negative"
+        );
+        let was_done = self.done;
+        match self.specification.total_duration_ms() {
+            Some(total) => {
+                self.elapsed_ms = elapsed_ms.min(total);
+                self.done = self.elapsed_ms >= total;
+            }
+            None => {
+                self.elapsed_ms = elapsed_ms;
+                self.done = false;
+            }
+        }
+        !was_done && self.done
+    }
+
+    pub fn is_finite_time_animation(&self) -> bool {
+        !self.driven && self.specification.total_duration_ms().is_some()
     }
 
     pub fn progress(&self) -> f32 {
@@ -300,10 +408,10 @@ impl KeyframeAnimation {
     }
 
     pub fn step(&mut self, delta: ClockDelta) {
-        if self.done || self.driven {
+        if self.done || self.driven || self.paused {
             return;
         }
-        self.elapsed_ms += delta.elapsed_ms;
+        self.elapsed_ms += delta.elapsed_ms * self.rate;
         if let Some(total) = self.specification.total_duration_ms()
             && self.elapsed_ms >= total
         {
@@ -426,23 +534,30 @@ impl NodeAnimation {
             Self::Keyframes(animation) => Some(animation.name()),
         }
     }
-}
 
-fn ease(easing: Easing, t: f32) -> f32 {
-    match easing {
-        Easing::Linear => t,
-        Easing::EaseIn => t * t * t,
-        Easing::EaseOut => {
-            let inverse = 1.0 - t;
-            1.0 - inverse * inverse * inverse
-        }
-        Easing::EaseInOut => {
-            if t < 0.5 {
-                4.0 * t * t * t
-            } else {
-                let inverse = -2.0 * t + 2.0;
-                1.0 - inverse * inverse * inverse / 2.0
+    pub fn finite_keyframe_name(&self) -> Option<&str> {
+        match self {
+            Self::Transition(_) => None,
+            Self::Keyframes(animation) if animation.is_finite_time_animation() => {
+                Some(animation.name())
             }
+            Self::Keyframes(_) => None,
+        }
+    }
+
+    pub fn is_animating(&self) -> bool {
+        match self {
+            Self::Transition(animation) => !animation.is_done(),
+            Self::Keyframes(animation) => {
+                !animation.is_driven() && !animation.is_done() && !animation.is_paused()
+            }
+        }
+    }
+
+    pub fn is_paused_keyframe(&self) -> bool {
+        match self {
+            Self::Transition(_) => false,
+            Self::Keyframes(animation) => !animation.is_driven() && animation.is_paused(),
         }
     }
 }

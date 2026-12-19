@@ -2,6 +2,7 @@ use spes_color::Color;
 use spes_data::{Expression, Path, Scope, Store, Value, path_dependencies, resolve_value};
 use spes_geometry::{Corners, Edges, PathData, Point, Rect};
 use std::borrow::Cow;
+use std::num::NonZeroU32;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Display {
@@ -714,12 +715,30 @@ impl Default for FilterMatrix {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum StepPosition {
+    JumpStart,
+    JumpEnd,
+    JumpNone,
+    JumpBoth,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Easing {
     Linear,
     EaseIn,
     EaseOut,
     EaseInOut,
+    CubicBezier {
+        x1: f32,
+        y1: f32,
+        x2: f32,
+        y2: f32,
+    },
+    Steps {
+        count: NonZeroU32,
+        position: StepPosition,
+    },
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -734,10 +753,14 @@ pub enum Transition {
     #[default]
     Instant,
     Tween {
+        delay_ms: f32,
         duration_ms: f32,
         easing: Easing,
     },
-    Spring(Spring),
+    Spring {
+        delay_ms: f32,
+        spring: Spring,
+    },
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

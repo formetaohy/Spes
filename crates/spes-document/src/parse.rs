@@ -20,9 +20,9 @@ use crate::style::{
     GridAxisPlacement, GridPlacement, GridTrack, GridTrackBreadth, ImageBackground, ImageFit,
     Justify, LiveRegion, MaskMode, Overflow, OverscrollBehavior, Position, Role, STYLE_PROPERTIES,
     ScrollSnapAlign, ScrollSnapAxis, ScrollSnapStrictness, ScrollSnapType, SnapAlign, Spring,
-    StateStyles, Style, StyleBinding, StyleLayer, StylePatch, TextAlign, TextDecoration,
-    TextDirection, TextOverflow, TextStylePatch, TextWrap, Transition, UnderlineStyle,
-    VisualStylePatch, is_style_property, is_text_style_property,
+    StateStyles, StepPosition, Style, StyleBinding, StyleLayer, StylePatch, TextAlign,
+    TextDecoration, TextDirection, TextOverflow, TextStylePatch, TextWrap, Transition,
+    UnderlineStyle, VisualStylePatch, is_style_property, is_text_style_property,
 };
 use crate::theme::{ColorScheme, ThemeSet};
 use crate::timer::TimerSpec;
@@ -2897,14 +2897,148 @@ fn parse_role(name: &str) -> Role {
     }
 }
 
-fn parse_easing(name: &str) -> Easing {
-    match name {
+fn parse_step_position(name: &str) -> StepPosition {
+    match name.trim().to_ascii_lowercase().replace('-', "_").as_str() {
+        "jump_start" | "start" => StepPosition::JumpStart,
+        "jump_end" | "end" => StepPosition::JumpEnd,
+        "jump_none" => StepPosition::JumpNone,
+        "jump_both" => StepPosition::JumpBoth,
+        other => panic!("unknown step easing position {other:?}"),
+    }
+}
+
+fn cubic_bezier_easing(x1: f32, y1: f32, x2: f32, y2: f32) -> Easing {
+    assert!(
+        x1.is_finite() && y1.is_finite() && x2.is_finite() && y2.is_finite(),
+        "cubic bezier control points are finite"
+    );
+    assert!(
+        (0.0..=1.0).contains(&x1) && (0.0..=1.0).contains(&x2),
+        "cubic bezier x control points lie between zero and one"
+    );
+    Easing::CubicBezier { x1, y1, x2, y2 }
+}
+
+fn step_easing(count: NonZeroU32, position: StepPosition) -> Easing {
+    assert!(
+        position != StepPosition::JumpNone || count.get() > 1,
+        "jump_none step easing has at least two steps"
+    );
+    Easing::Steps { count, position }
+}
+
+fn parse_easing(value: &Toml) -> Easing {
+    match value {
+        Toml::String(text) => parse_easing_text(text),
+        Toml::Table(table) => parse_easing_table(table),
+        other => panic!("an easing is a name, function call or table, found {other:?}"),
+    }
+}
+
+fn parse_easing_text(text: &str) -> Easing {
+    let lower = text.trim().to_ascii_lowercase();
+    if let Some(rest) = lower
+        .strip_prefix("cubic_bezier(")
+        .or_else(|| lower.strip_prefix("cubic-bezier("))
+    {
+        let arguments = rest
+            .strip_suffix(')')
+            .unwrap_or_else(|| panic!("cubic bezier easing closes with a parenthesis: {text:?}"));
+        let numbers = arguments
+            .split(',')
+            .map(|part| {
+                part.trim().parse::<f32>().unwrap_or_else(|_| {
+                    panic!("cubic bezier argument {:?} is a number", part.trim())
+                })
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(
+            numbers.len(),
+            4,
+            "cubic bezier easing takes four control coordinates"
+        );
+        return cubic_bezier_easing(numbers[0], numbers[1], numbers[2], numbers[3]);
+    }
+    if let Some(rest) = lower.strip_prefix("steps(") {
+        let arguments = rest
+            .strip_suffix(')')
+            .unwrap_or_else(|| panic!("steps easing closes with a parenthesis: {text:?}"));
+        let mut parts = arguments.split(',');
+        let count_text = parts
+            .next()
+            .expect("steps easing declares a step count")
+            .trim();
+        let count = count_text
+            .parse::<u32>()
+            .unwrap_or_else(|_| panic!("steps easing count {count_text:?} is a positive integer"));
+        let count = NonZeroU32::new(count).expect("steps easing count is positive");
+        let position = match parts.next().map(str::trim) {
+            Some(name) => parse_step_position(name),
+            None => StepPosition::JumpEnd,
+        };
+        assert!(
+            parts.next().is_none(),
+            "steps easing takes a count and optional jump position"
+        );
+        return step_easing(count, position);
+    }
+    match lower.replace('-', "_").as_str() {
         "linear" => Easing::Linear,
         "ease_in" => Easing::EaseIn,
         "ease_out" => Easing::EaseOut,
         "ease_in_out" => Easing::EaseInOut,
         other => panic!("unknown easing {other:?}"),
     }
+}
+
+fn parse_easing_table(table: &Table) -> Easing {
+    if let Some(value) = table.get("cubic_bezier") {
+        for key in table.keys() {
+            assert!(
+                matches!(key.as_str(), "cubic_bezier"),
+                "unknown cubic bezier easing property {key:?}"
+            );
+        }
+        let Toml::Array(items) = value else {
+            panic!("cubic_bezier easing is an array of four control coordinates");
+        };
+        assert_eq!(
+            items.len(),
+            4,
+            "cubic bezier easing takes four control coordinates"
+        );
+        let coordinate = |value: &Toml| match value {
+            Toml::Integer(number) => *number as f32,
+            Toml::Float(number) => *number as f32,
+            other => panic!("cubic bezier coordinate is numeric, found {other:?}"),
+        };
+        return cubic_bezier_easing(
+            coordinate(&items[0]),
+            coordinate(&items[1]),
+            coordinate(&items[2]),
+            coordinate(&items[3]),
+        );
+    }
+    if let Some(value) = table.get("steps") {
+        for key in table.keys() {
+            assert!(
+                matches!(key.as_str(), "steps" | "position"),
+                "unknown steps easing property {key:?}"
+            );
+        }
+        let Toml::Integer(count) = value else {
+            panic!("steps easing count is an integer, found {value:?}");
+        };
+        let count = u32::try_from(*count).expect("steps easing count is non-negative");
+        let count = NonZeroU32::new(count).expect("steps easing count is positive");
+        let position = match table.get("position") {
+            Some(Toml::String(name)) => parse_step_position(name),
+            Some(other) => panic!("step easing position is a string, found {other:?}"),
+            None => StepPosition::JumpEnd,
+        };
+        return step_easing(count, position);
+    }
+    panic!("an easing table declares cubic_bezier or steps");
 }
 
 fn parse_animations(table: &Table) -> HashMap<String, Animation> {
@@ -3045,7 +3179,7 @@ fn parse_animation(name: &str, table: &Table, stack: &mut Vec<String>) -> Animat
         delay_ms
     };
     let easing = match raw.get("easing") {
-        Some(value) => parse_easing(value.as_str().expect("easing is a string")),
+        Some(value) => parse_easing(value),
         None => Easing::Linear,
     };
     let Toml::Array(items) = raw
@@ -3067,9 +3201,7 @@ fn parse_animation(name: &str, table: &Table, stack: &mut Vec<String>) -> Animat
                 at.is_finite() && (0.0..=1.0).contains(&at),
                 "keyframe offset lies between zero and one"
             );
-            let easing = keyframe
-                .get("easing")
-                .map(|value| parse_easing(value.as_str().expect("easing is a string")));
+            let easing = keyframe.get("easing").map(parse_easing);
             let mut patch = StylePatch::default();
             for (key, value) in keyframe {
                 if matches!(key.as_str(), "at" | "easing") {
@@ -3480,7 +3612,7 @@ fn parse_transition(table: &Table) -> Transition {
         assert!(
             matches!(
                 key.as_str(),
-                "duration_ms" | "easing" | "stiffness" | "damping" | "mass"
+                "delay_ms" | "duration_ms" | "easing" | "stiffness" | "damping" | "mass"
             ),
             "unknown transition property {key:?}"
         );
@@ -3490,6 +3622,11 @@ fn parse_transition(table: &Table) -> Transition {
             table.get(key).expect("transition property exists").clone(),
         ))
     };
+    let delay_ms = table.get("delay_ms").map_or(0.0, |_| parse("delay_ms"));
+    assert!(
+        delay_ms.is_finite() && delay_ms >= 0.0,
+        "transition delay is finite and non-negative"
+    );
     let is_spring = table.contains_key("stiffness") || table.contains_key("damping");
     if is_spring {
         let stiffness = parse("stiffness");
@@ -3501,25 +3638,26 @@ fn parse_transition(table: &Table) -> Transition {
             stiffness > 0.0 && damping >= 0.0 && mass > 0.0,
             "spring parameters are positive"
         );
-        Transition::Spring(Spring {
-            stiffness,
-            damping,
-            mass,
-        })
+        Transition::Spring {
+            delay_ms,
+            spring: Spring {
+                stiffness,
+                damping,
+                mass,
+            },
+        }
     } else {
         let duration_ms = parse("duration_ms");
-        assert!(duration_ms >= 0.0, "transition duration is non-negative");
+        assert!(
+            duration_ms.is_finite() && duration_ms >= 0.0,
+            "transition duration is non-negative and finite"
+        );
         let easing = match table.get("easing") {
-            Some(value) => match value.as_str().expect("easing is a string") {
-                "linear" => Easing::Linear,
-                "ease_in" => Easing::EaseIn,
-                "ease_out" => Easing::EaseOut,
-                "ease_in_out" => Easing::EaseInOut,
-                other => panic!("unknown easing {other:?}"),
-            },
+            Some(value) => parse_easing(value),
             None => Easing::Linear,
         };
         Transition::Tween {
+            delay_ms,
             duration_ms,
             easing,
         }

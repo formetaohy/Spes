@@ -19,7 +19,7 @@ mod window;
 pub use action::{Action, ActionOp, Command, ValueExpr};
 pub use animation::{
     Animation, AnimationDirection, AnimationFill, AnimationGroup, AnimationIterations,
-    AnimationTimeline, Keyframe, KeyframeTrack, TimelineAxis, TimelineRange,
+    AnimationTimeline, Keyframe, KeyframeTrack, TimelineAxis, TimelineRange, ease,
 };
 pub use document::{Document, DocumentChange, TableOverlay};
 pub use drag::DragSourceSpec;
@@ -53,9 +53,9 @@ pub use style::{
     GridAxisPlacement, GridPlacement, GridTrack, GridTrackBreadth, ImageBackground, ImageFit,
     Insets, Justify, LiveRegion, MaskMode, Overflow, OverscrollBehavior, Position, Role,
     ScrollSnapAlign, ScrollSnapAxis, ScrollSnapStrictness, ScrollSnapType, SnapAlign,
-    SortDirection, Spring, StateFlags, StateStyles, Style, StyleBinding, StyleLayer, StylePatch,
-    TextAlign, TextDecoration, TextDirection, TextOverflow, TextStyle, TextStylePatch, TextWrap,
-    Transition, UnderlineStyle, VisualStyle, VisualStylePatch,
+    SortDirection, Spring, StateFlags, StateStyles, StepPosition, Style, StyleBinding, StyleLayer,
+    StylePatch, TextAlign, TextDecoration, TextDirection, TextOverflow, TextStyle, TextStylePatch,
+    TextWrap, Transition, UnderlineStyle, VisualStyle, VisualStylePatch,
 };
 pub use theme::{ColorScheme, ThemeSet};
 pub use timer::TimerSpec;

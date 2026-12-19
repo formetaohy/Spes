@@ -1,4 +1,4 @@
-use crate::style::{Easing, VisualStyle, VisualStylePatch};
+use crate::style::{Easing, StepPosition, VisualStyle, VisualStylePatch};
 use std::num::NonZeroU32;
 
 #[derive(Clone, Debug, PartialEq)]
@@ -436,6 +436,8 @@ impl KeyframeTrack {
 }
 
 pub fn ease(easing: Easing, t: f32) -> f32 {
+    assert!(t.is_finite(), "an easing input is finite");
+    let t = t.clamp(0.0, 1.0);
     match easing {
         Easing::Linear => t,
         Easing::EaseIn => t * t * t,
@@ -451,7 +453,102 @@ pub fn ease(easing: Easing, t: f32) -> f32 {
                 1.0 - inverse * inverse * inverse / 2.0
             }
         }
+        Easing::CubicBezier { x1, y1, x2, y2 } => {
+            assert!(
+                x1.is_finite() && y1.is_finite() && x2.is_finite() && y2.is_finite(),
+                "cubic bezier control points are finite"
+            );
+            assert!(
+                (0.0..=1.0).contains(&x1) && (0.0..=1.0).contains(&x2),
+                "cubic bezier x control points lie between zero and one"
+            );
+            if t == 0.0 || t == 1.0 {
+                return t;
+            }
+            cubic_bezier_value(
+                f64::from(x1),
+                f64::from(y1),
+                f64::from(x2),
+                f64::from(y2),
+                f64::from(t),
+            ) as f32
+        }
+        Easing::Steps { count, position } => {
+            let steps = f64::from(count.get());
+            let progress = f64::from(t);
+            let value = match position {
+                StepPosition::JumpStart => ((progress * steps).floor() + 1.0).min(steps) / steps,
+                StepPosition::JumpEnd => (progress * steps).floor() / steps,
+                StepPosition::JumpNone => {
+                    assert!(
+                        count.get() > 1,
+                        "jump_none step easing has at least two steps"
+                    );
+                    if t >= 1.0 {
+                        1.0
+                    } else {
+                        (progress * steps).floor() / (steps - 1.0)
+                    }
+                }
+                StepPosition::JumpBoth => ((progress * steps).floor() + 1.0) / (steps + 1.0),
+            };
+            value as f32
+        }
     }
+}
+
+fn cubic_bezier_coordinate(s: f64, p1: f64, p2: f64) -> f64 {
+    let c = 3.0 * p1;
+    let b = 3.0 * (p2 - p1) - c;
+    let a = 1.0 - c - b;
+    ((a * s + b) * s + c) * s
+}
+
+fn cubic_bezier_slope(s: f64, p1: f64, p2: f64) -> f64 {
+    let c = 3.0 * p1;
+    let b = 3.0 * (p2 - p1) - c;
+    let a = 1.0 - c - b;
+    (3.0 * a * s + 2.0 * b) * s + c
+}
+
+fn cubic_bezier_parameter(x1: f64, x2: f64, x: f64) -> f64 {
+    let mut s = x;
+    for _ in 0..8 {
+        let error = cubic_bezier_coordinate(s, x1, x2) - x;
+        if error.abs() < 1e-7 {
+            return s;
+        }
+        let slope = cubic_bezier_slope(s, x1, x2);
+        if slope.abs() < 1e-7 {
+            break;
+        }
+        let next = s - error / slope;
+        if !(0.0..=1.0).contains(&next) {
+            break;
+        }
+        s = next;
+    }
+    let mut low = 0.0;
+    let mut high = 1.0;
+    s = x.clamp(low, high);
+    for _ in 0..40 {
+        let value = cubic_bezier_coordinate(s, x1, x2);
+        if (value - x).abs() < 1e-7 {
+            return s;
+        }
+        if value < x {
+            low = s;
+        } else {
+            high = s;
+        }
+        s = 0.5 * (low + high);
+    }
+    s
+}
+
+fn cubic_bezier_value(x1: f64, y1: f64, x2: f64, y2: f64, x: f64) -> f64 {
+    let s = cubic_bezier_parameter(x1, x2, x);
+    cubic_bezier_coordinate(s, y1, y2)
 }
 
 #[cfg(test)]
@@ -570,5 +667,82 @@ mod tests {
         assert_eq!(infinite.total_duration_ms(), None);
         assert_eq!(infinite.sample_style(&base, 110.0).opacity, 1.0);
         assert_eq!(infinite.sample_style_at_end(&base).opacity, 1.0);
+    }
+
+    #[test]
+    fn cubic_bezier_and_step_easings_match_their_curves() {
+        let linear = Easing::CubicBezier {
+            x1: 0.0,
+            y1: 0.0,
+            x2: 1.0,
+            y2: 1.0,
+        };
+        for step in 0..=10 {
+            let t = step as f32 / 10.0;
+            assert!((ease(linear, t) - t).abs() < 1e-5);
+        }
+        let curve = Easing::CubicBezier {
+            x1: 0.25,
+            y1: 0.1,
+            x2: 0.25,
+            y2: 1.0,
+        };
+        assert_eq!(ease(curve, 0.0), 0.0);
+        assert_eq!(ease(curve, 1.0), 1.0);
+        let value = ease(curve, 0.5);
+        assert!((value - 0.8024034).abs() < 1e-4);
+        let mut previous = 0.0;
+        for step in 0..=100 {
+            let next = ease(curve, step as f32 / 100.0);
+            assert!(next >= previous - 1e-5 && (0.0..=1.0).contains(&next));
+            previous = next;
+        }
+        let monotone = Easing::CubicBezier {
+            x1: 0.4,
+            y1: 0.0,
+            x2: 0.2,
+            y2: 1.0,
+        };
+        assert!(ease(monotone, 0.25) < ease(monotone, 0.5));
+        assert!(ease(monotone, 0.5) < ease(monotone, 0.75));
+
+        let count = NonZeroU32::new(4).unwrap();
+        let end = Easing::Steps {
+            count,
+            position: StepPosition::JumpEnd,
+        };
+        let start = Easing::Steps {
+            count,
+            position: StepPosition::JumpStart,
+        };
+        let none = Easing::Steps {
+            count,
+            position: StepPosition::JumpNone,
+        };
+        let both = Easing::Steps {
+            count,
+            position: StepPosition::JumpBoth,
+        };
+        assert_eq!(ease(end, 0.0), 0.0);
+        assert_eq!(ease(end, 0.24), 0.0);
+        assert_eq!(ease(end, 0.25), 0.25);
+        assert_eq!(ease(end, 0.99), 0.75);
+        assert_eq!(ease(end, 1.0), 1.0);
+        assert_eq!(ease(start, 0.0), 0.25);
+        assert_eq!(ease(start, 0.24), 0.25);
+        assert_eq!(ease(start, 0.25), 0.5);
+        assert_eq!(ease(start, 0.99), 1.0);
+        assert_eq!(ease(start, 1.0), 1.0);
+        assert_eq!(ease(none, 0.0), 0.0);
+        assert_eq!(ease(none, 0.24), 0.0);
+        assert_eq!(ease(none, 0.25), 1.0 / 3.0);
+        assert_eq!(ease(none, 0.5), 2.0 / 3.0);
+        assert_eq!(ease(none, 0.75), 1.0);
+        assert_eq!(ease(none, 1.0), 1.0);
+        assert_eq!(ease(both, 0.0), 0.2);
+        assert_eq!(ease(both, 0.24), 0.2);
+        assert_eq!(ease(both, 0.25), 0.4);
+        assert_eq!(ease(both, 0.99), 0.8);
+        assert_eq!(ease(both, 1.0), 1.0);
     }
 }

@@ -6,7 +6,7 @@ fn animatable(transition: Transition) -> bool {
     match transition {
         Transition::Instant => false,
         Transition::Tween { duration_ms, .. } => duration_ms > 0.0,
-        Transition::Spring(_) => true,
+        Transition::Spring { .. } => true,
     }
 }
 
