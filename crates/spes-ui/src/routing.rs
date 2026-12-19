@@ -1,8 +1,9 @@
 use super::{Ui, UiEvent, UiResources, sanitize_single_line};
 use crate::input::{Key, KeyInput, KeyState, Modifiers, NamedKey};
-use spes_data::{Path, Value};
+use spes_data::{Path, Scope, ScopeBinding, Value};
 use spes_document::{ActionOp, Command, NodeId};
 use spes_text::{EditorMotion, RichTextEditor};
+use std::collections::BTreeMap;
 
 enum EditableOutcome {
     Consumed(Option<UiEvent>),
@@ -19,6 +20,16 @@ impl Ui {
         resources: &mut UiResources,
         name: &str,
         target: Option<NodeId>,
+    ) -> bool {
+        self.invoke_action_payload_with(resources, name, target, None)
+    }
+
+    pub(crate) fn invoke_action_payload_with(
+        &mut self,
+        resources: &mut UiResources,
+        name: &str,
+        target: Option<NodeId>,
+        payload: Option<Value>,
     ) -> bool {
         if !self.document.has_action(name) {
             let command = Command::parse(name).unwrap_or_else(|| panic!("unknown action {name:?}"));
@@ -56,6 +67,7 @@ impl Ui {
                         false
                     }
                 }
+                Command::Submit => self.submit_form_with(resources, target),
             };
             self.events.push(UiEvent::Action {
                 name: name.to_string(),
@@ -69,13 +81,21 @@ impl Ui {
             .unwrap_or_else(|| panic!("unknown action {name:?}"))
             .operations()
             .to_vec();
-        let scope = target.and_then(|id| {
+        let base_scope = target.and_then(|id| {
             assert!(
                 self.document.contains(id),
                 "the action target {id:?} is part of the document"
             );
             self.document.node(id).scope().cloned()
         });
+        let scope = match payload {
+            Some(payload) => {
+                let mut bindings = BTreeMap::new();
+                bindings.insert("event".to_string(), ScopeBinding::Literal(payload));
+                Some(Scope::props(base_scope, bindings))
+            }
+            None => base_scope,
+        };
         let mut changed = false;
         self.finish_edit_session();
         self.store.begin_transaction(name.to_string());
@@ -157,12 +177,16 @@ impl Ui {
         id: NodeId,
         modifiers: Modifiers,
     ) -> UiEvent {
-        if self.select_overlay_contains(id) {
+        if self.select_overlay_contains(id) || self.date_overlay_contains(id) {
             return UiEvent::Click(id);
         }
         let role = self.document.node(id).role();
         if role.is_select() {
             self.open_select_with(resources, id);
+            return UiEvent::Click(id);
+        }
+        if role.is_date_input() {
+            self.open_date_with(resources, id);
             return UiEvent::Click(id);
         }
         if role.is_header() {
@@ -241,6 +265,11 @@ impl Ui {
         {
             return event;
         }
+        if self.date_overlay.is_some()
+            && let Some(event) = self.date_overlay_key_with(resources, &input)
+        {
+            return event;
+        }
         if input.state == KeyState::Pressed && self.menu_bar_mnemonic_with(resources, &input) {
             return None;
         }
@@ -258,6 +287,9 @@ impl Ui {
             }
         }
         if let Some(event) = self.select_key_with(resources, &input) {
+            return event;
+        }
+        if let Some(event) = self.date_input_key_with(resources, &input) {
             return event;
         }
         if input.state == KeyState::Released {
@@ -474,6 +506,7 @@ impl Ui {
                             cell.map(|cell| UiEvent::FocusChanged(Some(cell))),
                         );
                     }
+                    self.submit_form_with(resources, Some(id));
                     return EditableOutcome::Consumed(None);
                 }
                 self.cancel_preedit_for(Some(id));

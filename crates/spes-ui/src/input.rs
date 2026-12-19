@@ -1,3 +1,4 @@
+use spes_data::Date;
 use spes_document::{NodeId, SortDirection};
 use spes_geometry::Point;
 use spes_transfer::{DropEffect, TransferData};
@@ -55,6 +56,10 @@ pub enum UiEvent {
         name: String,
         target: Option<NodeId>,
     },
+    Submit {
+        form: NodeId,
+        valid: bool,
+    },
     UnhandledKey(KeyInput),
     Copy,
     Cut,
@@ -89,6 +94,10 @@ pub enum UiEvent {
     SelectChanged {
         node: NodeId,
         value: spes_data::Value,
+    },
+    DateChanged {
+        node: NodeId,
+        value: Date,
     },
     ExpandChanged {
         node: NodeId,

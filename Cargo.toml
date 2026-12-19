@@ -26,6 +26,7 @@ rfd = "0.18"
 rclip-rtf = { version = "0.1", default-features = false, features = ["std"] }
 slotmap = "1"
 swash = "0.2"
+time = { version = "0.3.55", default-features = false, features = ["std"] }
 taffy = { version = "0.17", default-features = false, features = ["std", "taffy_tree", "flexbox", "grid", "block_layout", "content_size"] }
 toml = "1"
 tray-icon = { version = "0.28", default-features = false }

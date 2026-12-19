@@ -1,5 +1,7 @@
 mod animation;
+mod date;
 mod dependencies;
+mod events;
 mod input;
 mod layout_animation;
 mod lists;
@@ -132,6 +134,7 @@ pub struct Ui {
     diagnostic_markers: bool,
     menu_overlay: Option<menu::MenuOverlay>,
     select_overlay: Option<select::SelectOverlay>,
+    date_overlay: Option<date::DateOverlay>,
     client_menu_bar_enabled: bool,
     menu_bar: Option<menu::ClientMenuBar>,
     menu_scroll_restore: Vec<(NodeId, Point)>,
@@ -143,6 +146,10 @@ pub struct Ui {
     touch_selection: Option<NodeId>,
     touch_selection_hold: Option<text_selection::TouchSelectionHold>,
     last_click: Option<ClickRecord>,
+    pending_callbacks: Vec<events::PendingCallback>,
+    reported_focus: Option<NodeId>,
+    reported_hover: Option<NodeId>,
+    reported_scrolls: HashMap<NodeId, Point>,
 }
 
 impl Ui {
@@ -233,6 +240,7 @@ impl Ui {
             diagnostic_markers: false,
             menu_overlay: None,
             select_overlay: None,
+            date_overlay: None,
             client_menu_bar_enabled: false,
             menu_bar: None,
             menu_scroll_restore: Vec::new(),
@@ -244,6 +252,10 @@ impl Ui {
             touch_selection: None,
             touch_selection_hold: None,
             last_click: None,
+            pending_callbacks: Vec::new(),
+            reported_focus: None,
+            reported_hover: None,
+            reported_scrolls: HashMap::new(),
         };
         ui.initialize_lists();
         let handle = Arc::clone(&ui.resources);
@@ -292,7 +304,9 @@ impl Ui {
         let mut resources = handle
             .lock()
             .expect("ui resources are not borrowed recursively");
-        f(self, &mut resources)
+        let result = f(self, &mut resources);
+        self.dispatch_callbacks_with(&mut resources);
+        result
     }
 
     pub fn resources(&self) -> Arc<Mutex<UiResources>> {
@@ -416,12 +430,17 @@ impl Ui {
         self.ime_preedit = None;
         self.menu_overlay = None;
         self.select_overlay = None;
+        self.date_overlay = None;
         self.menu_bar = None;
         self.menu_scroll_restore.clear();
         self.popover_focus.clear();
         self.touch_selection = None;
         self.touch_selection_hold = None;
         self.selection_handles = None;
+        self.pending_callbacks.clear();
+        self.reported_focus = None;
+        self.reported_hover = None;
+        self.reported_scrolls.clear();
         self.reconcile_layout(resources, false, false);
         self.sync_popover_focus(resources);
         self.sync_modal_focus(resources);
@@ -820,6 +839,11 @@ impl Ui {
                         .refresh_transforms(&self.document, &self.resolved);
                     scene_changed = true;
                 }
+                if self.sync_date_layout() {
+                    self.layout
+                        .refresh_transforms(&self.document, &self.resolved);
+                    scene_changed = true;
+                }
                 return scene_changed;
             }
         }
@@ -835,6 +859,7 @@ impl Ui {
         self.sync_client_menu_bar();
         self.sync_menu_overlay_with(resources);
         self.sync_select_overlay_with();
+        self.sync_date_overlay_with();
         self.sync_tooltip_with(resources);
         let changes = self.document.take_changes();
         let dirty_paths = self.store.take_dirty();
@@ -2049,6 +2074,7 @@ impl Ui {
             || role.is_toggle()
             || role.is_header()
             || role.is_select()
+            || role.is_date_input()
             || role == spes_document::Role::Option
             || (role == spes_document::Role::TreeItem && resolved.expanded.is_some())
     }
@@ -2064,10 +2090,12 @@ impl Ui {
             let Some(resolved) = self.resolved.get(&id) else {
                 continue;
             };
+            let role = self.document.node(id).role();
             if !resolved.style.pointer
                 && !self.is_editable(id)
-                && !self.document.node(id).role().is_toggle()
-                && !self.document.node(id).role().is_select()
+                && !role.is_toggle()
+                && !role.is_select()
+                && !role.is_date_input()
             {
                 continue;
             }
@@ -2349,6 +2377,9 @@ impl Ui {
             if ui.select_overlay.is_some() {
                 ui.close_select_with(resources);
             }
+            if ui.date_overlay.is_some() {
+                ui.close_date_with(resources);
+            }
         });
     }
 
@@ -2404,6 +2435,7 @@ impl Ui {
                     || node.on_click().is_some()
                     || node.focusable()
                     || node.role().is_text_input()
+                    || node.role().is_date_input()
                 {
                     return WindowAction::None;
                 }
@@ -3722,6 +3754,14 @@ impl Ui {
                         panel: overlay.panel,
                         active: overlay.active_option(),
                     }),
+                date: self
+                    .date_overlay
+                    .as_ref()
+                    .map(|overlay| semantics::DateSemantics {
+                        input: overlay.input,
+                        panel: overlay.panel,
+                        active: overlay.active_node(),
+                    }),
             },
             &mut resources.text,
         )
@@ -3826,11 +3866,18 @@ impl Ui {
         }
         match action {
             SemanticAction::Click => {
-                if !ui.is_actionable_node(id) && !ui.select_overlay_contains(id) {
+                if !ui.is_actionable_node(id)
+                    && !ui.select_overlay_contains(id)
+                    && !ui.date_overlay_contains(id)
+                {
                     return None;
                 }
                 if ui.select_overlay_contains(id) {
                     ui.select_option_click_with(resources, id);
+                    return Some(UiEvent::Click(id));
+                }
+                if ui.date_overlay_contains(id) {
+                    ui.date_overlay_click_with(resources, id);
                     return Some(UiEvent::Click(id));
                 }
                 if ui.menu_click_with(resources, id) {
@@ -3847,6 +3894,11 @@ impl Ui {
                         .open_select_with(resources, id)
                         .then_some(UiEvent::Click(id));
                 }
+                if role.is_date_input() {
+                    return ui
+                        .open_date_with(resources, id)
+                        .then_some(UiEvent::Click(id));
+                }
                 if ui.menu_expand_with(resources, id) {
                     return Some(UiEvent::Click(id));
                 }
@@ -3857,6 +3909,13 @@ impl Ui {
                     let open = ui.select_overlay.is_some();
                     if open {
                         ui.close_select_with(resources);
+                    }
+                    return open.then_some(UiEvent::Click(id));
+                }
+                if role.is_date_input() {
+                    let open = ui.date_overlay.is_some();
+                    if open {
+                        ui.close_date_with(resources);
                     }
                     return open.then_some(UiEvent::Click(id));
                 }
@@ -3968,6 +4027,9 @@ impl Ui {
                 None
             }
             SemanticAction::SetValue(text) => {
+                if role.is_date_input() {
+                    return ui.date_semantic_set_value_with(resources, id, text);
+                }
                 if !ui.is_editable_enabled(id) {
                     return None;
                 }

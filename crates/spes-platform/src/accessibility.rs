@@ -160,6 +160,7 @@ fn role(role: Role) -> AccessRole {
         Role::TreeItem => AccessRole::TreeItem,
         Role::ComboBox => AccessRole::ComboBox,
         Role::Select => AccessRole::ComboBox,
+        Role::DateInput => AccessRole::DateInput,
         Role::ListBox => AccessRole::ListBox,
         Role::Option => AccessRole::ListBoxOption,
         Role::Log => AccessRole::Log,
@@ -599,6 +600,9 @@ fn build_node(node: &SemanticsNode, scale: f32) -> (Node, Vec<(AccessNodeId, Nod
     if node.value_writable {
         accessibility.add_action(Action::Increment);
         accessibility.add_action(Action::Decrement);
+        accessibility.add_action(Action::SetValue);
+    }
+    if node.date_writable {
         accessibility.add_action(Action::SetValue);
     }
     if node.scrollable {
@@ -2808,6 +2812,74 @@ mod tests {
                 .nodes
                 .iter()
                 .any(|node| node.id.node() == Some(child))
+        );
+    }
+
+    #[test]
+    fn date_input_exposes_date_semantics_and_dispatches_actions() {
+        let mut ui = Ui::from_toml(
+            r##"
+            [data]
+            birthday = 2026-01-15
+
+            [ui]
+            width = 360
+            height = 280
+
+            [[ui.children]]
+            name = "birthday"
+            role = "date_input"
+            label = "Birthday"
+            value = "{birthday}"
+            min = 2026-01-05
+            max = 2026-01-25
+            focusable = true
+            pointer = true
+            width = 200
+            height = 34
+            "##,
+            Size::new(360.0, 280.0),
+        );
+        let field = ui.document().find("birthday").unwrap();
+        let (update, _) = full_update(&ui);
+        let node = find(&update, field);
+        assert_eq!(node.role(), AccessRole::DateInput);
+        assert_eq!(node.value(), Some("2026-01-15"));
+        assert_eq!(node.has_popup(), Some(HasPopup::Dialog));
+        assert_eq!(node.is_expanded(), Some(false));
+        assert!(node.supports_action(Action::SetValue));
+        assert!(node.supports_action(Action::Expand));
+        let set_value = action(
+            Action::SetValue,
+            Some(&ActionData::Value("2026-01-20".into())),
+        )
+        .unwrap();
+        assert!(ui.semantic_action(field, set_value).is_some());
+        assert_eq!(
+            ui.store()
+                .expect(&spes_data::Path::parse("birthday"))
+                .display_text(),
+            "2026-01-20"
+        );
+        assert!(ui.semantic_action(field, SemanticAction::Expand).is_some());
+        let semantics = ui.semantics();
+        let (update, _) = update_tree(None, &semantics, 1.0, true);
+        let node = find(&update, field);
+        assert_eq!(node.is_expanded(), Some(true));
+        assert_eq!(node.controls().len(), 1);
+        let active = node.active_descendant().unwrap();
+        let active_node = &update.nodes.iter().find(|(id, _)| *id == active).unwrap().1;
+        assert_eq!(active_node.role(), AccessRole::Button);
+        assert_eq!(active_node.label(), Some("January 20, 2026"));
+        assert_eq!(active_node.is_selected(), Some(true));
+        let dialog = semantics
+            .nodes
+            .iter()
+            .find(|node| node.role == Role::Dialog)
+            .unwrap();
+        assert_eq!(
+            find(&update, dialog.id).popup_for(),
+            Some(semantic_access_node_id(field.into()))
         );
     }
 

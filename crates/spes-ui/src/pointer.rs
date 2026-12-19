@@ -254,6 +254,8 @@ impl Ui {
             self.handle_menu_pointer(resources, event, outcome)
         } else if self.select_overlay.is_some() {
             self.handle_select_pointer(resources, event, outcome)
+        } else if self.date_overlay.is_some() {
+            self.handle_date_pointer(resources, event, outcome)
         } else {
             self.handle_menu_trigger(resources, outcome)
         }
@@ -532,8 +534,9 @@ impl Ui {
                 };
             }
         }
-        let next_focus = if self.select_overlay.is_some()
-            && hit.is_none_or(|id| self.select_overlay_contains(id))
+        let next_focus = if (self.select_overlay.is_some()
+            && hit.is_none_or(|id| self.select_overlay_contains(id)))
+            || (self.date_overlay.is_some() && hit.is_none_or(|id| self.date_overlay_contains(id)))
         {
             self.focused
         } else {

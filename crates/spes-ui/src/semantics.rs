@@ -179,6 +179,7 @@ pub struct SemanticsNode {
     pub expanded: Option<bool>,
     pub numeric: Option<NumericValue>,
     pub value_writable: bool,
+    pub date_writable: bool,
     pub orientation: Option<Direction>,
     pub multiselectable: bool,
     pub selectable: bool,
@@ -222,6 +223,13 @@ pub struct SelectSemantics {
     pub active: Option<NodeId>,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DateSemantics {
+    pub input: NodeId,
+    pub panel: NodeId,
+    pub active: Option<NodeId>,
+}
+
 struct Builder<'a> {
     document: &'a Document,
     store: &'a Store,
@@ -236,6 +244,7 @@ struct Builder<'a> {
     modal: Option<NodeId>,
     overlay: Option<NodeId>,
     select: Option<SelectSemantics>,
+    date: Option<DateSemantics>,
     popup_kinds: HashMap<NodeId, PopupKind>,
     nodes: Vec<SemanticsNode>,
 }
@@ -251,6 +260,7 @@ pub struct SemanticsInput<'a> {
     pub rich_editors: &'a HashMap<NodeId, RichTextEditor>,
     pub overlay: Option<NodeId>,
     pub select: Option<SelectSemantics>,
+    pub date: Option<DateSemantics>,
 }
 
 fn visible_in_tree(
@@ -304,6 +314,7 @@ pub fn build(input: SemanticsInput<'_>, text: &mut TextEngine) -> Semantics {
         rich_editors,
         overlay,
         select,
+        date,
     } = input;
     let modal = active_modal(document, resolved);
     let rank = spes_document::paint_order(document, resolved)
@@ -333,6 +344,7 @@ pub fn build(input: SemanticsInput<'_>, text: &mut TextEngine) -> Semantics {
         modal,
         overlay,
         select,
+        date,
         popup_kinds,
         nodes: Vec::new(),
     };
@@ -342,6 +354,7 @@ pub fn build(input: SemanticsInput<'_>, text: &mut TextEngine) -> Semantics {
     annotate(&mut builder.nodes);
     resolve_relations(&mut builder.nodes, document);
     apply_select_semantics(&mut builder.nodes, select);
+    apply_date_semantics(&mut builder.nodes, date);
     Semantics {
         root,
         focus: focused.map(SemanticId::Node),
@@ -358,6 +371,28 @@ fn apply_select_semantics(nodes: &mut [SemanticsNode], select: Option<SelectSema
     let present: HashSet<SemanticId> = nodes.iter().map(|node| node.id).collect();
     for node in nodes.iter_mut() {
         if node.id != SemanticId::Node(select.select) {
+            continue;
+        }
+        if present.contains(&panel) && !node.controls.contains(&panel) {
+            node.controls.push(panel);
+        }
+        if let Some(active) = active
+            && present.contains(&active)
+        {
+            node.active_descendant = Some(active);
+        }
+    }
+}
+
+fn apply_date_semantics(nodes: &mut [SemanticsNode], date: Option<DateSemantics>) {
+    let Some(date) = date else {
+        return;
+    };
+    let panel = SemanticId::Node(date.panel);
+    let active = date.active.map(SemanticId::Node);
+    let present: HashSet<SemanticId> = nodes.iter().map(|node| node.id).collect();
+    for node in nodes.iter_mut() {
+        if node.id != SemanticId::Node(date.input) {
             continue;
         }
         if present.contains(&panel) && !node.controls.contains(&panel) {
@@ -888,10 +923,15 @@ impl Builder<'_> {
                 | Role::Meter
                 | Role::ComboBox
                 | Role::Select
+                | Role::DateInput
         );
         let numeric = value.numeric;
         let value_writable = numeric.is_some()
             && role.is_range_interactive()
+            && !value.disabled
+            && !value.read_only
+            && matches!(node.value_binding(), Some(Binding::Path(_)));
+        let date_writable = role.is_date_input()
             && !value.disabled
             && !value.read_only
             && matches!(node.value_binding(), Some(Binding::Path(_)));
@@ -954,6 +994,12 @@ impl Builder<'_> {
                     .as_ref()
                     .map(|select| select.display().to_string())
                     .filter(|text| !text.is_empty())
+            } else if role.is_date_input() {
+                value
+                    .date
+                    .as_ref()
+                    .and_then(|date| date.value())
+                    .map(spes_data::format_date)
             } else {
                 value.text.clone()
             }
@@ -1000,6 +1046,7 @@ impl Builder<'_> {
                 || role.is_toggle()
                 || role.is_header()
                 || role.is_select()
+                || role.is_date_input()
                 || role == Role::Option
                 || (role == Role::TreeItem && value.expanded.is_some()));
         let rich_node = rich_document.is_some();
@@ -1103,6 +1150,7 @@ impl Builder<'_> {
                     expanded: None,
                     numeric: None,
                     value_writable: false,
+                    date_writable: false,
                     orientation: None,
                     multiselectable: false,
                     selectable: false,
@@ -1214,11 +1262,14 @@ impl Builder<'_> {
             selected: value.selected,
             expanded: if role.is_select() {
                 Some(self.select.is_some_and(|select| select.select == id))
+            } else if role.is_date_input() {
+                Some(self.date.is_some_and(|date| date.input == id))
             } else {
                 value.expanded
             },
             numeric,
             value_writable,
+            date_writable,
             orientation,
             multiselectable: value.multiselectable,
             selectable,
@@ -1234,6 +1285,8 @@ impl Builder<'_> {
             has_popup: self.popup_kinds.get(&id).copied().or_else(|| {
                 if role.is_select() {
                     Some(PopupKind::Listbox)
+                } else if role.is_date_input() {
+                    Some(PopupKind::Dialog)
                 } else {
                     node.has_popup().then_some(PopupKind::Menu)
                 }

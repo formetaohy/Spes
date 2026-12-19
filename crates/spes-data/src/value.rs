@@ -1,7 +1,9 @@
 use crate::document::{RichDocument, parse_rich_document};
 use crate::path::Segment;
 use crate::rich::{RichText, RichTextSpan};
+use crate::temporal::{DateTime, format_date, format_datetime, format_time, from_toml_datetime};
 use std::collections::BTreeMap;
+use time::{Date, Time};
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum Value {
@@ -10,6 +12,9 @@ pub enum Value {
     Int(i64),
     Float(f64),
     Text(String),
+    Date(Date),
+    Time(Time),
+    DateTime(DateTime),
     RichText(RichText),
     RichDocument(RichDocument),
     List(Vec<Value>),
@@ -23,9 +28,7 @@ impl Value {
             toml::Value::Integer(number) => Self::Int(number),
             toml::Value::Float(number) => Self::Float(number),
             toml::Value::Boolean(flag) => Self::Bool(flag),
-            toml::Value::Datetime(datetime) => {
-                panic!("a datetime value is not supported in UI data: {datetime}")
-            }
+            toml::Value::Datetime(datetime) => from_toml_datetime(datetime),
             toml::Value::Array(items) => {
                 Self::List(items.into_iter().map(Self::from_toml).collect())
             }
@@ -81,6 +84,27 @@ impl Value {
         }
     }
 
+    pub fn as_date(&self) -> Date {
+        match self {
+            Self::Date(date) => *date,
+            other => panic!("expected a date value, found {other:?}"),
+        }
+    }
+
+    pub fn as_time(&self) -> Time {
+        match self {
+            Self::Time(time) => *time,
+            other => panic!("expected a time value, found {other:?}"),
+        }
+    }
+
+    pub fn as_date_time(&self) -> DateTime {
+        match self {
+            Self::DateTime(datetime) => *datetime,
+            other => panic!("expected a datetime value, found {other:?}"),
+        }
+    }
+
     pub fn as_rich_text(&self) -> &RichText {
         match self {
             Self::RichText(rich) => rich,
@@ -123,6 +147,9 @@ impl Value {
             Self::Int(number) => number.to_string(),
             Self::Float(number) => number.to_string(),
             Self::Text(text) => text.clone(),
+            Self::Date(date) => format_date(*date),
+            Self::Time(time) => format_time(*time),
+            Self::DateTime(datetime) => format_datetime(*datetime),
             Self::RichText(rich) => rich.text().to_string(),
             Self::RichDocument(document) => document.plain_text(),
             Self::List(_) | Self::Table(_) => {

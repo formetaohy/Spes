@@ -9,6 +9,7 @@ pub enum Command {
     Copy,
     Cut,
     Paste,
+    Submit,
 }
 
 impl Command {
@@ -20,6 +21,7 @@ impl Command {
             "copy" => Some(Self::Copy),
             "cut" => Some(Self::Cut),
             "paste" => Some(Self::Paste),
+            "submit" => Some(Self::Submit),
             _ => None,
         }
     }
@@ -32,6 +34,7 @@ impl Command {
             Self::Copy => "copy",
             Self::Cut => "cut",
             Self::Paste => "paste",
+            Self::Submit => "submit",
         }
     }
 }

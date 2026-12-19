@@ -407,6 +407,7 @@ pub enum Role {
     TreeItem,
     ComboBox,
     Select,
+    DateInput,
     ListBox,
     Option,
     Log,
@@ -416,6 +417,10 @@ pub enum Role {
 impl Role {
     pub fn is_select(self) -> bool {
         self == Self::Select
+    }
+
+    pub fn is_date_input(self) -> bool {
+        self == Self::DateInput
     }
 
     pub fn is_text_input(self) -> bool {

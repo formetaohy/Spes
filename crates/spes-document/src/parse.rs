@@ -7,8 +7,8 @@ use crate::document::Document;
 use crate::machine::Machine;
 use crate::menu::parse_menu;
 use crate::node::{
-    Binding, Node, NodeId, NodeKind, NodeRelations, NodeTemplate, TableColumn, TableSpec,
-    TableSpecBuilder, TableTemplates, TextSpan, TreeSpec,
+    Binding, Node, NodeEvent, NodeId, NodeKind, NodeRelations, NodeTemplate, TableColumn,
+    TableSpec, TableSpecBuilder, TableTemplates, TextSpan, TreeSpec,
 };
 use crate::popover::{PopoverPlacement, PopoverSpec};
 use crate::query::SizeQuery;
@@ -1050,12 +1050,19 @@ const NODE_KEYS: &[&str] = &[
     "selected",
     "expanded",
     "value",
+    "week_start",
     "options",
     "min",
     "max",
     "step",
     "jump",
     "on_change",
+    "on_focus",
+    "on_blur",
+    "on_hover",
+    "on_leave",
+    "on_scroll",
+    "on_submit",
     "multiselectable",
     "sort",
     "required",
@@ -1225,6 +1232,12 @@ fn parse_node(table: &Table, scope: Option<&Scope>, name: Option<String>) -> Nod
             "a select node derives its text from its options"
         );
         NodeKind::Text
+    } else if role == Some(Role::DateInput) {
+        assert!(
+            !table.contains_key("text") && !table.contains_key("spans"),
+            "a date input node derives its text from its value"
+        );
+        NodeKind::Text
     } else {
         match table.get("kind") {
             Some(value) => match value.as_str().expect("kind is a string") {
@@ -1255,7 +1268,7 @@ fn parse_node(table: &Table, scope: Option<&Scope>, name: Option<String>) -> Nod
             Node::new_container(name)
         }
         NodeKind::Text => {
-            if role == Some(Role::Select) {
+            if matches!(role, Some(Role::Select | Role::DateInput)) {
                 Node::new_text(name, Template::literal(""))
             } else {
                 assert!(
@@ -1290,16 +1303,17 @@ fn parse_node(table: &Table, scope: Option<&Scope>, name: Option<String>) -> Nod
         .map(|value| Validation::parse(&Value::from_toml(value.clone())));
     if let Some(rule) = &validation {
         let allowed = kind == NodeKind::Text
-            || role
-                .is_some_and(|role| role.is_text_input() || role.is_select() || role.is_toggle());
+            || role.is_some_and(|role| {
+                role.is_text_input() || role.is_select() || role.is_date_input() || role.is_toggle()
+            });
         assert!(
             allowed,
-            "a validation rule targets a text input, select or toggle node"
+            "a validation rule targets a text input, date input, select or toggle node"
         );
-        if role.is_some_and(Role::is_toggle) {
+        if role.is_some_and(|role| Role::is_toggle(role) || Role::is_date_input(role)) {
             assert!(
                 !rule.text_rules(),
-                "a toggle validation only declares required"
+                "a toggle or date input validation only declares required"
             );
         }
     }
@@ -1346,17 +1360,50 @@ fn parse_node(table: &Table, scope: Option<&Scope>, name: Option<String>) -> Nod
     let checked = table.get("checked").map(Binding::parse_toml);
     let selected = table.get("selected").map(Binding::parse_toml);
     let expanded = table.get("expanded").map(Binding::parse_toml);
-    let value = table.get("value").map(Binding::parse_toml);
-    let min = table.get("min").map(Binding::parse_toml);
-    let max = table.get("max").map(Binding::parse_toml);
+    let date_input = role == Some(Role::DateInput);
+    let value = match table.get("value") {
+        Some(value) if date_input => Some(parse_date_binding(value)),
+        Some(value) => Some(Binding::parse_toml(value)),
+        None => None,
+    };
+    let min = match table.get("min") {
+        Some(value) if date_input => Some(parse_date_binding(value)),
+        Some(value) => Some(Binding::parse_toml(value)),
+        None => None,
+    };
+    let max = match table.get("max") {
+        Some(value) if date_input => Some(parse_date_binding(value)),
+        Some(value) => Some(Binding::parse_toml(value)),
+        None => None,
+    };
     let step = table.get("step").map(Binding::parse_toml);
     let jump = table.get("jump").map(Binding::parse_toml);
-    let on_change = table.get("on_change").map(|value| {
-        value
-            .as_str()
-            .expect("on_change is an action name")
-            .to_string()
-    });
+    let week_start = match table.get("week_start") {
+        Some(value) => {
+            let name = value.as_str().expect("week_start is a weekday name");
+            spes_data::parse_weekday(name)
+                .unwrap_or_else(|| panic!("unknown week start weekday {name:?}"))
+        }
+        None => spes_data::Weekday::Monday,
+    };
+    let handlers: Vec<(NodeEvent, String)> = NodeEvent::ALL
+        .into_iter()
+        .filter_map(|event| {
+            table.get(event.property()).map(|value| {
+                let action = value
+                    .as_str()
+                    .unwrap_or_else(|| panic!("{} is an action name", event.property()));
+                (event, action.to_string())
+            })
+        })
+        .collect();
+    if table.contains_key("on_submit") {
+        assert_eq!(
+            role,
+            Some(Role::Form),
+            "an on_submit handler requires the form role"
+        );
+    }
     let multiselectable = table
         .get("multiselectable")
         .map(|value| value.as_bool().expect("multiselectable is a bool"))
@@ -1384,24 +1431,6 @@ fn parse_node(table: &Table, scope: Option<&Scope>, name: Option<String>) -> Nod
     let animation = table
         .get("animation")
         .map(|value| value.as_str().expect("animation is a name").to_string());
-    let on_click = table.get("on_click").map(|value| {
-        value
-            .as_str()
-            .expect("on_click is an action name")
-            .to_string()
-    });
-    let on_drop = table.get("on_drop").map(|value| {
-        value
-            .as_str()
-            .expect("on_drop is an action name")
-            .to_string()
-    });
-    let on_reorder = table.get("on_reorder").map(|value| {
-        value
-            .as_str()
-            .expect("on_reorder is an action name")
-            .to_string()
-    });
     let reorderable = table
         .get("reorderable")
         .map(|value| value.as_bool().expect("reorderable is a bool"))
@@ -1461,16 +1490,13 @@ fn parse_node(table: &Table, scope: Option<&Scope>, name: Option<String>) -> Nod
         .with_selected(selected)
         .with_expanded(expanded)
         .with_range(value, min, max, step, jump)
-        .with_on_change(on_change)
+        .with_week_start(week_start)
         .with_multiselectable(multiselectable)
         .with_sort(sort)
         .with_required(required)
         .with_read_only_binding(read_only)
         .with_live(live)
         .with_animation(animation)
-        .with_on_click(on_click)
-        .with_on_drop(on_drop)
-        .with_on_reorder(on_reorder)
         .with_reorderable(reorderable)
         .with_window_action(window_action)
         .with_drop_target(drop_target)
@@ -1480,6 +1506,9 @@ fn parse_node(table: &Table, scope: Option<&Scope>, name: Option<String>) -> Nod
         .with_keymap(keymap)
         .with_menu(menu)
         .with_context_menu(context_menu);
+    for (event, action) in handlers {
+        node = node.with_handler(event, Some(action));
+    }
     node.set_scope(scope.cloned());
     node
 }
@@ -1525,6 +1554,26 @@ fn parse_spans(value: &Toml) -> Vec<TextSpan> {
             }
         })
         .collect()
+}
+
+fn parse_date_binding(value: &Toml) -> Binding {
+    match value {
+        Toml::String(text) => {
+            if text.starts_with('{') && text.ends_with('}') && text.len() >= 2 {
+                Binding::Path(Path::parse(&text[1..text.len() - 1]))
+            } else {
+                let date = spes_data::parse_date(text).unwrap_or_else(|| {
+                    panic!("a date input bound {text:?} is an ISO calendar date")
+                });
+                Binding::Literal(Value::Date(date))
+            }
+        }
+        Toml::Datetime(_) => match Value::from_toml(value.clone()) {
+            Value::Date(date) => Binding::Literal(Value::Date(date)),
+            other => panic!("a date input bound is a calendar date, found {other:?}"),
+        },
+        other => panic!("a date input bound is an ISO date string or a data path, found {other:?}"),
+    }
 }
 
 fn parse_keymap(table: &Table) -> HashMap<KeyChord, String> {
@@ -1649,14 +1698,15 @@ fn parse_node_style(table: &Table) -> StyleLayer {
             "name" | "kind" | "text" | "spans" | "visible" | "disabled" | "validate"
             | "focusable" | "role" | "label" | "description" | "placeholder" | "tooltip"
             | "labelled_by" | "described_by" | "controls" | "owns" | "active_descendant"
-            | "error_message" | "checked" | "selected" | "expanded" | "value" | "options"
-            | "min" | "max" | "step" | "jump" | "on_change" | "multiselectable" | "sort"
-            | "required" | "read_only" | "live" | "animation" | "states" | "variants"
-            | "transition" | "children" | "for_each" | "item_extent" | "columns" | "item_key"
-            | "table" | "table_header" | "table_row" | "table_cell" | "table_filter" | "tree"
-            | "on_click" | "on_drop" | "on_reorder" | "reorderable" | "window_action"
-            | "drop_target" | "modal" | "drag_source" | "popover" | "keys" | "menu"
-            | "context_menu" => {}
+            | "error_message" | "checked" | "selected" | "expanded" | "value" | "week_start"
+            | "options" | "min" | "max" | "step" | "jump" | "on_change" | "on_focus"
+            | "on_blur" | "on_hover" | "on_leave" | "on_scroll" | "on_submit"
+            | "multiselectable" | "sort" | "required" | "read_only" | "live" | "animation"
+            | "states" | "variants" | "transition" | "children" | "for_each" | "item_extent"
+            | "columns" | "item_key" | "table" | "table_header" | "table_row" | "table_cell"
+            | "table_filter" | "tree" | "on_click" | "on_drop" | "on_reorder" | "reorderable"
+            | "window_action" | "drop_target" | "modal" | "drag_source" | "popover" | "keys"
+            | "menu" | "context_menu" => {}
             _ => parse_style_entry(&mut layer, key, value, is_style_property),
         }
     }
@@ -2460,6 +2510,7 @@ fn parse_role(name: &str) -> Role {
         "tree_item" => Role::TreeItem,
         "combo_box" => Role::ComboBox,
         "select" => Role::Select,
+        "date_input" => Role::DateInput,
         "list_box" => Role::ListBox,
         "option" => Role::Option,
         "log" => Role::Log,

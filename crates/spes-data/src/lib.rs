@@ -4,6 +4,7 @@ mod rich;
 mod scope;
 mod store;
 mod template;
+mod temporal;
 mod value;
 
 pub use document::{
@@ -20,4 +21,10 @@ pub use scope::{
 };
 pub use store::Store;
 pub use template::Template;
+pub use temporal::{
+    DateTime, add_days, add_months, days_in_month, format_date, format_datetime, format_offset,
+    format_time, month_name, parse_date, parse_datetime, parse_offset, parse_time, parse_weekday,
+    shift_month, today, weekday_offset, weekday_short,
+};
+pub use time::{Date, Month, Time, UtcOffset, Weekday};
 pub use value::Value;

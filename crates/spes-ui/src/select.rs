@@ -485,6 +485,10 @@ impl Ui {
             self.close_menu_with(resources);
             self.update_with(resources);
         }
+        if self.date_overlay.is_some() {
+            self.close_date_with(resources);
+            self.update_with(resources);
+        }
         if self.select_overlay.is_some() {
             self.close_select_with(resources);
             self.update_with(resources);

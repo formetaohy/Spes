@@ -704,6 +704,7 @@ impl Ui {
 
     fn install_overlay_with(&mut self, spec: OverlaySpec) -> bool {
         self.remove_select_overlay();
+        self.remove_date_overlay();
         let Some(first_path) = spec.paths.first() else {
             return false;
         };
@@ -1894,6 +1895,7 @@ impl Ui {
             .as_ref()
             .is_some_and(|overlay| overlay.contains(id, &self.document))
             || self.select_overlay_contains(id)
+            || self.date_overlay_contains(id)
     }
 
     pub(crate) fn overlay_root(&self) -> Option<NodeId> {
@@ -1901,6 +1903,7 @@ impl Ui {
             .as_ref()
             .map(|overlay| overlay.root)
             .or_else(|| self.select_overlay.as_ref().map(|overlay| overlay.root))
+            .or_else(|| self.date_overlay_root())
     }
 
     pub(crate) fn sync_client_menu_bar(&mut self) {

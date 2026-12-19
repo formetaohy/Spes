@@ -2,7 +2,9 @@ use crate::action::{Action, ActionOp, Command};
 use crate::animation::Animation;
 use crate::machine::Machine;
 use crate::menu::{Menu, MenuEntry};
-use crate::node::{Binding, Node, NodeId, NodeKind, NodeTemplate, SemanticMode, TableColumn};
+use crate::node::{
+    Binding, Node, NodeEvent, NodeId, NodeKind, NodeTemplate, SemanticMode, TableColumn,
+};
 use crate::query::SizeQuery;
 use crate::style::{
     Align, Dimension, Direction, Display, GridAutoFlow, GridTrack, GridTrackBreadth, Insets,
@@ -372,36 +374,38 @@ impl Document {
                 );
             }
         }
+        fn check_handlers(document: &Document, node: &Node) {
+            for event in NodeEvent::ALL {
+                let Some(name) = node.handler(event) else {
+                    continue;
+                };
+                assert!(
+                    document.has_action_or_command(name),
+                    "the {} handler {name:?} refers to an unknown action",
+                    event.property()
+                );
+                if event == NodeEvent::Submit {
+                    assert_eq!(
+                        node.role(),
+                        Role::Form,
+                        "the submit handler belongs to a form node"
+                    );
+                    assert!(
+                        document.has_action(name),
+                        "the submit handler {name:?} refers to a named action"
+                    );
+                }
+                if event == NodeEvent::Reorder {
+                    assert!(
+                        node.reorderable(),
+                        "the reorder handler {name:?} requires a reorderable list"
+                    );
+                }
+            }
+        }
         fn check_node(document: &Document, node: &Node) {
             check_relations(document, node);
-            if let Some(name) = node.on_click() {
-                assert!(
-                    document.has_action_or_command(name),
-                    "the click handler {name:?} refers to an unknown action"
-                );
-            }
-            if let Some(name) = node.on_drop() {
-                assert!(
-                    document.has_action_or_command(name),
-                    "the drop handler {name:?} refers to an unknown action"
-                );
-            }
-            if let Some(name) = node.on_change() {
-                assert!(
-                    document.has_action_or_command(name),
-                    "the change handler {name:?} refers to an unknown action"
-                );
-            }
-            if let Some(name) = node.on_reorder() {
-                assert!(
-                    document.has_action_or_command(name),
-                    "the reorder handler {name:?} refers to an unknown action"
-                );
-                assert!(
-                    node.reorderable(),
-                    "the reorder handler {name:?} requires a reorderable list"
-                );
-            }
+            check_handlers(document, node);
             if node.reorderable() {
                 assert!(
                     node.list_source().is_some() && node.list_table().is_none(),
@@ -439,34 +443,7 @@ impl Document {
         fn check_template(document: &Document, template: &NodeTemplate) {
             check_variants(document, &template.node, None);
             check_relations(document, &template.node);
-            if let Some(name) = template.node.on_click() {
-                assert!(
-                    document.has_action_or_command(name),
-                    "the click handler {name:?} refers to an unknown action"
-                );
-            }
-            if let Some(name) = template.node.on_drop() {
-                assert!(
-                    document.has_action_or_command(name),
-                    "the drop handler {name:?} refers to an unknown action"
-                );
-            }
-            if let Some(name) = template.node.on_change() {
-                assert!(
-                    document.has_action_or_command(name),
-                    "the change handler {name:?} refers to an unknown action"
-                );
-            }
-            if let Some(name) = template.node.on_reorder() {
-                assert!(
-                    document.has_action_or_command(name),
-                    "the reorder handler {name:?} refers to an unknown action"
-                );
-                assert!(
-                    template.node.reorderable(),
-                    "the reorder handler {name:?} requires a reorderable list"
-                );
-            }
+            check_handlers(document, &template.node);
             if template.node.reorderable() {
                 assert!(
                     template.node.list_source().is_some() && template.node.list_table().is_none(),

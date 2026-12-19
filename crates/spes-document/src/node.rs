@@ -8,7 +8,8 @@ use crate::style::{
 use crate::validation::Validation;
 use crate::window::WindowAction;
 use spes_data::{
-    Path, RichDocument, Scope, Store, Template, Value, path_dependencies, resolve_value,
+    Date, Path, RichDocument, Scope, Store, Template, Value, Weekday, format_date, parse_date,
+    path_dependencies, resolve_value,
 };
 use spes_input::KeyChord;
 use std::borrow::Cow;
@@ -95,6 +96,7 @@ pub struct ResolvedNode {
     pub position_in_set: Option<u32>,
     pub size_of_set: Option<u32>,
     pub select: Option<ResolvedSelect>,
+    pub date: Option<ResolvedDate>,
     pub style: Style,
 }
 
@@ -149,9 +151,50 @@ impl ResolvedSelect {
     }
 }
 
+#[derive(Clone, Debug, PartialEq)]
+pub struct ResolvedDate {
+    value: Option<Date>,
+    min: Option<Date>,
+    max: Option<Date>,
+    display: String,
+    week_start: Weekday,
+}
+
+impl ResolvedDate {
+    pub fn value(&self) -> Option<Date> {
+        self.value
+    }
+
+    pub fn min(&self) -> Option<Date> {
+        self.min
+    }
+
+    pub fn max(&self) -> Option<Date> {
+        self.max
+    }
+
+    pub fn display(&self) -> &str {
+        &self.display
+    }
+
+    pub fn week_start(&self) -> Weekday {
+        self.week_start
+    }
+
+    pub fn is_enabled(&self, date: Date) -> bool {
+        self.min.is_none_or(|min| date >= min) && self.max.is_none_or(|max| date <= max)
+    }
+}
+
 fn parse_select_option(value: &Value) -> SelectOption {
     match value {
-        Value::Text(_) | Value::Int(_) | Value::Float(_) | Value::Bool(_) => SelectOption {
+        Value::Text(_)
+        | Value::Int(_)
+        | Value::Float(_)
+        | Value::Bool(_)
+        | Value::Date(_)
+        | Value::Time(_)
+        | Value::DateTime(_) => SelectOption {
             label: value.display_text(),
             value: value.clone(),
             disabled: false,
@@ -169,7 +212,13 @@ fn parse_select_option(value: &Value) -> SelectOption {
             assert!(
                 matches!(
                     raw_value,
-                    Value::Text(_) | Value::Int(_) | Value::Float(_) | Value::Bool(_)
+                    Value::Text(_)
+                        | Value::Int(_)
+                        | Value::Float(_)
+                        | Value::Bool(_)
+                        | Value::Date(_)
+                        | Value::Time(_)
+                        | Value::DateTime(_)
                 ),
                 "a select option value is a scalar, found {raw_value:?}"
             );
@@ -577,6 +626,65 @@ pub(crate) struct NodeRelations {
     pub error_message: Option<String>,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum NodeEvent {
+    Click,
+    Change,
+    Drop,
+    Reorder,
+    Focus,
+    Blur,
+    Hover,
+    Leave,
+    Scroll,
+    Submit,
+}
+
+impl NodeEvent {
+    pub const ALL: [Self; 10] = [
+        Self::Click,
+        Self::Change,
+        Self::Drop,
+        Self::Reorder,
+        Self::Focus,
+        Self::Blur,
+        Self::Hover,
+        Self::Leave,
+        Self::Scroll,
+        Self::Submit,
+    ];
+
+    pub fn property(self) -> &'static str {
+        match self {
+            Self::Click => "on_click",
+            Self::Change => "on_change",
+            Self::Drop => "on_drop",
+            Self::Reorder => "on_reorder",
+            Self::Focus => "on_focus",
+            Self::Blur => "on_blur",
+            Self::Hover => "on_hover",
+            Self::Leave => "on_leave",
+            Self::Scroll => "on_scroll",
+            Self::Submit => "on_submit",
+        }
+    }
+
+    pub fn event_type(self) -> &'static str {
+        match self {
+            Self::Click => "click",
+            Self::Change => "change",
+            Self::Drop => "drop",
+            Self::Reorder => "reorder",
+            Self::Focus => "focus",
+            Self::Blur => "blur",
+            Self::Hover => "hover",
+            Self::Leave => "leave",
+            Self::Scroll => "scroll",
+            Self::Submit => "submit",
+        }
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct Node {
     name: Option<String>,
@@ -611,9 +719,7 @@ pub struct Node {
     animation: Option<String>,
     scope: Option<Scope>,
     list: Option<ListSpec>,
-    on_click: Option<String>,
-    on_drop: Option<String>,
-    on_reorder: Option<String>,
+    handlers: HashMap<NodeEvent, String>,
     reorderable: bool,
     keymap: HashMap<KeyChord, String>,
     window_action: WindowAction,
@@ -628,8 +734,8 @@ pub struct Node {
     access_key: Option<String>,
     keyboard_shortcut: Option<String>,
     range: RangeSpec,
-    on_change: Option<String>,
     select: Option<Binding>,
+    week_start: Weekday,
 }
 
 impl Node {
@@ -667,9 +773,7 @@ impl Node {
             animation: None,
             scope: None,
             list: None,
-            on_click: None,
-            on_drop: None,
-            on_reorder: None,
+            handlers: HashMap::new(),
             reorderable: false,
             keymap: HashMap::new(),
             window_action: WindowAction::None,
@@ -684,8 +788,8 @@ impl Node {
             access_key: None,
             keyboard_shortcut: None,
             range: RangeSpec::default(),
-            on_change: None,
             select: None,
+            week_start: Weekday::Monday,
         }
     }
 
@@ -850,6 +954,12 @@ impl Node {
                 "a text_input text must bind a single data path without span styling"
             );
         }
+        if role == Some(Role::DateInput) {
+            assert!(
+                self.kind == NodeKind::Text,
+                "a date_input role requires a text node"
+            );
+        }
         self.role = role;
         self
     }
@@ -988,18 +1098,20 @@ impl Node {
         self
     }
 
-    pub(crate) fn with_on_click(mut self, action: Option<String>) -> Self {
-        self.on_click = action;
-        self
-    }
-
-    pub(crate) fn with_on_drop(mut self, action: Option<String>) -> Self {
-        self.on_drop = action;
-        self
-    }
-
-    pub(crate) fn with_on_reorder(mut self, action: Option<String>) -> Self {
-        self.on_reorder = action;
+    pub(crate) fn with_handler(mut self, event: NodeEvent, action: Option<String>) -> Self {
+        match action {
+            Some(action) => {
+                assert!(
+                    !action.is_empty(),
+                    "the {} handler names an action",
+                    event.property()
+                );
+                self.handlers.insert(event, action);
+            }
+            None => {
+                self.handlers.remove(&event);
+            }
+        }
         self
     }
 
@@ -1063,12 +1175,32 @@ impl Node {
             step,
             jump,
         };
+        if self.role == Some(Role::DateInput) {
+            assert!(
+                matches!(self.range.value, Some(Binding::Path(_))),
+                "a date input binds value to a data path"
+            );
+            assert!(
+                self.range.step.is_none() && self.range.jump.is_none(),
+                "a date input has no numeric step or jump"
+            );
+            for binding in [&self.range.min, &self.range.max].into_iter().flatten() {
+                assert!(
+                    matches!(binding, Binding::Path(_) | Binding::Literal(Value::Date(_))),
+                    "a date input bound is a calendar date or a data path"
+                );
+            }
+        }
         self
     }
 
-    pub(crate) fn with_on_change(mut self, on_change: Option<String>) -> Self {
-        self.on_change = on_change;
+    pub(crate) fn with_week_start(mut self, week_start: Weekday) -> Self {
+        self.week_start = week_start;
         self
+    }
+
+    pub fn week_start(&self) -> Weekday {
+        self.week_start
     }
 
     pub(crate) fn with_select(mut self, select: Option<Binding>) -> Self {
@@ -1274,16 +1406,20 @@ impl Node {
             .expanded_binding()
     }
 
+    pub fn handler(&self, event: NodeEvent) -> Option<&str> {
+        self.handlers.get(&event).map(String::as_str)
+    }
+
     pub fn on_click(&self) -> Option<&str> {
-        self.on_click.as_deref()
+        self.handler(NodeEvent::Click)
     }
 
     pub fn on_drop(&self) -> Option<&str> {
-        self.on_drop.as_deref()
+        self.handler(NodeEvent::Drop)
     }
 
     pub fn on_reorder(&self) -> Option<&str> {
-        self.on_reorder.as_deref()
+        self.handler(NodeEvent::Reorder)
     }
 
     pub fn reorderable(&self) -> bool {
@@ -1335,7 +1471,7 @@ impl Node {
     }
 
     pub fn on_change(&self) -> Option<&str> {
-        self.on_change.as_deref()
+        self.handler(NodeEvent::Change)
     }
 
     pub fn has_popup(&self) -> bool {
@@ -1527,6 +1663,18 @@ impl Node {
             text = Some(shown);
             spans.clear();
         }
+        let date = role
+            .is_date_input()
+            .then(|| self.resolve_date(store, scope));
+        if let Some(resolved) = &date {
+            let shown = if resolved.display().is_empty() {
+                placeholder.clone().unwrap_or_default()
+            } else {
+                resolved.display().to_string()
+            };
+            text = Some(shown);
+            spans.clear();
+        }
         let selected = self
             .selected
             .as_ref()
@@ -1541,7 +1689,22 @@ impl Node {
                 .unwrap_or_else(|| panic!("sort direction {text:?} names a sorted state"))
         });
         let read_only = self.read_only.resolve_scoped(store, scope).as_bool();
-        let validation_error = if let Some(resolved) = &select {
+        let validation_error = if let Some(resolved) = &date {
+            let mut error = self.validate(resolved.display());
+            if error.is_none()
+                && let (Some(value), Some(min)) = (resolved.value(), resolved.min())
+                && value < min
+            {
+                error = Some("date is before minimum".to_string());
+            }
+            if error.is_none()
+                && let (Some(value), Some(max)) = (resolved.value(), resolved.max())
+                && value > max
+            {
+                error = Some("date is after maximum".to_string());
+            }
+            error
+        } else if let Some(resolved) = &select {
             self.validate(resolved.display())
         } else if role.is_toggle() {
             self.validate_checked(checked.unwrap_or(false))
@@ -1552,6 +1715,7 @@ impl Node {
         flags.invalid = validation_error.is_some();
         let mut style = self.resolve_style_with(store, scope, flags, active_variants);
         if role.is_select()
+            || role.is_date_input()
             || (role.is_text_input() && role != Role::MultilineTextInput && document.is_none())
         {
             style.text.wrap = crate::style::TextWrap::None;
@@ -1592,7 +1756,40 @@ impl Node {
             position_in_set: None,
             size_of_set: None,
             select,
+            date,
             style,
+        }
+    }
+
+    fn resolve_date(&self, store: &Store, scope: Option<&Scope>) -> ResolvedDate {
+        let read = |binding: &Option<Binding>| -> Option<Date> {
+            let binding = binding.as_ref()?;
+            match binding.resolve_scoped(store, scope).as_ref() {
+                Value::Null => None,
+                Value::Date(date) => Some(*date),
+                Value::DateTime(datetime) => Some(datetime.date()),
+                Value::Text(text) if text.is_empty() => None,
+                Value::Text(text) => Some(parse_date(text).unwrap_or_else(|| {
+                    panic!("a date input binding {text:?} is an ISO calendar date")
+                })),
+                other => panic!("a date input binding resolves to a date, found {other:?}"),
+            }
+        };
+        let value = read(&self.range.value);
+        let min = read(&self.range.min);
+        let max = read(&self.range.max);
+        if let (Some(min), Some(max)) = (min, max) {
+            assert!(
+                min <= max,
+                "a date input minimum does not exceed its maximum"
+            );
+        }
+        ResolvedDate {
+            value,
+            min,
+            max,
+            display: value.map(format_date).unwrap_or_default(),
+            week_start: self.week_start,
         }
     }
 
