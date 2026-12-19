@@ -4,7 +4,7 @@ use spes_geometry::{
     ClipPath, CornerShapes, Corners, Edges, LengthPercentage, PathData, Point, Rect,
     reference_box_rect,
 };
-use std::borrow::Cow;
+use std::collections::BTreeMap;
 use std::num::NonZeroU32;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -320,6 +320,180 @@ pub enum Dimension {
     FitContentPercent(f32),
     Stretch,
     Content,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TextStyleMask {
+    pub color: bool,
+    pub size: bool,
+    pub line_height: bool,
+    pub family: bool,
+    pub weight: bool,
+    pub style: bool,
+    pub stretch: bool,
+    pub features: bool,
+    pub variations: bool,
+    pub decoration: bool,
+    pub decoration_color: bool,
+    pub align: bool,
+    pub wrap: bool,
+    pub direction: bool,
+    pub letter_spacing: bool,
+    pub word_spacing: bool,
+    pub transform: bool,
+    pub indent: bool,
+    pub overflow_wrap: bool,
+    pub word_break: bool,
+    pub line_break: bool,
+}
+
+impl TextStyleMask {
+    pub fn from_patch(patch: &StylePatch) -> Self {
+        Self {
+            color: patch.text_color.is_some(),
+            size: patch.font_size.is_some(),
+            line_height: patch.line_height.is_some(),
+            family: patch.font_family.is_some(),
+            weight: patch.font_weight.is_some(),
+            style: patch.font_style.is_some(),
+            stretch: patch.font_stretch.is_some(),
+            features: patch.font_features.is_some(),
+            variations: patch.font_variations.is_some(),
+            decoration: patch.text_decoration.is_some(),
+            decoration_color: patch.text_decoration_color.is_some(),
+            align: patch.text_align.is_some(),
+            wrap: patch.wrap.is_some(),
+            direction: patch.text_direction.is_some(),
+            letter_spacing: patch.letter_spacing.is_some(),
+            word_spacing: patch.word_spacing.is_some(),
+            transform: patch.text_transform.is_some(),
+            indent: patch.text_indent.is_some(),
+            overflow_wrap: patch.overflow_wrap.is_some(),
+            word_break: patch.word_break.is_some(),
+            line_break: patch.line_break.is_some(),
+        }
+    }
+
+    pub fn explicit() -> Self {
+        Self {
+            color: true,
+            size: true,
+            line_height: true,
+            family: true,
+            weight: true,
+            style: true,
+            stretch: true,
+            features: true,
+            variations: true,
+            decoration: true,
+            decoration_color: true,
+            align: true,
+            wrap: true,
+            direction: true,
+            letter_spacing: true,
+            word_spacing: true,
+            transform: true,
+            indent: true,
+            overflow_wrap: true,
+            word_break: true,
+            line_break: true,
+        }
+    }
+
+    pub fn apply(&self, target: &mut TextStyle, source: &TextStyle) {
+        if self.color {
+            target.color = source.color;
+        }
+        if self.size {
+            target.size = source.size;
+        }
+        if self.line_height {
+            target.line_height = source.line_height;
+        }
+        if self.family {
+            target.family = source.family.clone();
+        }
+        if self.weight {
+            target.weight = source.weight;
+        }
+        if self.style {
+            target.style = source.style;
+        }
+        if self.stretch {
+            target.stretch = source.stretch;
+        }
+        if self.features {
+            target.features = source.features.clone();
+        }
+        if self.variations {
+            target.variations = source.variations.clone();
+        }
+        if self.decoration {
+            target.decoration = source.decoration;
+        }
+        if self.decoration_color {
+            target.decoration_color = source.decoration_color;
+        }
+        if self.align {
+            target.align = source.align;
+        }
+        if self.wrap {
+            target.wrap = source.wrap;
+        }
+        if self.direction {
+            target.direction = source.direction;
+        }
+        if self.letter_spacing {
+            target.letter_spacing = source.letter_spacing;
+        }
+        if self.word_spacing {
+            target.word_spacing = source.word_spacing;
+        }
+        if self.transform {
+            target.transform = source.transform;
+        }
+        if self.indent {
+            target.indent = source.indent;
+        }
+        if self.overflow_wrap {
+            target.overflow_wrap = source.overflow_wrap;
+        }
+        if self.word_break {
+            target.word_break = source.word_break;
+        }
+        if self.line_break {
+            target.line_break = source.line_break;
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Visibility {
+    #[default]
+    Visible,
+    Hidden,
+    Collapse,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum PointerEvents {
+    #[default]
+    Auto,
+    None,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct InheritedView {
+    pub text: TextStyle,
+    pub variables: BTreeMap<String, Value>,
+    pub visibility: Visibility,
+    pub pointer_events: PointerEvents,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct VariableBinding {
+    pub name: String,
+    pub binding: crate::node::Binding,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1686,7 +1860,11 @@ pub struct Style {
     pub border_width: Edges,
     pub flex_grow: f32,
     pub flex_shrink: f32,
+    pub order: i32,
     pub position: Position,
+    pub visibility: Visibility,
+    pub pointer_events: PointerEvents,
+    pub variables: BTreeMap<String, Value>,
     pub inset: Insets,
     pub anchors: LayoutAnchors,
     pub anchor_names: Vec<String>,
@@ -1899,6 +2077,35 @@ impl Style {
         self.text.word_spacing *= factor;
     }
 
+    pub fn inherited_view(&self, effective_zoom: f32) -> InheritedView {
+        assert!(
+            effective_zoom.is_finite() && effective_zoom > 0.0,
+            "an effective zoom factor is positive and finite"
+        );
+        let inverse = 1.0 / effective_zoom;
+        let mut text = self.text.clone();
+        text.size *= inverse;
+        text.line_height = text.line_height.map(|value| value * inverse);
+        text.letter_spacing *= inverse;
+        text.word_spacing *= inverse;
+        text.indent = text.indent.scaled(inverse);
+        text.max_lines = None;
+        text.overflow = TextOverflow::Clip;
+        InheritedView {
+            text,
+            variables: self.variables.clone(),
+            visibility: self.visibility,
+            pointer_events: self.pointer_events,
+        }
+    }
+
+    pub fn apply_inherited(&mut self, inherited: &InheritedView) {
+        self.text = inherited.text.clone();
+        self.variables = inherited.variables.clone();
+        self.visibility = inherited.visibility;
+        self.pointer_events = inherited.pointer_events;
+    }
+
     pub fn resolve_color_scheme(&mut self, scheme: ColorScheme) {
         self.background.resolve_color_scheme(scheme);
         if let Some(gradient) = &mut self.border_gradient {
@@ -1992,7 +2199,11 @@ impl Default for Style {
             border_width: Edges::ZERO,
             flex_grow: 0.0,
             flex_shrink: 1.0,
+            order: 0,
             position: Position::Relative,
+            visibility: Visibility::Visible,
+            pointer_events: PointerEvents::Auto,
+            variables: BTreeMap::new(),
             inset: Insets::default(),
             anchors: LayoutAnchors::default(),
             anchor_names: Vec::new(),
@@ -2097,7 +2308,11 @@ pub struct StylePatch {
     pub scrollbar_color: Option<Color>,
     pub flex_grow: Option<f32>,
     pub flex_shrink: Option<f32>,
+    pub order: Option<i32>,
     pub position: Option<Position>,
+    pub visibility: Option<Visibility>,
+    pub pointer_events: Option<PointerEvents>,
+    pub variables: Option<BTreeMap<String, Value>>,
     pub z_index: Option<i32>,
     pub inset_top: Option<Dimension>,
     pub inset_right: Option<Dimension>,
@@ -2330,8 +2545,17 @@ impl StylePatch {
         if let Some(value) = self.flex_shrink {
             style.flex_shrink = value;
         }
+        if let Some(value) = self.order {
+            style.order = value;
+        }
         if let Some(value) = self.position {
             style.position = value;
+        }
+        if let Some(value) = self.visibility {
+            style.visibility = value;
+        }
+        if let Some(value) = self.pointer_events {
+            style.pointer_events = value;
         }
         if let Some(value) = self.z_index {
             style.z_index = Some(value);
@@ -2639,25 +2863,39 @@ pub enum StyleBinding {
         property: &'static str,
         expression: Expression,
     },
+    Value {
+        property: &'static str,
+        value: Value,
+    },
 }
 
 impl StyleBinding {
     pub fn property(&self) -> &'static str {
         match self {
-            Self::Path { property, .. } | Self::Expression { property, .. } => property,
+            Self::Path { property, .. }
+            | Self::Expression { property, .. }
+            | Self::Value { property, .. } => property,
         }
     }
 
-    pub fn resolve<'a>(&self, store: &'a Store, scope: Option<&Scope>) -> Cow<'a, Value> {
+    pub fn resolve(
+        &self,
+        store: &Store,
+        scope: Option<&Scope>,
+        variables: &BTreeMap<String, Value>,
+    ) -> Value {
         match self {
             Self::Path { path, scoped, .. } => {
                 if *scoped {
-                    resolve_value(store, path, scope)
+                    resolve_value(store, path, scope).into_owned()
                 } else {
-                    Cow::Borrowed(store.expect(path))
+                    store.expect(path).clone()
                 }
             }
-            Self::Expression { expression, .. } => Cow::Owned(expression.evaluate(store, scope)),
+            Self::Expression { expression, .. } => expression.evaluate(store, scope),
+            Self::Value { value, .. } => {
+                crate::parse::resolve_variable_value(store, variables, value.clone())
+            }
         }
     }
 
@@ -2671,14 +2909,92 @@ impl StyleBinding {
                 }
             }
             Self::Expression { expression, .. } => expression.dependencies_scoped(scope),
+            Self::Value { value, .. } => value_theme_dependencies(value),
         }
     }
+}
+
+pub fn value_theme_dependencies(value: &Value) -> Vec<Path> {
+    match value {
+        Value::Text(text) => theme_token_dependencies(text),
+        Value::List(items) => items.iter().flat_map(value_theme_dependencies).collect(),
+        Value::Table(table) => table.values().flat_map(value_theme_dependencies).collect(),
+        _ => Vec::new(),
+    }
+}
+
+pub fn value_uses_variables(value: &Value) -> bool {
+    match value {
+        Value::Text(text) => text.contains("var(") || !theme_token_dependencies(text).is_empty(),
+        Value::List(items) => items.iter().any(value_uses_variables),
+        Value::Table(table) => table.values().any(value_uses_variables),
+        _ => false,
+    }
+}
+
+pub fn theme_token_dependencies(text: &str) -> Vec<Path> {
+    let trimmed = text.trim();
+    let Some(token) = trimmed.strip_prefix('$') else {
+        return Vec::new();
+    };
+    if token.is_empty()
+        || !token.chars().all(|character| {
+            character.is_ascii_alphanumeric() || matches!(character, '_' | '-' | '.')
+        })
+    {
+        return Vec::new();
+    }
+    vec![Path::parse(&format!("theme.{token}"))]
+}
+
+pub fn variable_theme_dependencies(variables: &BTreeMap<String, Value>) -> Vec<Path> {
+    fn var_names(text: &str) -> Vec<String> {
+        let mut names = Vec::new();
+        let mut cursor = 0usize;
+        while let Some(relative) = text[cursor..].find("var(") {
+            let start = cursor + relative + 4;
+            let rest = &text[start..];
+            let end = rest.find([',', ')']).unwrap_or(rest.len());
+            let name = rest[..end].trim();
+            let name = name.strip_prefix("--").unwrap_or(name);
+            if !name.is_empty() {
+                names.push(name.to_string());
+            }
+            cursor = start + end;
+        }
+        names
+    }
+    fn visit(
+        name: &str,
+        variables: &BTreeMap<String, Value>,
+        visited: &mut Vec<String>,
+        output: &mut Vec<Path>,
+    ) {
+        if visited.iter().any(|candidate| candidate == name) {
+            return;
+        }
+        visited.push(name.to_string());
+        let Some(Value::Text(text)) = variables.get(name) else {
+            return;
+        };
+        output.extend(theme_token_dependencies(text));
+        for referenced in var_names(text) {
+            visit(&referenced, variables, visited, output);
+        }
+    }
+    let mut output = Vec::new();
+    let mut visited = Vec::new();
+    for name in variables.keys() {
+        visit(name, variables, &mut visited, &mut output);
+    }
+    output
 }
 
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct StyleLayer {
     pub patch: StylePatch,
     pub bindings: Vec<StyleBinding>,
+    pub variable_bindings: Vec<VariableBinding>,
 }
 
 impl StyleLayer {
@@ -2686,6 +3002,17 @@ impl StyleLayer {
         self.bindings
             .iter()
             .flat_map(|binding| binding.dependencies(scope))
+            .chain(
+                self.variable_bindings
+                    .iter()
+                    .flat_map(|binding| binding.binding.dependencies_scoped(scope)),
+            )
+            .chain(
+                self.patch
+                    .variables
+                    .iter()
+                    .flat_map(variable_theme_dependencies),
+            )
             .collect()
     }
 }
@@ -2733,7 +3060,10 @@ pub const STYLE_PROPERTIES: &[&str] = &[
     "scrollbar_color",
     "flex_grow",
     "flex_shrink",
+    "order",
     "position",
+    "visibility",
+    "pointer_events",
     "z_index",
     "anchor_name",
     "position_anchor",

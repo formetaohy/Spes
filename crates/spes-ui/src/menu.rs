@@ -252,6 +252,7 @@ fn state_layer(background: Color) -> StateStyles {
                 ..StylePatch::default()
             },
             bindings: Vec::new(),
+            variable_bindings: Vec::new(),
         })),
         focus: Some(Box::new(StyleLayer {
             patch: StylePatch {
@@ -259,6 +260,7 @@ fn state_layer(background: Color) -> StateStyles {
                 ..StylePatch::default()
             },
             bindings: Vec::new(),
+            variable_bindings: Vec::new(),
         })),
         ..StateStyles::default()
     }

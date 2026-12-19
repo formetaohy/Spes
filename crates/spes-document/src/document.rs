@@ -1706,8 +1706,21 @@ impl Document {
     pub fn resolve(&self, store: &spes_data::Store) -> HashMap<NodeId, crate::node::ResolvedNode> {
         let mut resolved: HashMap<NodeId, crate::node::ResolvedNode> = HashMap::new();
         for id in self.preorder() {
-            let mut node = self.node(id).resolve(store);
-            if let Some(parent) = self.node(id).parent()
+            let parent = self.node(id).parent();
+            let inherited = parent.and_then(|parent| {
+                resolved
+                    .get(&parent)
+                    .map(|parent: &crate::node::ResolvedNode| {
+                        (&parent.style, parent.effective_zoom)
+                    })
+            });
+            let mut node = self.node(id).resolve_with_flags_and_variants_inherited(
+                store,
+                crate::style::StateFlags::default(),
+                &[],
+                inherited,
+            );
+            if let Some(parent) = parent
                 && let Some(parent_resolved) = resolved.get(&parent)
             {
                 let parent_zoom = parent_resolved.effective_zoom;

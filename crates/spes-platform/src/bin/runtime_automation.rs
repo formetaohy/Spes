@@ -76,6 +76,9 @@ blocks = [
     ] },
 ]
 
+[theme]
+css_tone = "#00ff00"
+
 [actions]
 increment = { add = { path = "count", by = 1 } }
 add_five = { add = { path = "count", by = 5 } }
@@ -118,6 +121,13 @@ stuck = "top"
 [queries.auto_scrollable]
 container = "auto_scroll"
 scrollable = "bottom"
+
+[queries.css_landscape]
+orientation = "landscape"
+min_aspect_ratio = "1/1"
+
+[queries.css_dark]
+color_scheme = "dark"
 
 [menus.main]
 items = [
@@ -525,6 +535,112 @@ width = 120
 height = 120
 flex_shrink = 0
 background = "#0000ff"
+
+[[ui.children]]
+name = "css_vars_probe"
+position = "absolute"
+left = 640
+top = 190
+width = 60
+height = 24
+font_size = 15
+color = "$css_tone"
+background = "var(--surface)"
+padding = "var(--pad)"
+border_width = 2
+border_color = "$css_tone"
+variables = { surface = "#aa3311", pad = 6 }
+
+[[ui.children.children]]
+name = "css_vars_child"
+text = "v"
+width = 20
+height = 10
+
+[[ui.children]]
+name = "css_pref_probe"
+position = "absolute"
+left = 640
+top = 220
+width = 40
+height = 20
+background = "#111111"
+
+[ui.children.variants.css_dark]
+background = "#222222"
+
+[ui.children.variants.css_landscape]
+width = 48
+
+[[ui.children]]
+name = "css_text_parent"
+position = "absolute"
+left = 640
+top = 250
+width = 80
+height = 24
+font_size = 20
+font_weight = 700
+color = "#abcdef"
+visibility = "hidden"
+pointer = true
+background = "#112233"
+
+[[ui.children.children]]
+name = "css_text_child"
+text = "x"
+position = "absolute"
+left = 0
+top = 0
+width = 20
+height = 20
+visibility = "visible"
+pointer = true
+
+[[ui.children]]
+name = "css_pe_barrier"
+position = "absolute"
+left = 640
+top = 282
+width = 60
+height = 20
+pointer = true
+pointer_events = "none"
+background = "#333333"
+
+[[ui.children.children]]
+name = "css_pe_inside"
+position = "absolute"
+left = 4
+top = 4
+width = 16
+height = 12
+pointer = true
+pointer_events = "auto"
+background = "#444444"
+
+[[ui.children]]
+name = "css_order_row"
+position = "absolute"
+left = 300
+top = 330
+width = 180
+height = 20
+direction = "row"
+
+[[ui.children.children]]
+name = "css_order_a"
+width = 60
+height = 20
+order = 2
+background = "#aa0000"
+
+[[ui.children.children]]
+name = "css_order_b"
+width = 60
+height = 20
+order = -1
+background = "#00aa00"
 "##;
 
 const UPDATED_MENUS: &str = r##"
@@ -1889,6 +2005,7 @@ impl Automation {
         );
         self.run_modern_style_checks(view);
         self.run_modern_css_checks(view);
+        self.run_css_foundations_checks(view);
         self.check(
             self.actions_seen.iter().any(|name| name == "timer_tick"),
             "timer actions dispatch UiEvent::Action to the application",
@@ -2290,6 +2407,151 @@ impl Automation {
         self.check(
             anchor_ok,
             "anchor functions, corner shapes, clip shapes and text transforms apply in the live window",
+        );
+    }
+
+    fn run_css_foundations_checks(&mut self, view: ViewId) {
+        let (
+            variables_ok,
+            theme_link_ok,
+            visibility_ok,
+            pointer_events_ok,
+            order_ok,
+            preference_ok,
+        ) = {
+            let slot = self.views.get_mut(&view).expect("the main view exists");
+            let ui = &mut slot.ui;
+            let node = |ui: &Ui, name: &str| {
+                ui.document()
+                    .find(name)
+                    .unwrap_or_else(|| panic!("the CSS foundation node {name:?} exists"))
+            };
+            let probe = node(ui, "css_vars_probe");
+            let child = node(ui, "css_vars_child");
+            let probe_style = ui.resolved(probe).unwrap().style.clone();
+            let variables_ok = probe_style.background.solid_color()
+                == Some(Color::from_hex("#aa3311"))
+                && (probe_style.padding.left - 6.0).abs() < 0.01
+                && probe_style.border_color.top == Color::from_hex("#00ff00");
+            ui.store_mut().set(
+                &Path::parse("theme.css_tone"),
+                Value::Text("#ff8800".into()),
+            );
+            ui.update();
+            let child_style = ui.resolved(child).unwrap().style.clone();
+            let probe_style = ui.resolved(probe).unwrap().style.clone();
+            let theme_link_ok = probe_style.border_color.top == Color::from_hex("#ff8800")
+                && child_style.text.color == Color::from_hex("#ff8800")
+                && (child_style.text.size - 15.0).abs() < 0.01;
+            ui.store_mut().set(
+                &Path::parse("theme.css_tone"),
+                Value::Text("#00ff00".into()),
+            );
+            ui.update();
+
+            let parent = node(ui, "css_text_parent");
+            let visible_child = node(ui, "css_text_child");
+            let parent_rect = *ui.rect(parent).unwrap();
+            let child_rect = *ui.rect(visible_child).unwrap();
+            let hidden_hit = ui.hit_test(Point::new(
+                parent_rect.origin.x + parent_rect.size.width - 4.0,
+                parent_rect.origin.y + parent_rect.size.height - 4.0,
+            ));
+            let child_hit = ui.hit_test(Point::new(
+                child_rect.origin.x + child_rect.size.width * 0.5,
+                child_rect.origin.y + child_rect.size.height * 0.5,
+            ));
+            let inherited_visibility_ok = {
+                let parent_resolved = ui.resolved(parent).unwrap();
+                let child_resolved = ui.resolved(visible_child).unwrap();
+                !parent_resolved.is_shown()
+                    && parent_resolved.is_rendered()
+                    && child_resolved.is_shown()
+                    && (child_resolved.style.text.size - 20.0).abs() < 0.01
+                    && child_resolved.style.text.weight == 700
+                    && child_resolved.style.text.color == Color::from_hex("#abcdef")
+            };
+            let visibility_ok =
+                inherited_visibility_ok && hidden_hit.is_none() && child_hit == Some(visible_child);
+
+            let barrier = node(ui, "css_pe_barrier");
+            let inside = node(ui, "css_pe_inside");
+            let barrier_rect = *ui.rect(barrier).unwrap();
+            let barrier_only = Point::new(
+                barrier_rect.origin.x + barrier_rect.size.width - 4.0,
+                barrier_rect.origin.y + barrier_rect.size.height * 0.5,
+            );
+            let inside_point =
+                Point::new(barrier_rect.origin.x + 10.0, barrier_rect.origin.y + 10.0);
+            let pointer_style_ok = {
+                let barrier_pointer = ui.resolved(barrier).is_some_and(|resolved| {
+                    resolved.style.pointer_events == spes_document::PointerEvents::None
+                });
+                let inside_pointer = ui.resolved(inside).is_some_and(|resolved| {
+                    resolved.style.pointer_events == spes_document::PointerEvents::Auto
+                });
+                barrier_pointer && inside_pointer
+            };
+            let pointer_events_ok = pointer_style_ok
+                && ui.hit_test(barrier_only).is_none()
+                && ui.hit_test(inside_point) == Some(inside);
+
+            let row = node(ui, "css_order_row");
+            let order_a = node(ui, "css_order_a");
+            let order_b = node(ui, "css_order_b");
+            let row_rect = *ui.rect(row).unwrap();
+            let a_rect = *ui.rect(order_a).unwrap();
+            let b_rect = *ui.rect(order_b).unwrap();
+            let order_ok = (b_rect.origin.x - row_rect.origin.x).abs() < 0.5
+                && (a_rect.origin.x - (row_rect.origin.x + 60.0)).abs() < 0.5;
+
+            let pref = node(ui, "css_pref_probe");
+            let original_scheme = ui.color_scheme();
+            ui.set_color_scheme(ColorScheme::Dark);
+            let dark_bg = ui
+                .resolved(pref)
+                .and_then(|resolved| resolved.style.background.solid_color());
+            ui.set_color_scheme(ColorScheme::Light);
+            let light_bg = ui
+                .resolved(pref)
+                .and_then(|resolved| resolved.style.background.solid_color());
+            ui.set_color_scheme(original_scheme);
+            let pref_width = ui.rect(pref).map(|rect| rect.size.width);
+            let preference_ok = dark_bg == Some(Color::from_hex("#222222"))
+                && light_bg == Some(Color::from_hex("#111111"))
+                && pref_width == Some(48.0);
+            (
+                variables_ok,
+                theme_link_ok,
+                visibility_ok,
+                pointer_events_ok,
+                order_ok,
+                preference_ok,
+            )
+        };
+        self.check(
+            variables_ok,
+            "CSS custom properties resolve in live node styles",
+        );
+        self.check(
+            theme_link_ok,
+            "a custom property referencing a theme token updates styles and inherited text",
+        );
+        self.check(
+            visibility_ok,
+            "visibility inherits and hides paint and pointer targeting while shown children remain",
+        );
+        self.check(
+            pointer_events_ok,
+            "pointer-events none passes pointer targeting through to auto descendants",
+        );
+        self.check(
+            order_ok,
+            "order reorders flex layout children in the live window",
+        );
+        self.check(
+            preference_ok,
+            "orientation, aspect ratio and color-scheme media queries update variants in the live window",
         );
     }
 

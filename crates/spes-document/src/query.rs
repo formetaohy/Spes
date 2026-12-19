@@ -1,4 +1,49 @@
+use crate::theme::ColorScheme;
 use spes_data::Value;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum QueryOrientation {
+    Portrait,
+    Landscape,
+}
+
+impl QueryOrientation {
+    pub fn parse(name: &str) -> Self {
+        match name {
+            "portrait" => Self::Portrait,
+            "landscape" => Self::Landscape,
+            other => panic!("unknown query orientation {other:?}"),
+        }
+    }
+}
+
+fn parse_ratio(value: &toml::Value) -> f32 {
+    let ratio = match value {
+        toml::Value::Integer(number) => *number as f32,
+        toml::Value::Float(number) => *number as f32,
+        toml::Value::String(text) => {
+            let (numerator, denominator) = text
+                .split_once('/')
+                .unwrap_or_else(|| panic!("an aspect ratio is a number or ratio string: {text:?}"));
+            let numerator: f32 = numerator
+                .trim()
+                .parse()
+                .expect("an aspect ratio numerator is a number");
+            let denominator: f32 = denominator
+                .trim()
+                .parse()
+                .expect("an aspect ratio denominator is a number");
+            assert!(denominator > 0.0, "an aspect ratio denominator is positive");
+            numerator / denominator
+        }
+        other => panic!("expected an aspect ratio, found {other:?}"),
+    };
+    assert!(
+        ratio.is_finite() && ratio > 0.0,
+        "an aspect ratio is positive and finite"
+    );
+    ratio
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ScrollEdge {
@@ -67,6 +112,12 @@ pub struct ContainerQuery {
     stuck: Option<ScrollEdge>,
     snapped: Option<QuerySnapAxis>,
     scrollable: Option<ScrollEdge>,
+    orientation: Option<QueryOrientation>,
+    min_aspect_ratio: Option<f32>,
+    max_aspect_ratio: Option<f32>,
+    color_scheme: Option<ColorScheme>,
+    reduced_motion: Option<bool>,
+    high_contrast: Option<bool>,
 }
 
 impl ContainerQuery {
@@ -83,6 +134,12 @@ impl ContainerQuery {
                         | "stuck"
                         | "snapped"
                         | "scrollable"
+                        | "orientation"
+                        | "min_aspect_ratio"
+                        | "max_aspect_ratio"
+                        | "color_scheme"
+                        | "reduced_motion"
+                        | "high_contrast"
                 ),
                 "unknown query property {key:?}"
             );
@@ -124,14 +181,38 @@ impl ContainerQuery {
         let stuck = state_name("stuck").map(ScrollEdge::parse);
         let snapped = state_name("snapped").map(QuerySnapAxis::parse);
         let scrollable = state_name("scrollable").map(ScrollEdge::parse);
+        let orientation = table
+            .get("orientation")
+            .map(|value| QueryOrientation::parse(value.as_str().expect("orientation is a string")));
+        let min_aspect_ratio = table.get("min_aspect_ratio").map(parse_ratio);
+        let max_aspect_ratio = table.get("max_aspect_ratio").map(parse_ratio);
+        let color_scheme = table.get("color_scheme").map(|value| match value.as_str() {
+            Some("light") => ColorScheme::Light,
+            Some("dark") => ColorScheme::Dark,
+            other => panic!("query color_scheme is light or dark, found {other:?}"),
+        });
+        let bool_condition = |key: &str| {
+            table.get(key).map(|value| {
+                value
+                    .as_bool()
+                    .unwrap_or_else(|| panic!("query {key} is a bool"))
+            })
+        };
+        let reduced_motion = bool_condition("reduced_motion");
+        let high_contrast = bool_condition("high_contrast");
         let has_size = min_width.is_some()
             || max_width.is_some()
             || min_height.is_some()
-            || max_height.is_some();
+            || max_height.is_some()
+            || orientation.is_some()
+            || min_aspect_ratio.is_some()
+            || max_aspect_ratio.is_some();
         let has_state = stuck.is_some() || snapped.is_some() || scrollable.is_some();
+        let has_preferences =
+            color_scheme.is_some() || reduced_motion.is_some() || high_contrast.is_some();
         assert!(
-            has_size || has_state,
-            "a container query declares a size bound or a scroll state"
+            has_size || has_state || has_preferences,
+            "a container query declares a size, scroll-state or preference condition"
         );
         assert!(
             !has_state || container.is_some(),
@@ -143,6 +224,12 @@ impl ContainerQuery {
         if let (Some(min), Some(max)) = (min_height, max_height) {
             assert!(min <= max, "a query min_height does not exceed max_height");
         }
+        if let (Some(min), Some(max)) = (min_aspect_ratio, max_aspect_ratio) {
+            assert!(
+                min <= max,
+                "a query min_aspect_ratio does not exceed max_aspect_ratio"
+            );
+        }
         Self {
             container,
             min_width,
@@ -152,6 +239,12 @@ impl ContainerQuery {
             stuck,
             snapped,
             scrollable,
+            orientation,
+            min_aspect_ratio,
+            max_aspect_ratio,
+            color_scheme,
+            reduced_motion,
+            high_contrast,
         }
     }
 
@@ -164,6 +257,13 @@ impl ContainerQuery {
             || self.max_width.is_some()
             || self.min_height.is_some()
             || self.max_height.is_some()
+            || self.orientation.is_some()
+            || self.min_aspect_ratio.is_some()
+            || self.max_aspect_ratio.is_some()
+    }
+
+    pub fn has_preferences(&self) -> bool {
+        self.color_scheme.is_some() || self.reduced_motion.is_some() || self.high_contrast.is_some()
     }
 
     pub fn stuck(&self) -> Option<ScrollEdge> {
@@ -179,9 +279,39 @@ impl ContainerQuery {
     }
 
     pub fn matches(&self, width: f32, height: f32) -> bool {
+        let ratio = if height > 0.0 {
+            width / height
+        } else if width > 0.0 {
+            f32::INFINITY
+        } else {
+            0.0
+        };
         self.min_width.is_none_or(|bound| width >= bound)
             && self.max_width.is_none_or(|bound| width <= bound)
             && self.min_height.is_none_or(|bound| height >= bound)
             && self.max_height.is_none_or(|bound| height <= bound)
+            && self
+                .orientation
+                .is_none_or(|orientation| match orientation {
+                    QueryOrientation::Portrait => height >= width,
+                    QueryOrientation::Landscape => width > height,
+                })
+            && self.min_aspect_ratio.is_none_or(|bound| ratio >= bound)
+            && self.max_aspect_ratio.is_none_or(|bound| ratio <= bound)
+    }
+
+    pub fn matches_preferences(
+        &self,
+        scheme: ColorScheme,
+        reduced_motion: bool,
+        high_contrast: bool,
+    ) -> bool {
+        self.color_scheme.is_none_or(|value| value == scheme)
+            && self
+                .reduced_motion
+                .is_none_or(|value| value == reduced_motion)
+            && self
+                .high_contrast
+                .is_none_or(|value| value == high_contrast)
     }
 }

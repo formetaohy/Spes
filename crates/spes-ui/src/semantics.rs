@@ -2,8 +2,8 @@ use crate::scroll::ScrollState;
 use spes_color::Color;
 use spes_data::{Store, resolve_path};
 use spes_document::{
-    Binding, Direction, Display, Document, LiveRegion, NodeId, NodeKind, NumericValue, Overflow,
-    PopupKind, ResolvedNode, Role, SemanticMode, SortDirection, TextDirection,
+    Binding, Direction, Document, LiveRegion, NodeId, NodeKind, NumericValue, Overflow, PopupKind,
+    ResolvedNode, Role, SemanticMode, SortDirection, TextDirection, Visibility,
 };
 use spes_geometry::{Point, Rect, Size, Transform};
 use spes_layout::LayoutEngine;
@@ -271,12 +271,15 @@ fn visible_in_tree(
     resolved: &HashMap<NodeId, ResolvedNode>,
     id: NodeId,
 ) -> bool {
-    let mut current = Some(id);
+    if !resolved.get(&id).is_some_and(ResolvedNode::is_shown) {
+        return false;
+    }
+    let mut current = document.node(id).parent();
     while let Some(candidate) = current {
         let Some(value) = resolved.get(&candidate) else {
             return false;
         };
-        if !value.visible || value.style.display == Display::None {
+        if !value.is_rendered() {
             return false;
         }
         current = document.node(candidate).parent();
@@ -824,24 +827,24 @@ impl Builder<'_> {
         if mode == SemanticMode::Hidden {
             return;
         }
-        if mode == SemanticMode::Transparent {
-            let value = self
-                .resolved
-                .get(&id)
-                .unwrap_or_else(|| panic!("semantic wrapper {id:?} is resolved"));
-            if !value.visible || value.style.display == Display::None {
-                return;
-            }
-            if self.modal.is_some_and(|modal| {
-                !is_within(self.document, modal, id)
-                    && !is_within(self.document, id, modal)
-                    && !self
-                        .overlay
-                        .is_some_and(|overlay| is_within(self.document, overlay, id))
-            }) && !is_root
-            {
-                return;
-            }
+        let value = self
+            .resolved
+            .get(&id)
+            .unwrap_or_else(|| panic!("semantic wrapper {id:?} is resolved"));
+        if !value.is_rendered() {
+            return;
+        }
+        if self.modal.is_some_and(|modal| {
+            !is_within(self.document, modal, id)
+                && !is_within(self.document, id, modal)
+                && !self
+                    .overlay
+                    .is_some_and(|overlay| is_within(self.document, overlay, id))
+        }) && !is_root
+        {
+            return;
+        }
+        if mode == SemanticMode::Transparent || value.style.visibility != Visibility::Visible {
             let children = self.document.node(id).children().to_vec();
             for child in children {
                 self.visit_into(child, parent, false, output);
@@ -863,7 +866,7 @@ impl Builder<'_> {
             return None;
         }
         let resolved = self.resolved.get(&list)?;
-        if !resolved.visible || resolved.disabled || resolved.style.display == Display::None {
+        if !resolved.is_shown() || resolved.disabled {
             return None;
         }
         let index = node.scope()?.index();
@@ -903,14 +906,14 @@ impl Builder<'_> {
         if background && !is_root {
             return None;
         }
-        let hidden = !value.visible || value.style.display == Display::None;
+        let hidden = !value.is_rendered() || value.style.visibility != Visibility::Visible;
         if hidden && !is_root {
             return None;
         }
         let role = node.role();
         let mut children = Vec::new();
         let collapsed = role == Role::TreeItem && value.expanded == Some(false);
-        if !hidden && !collapsed {
+        if value.is_rendered() && !collapsed {
             for child in node.children() {
                 self.visit_into(*child, Some(self_id), false, &mut children);
             }
@@ -1062,7 +1065,8 @@ impl Builder<'_> {
             && scroll_state
                 .is_some_and(|state| state.limit.width > 0.0 || state.limit.height > 0.0);
         let selectable = role.is_selectable() && !value.disabled;
-        let actionable = !value.disabled
+        let actionable = value.is_shown()
+            && !value.disabled
             && (value.style.pointer
                 || editable
                 || role.is_selectable()
@@ -1360,24 +1364,26 @@ impl Builder<'_> {
             .resolved
             .get(&id)
             .unwrap_or_else(|| panic!("text node {id:?} is resolved"));
-        if !value.visible {
+        if !value.is_rendered() {
             return;
         }
-        if node.kind() == NodeKind::Text {
-            if let Some(text) = value.text.as_deref() {
+        if value.is_shown() {
+            if node.kind() == NodeKind::Text {
+                if let Some(text) = value.text.as_deref() {
+                    if !output.is_empty() {
+                        output.push(' ');
+                    }
+                    output.push_str(text);
+                }
+                return;
+            }
+            if let Some(label) = value.label.as_deref() {
                 if !output.is_empty() {
                     output.push(' ');
                 }
-                output.push_str(text);
+                output.push_str(label);
+                return;
             }
-            return;
-        }
-        if let Some(label) = value.label.as_deref() {
-            if !output.is_empty() {
-                output.push(' ');
-            }
-            output.push_str(label);
-            return;
         }
         for child in node.children() {
             self.collect_text(*child, output);

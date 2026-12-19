@@ -418,8 +418,19 @@ impl Ui {
                 let mut invalid = flags;
                 invalid.invalid = true;
                 let node = self.document.node(id);
-                resolved.style =
-                    node.resolve_style_with(&self.store, node.scope(), invalid, active_variants);
+                let parent = self
+                    .document
+                    .node(id)
+                    .parent()
+                    .and_then(|parent| self.resolved.get(&parent))
+                    .map(|parent| (&parent.style, parent.effective_zoom));
+                resolved.style = node.resolve_style_with_parent(
+                    &self.store,
+                    node.scope(),
+                    invalid,
+                    active_variants,
+                    parent,
+                );
             }
         }
         let Some(meta) = self.table_nodes.get(&id).copied() else {
@@ -497,11 +508,18 @@ impl Ui {
                         let mut invalid = flags;
                         invalid.invalid = true;
                         let node = self.document.node(id);
-                        resolved.style = node.resolve_style_with(
+                        let parent = self
+                            .document
+                            .node(id)
+                            .parent()
+                            .and_then(|parent| self.resolved.get(&parent))
+                            .map(|parent| (&parent.style, parent.effective_zoom));
+                        resolved.style = node.resolve_style_with_parent(
                             &self.store,
                             node.scope(),
                             invalid,
                             active_variants,
+                            parent,
                         );
                     }
                 }

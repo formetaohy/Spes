@@ -29,15 +29,16 @@ pub fn paint_steps(
     document: &Document,
     resolved: &HashMap<NodeId, ResolvedNode>,
 ) -> Vec<PaintStep> {
-    let preorder = document.preorder();
+    let mut preorder = Vec::new();
+    ordered_preorder(document, resolved, document.root(), &mut preorder);
     let rank: HashMap<NodeId, usize> = preorder
         .iter()
         .enumerate()
         .map(|(index, id)| (*id, index))
         .collect();
-    let top_layer: HashSet<NodeId> = preorder
-        .iter()
-        .copied()
+    let top_layer: HashSet<NodeId> = document
+        .preorder()
+        .into_iter()
         .filter(|id| *id != document.root() && document.node(*id).popover().is_some())
         .collect();
     let mut planner = Planner {
@@ -60,6 +61,37 @@ pub fn paint_order(document: &Document, resolved: &HashMap<NodeId, ResolvedNode>
             PaintStep::Exit(_) => None,
         })
         .collect()
+}
+
+fn ordered_children(
+    document: &Document,
+    resolved: &HashMap<NodeId, ResolvedNode>,
+    id: NodeId,
+) -> Vec<NodeId> {
+    let mut children = document.node(id).children().to_vec();
+    let reorder = resolved
+        .get(&id)
+        .is_some_and(|resolved| matches!(resolved.style.display, Display::Flex | Display::Grid));
+    if reorder {
+        children.sort_by_key(|child| {
+            resolved
+                .get(child)
+                .map_or(0, |resolved| resolved.style.order)
+        });
+    }
+    children
+}
+
+fn ordered_preorder(
+    document: &Document,
+    resolved: &HashMap<NodeId, ResolvedNode>,
+    id: NodeId,
+    output: &mut Vec<NodeId>,
+) {
+    output.push(id);
+    for child in ordered_children(document, resolved, id) {
+        ordered_preorder(document, resolved, child, output);
+    }
 }
 
 struct Planner<'a> {
@@ -125,16 +157,16 @@ impl Planner<'_> {
             output.push((self.z_index(id), rank, id));
             return;
         }
-        for child in self.document.node(id).children() {
-            self.collect_contexts(*child, output);
+        for child in ordered_children(self.document, self.resolved, id) {
+            self.collect_contexts(child, output);
         }
     }
 
     fn emit_context(&mut self, id: NodeId) {
         self.steps.push(PaintStep::Enter(id));
         let mut contexts = Vec::new();
-        for child in self.document.node(id).children() {
-            self.collect_contexts(*child, &mut contexts);
+        for child in ordered_children(self.document, self.resolved, id) {
+            self.collect_contexts(child, &mut contexts);
         }
         if id == self.root {
             for top in &self.top_layer {
@@ -163,7 +195,7 @@ impl Planner<'_> {
     }
 
     fn emit_normal_children(&mut self, id: NodeId) {
-        let children: Vec<NodeId> = self.document.node(id).children().to_vec();
+        let children = ordered_children(self.document, self.resolved, id);
         for child in children {
             if !self.visible(child) || self.is_top(child) {
                 continue;

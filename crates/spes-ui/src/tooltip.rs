@@ -2,8 +2,8 @@ use super::{Ui, UiResources};
 use spes_color::Color;
 use spes_data::Template;
 use spes_document::{
-    Background, BoxShadow, ColorScheme, Dimension, Display, Insets, Node, NodeId, Position, Role,
-    Style, TextAlign, TextOverflow, TextStyle, TextWrap,
+    Background, BoxShadow, ColorScheme, Dimension, Insets, Node, NodeId, Position, Role, Style,
+    TextAlign, TextOverflow, TextStyle, TextWrap,
 };
 use spes_geometry::{Corners, Edges};
 
@@ -48,8 +48,7 @@ impl Ui {
                 return None;
             }
             let resolved = self.resolved.get(&id)?;
-            if resolved.visible
-                && resolved.style.display != Display::None
+            if resolved.is_shown()
                 && let Some(text) = resolved.tooltip.as_ref()
                 && !text.is_empty()
             {

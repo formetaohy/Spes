@@ -1,5 +1,5 @@
 use super::{Ui, UiEvent, UiResources};
-use spes_document::{Display, NodeEvent, NodeId, Overflow};
+use spes_document::{NodeEvent, NodeId, Overflow};
 use spes_geometry::Point;
 use spes_input::{
     GestureKind, GesturePhase, PointerEvent, PointerId, PointerKind, PointerPhase, ScrollInput,
@@ -449,8 +449,8 @@ impl Ui {
                 continue;
             }
             if resolved.style.overflow != Overflow::Scroll
-                || !resolved.visible
-                || resolved.style.display == Display::None
+                || !resolved.is_shown()
+                || resolved.style.pointer_events == spes_document::PointerEvents::None
             {
                 continue;
             }

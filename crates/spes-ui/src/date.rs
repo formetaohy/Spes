@@ -176,6 +176,7 @@ fn hover_states(background: Color) -> StateStyles {
                 ..StylePatch::default()
             },
             bindings: Vec::new(),
+            variable_bindings: Vec::new(),
         })),
         ..StateStyles::default()
     }
@@ -661,11 +662,7 @@ impl Ui {
         let Some(resolved_node) = self.resolved.get(&id) else {
             return false;
         };
-        if !resolved_node.visible
-            || resolved_node.disabled
-            || resolved_node.read_only
-            || resolved_node.style.display == Display::None
-        {
+        if !resolved_node.is_shown() || resolved_node.disabled || resolved_node.read_only {
             return false;
         }
         let Some(resolved) = resolved_node.date.clone() else {
@@ -699,9 +696,7 @@ impl Ui {
             self.remove_date_overlay();
             return;
         };
-        let valid = resolved_node.visible
-            && !resolved_node.disabled
-            && resolved_node.style.display != Display::None;
+        let valid = resolved_node.is_shown() && !resolved_node.disabled;
         let Some(resolved) = resolved_node.date.clone().filter(|_| valid) else {
             self.remove_date_overlay();
             return;
@@ -785,11 +780,7 @@ impl Ui {
             return None;
         };
         let resolved_node = self.resolved.get(&input)?;
-        if !resolved_node.visible
-            || resolved_node.disabled
-            || resolved_node.read_only
-            || resolved_node.style.display == Display::None
-        {
+        if !resolved_node.is_shown() || resolved_node.disabled || resolved_node.read_only {
             return None;
         }
         let resolved = resolved_node.date.clone()?;
@@ -1022,10 +1013,7 @@ impl Ui {
             return None;
         }
         let resolved_node = self.resolved.get(&id)?;
-        if !resolved_node.visible
-            || resolved_node.disabled
-            || resolved_node.style.display == Display::None
-        {
+        if !resolved_node.is_shown() || resolved_node.disabled {
             return None;
         }
         match &input.key {

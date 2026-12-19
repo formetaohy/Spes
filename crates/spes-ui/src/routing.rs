@@ -2,7 +2,7 @@ use super::{Ui, UiEvent, UiResources, sanitize_single_line};
 use crate::input::{Key, KeyInput, KeyState, Modifiers, NamedKey};
 use crate::rich::RichCommand;
 use spes_data::{Path, Scope, ScopeBinding, TextAlign, Value};
-use spes_document::{ActionOp, Command, Display, NodeEvent, NodeId};
+use spes_document::{ActionOp, Command, NodeEvent, NodeId};
 use spes_text::{EditorMotion, RichBlockKind, RichTextEditor};
 use std::collections::BTreeMap;
 
@@ -457,9 +457,9 @@ impl Ui {
             if !matches || !self.in_focus_scope(*id) {
                 return false;
             }
-            self.resolved.get(id).is_some_and(|resolved| {
-                resolved.visible && !resolved.disabled && resolved.style.display != Display::None
-            })
+            self.resolved
+                .get(id)
+                .is_some_and(|resolved| resolved.is_shown() && !resolved.disabled)
         })?;
         if self.is_focusable_node(id) {
             self.set_focus_with(resources, Some(id));

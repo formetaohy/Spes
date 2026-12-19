@@ -1,8 +1,6 @@
 use super::{Ui, UiEvent, UiResources};
 use spes_data::{Value, resolve_path};
-use spes_document::{
-    Binding, Display, NodeId, PopoverAlign, PopoverPlacement, PopoverSide, PopoverSpec,
-};
+use spes_document::{Binding, NodeId, PopoverAlign, PopoverPlacement, PopoverSide, PopoverSpec};
 use spes_geometry::{Point, Rect, Size};
 
 fn fits(origin: Point, size: Size, viewport: Size, margin: f32) -> bool {
@@ -102,9 +100,9 @@ impl Ui {
     }
 
     fn popover_open(&self, id: NodeId) -> bool {
-        self.resolved.get(&id).is_some_and(|resolved| {
-            resolved.visible && resolved.style.display != Display::None && self.visible_in_tree(id)
-        })
+        self.resolved
+            .get(&id)
+            .is_some_and(|resolved| resolved.is_shown() && self.visible_in_tree(id))
     }
 
     fn open_popovers(&self) -> Vec<NodeId> {

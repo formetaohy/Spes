@@ -1,5 +1,5 @@
 use super::{Ui, UiResources};
-use spes_document::{Display, NodeId};
+use spes_document::NodeId;
 use spes_locale::Locale;
 use spes_text::{SpellingIssue, rich_spelling_text};
 use std::collections::HashSet;
@@ -33,7 +33,7 @@ impl Ui {
             let Some(resolved) = self.resolved.get(&id) else {
                 continue;
             };
-            if resolved.style.display == Display::None {
+            if !resolved.is_shown() {
                 continue;
             }
             let text = if let Some(document) = &resolved.document {

@@ -2,8 +2,9 @@ use crate::drag::DragSourceSpec;
 use crate::popover::{POPOVER_Z_INDEX, PopoverSpec};
 use crate::range::NumericValue;
 use crate::style::{
-    LiveRegion, Position, Role, SortDirection, StateFlags, StateStyles, Style, StyleBinding,
-    StyleLayer, TextStylePatch, Transition,
+    Display, LiveRegion, Position, Role, SortDirection, StateFlags, StateStyles, Style,
+    StyleBinding, StyleLayer, TextStyleMask, TextStylePatch, Transition, VariableBinding,
+    Visibility,
 };
 use crate::validation::Validation;
 use crate::window::WindowAction;
@@ -72,6 +73,19 @@ pub struct ResolvedSpan {
     pub style: TextStylePatch,
 }
 
+enum PendingSpan {
+    Plain {
+        content: String,
+        style: TextStylePatch,
+        bindings: Vec<StyleBinding>,
+    },
+    Rich {
+        rich: spes_data::RichText,
+        style: TextStylePatch,
+        bindings: Vec<StyleBinding>,
+    },
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct ResolvedNode {
     pub text: Option<String>,
@@ -130,6 +144,14 @@ impl ResolvedNode {
             span.style.scale_zoom(factor);
         }
         self.effective_zoom *= factor;
+    }
+
+    pub fn is_rendered(&self) -> bool {
+        self.visible && self.style.display != Display::None
+    }
+
+    pub fn is_shown(&self) -> bool {
+        self.is_rendered() && self.style.visibility == Visibility::Visible
     }
 }
 
@@ -862,7 +884,11 @@ pub struct Node {
     autofocus: bool,
     role: Option<Role>,
     style: Style,
+    text_mask: TextStyleMask,
+    visibility_explicit: bool,
+    pointer_events_explicit: bool,
     style_bindings: Vec<StyleBinding>,
+    variable_bindings: Vec<VariableBinding>,
     states: StateStyles,
     variants: BTreeMap<String, StyleLayer>,
     transition: Transition,
@@ -922,7 +948,11 @@ impl Node {
             autofocus: false,
             role: None,
             style: Style::default(),
+            text_mask: TextStyleMask::explicit(),
+            visibility_explicit: true,
+            pointer_events_explicit: true,
             style_bindings: Vec::new(),
+            variable_bindings: Vec::new(),
             states: StateStyles::default(),
             variants: BTreeMap::new(),
             transition: Transition::Instant,
@@ -960,12 +990,38 @@ impl Node {
 
     pub fn with_style(mut self, style: Style) -> Self {
         self.style = style;
+        self.text_mask = TextStyleMask::explicit();
+        self.visibility_explicit = true;
+        self.pointer_events_explicit = true;
         self.style_bindings.clear();
+        self.variable_bindings.clear();
+        self
+    }
+
+    pub fn with_base_layer(mut self, layer: StyleLayer) -> Self {
+        let mut style = Style::default();
+        layer.patch.apply(&mut style);
+        if let Some(variables) = &layer.patch.variables {
+            for (name, value) in variables {
+                style.variables.insert(name.clone(), value.clone());
+            }
+        }
+        self.style = style;
+        self.text_mask = TextStyleMask::from_patch(&layer.patch);
+        self.visibility_explicit = layer.patch.visibility.is_some();
+        self.pointer_events_explicit = layer.patch.pointer_events.is_some();
+        self.style_bindings = layer.bindings;
+        self.variable_bindings = layer.variable_bindings;
         self
     }
 
     pub fn with_style_bindings(mut self, bindings: Vec<StyleBinding>) -> Self {
         self.style_bindings = bindings;
+        self
+    }
+
+    pub fn with_variable_bindings(mut self, bindings: Vec<VariableBinding>) -> Self {
+        self.variable_bindings = bindings;
         self
     }
 
@@ -1777,7 +1833,7 @@ impl Node {
     }
 
     pub fn resolve_style(&self, store: &Store, scope: Option<&Scope>, flags: StateFlags) -> Style {
-        self.resolve_style_with(store, scope, flags, &[])
+        self.resolve_style_with_parent(store, scope, flags, &[], None)
     }
 
     pub fn resolve_style_with(
@@ -1787,50 +1843,104 @@ impl Node {
         flags: StateFlags,
         active_variants: &[String],
     ) -> Style {
-        let mut style = self.style.clone();
-        crate::parse::apply_style_bindings(&mut style, &self.style_bindings, store, scope);
-        let apply = |style: &mut Style, layer: &crate::style::StyleLayer| {
-            crate::parse::apply_style_layer(style, layer, store, scope);
-        };
+        self.resolve_style_with_parent(store, scope, flags, active_variants, None)
+    }
+
+    pub fn resolve_style_with_parent(
+        &self,
+        store: &Store,
+        scope: Option<&Scope>,
+        flags: StateFlags,
+        active_variants: &[String],
+        parent: Option<(&Style, f32)>,
+    ) -> Style {
+        let inherited =
+            parent.map(|(parent_style, parent_zoom)| parent_style.inherited_view(parent_zoom));
+        let own_text = self.style.text.clone();
+        let mut raw_variables: BTreeMap<String, Value> = inherited
+            .as_ref()
+            .map(|view| view.variables.clone())
+            .unwrap_or_default();
+        for (name, value) in &self.style.variables {
+            raw_variables.insert(name.clone(), value.clone());
+        }
+        for variable in &self.variable_bindings {
+            let value = variable.binding.resolve_scoped(store, scope).into_owned();
+            raw_variables.insert(variable.name.clone(), value);
+        }
+        let mut layers: Vec<&StyleLayer> = Vec::new();
         for (name, layer) in &self.variants {
             if active_variants
                 .binary_search_by(|candidate| candidate.as_str().cmp(name.as_str()))
                 .is_ok()
             {
-                apply(&mut style, layer);
+                layers.push(layer);
             }
         }
         if flags.disabled {
             if let Some(layer) = &self.states.disabled {
-                apply(&mut style, layer);
+                layers.push(layer);
             }
-            return style;
+        } else {
+            if flags.invalid
+                && let Some(layer) = &self.states.invalid
+            {
+                layers.push(layer);
+            }
+            if flags.hovered
+                && let Some(layer) = &self.states.hover
+            {
+                layers.push(layer);
+            }
+            if flags.dragover
+                && let Some(layer) = &self.states.dragover
+            {
+                layers.push(layer);
+            }
+            if flags.active
+                && let Some(layer) = &self.states.active
+            {
+                layers.push(layer);
+            }
+            if flags.focused
+                && let Some(layer) = &self.states.focus
+            {
+                layers.push(layer);
+            }
         }
-        if flags.invalid
-            && let Some(layer) = &self.states.invalid
-        {
-            apply(&mut style, layer);
+        for layer in &layers {
+            if let Some(variables) = &layer.patch.variables {
+                for (name, value) in variables {
+                    raw_variables.insert(name.clone(), value.clone());
+                }
+            }
+            for variable in &layer.variable_bindings {
+                let value = variable.binding.resolve_scoped(store, scope).into_owned();
+                raw_variables.insert(variable.name.clone(), value);
+            }
         }
-        if flags.hovered
-            && let Some(layer) = &self.states.hover
-        {
-            apply(&mut style, layer);
+        let variables = crate::parse::resolve_variables(&raw_variables, store);
+        let mut style = self.style.clone();
+        if let Some(inherited) = inherited {
+            let mut text = inherited.text;
+            self.text_mask.apply(&mut text, &own_text);
+            text.max_lines = own_text.max_lines;
+            text.overflow = own_text.overflow;
+            style.text = text;
+            if !self.visibility_explicit {
+                style.visibility = inherited.visibility;
+            }
+            if !self.pointer_events_explicit {
+                style.pointer_events = inherited.pointer_events;
+            }
         }
-        if flags.dragover
-            && let Some(layer) = &self.states.dragover
-        {
-            apply(&mut style, layer);
+        style.variables = variables.clone();
+        crate::parse::apply_style_bindings(&mut style, &self.style_bindings, store, scope);
+        for layer in &layers {
+            layer.patch.apply(&mut style);
+            crate::parse::apply_style_bindings(&mut style, &layer.bindings, store, scope);
         }
-        if flags.active
-            && let Some(layer) = &self.states.active
-        {
-            apply(&mut style, layer);
-        }
-        if flags.focused
-            && let Some(layer) = &self.states.focus
-        {
-            apply(&mut style, layer);
-        }
+        style.variables = variables;
         style
     }
 
@@ -1845,14 +1955,24 @@ impl Node {
     pub fn resolve_with_flags_and_variants(
         &self,
         store: &Store,
+        flags: StateFlags,
+        active_variants: &[String],
+    ) -> ResolvedNode {
+        self.resolve_with_flags_and_variants_inherited(store, flags, active_variants, None)
+    }
+
+    pub fn resolve_with_flags_and_variants_inherited(
+        &self,
+        store: &Store,
         mut flags: StateFlags,
         active_variants: &[String],
+        parent: Option<(&Style, f32)>,
     ) -> ResolvedNode {
         let scope = self.scope.as_ref();
         let visible = self.visible.resolve_scoped(store, scope).as_bool();
         let disabled = self.disabled.resolve_scoped(store, scope).as_bool();
         let mut text = String::new();
-        let mut spans = Vec::new();
+        let mut pending: Vec<PendingSpan> = Vec::new();
         let mut document = None;
         for span in &self.text {
             let bound_value = span
@@ -1867,13 +1987,6 @@ impl Node {
                 Some(Value::RichDocument(bound)) => Some(bound),
                 _ => None,
             };
-            let mut style = span.style.clone();
-            for binding in &span.bindings {
-                let value = binding.resolve(store, scope);
-                let mut patch = crate::style::StylePatch::default();
-                crate::parse::apply_text_style_property(&mut patch, binding.property(), &value);
-                style.merge(patch.text_patch());
-            }
             if let Some(bound) = bound_document {
                 assert!(
                     document.is_none() && self.text.len() == 1 && self.text[0].style.is_empty(),
@@ -1886,14 +1999,19 @@ impl Node {
             }
             if let Some(rich) = rich {
                 text.push_str(rich.text());
-                spans.extend(Self::rich_resolved_spans(rich, &style));
+                pending.push(PendingSpan::Rich {
+                    rich: rich.clone(),
+                    style: span.style.clone(),
+                    bindings: span.bindings.clone(),
+                });
                 continue;
             }
             let content = span.text.resolve_scoped(store, scope);
             text.push_str(&content);
-            spans.push(ResolvedSpan {
-                text: content,
-                style,
+            pending.push(PendingSpan::Plain {
+                content,
+                style: span.style.clone(),
+                bindings: span.bindings.clone(),
             });
         }
         let mut text = (!self.text.is_empty()).then_some(text);
@@ -1940,7 +2058,7 @@ impl Node {
                 resolved.display().to_string()
             };
             text = Some(shown);
-            spans.clear();
+            pending.clear();
         }
         let date = role
             .is_date_input()
@@ -1961,7 +2079,7 @@ impl Node {
                 display.to_string()
             };
             text = Some(shown);
-            spans.clear();
+            pending.clear();
         }
         let selected = self
             .selected
@@ -2047,7 +2165,8 @@ impl Node {
         };
         flags.disabled = disabled;
         flags.invalid = validation_error.is_some();
-        let mut style = self.resolve_style_with(store, scope, flags, active_variants);
+        let mut style =
+            self.resolve_style_with_parent(store, scope, flags, active_variants, parent);
         if role.is_select()
             || role.is_temporal_input()
             || (role.is_text_input() && role != Role::MultilineTextInput && document.is_none())
@@ -2059,6 +2178,52 @@ impl Node {
             style.position = Position::Fixed;
             if style.z_index.is_none() {
                 style.z_index = Some(POPOVER_Z_INDEX);
+            }
+        }
+        let mut spans = Vec::new();
+        for source in pending {
+            match source {
+                PendingSpan::Plain {
+                    content,
+                    style: mut span_style,
+                    bindings,
+                } => {
+                    for binding in &bindings {
+                        let value = binding.resolve(store, scope, &style.variables);
+                        let mut patch = crate::style::StylePatch::default();
+                        crate::parse::apply_style_property_with_variables(
+                            &mut patch,
+                            binding.property(),
+                            &value,
+                            &style.variables,
+                            store,
+                        );
+                        span_style.merge(patch.text_patch());
+                    }
+                    spans.push(ResolvedSpan {
+                        text: content,
+                        style: span_style,
+                    });
+                }
+                PendingSpan::Rich {
+                    rich,
+                    style: mut span_style,
+                    bindings,
+                } => {
+                    for binding in &bindings {
+                        let value = binding.resolve(store, scope, &style.variables);
+                        let mut patch = crate::style::StylePatch::default();
+                        crate::parse::apply_style_property_with_variables(
+                            &mut patch,
+                            binding.property(),
+                            &value,
+                            &style.variables,
+                            store,
+                        );
+                        span_style.merge(patch.text_patch());
+                    }
+                    spans.extend(Self::rich_resolved_spans(&rich, &span_style));
+                }
             }
         }
         let zoom = style.zoom;
@@ -2323,6 +2488,12 @@ impl Node {
         for binding in &self.style_bindings {
             paths.extend(binding.dependencies(scope));
         }
+        for binding in &self.variable_bindings {
+            paths.extend(binding.binding.dependencies_scoped(scope));
+        }
+        paths.extend(crate::style::variable_theme_dependencies(
+            &self.style.variables,
+        ));
         for layer in [
             &self.states.hover,
             &self.states.active,
@@ -2344,7 +2515,11 @@ impl Node {
 
     pub(crate) fn set_style(&mut self, style: Style) {
         self.style = style;
+        self.text_mask = TextStyleMask::explicit();
+        self.visibility_explicit = true;
+        self.pointer_events_explicit = true;
         self.style_bindings.clear();
+        self.variable_bindings.clear();
     }
 
     pub(crate) fn style_mut(&mut self) -> &mut Style {

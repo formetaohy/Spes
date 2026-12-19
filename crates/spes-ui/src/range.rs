@@ -17,10 +17,9 @@ impl Ui {
             return false;
         };
         let node = self.document.node(id);
-        resolved.visible
+        resolved.is_shown()
             && !resolved.disabled
             && !resolved.read_only
-            && resolved.style.display != spes_document::Display::None
             && node.role().is_range_interactive()
             && resolved.numeric.is_some()
             && matches!(node.value_binding(), Some(Binding::Path(_)))

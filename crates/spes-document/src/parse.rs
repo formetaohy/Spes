@@ -20,13 +20,14 @@ use crate::style::{
     FontStyle, FontVariation, Gradient, GradientDirection, GradientKind, GradientStop,
     GridAutoFlow, GridAxisPlacement, GridPlacement, GridRepeat, GridTemplateArea,
     GridTemplateAreas, GridTrack, GridTrackBreadth, ImageBackground, ImageFit, Justify, LineBreak,
-    LiveRegion, MaskMode, Overflow, OverflowWrap, OverscrollBehavior, Position, PositionArea,
-    PositionAreaAxis, PositionTryFallback, PositionTryOrder, PositionTryTactic, Role,
+    LiveRegion, MaskMode, Overflow, OverflowWrap, OverscrollBehavior, PointerEvents, Position,
+    PositionArea, PositionAreaAxis, PositionTryFallback, PositionTryOrder, PositionTryTactic, Role,
     STYLE_PROPERTIES, ScrollSnapAlign, ScrollSnapAxis, ScrollSnapStrictness, ScrollSnapType,
     SnapAlign, Spring, StateStyles, StepPosition, Style, StyleBinding, StyleLayer, StylePatch,
     TextAlign, TextDecoration, TextDirection, TextIndent, TextOverflow, TextStylePatch,
-    TextTransform, TextWrap, Transition, TryTactic, UnderlineStyle, ViewTransitionSpec,
-    VisualStylePatch, WordBreak, is_style_property, is_text_style_property,
+    TextTransform, TextWrap, Transition, TryTactic, UnderlineStyle, VariableBinding,
+    ViewTransitionSpec, Visibility, VisualStylePatch, WordBreak, is_style_property,
+    is_text_style_property,
 };
 use crate::theme::{ColorScheme, ThemeSet};
 use crate::timer::TimerSpec;
@@ -1275,7 +1276,10 @@ const NODE_KEYS: &[&str] = &[
     "scrollbar_color",
     "flex_grow",
     "flex_shrink",
+    "order",
     "position",
+    "visibility",
+    "pointer_events",
     "z_index",
     "top",
     "right",
@@ -1339,6 +1343,9 @@ const NODE_KEYS: &[&str] = &[
     "cursor_hotspot_x",
     "cursor_hotspot_y",
     "view_transition_name",
+    "visibility",
+    "pointer_events",
+    "variables",
     "for_each",
     "item_extent",
     "columns",
@@ -1709,11 +1716,8 @@ fn parse_node(table: &Table, scope: Option<&Scope>, name: Option<String>) -> Nod
         None => HashMap::new(),
     };
     let layer = parse_node_style(table);
-    let mut style = Style::default();
-    layer.patch.apply(&mut style);
     let mut node = node
-        .with_style(style)
-        .with_style_bindings(layer.bindings)
+        .with_base_layer(layer)
         .with_states(states)
         .with_variants(variants)
         .with_transition(transition)
@@ -1786,11 +1790,19 @@ fn parse_spans(value: &Toml) -> Vec<TextSpan> {
                     is_text_style_property(key),
                     "unknown text span property {key:?}"
                 );
+                let property = canonical_property(key);
                 if let Some(dynamic) = dynamic_binding(value) {
-                    bindings.push(style_binding(canonical_property(key), dynamic));
+                    bindings.push(style_binding(property, dynamic));
                 } else {
                     let parsed = Value::from_toml(value.clone());
-                    apply_text_style_property(&mut style, key, &parsed);
+                    if crate::style::value_uses_variables(&parsed) {
+                        bindings.push(StyleBinding::Value {
+                            property,
+                            value: parsed,
+                        });
+                    } else {
+                        apply_text_style_property(&mut style, key, &parsed);
+                    }
                 }
             }
             TextSpan {
@@ -1987,15 +1999,49 @@ fn parse_variants(table: &Table) -> BTreeMap<String, StyleLayer> {
 fn parse_style_layer(table: &Table) -> StyleLayer {
     let mut layer = StyleLayer::default();
     for (key, value) in table {
+        if key == "variables" {
+            parse_variables(&mut layer, value);
+            continue;
+        }
         parse_style_entry(&mut layer, key, value, is_style_property);
     }
     layer
+}
+
+fn parse_variables(layer: &mut StyleLayer, value: &Toml) {
+    let table = value
+        .as_table()
+        .unwrap_or_else(|| panic!("variables is a table, found {value:?}"));
+    for (raw_name, value) in table {
+        let name = raw_name.strip_prefix("--").unwrap_or(raw_name);
+        assert!(
+            !name.is_empty(),
+            "a variable name is non-empty after the optional -- prefix"
+        );
+        if let Some(Toml::String(text)) = Some(value)
+            && text.starts_with('{')
+            && text.ends_with('}')
+            && text.len() >= 2
+        {
+            layer.variable_bindings.push(VariableBinding {
+                name: name.to_string(),
+                binding: Binding::parse_toml(value),
+            });
+            continue;
+        }
+        layer
+            .patch
+            .variables
+            .get_or_insert_with(BTreeMap::new)
+            .insert(name.to_string(), Value::from_toml(value.clone()));
+    }
 }
 
 fn parse_node_style(table: &Table) -> StyleLayer {
     let mut layer = StyleLayer::default();
     for (key, value) in table {
         match key.as_str() {
+            "variables" => parse_variables(&mut layer, value),
             "name" | "kind" | "text" | "spans" | "visible" | "disabled" | "validate"
             | "focusable" | "tab_index" | "autofocus" | "access_key" | "keyboard_shortcut"
             | "role" | "label" | "description" | "href" | "placeholder" | "tooltip"
@@ -2020,13 +2066,19 @@ fn parse_node_style(table: &Table) -> StyleLayer {
 
 fn parse_style_entry(layer: &mut StyleLayer, key: &str, value: &Toml, allowed: fn(&str) -> bool) {
     assert!(allowed(key), "unknown style property {key:?}");
+    let property = canonical_property(key);
     if let Some(dynamic) = dynamic_binding(value) {
-        layer
-            .bindings
-            .push(style_binding(canonical_property(key), dynamic));
+        layer.bindings.push(style_binding(property, dynamic));
         return;
     }
     let parsed = Value::from_toml(value.clone());
+    if crate::style::value_uses_variables(&parsed) {
+        layer.bindings.push(StyleBinding::Value {
+            property,
+            value: parsed,
+        });
+        return;
+    }
     apply_style_property(&mut layer.patch, key, &parsed);
 }
 
@@ -2064,15 +2116,106 @@ fn dynamic_binding(value: &Toml) -> Option<DynamicBinding> {
             scoped: true,
         });
     }
-    if let Some(token) = text.strip_prefix('$') {
-        assert!(!token.is_empty(), "a theme token reference names a token");
-        let path = Path::parse(&format!("theme.{token}"));
-        return Some(DynamicBinding::Path {
-            path,
-            scoped: false,
-        });
+    None
+}
+
+fn parse_var_call(text: &str) -> Option<(String, Option<String>)> {
+    let trimmed = text.trim();
+    let end = var_call_end(trimmed, 0)?;
+    if end != trimmed.len() {
+        return None;
+    }
+    let inner = &trimmed[4..end - 1];
+    Some(split_var_arguments(inner))
+}
+
+fn var_call_end(text: &str, start: usize) -> Option<usize> {
+    if !text[start..].starts_with("var(") {
+        return None;
+    }
+    let bytes = text.as_bytes();
+    let mut depth = 1usize;
+    let mut index = start + 4;
+    while index < bytes.len() {
+        match bytes[index] {
+            b'(' => depth += 1,
+            b')' => {
+                depth -= 1;
+                if depth == 0 {
+                    return Some(index + 1);
+                }
+            }
+            _ => {}
+        }
+        index += 1;
     }
     None
+}
+
+fn split_var_arguments(inner: &str) -> (String, Option<String>) {
+    let bytes = inner.as_bytes();
+    let mut depth = 0usize;
+    let mut comma = None;
+    for (index, byte) in bytes.iter().copied().enumerate() {
+        match byte {
+            b'(' => depth += 1,
+            b')' => {
+                assert!(depth > 0, "a var() fallback closes balanced parentheses");
+                depth -= 1;
+            }
+            b',' if depth == 0 => {
+                comma = Some(index);
+                break;
+            }
+            _ => {}
+        }
+    }
+    let (name, fallback) = match comma {
+        Some(index) => (&inner[..index], Some(&inner[index + 1..])),
+        None => (inner, None),
+    };
+    let name = name.trim();
+    let name = name.strip_prefix("--").unwrap_or(name);
+    assert!(
+        !name.is_empty(),
+        "a var() reference names a non-empty variable"
+    );
+    let fallback = fallback.map(|fallback| {
+        let fallback = fallback.trim();
+        assert!(!fallback.is_empty(), "a var() fallback is non-empty");
+        fallback.to_string()
+    });
+    (name.to_string(), fallback)
+}
+
+fn parse_css_scalar(text: &str) -> Value {
+    let trimmed = text.trim();
+    if let Some(inner) = trimmed
+        .strip_prefix('"')
+        .and_then(|rest| rest.strip_suffix('"'))
+        .or_else(|| {
+            trimmed
+                .strip_prefix('\'')
+                .and_then(|rest| rest.strip_suffix('\''))
+        })
+    {
+        return Value::Text(inner.to_string());
+    }
+    match trimmed {
+        "true" => return Value::Bool(true),
+        "false" => return Value::Bool(false),
+        _ => {}
+    }
+    if let Ok(number) = trimmed.parse::<i64>() {
+        return Value::Int(number);
+    }
+    if let Ok(number) = trimmed.parse::<f64>()
+        && number.is_finite()
+        && (trimmed.contains('.') || trimmed.contains('e') || trimmed.contains('E'))
+    {
+        return Value::Float(number);
+    }
+    Value::Text(trimmed.to_string())
 }
 
 fn canonical_property(key: &str) -> &'static str {
@@ -2088,10 +2231,17 @@ pub(crate) fn apply_style_bindings(
     store: &Store,
     scope: Option<&Scope>,
 ) {
+    let variables = style.variables.clone();
     for binding in bindings {
-        let value = binding.resolve(store, scope);
+        let value = binding.resolve(store, scope, &variables);
         let mut patch = StylePatch::default();
-        apply_style_property(&mut patch, binding.property(), &value);
+        apply_style_property_with_variables(
+            &mut patch,
+            binding.property(),
+            &value,
+            &variables,
+            store,
+        );
         patch.apply(style);
     }
 }
@@ -2102,8 +2252,193 @@ pub(crate) fn apply_style_layer(
     store: &Store,
     scope: Option<&Scope>,
 ) {
+    let mut variables = style.variables.clone();
+    if let Some(own) = &layer.patch.variables {
+        for (name, value) in own {
+            variables.insert(name.clone(), value.clone());
+        }
+    }
+    for variable in &layer.variable_bindings {
+        let value = variable.binding.resolve_scoped(store, scope).into_owned();
+        variables.insert(variable.name.clone(), value);
+    }
+    let resolved = resolve_variables(&variables, store);
     layer.patch.apply(style);
+    style.variables = resolved.clone();
     apply_style_bindings(style, &layer.bindings, store, scope);
+}
+
+struct VariableEnvironment<'a> {
+    raw: &'a BTreeMap<String, Value>,
+    store: &'a Store,
+    memo: BTreeMap<String, Value>,
+    stack: Vec<String>,
+}
+
+impl VariableEnvironment<'_> {
+    fn resolve_value(&mut self, value: Value) -> Value {
+        match value {
+            Value::Text(text) => self.resolve_text(&text),
+            Value::List(items) => Value::List(
+                items
+                    .into_iter()
+                    .map(|item| self.resolve_value(item))
+                    .collect(),
+            ),
+            Value::Table(table) => Value::Table(
+                table
+                    .into_iter()
+                    .map(|(key, value)| (key, self.resolve_value(value)))
+                    .collect(),
+            ),
+            other => other,
+        }
+    }
+
+    fn resolve_text(&mut self, text: &str) -> Value {
+        let trimmed = text.trim();
+        if let Some(name) = trimmed.strip_prefix('$')
+            && !name.is_empty()
+            && name.chars().all(|character| {
+                character.is_ascii_alphanumeric() || matches!(character, '_' | '-' | '.')
+            })
+        {
+            return self.resolve_reference(name);
+        }
+        if let Some((name, fallback)) = parse_var_call(trimmed) {
+            return self.resolve_var(&name, fallback.as_deref());
+        }
+        if text.contains("var(") {
+            return Value::Text(self.substitute(text));
+        }
+        Value::Text(text.to_string())
+    }
+
+    fn resolve_reference(&mut self, name: &str) -> Value {
+        if self.raw.contains_key(name) {
+            return self.resolve_name(name);
+        }
+        self.store
+            .expect(&Path::parse(&format!("theme.{name}")))
+            .clone()
+    }
+
+    fn resolve_var(&mut self, name: &str, fallback: Option<&str>) -> Value {
+        if let Some(value) = self.raw.get(name)
+            && !matches!(value, Value::Null)
+        {
+            return self.resolve_name(name);
+        }
+        match fallback {
+            Some(fallback) => {
+                let value = parse_css_scalar(fallback);
+                self.resolve_value(value)
+            }
+            None => panic!("the variable {name:?} is not defined"),
+        }
+    }
+
+    fn resolve_name(&mut self, name: &str) -> Value {
+        if let Some(value) = self.memo.get(name) {
+            return value.clone();
+        }
+        let raw = self
+            .raw
+            .get(name)
+            .unwrap_or_else(|| panic!("the variable {name:?} is not defined"))
+            .clone();
+        if self.stack.iter().any(|candidate| candidate == name) {
+            let mut chain = self.stack.join(" -> ");
+            chain.push_str(" -> ");
+            chain.push_str(name);
+            panic!("variable reference cycle: {chain}");
+        }
+        self.stack.push(name.to_string());
+        let value = self.resolve_value(raw);
+        self.stack.pop();
+        self.memo.insert(name.to_string(), value.clone());
+        value
+    }
+
+    fn substitute(&mut self, text: &str) -> String {
+        let mut output = String::with_capacity(text.len());
+        let mut cursor = 0usize;
+        while cursor < text.len() {
+            let Some(relative) = text[cursor..].find("var(") else {
+                output.push_str(&text[cursor..]);
+                break;
+            };
+            let start = cursor + relative;
+            output.push_str(&text[cursor..start]);
+            let end = var_call_end(text, start)
+                .unwrap_or_else(|| panic!("a var() call closes its parentheses in {text:?}"));
+            let (name, fallback) = split_var_arguments(&text[start + 4..end - 1]);
+            let value = self.resolve_var(&name, fallback.as_deref());
+            output.push_str(&css_value_text(&value));
+            cursor = end;
+        }
+        output
+    }
+}
+
+fn css_value_text(value: &Value) -> String {
+    match value {
+        Value::Text(text) => text.clone(),
+        Value::Int(number) => number.to_string(),
+        Value::Float(number) => number.to_string(),
+        Value::Bool(flag) => flag.to_string(),
+        other => panic!("the value {other:?} cannot be substituted into a string"),
+    }
+}
+
+pub(crate) fn resolve_variables(
+    raw: &BTreeMap<String, Value>,
+    store: &Store,
+) -> BTreeMap<String, Value> {
+    if raw.is_empty() {
+        return BTreeMap::new();
+    }
+    let mut environment = VariableEnvironment {
+        raw,
+        store,
+        memo: BTreeMap::new(),
+        stack: Vec::new(),
+    };
+    let mut resolved = BTreeMap::new();
+    for name in raw.keys() {
+        let value = environment.resolve_name(name);
+        resolved.insert(name.clone(), value);
+    }
+    resolved
+}
+
+pub(crate) fn resolve_variable_value(
+    store: &Store,
+    variables: &BTreeMap<String, Value>,
+    value: Value,
+) -> Value {
+    let mut environment = VariableEnvironment {
+        raw: variables,
+        store,
+        memo: BTreeMap::new(),
+        stack: Vec::new(),
+    };
+    environment.resolve_value(value)
+}
+
+pub(crate) fn apply_style_property_with_variables(
+    patch: &mut StylePatch,
+    key: &str,
+    value: &Value,
+    variables: &BTreeMap<String, Value>,
+    store: &Store,
+) {
+    if crate::style::value_uses_variables(value) {
+        let resolved = resolve_variable_value(store, variables, value.clone());
+        apply_style_property(patch, key, &resolved);
+        return;
+    }
+    apply_style_property(patch, key, value);
 }
 
 pub(crate) fn apply_text_style_property(patch: &mut StylePatch, key: &str, value: &Value) {
@@ -2481,6 +2816,27 @@ pub(crate) fn apply_style_property(patch: &mut StylePatch, key: &str, value: &Va
         "scrollbar_color" => patch.scrollbar_color = Some(parse_color(value)),
         "flex_grow" => patch.flex_grow = Some(parse_number(value)),
         "flex_shrink" => patch.flex_shrink = Some(parse_number(value)),
+        "order" => {
+            patch.order = Some(match value {
+                Value::Int(number) => i32::try_from(*number).expect("order fits in i32"),
+                other => panic!("expected an integer order, found {other:?}"),
+            });
+        }
+        "visibility" => {
+            patch.visibility = Some(match parse_name_value(value) {
+                "visible" => Visibility::Visible,
+                "hidden" => Visibility::Hidden,
+                "collapse" => Visibility::Collapse,
+                other => panic!("unknown visibility {other:?}"),
+            });
+        }
+        "pointer_events" => {
+            patch.pointer_events = Some(match parse_name_value(value) {
+                "auto" => PointerEvents::Auto,
+                "none" => PointerEvents::None,
+                other => panic!("unknown pointer_events {other:?}"),
+            });
+        }
         "position" => {
             patch.position = Some(match parse_name_value(value) {
                 "relative" => Position::Relative,

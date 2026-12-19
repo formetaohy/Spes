@@ -52,10 +52,10 @@ use pointer::{PointerState, TouchGesture};
 use scroll::ScrollState;
 use spes_data::{Path, RichText, RichTextSpan, Store, Template, Value, resolve_path};
 use spes_document::{
-    AnimationTimeline, ColorScheme, CursorStyle, Display, Document, DocumentChange, NodeId,
-    Overflow, QuerySnapAxis, ResolvedNode, Role, ScrollEdge, ScrollSnapAlign, ScrollSnapAxis,
-    ScrollSnapStrictness, SnapAlign, StateFlags, TimelineAxis, Transition, VisualStyle,
-    WindowAction,
+    AnimationTimeline, ColorScheme, CursorStyle, Display, Document, DocumentChange, InheritedView,
+    NodeId, Overflow, PointerEvents, QuerySnapAxis, ResolvedNode, Role, ScrollEdge,
+    ScrollSnapAlign, ScrollSnapAxis, ScrollSnapStrictness, SnapAlign, StateFlags, TimelineAxis,
+    Transition, Visibility, VisualStyle, WindowAction,
 };
 use spes_geometry::{Corners, Edges, Point, Rect, Size};
 use spes_image::{ImageSource, ImageStore};
@@ -82,6 +82,7 @@ struct ChangeOutcome {
 struct DiscreteTarget {
     visible: bool,
     display: Display,
+    visibility: Visibility,
 }
 
 fn transition_animatable(transition: Transition) -> bool {
@@ -115,7 +116,7 @@ fn apply_visual_to_resolved(
 }
 
 fn resolved_rendered(resolved: &ResolvedNode) -> bool {
-    resolved.visible && resolved.style.display != Display::None
+    resolved.is_rendered()
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -133,6 +134,7 @@ pub struct Ui {
     edit_session: Option<NodeId>,
     edit_session_serial: u64,
     resolved: HashMap<NodeId, ResolvedNode>,
+    inherited_views: HashMap<NodeId, Option<InheritedView>>,
     query_states: HashMap<NodeId, Vec<String>>,
     dependencies: DependencyIndex,
     editable_nodes: HashSet<NodeId>,
@@ -267,6 +269,7 @@ impl Ui {
             edit_session: None,
             edit_session_serial: 0,
             resolved: HashMap::new(),
+            inherited_views: HashMap::new(),
             query_states: HashMap::new(),
             dependencies: DependencyIndex::default(),
             editable_nodes: HashSet::new(),
@@ -445,6 +448,7 @@ impl Ui {
             self.document.remove_node(id);
         }
         self.resolved.clear();
+        self.inherited_views.clear();
         self.query_states.clear();
         self.dependencies.clear();
         self.editable_nodes.clear();
@@ -470,14 +474,27 @@ impl Ui {
             let is_text_input = node.role().is_text_input();
             let has_list = node.list_source().is_some();
             let dependencies = node_dependencies(node);
-            let mut resolved =
-                node.resolve_with_flags_and_variants(&self.store, StateFlags::default(), &active);
+            let parent = self
+                .document
+                .node(id)
+                .parent()
+                .and_then(|parent| self.resolved.get(&parent));
+            let inherited_expected =
+                parent.map(|parent| parent.style.inherited_view(parent.effective_zoom));
+            let parent_inheritance = parent.map(|parent| (&parent.style, parent.effective_zoom));
+            let mut resolved = node.resolve_with_flags_and_variants_inherited(
+                &self.store,
+                StateFlags::default(),
+                &active,
+                parent_inheritance,
+            );
             if let Some(parent) = self.document.node(id).parent()
                 && let Some(parent_resolved) = self.resolved.get(&parent)
             {
                 resolved.apply_zoom_factor(parent_resolved.effective_zoom);
             }
             resolved.resolve_color_scheme(self.color_scheme);
+            self.inherited_views.insert(id, inherited_expected);
             self.apply_table_node_meta(id, &mut resolved, StateFlags::default(), &active);
             self.apply_tree_node_meta(id, &mut resolved);
             if let Some(name) = node.animation() {
@@ -611,6 +628,10 @@ impl Ui {
                     continue;
                 }
             }
+            if !query.matches_preferences(self.color_scheme, self.reduce_motion, self.high_contrast)
+            {
+                continue;
+            }
             if let Some(edge) = query.stuck() {
                 let container = self.query_container(query.container(), name);
                 if !self.layout.stuck_state(container).matches(edge) {
@@ -727,6 +748,32 @@ impl Ui {
             changed = true;
         }
         changed
+    }
+
+    fn sync_inheritance(&mut self, resources: &mut UiResources) -> ChangeOutcome {
+        let ids = self.document.preorder();
+        let mut layout_changed = false;
+        let mut scene_changed = false;
+        for id in ids {
+            if !self.document.contains(id) || !self.resolved.contains_key(&id) {
+                continue;
+            }
+            let expected = self
+                .document
+                .node(id)
+                .parent()
+                .and_then(|parent| self.resolved.get(&parent))
+                .map(|parent| parent.style.inherited_view(parent.effective_zoom));
+            if self.inherited_views.get(&id) != Some(&expected) {
+                let outcome = self.recompute_node(resources, id);
+                layout_changed |= outcome.layout_changed;
+                scene_changed |= outcome.scene_changed;
+            }
+        }
+        ChangeOutcome {
+            layout_changed,
+            scene_changed,
+        }
     }
 
     fn sync_queries(&mut self, resources: &mut UiResources) -> bool {
@@ -903,6 +950,7 @@ impl Ui {
 
     fn forget_node(&mut self, id: NodeId) {
         self.resolved.remove(&id);
+        self.inherited_views.remove(&id);
         self.query_states.remove(&id);
         self.dependencies.remove(id);
         if self.last_click.is_some_and(|record| record.node == id) {
@@ -1004,6 +1052,9 @@ impl Ui {
                 }
                 self.mark_lists_for_rects();
             }
+            let inherited = self.sync_inheritance(resources);
+            layout_changed |= inherited.layout_changed;
+            scene_changed |= inherited.scene_changed;
             if self.sync_queries(resources) {
                 layout_changed = true;
                 scene_changed = true;
@@ -1016,6 +1067,9 @@ impl Ui {
                 scene_changed = true;
                 self.mark_lists_for_rects();
             }
+            let inherited = self.sync_inheritance(resources);
+            layout_changed |= inherited.layout_changed;
+            scene_changed |= inherited.scene_changed;
             if self.sync_queries(resources) {
                 layout_changed = true;
                 scene_changed = true;
@@ -1027,6 +1081,9 @@ impl Ui {
             if self.sync_timeline_animations() {
                 scene_changed = true;
             }
+            let inherited = self.sync_inheritance(resources);
+            layout_changed |= inherited.layout_changed;
+            scene_changed |= inherited.scene_changed;
             if !layout_changed && self.dirty_lists.is_empty() {
                 if self
                     .layout
@@ -1399,6 +1456,7 @@ impl Ui {
                 {
                     resolved.visible = target.visible;
                     resolved.style.display = target.display;
+                    resolved.style.visibility = target.visibility;
                     self.scene_painter.invalidate(id);
                     scene_changed = true;
                     updated = true;
@@ -1569,6 +1627,7 @@ impl Ui {
         }
         self.reduce_motion = reduce;
         if !reduce {
+            self.update_with(resources);
             if self.sync_timeline_animations() {
                 self.reconcile_layout(resources, false, true);
                 self.paint_scene(resources);
@@ -1601,6 +1660,7 @@ impl Ui {
                 if let Some(target) = self.discrete_pending.remove(&id) {
                     resolved.visible = target.visible;
                     resolved.style.display = target.display;
+                    resolved.style.visibility = target.visibility;
                 }
                 self.scene_painter.invalidate(id);
                 reduced_layout_changed |= self.layout.update_node(&self.resolved, id, false);
@@ -1871,14 +1931,36 @@ impl Ui {
             self.query_states.remove(&id);
         }
         let flags = self.state_flags(id);
-        let (mut resolved, dependencies, is_text_input, has_list, animation_name) = {
+        let (
+            mut resolved,
+            dependencies,
+            is_text_input,
+            has_list,
+            animation_name,
+            inherited_expected,
+        ) = {
             let node = self.document.node(id);
+            let parent_resolved = self
+                .document
+                .node(id)
+                .parent()
+                .and_then(|parent| self.resolved.get(&parent));
+            let inherited_expected =
+                parent_resolved.map(|parent| parent.style.inherited_view(parent.effective_zoom));
+            let parent_inheritance =
+                parent_resolved.map(|parent| (&parent.style, parent.effective_zoom));
             (
-                node.resolve_with_flags_and_variants(&self.store, flags, &active),
+                node.resolve_with_flags_and_variants_inherited(
+                    &self.store,
+                    flags,
+                    &active,
+                    parent_inheritance,
+                ),
                 node_dependencies(node),
                 node.role().is_text_input(),
                 node.list_source().is_some(),
                 node.animation().map(str::to_string),
+                inherited_expected,
             )
         };
         if let Some(parent) = self.document.node(id).parent()
@@ -1930,6 +2012,7 @@ impl Ui {
         }
         self.dependencies.replace(id, dependencies);
         self.resolved.insert(id, resolved);
+        self.inherited_views.insert(id, inherited_expected);
         self.scene_painter.invalidate(id);
         self.mark_containing_list(id);
     }
@@ -1942,15 +2025,38 @@ impl Ui {
             .clone();
         let flags = self.state_flags(id);
         let active = self.query_states.get(&id).cloned().unwrap_or_default();
-        let (mut resolved, dependencies, transition, allow_discrete, is_text_input, is_list) = {
+        let (
+            mut resolved,
+            dependencies,
+            transition,
+            allow_discrete,
+            is_text_input,
+            is_list,
+            inherited_expected,
+        ) = {
             let node = self.document.node(id);
+            let parent_resolved = self
+                .document
+                .node(id)
+                .parent()
+                .and_then(|parent| self.resolved.get(&parent));
+            let inherited_expected =
+                parent_resolved.map(|parent| parent.style.inherited_view(parent.effective_zoom));
+            let parent_inheritance =
+                parent_resolved.map(|parent| (&parent.style, parent.effective_zoom));
             (
-                node.resolve_with_flags_and_variants(&self.store, flags, &active),
+                node.resolve_with_flags_and_variants_inherited(
+                    &self.store,
+                    flags,
+                    &active,
+                    parent_inheritance,
+                ),
                 node_dependencies(node),
                 node.transition(),
                 node.transition_discrete(),
                 node.role().is_text_input(),
                 node.list_source().is_some(),
+                inherited_expected,
             )
         };
         if let Some(parent) = self.document.node(id).parent()
@@ -1969,39 +2075,54 @@ impl Ui {
         let was_rendered = resolved_rendered(&old);
         let will_render = resolved_rendered(&resolved);
         let discrete = allow_discrete && animatable && !self.reduce_motion;
+        let hold_visibility = discrete
+            && old.style.visibility == Visibility::Visible
+            && resolved.style.visibility != Visibility::Visible;
         let mut exiting = false;
         if discrete {
             match self.discrete_pending.entry(id) {
                 Entry::Occupied(mut entry) => {
-                    if will_render {
+                    if will_render && !hold_visibility {
                         entry.remove();
                     } else {
-                        exiting = true;
+                        exiting = !will_render;
                         entry.insert(DiscreteTarget {
                             visible: resolved.visible,
                             display: resolved.style.display,
+                            visibility: resolved.style.visibility,
                         });
-                        resolved.visible = old.visible;
-                        resolved.style.display = if old.style.display != Display::None {
-                            old.style.display
-                        } else {
-                            resolved.style.display
-                        };
+                        if !will_render {
+                            resolved.visible = old.visible;
+                            resolved.style.display = if old.style.display != Display::None {
+                                old.style.display
+                            } else {
+                                resolved.style.display
+                            };
+                        }
+                        if hold_visibility {
+                            resolved.style.visibility = Visibility::Visible;
+                        }
                     }
                 }
                 Entry::Vacant(entry) => {
-                    if was_rendered && !will_render {
-                        exiting = true;
+                    if was_rendered && !will_render || hold_visibility {
+                        exiting = was_rendered && !will_render;
                         entry.insert(DiscreteTarget {
                             visible: resolved.visible,
                             display: resolved.style.display,
+                            visibility: resolved.style.visibility,
                         });
-                        resolved.visible = old.visible;
-                        resolved.style.display = if old.style.display != Display::None {
-                            old.style.display
-                        } else {
-                            resolved.style.display
-                        };
+                        if !will_render {
+                            resolved.visible = old.visible;
+                            resolved.style.display = if old.style.display != Display::None {
+                                old.style.display
+                            } else {
+                                resolved.style.display
+                            };
+                        }
+                        if hold_visibility {
+                            resolved.style.visibility = Visibility::Visible;
+                        }
                     }
                 }
             }
@@ -2059,6 +2180,7 @@ impl Ui {
                 .expect("the pending discrete target exists");
             resolved.visible = target.visible;
             resolved.style.display = target.display;
+            resolved.style.visibility = target.visibility;
         }
         let document_changed = old.document != resolved.document;
         let text_changed = old.text != resolved.text
@@ -2068,6 +2190,7 @@ impl Ui {
         let validation_changed = old.validation_error != resolved.validation_error;
         let old_zoom = old.effective_zoom;
         let zoom = resolved.effective_zoom;
+        let order_changed = old.style.order != resolved.style.order;
         let scene_changed = old != resolved;
         let text_value = resolved.text.clone().unwrap_or_default();
         let rich = resolved
@@ -2089,6 +2212,7 @@ impl Ui {
         let overflow_changed = old.style.overflow != resolved.style.overflow;
         let is_scroll = resolved.style.overflow == Overflow::Scroll;
         self.resolved.insert(id, resolved);
+        self.inherited_views.insert(id, inherited_expected);
         self.dependencies.replace(id, dependencies);
         if is_scroll {
             self.scroll_nodes.insert(id);
@@ -2127,6 +2251,10 @@ impl Ui {
         }
         self.mark_containing_list(id);
         let mut layout_changed = self.layout.update_node(&self.resolved, id, text_changed);
+        if order_changed {
+            self.layout.resync_order(&self.document, id);
+            layout_changed = true;
+        }
         if (zoom - old_zoom).abs() > f32::EPSILON {
             self.rescale_descendants_zoom(id, zoom / old_zoom);
             layout_changed = true;
@@ -2275,7 +2403,7 @@ impl Ui {
                 let resolved_node = resolved
                     .get(&id)
                     .unwrap_or_else(|| panic!("diagnostic node {id:?} is resolved"));
-                if !resolved_node.visible || resolved_node.style.display == Display::None {
+                if !resolved_node.is_shown() {
                     continue;
                 }
                 let node = document.node(id);
@@ -2551,10 +2679,7 @@ impl Ui {
             return false;
         }
         self.resolved.get(&id).is_some_and(|resolved| {
-            resolved.visible
-                && !resolved.disabled
-                && !resolved.read_only
-                && resolved.style.display != Display::None
+            resolved.is_shown() && !resolved.disabled && !resolved.read_only
         })
     }
 
@@ -2566,18 +2691,21 @@ impl Ui {
             return false;
         };
         (self.document.node(id).focusable() || self.is_editable(id))
-            && resolved.visible
+            && resolved.is_shown()
             && !resolved.disabled
-            && resolved.style.display != Display::None
     }
 
     fn visible_in_tree(&self, id: NodeId) -> bool {
-        let mut current = Some(id);
+        let target = self.resolved.get(&id);
+        if !target.is_some_and(ResolvedNode::is_shown) {
+            return false;
+        }
+        let mut current = self.document.node(id).parent();
         while let Some(candidate) = current {
             let Some(resolved) = self.resolved.get(&candidate) else {
                 return false;
             };
-            if !resolved.visible || resolved.style.display == Display::None {
+            if !resolved.is_rendered() {
                 return false;
             }
             current = self.document.node(candidate).parent();
@@ -2847,7 +2975,7 @@ impl Ui {
         let Some(resolved) = self.resolved.get(&id) else {
             return false;
         };
-        if !resolved.visible || resolved.disabled || resolved.style.display == Display::None {
+        if !resolved.is_shown() || resolved.disabled {
             return false;
         }
         let node = self.document.node(id);
@@ -2885,10 +3013,10 @@ impl Ui {
             {
                 continue;
             }
-            if !resolved.visible || resolved.disabled {
-                continue;
-            }
-            if resolved.style.display == Display::None {
+            if !resolved.is_shown()
+                || resolved.disabled
+                || resolved.style.pointer_events == PointerEvents::None
+            {
                 continue;
             }
             let Some(rect) = self.layout.rect(id) else {
@@ -3192,7 +3320,10 @@ impl Ui {
             let Some(resolved) = self.resolved.get(&id) else {
                 continue;
             };
-            if !resolved.visible || resolved.disabled || resolved.style.display == Display::None {
+            if !resolved.is_shown()
+                || resolved.disabled
+                || resolved.style.pointer_events == PointerEvents::None
+            {
                 continue;
             }
             let Some(rect) = self.layout.rect(id) else {
@@ -3262,7 +3393,7 @@ impl Ui {
                 .resolved
                 .get(&candidate)
                 .unwrap_or_else(|| panic!("drop hit node {candidate:?} is resolved"));
-            if !resolved.visible || resolved.style.display == Display::None {
+            if !resolved.is_shown() {
                 return None;
             }
             if node.drop_target() && !resolved.disabled {
@@ -3282,7 +3413,7 @@ impl Ui {
                 .resolved
                 .get(&candidate)
                 .unwrap_or_else(|| panic!("drop hit node {candidate:?} is resolved"));
-            if !resolved.visible || resolved.style.display == Display::None {
+            if !resolved.is_shown() {
                 return None;
             }
             if node.role().is_text_input() && self.is_editable_enabled(candidate) {
@@ -3358,10 +3489,7 @@ impl Ui {
                     .resolved
                     .get(&candidate)
                     .unwrap_or_else(|| panic!("drag source node {candidate:?} is resolved"));
-                if !resolved.visible
-                    || resolved.style.display == Display::None
-                    || resolved.disabled
-                {
+                if !resolved.is_shown() || resolved.disabled {
                     return None;
                 }
                 if let Some(spec) = node.drag_source() {
@@ -4288,8 +4416,8 @@ impl Ui {
                 continue;
             };
             if resolved.style.overflow != Overflow::Scroll
-                || !resolved.visible
-                || resolved.style.display == Display::None
+                || !resolved.is_shown()
+                || resolved.style.pointer_events == PointerEvents::None
             {
                 continue;
             }
@@ -4422,7 +4550,7 @@ impl Ui {
             let Some(resolved) = self.resolved.get(&node) else {
                 continue;
             };
-            if !resolved.visible || resolved.style.display == Display::None {
+            if !resolved.is_shown() {
                 continue;
             }
             let node_style = &resolved.style;
@@ -4873,10 +5001,8 @@ impl Ui {
             .resolved
             .get(&id)
             .unwrap_or_else(|| panic!("node {id:?} is resolved"));
-        let visible = resolved.visible && resolved.style.display != Display::None;
-        let disabled = resolved.disabled;
         let role = ui.document.node(id).role();
-        if !visible || disabled || ui.is_modal_background(id) {
+        if !resolved.is_shown() || resolved.disabled || ui.is_modal_background(id) {
             return None;
         }
         match action {

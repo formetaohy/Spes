@@ -4,7 +4,7 @@ use spes_document::{
     BackgroundLayer, BlendMode, BorderColors, BorderStyle, BorderStyles, BoxShadow, Display,
     Document, FilterMatrix, Gradient, GradientDirection, GradientKind, ImageBackground, ImageFit,
     MaskMode, NodeId, NodeKind, Overflow, Position, ResolvedNode, ResolvedSpan, Style,
-    TextOverflow,
+    TextOverflow, Visibility,
 };
 use spes_geometry::{Corners, Edges, FillRule, PathData, PathStroke, Point, Rect, Size, Transform};
 use spes_image::{AtlasImage, ImageAtlas, ImageIntrinsic, ImageStore};
@@ -580,6 +580,7 @@ struct PreparedNode {
     content_clip: ClipState,
     transform: Transform,
     focus_ring: Option<DrawOp>,
+    hidden: bool,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -942,6 +943,9 @@ impl Assembler<'_> {
                             .items
                             .push(LayerItem::Layer(prepared.layer as u32));
                     }
+                    if prepared.hidden {
+                        continue;
+                    }
                     self.emit_ops(
                         &prepared.fragment.outer,
                         prepared.layer,
@@ -959,6 +963,9 @@ impl Assembler<'_> {
                     let Some(prepared) = prepared.get(&id) else {
                         continue;
                     };
+                    if prepared.hidden {
+                        continue;
+                    }
                     self.emit_ops(
                         &prepared.fragment.post,
                         prepared.layer,
@@ -1126,6 +1133,7 @@ impl Assembler<'_> {
         for image in &fragment.image_refs {
             self.scene.image_names.insert(image.name.clone());
         }
+        let hidden = !resolved_node.is_shown();
         let layer_base = if fixed { 0 } else { parent_layer };
         let mut active_layer = layer_base;
         let mut layer_parent = None;
@@ -1134,6 +1142,9 @@ impl Assembler<'_> {
             .get(&id)
             .map(|resolved| (resolved.style.mask.clone(), resolved.style.mask_mode));
         let mask = mask_style.and_then(|(gradient, mode)| {
+            if hidden {
+                return None;
+            }
             gradient.map(|gradient| MaskLayer {
                 gradient: push_gradient(&mut self.scene, &gradient),
                 mode,
@@ -1144,16 +1155,17 @@ impl Assembler<'_> {
         if fragment.layered {
             let layer_index = self.scene.layers.len() as u32;
             let props = fragment.layer;
-            let backdrop = (props.backdrop_blur > 0.0 || !props.backdrop_filter.is_identity())
-                .then_some(Backdrop {
-                    blur: props.backdrop_blur,
-                    filter: props.backdrop_filter,
-                    shape: rect,
-                    radii: fragment.radii,
-                    corner_shape: fragment.corner_shape,
-                    transform,
-                    bounds: transform.bounds(rect),
-                });
+            let backdrop = (!hidden
+                && (props.backdrop_blur > 0.0 || !props.backdrop_filter.is_identity()))
+            .then_some(Backdrop {
+                blur: props.backdrop_blur,
+                filter: props.backdrop_filter,
+                shape: rect,
+                radii: fragment.radii,
+                corner_shape: fragment.corner_shape,
+                transform,
+                bounds: transform.bounds(rect),
+            });
             self.scene.layers.push(SceneLayer {
                 clip_index: clip.index,
                 clip_bounds: clip.bounds,
@@ -1224,7 +1236,7 @@ impl Assembler<'_> {
         let body_clip = resolve(fragment.body_clip);
         let content_clip = resolve(fragment.content_clip);
         let mut focus_ring = None;
-        if self.focus_visible && self.focused == Some(id) {
+        if self.focus_visible && self.focused == Some(id) && !hidden {
             let style = &self
                 .resolved
                 .get(&id)
@@ -1294,6 +1306,7 @@ impl Assembler<'_> {
                 content_clip,
                 transform,
                 focus_ring,
+                hidden: resolved_node.style.visibility != Visibility::Visible,
             },
         );
         let children = self.document.node(id).children().to_vec();

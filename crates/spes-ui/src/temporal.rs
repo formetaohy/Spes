@@ -6,8 +6,8 @@ use spes_data::{
     today,
 };
 use spes_document::{
-    Binding, ColorScheme, Display, NodeId, ResolvedNode, ResolvedSpan, Role, TextDecoration,
-    TextStylePatch, UnderlineStyle,
+    Binding, ColorScheme, NodeId, ResolvedNode, ResolvedSpan, Role, TextDecoration, TextStylePatch,
+    UnderlineStyle,
 };
 use spes_geometry::Point;
 use std::ops::Range;
@@ -585,11 +585,7 @@ impl Ui {
             return None;
         };
         let resolved_node = self.resolved.get(&id)?;
-        if !resolved_node.visible
-            || resolved_node.disabled
-            || resolved_node.read_only
-            || resolved_node.style.display == Display::None
-        {
+        if !resolved_node.is_shown() || resolved_node.disabled || resolved_node.read_only {
             return None;
         }
         let enabled = match (role, value) {
@@ -677,10 +673,7 @@ impl Ui {
             return None;
         }
         let resolved_node = self.resolved.get(&id)?;
-        if !resolved_node.visible
-            || resolved_node.disabled
-            || resolved_node.style.display == Display::None
-        {
+        if !resolved_node.is_shown() || resolved_node.disabled {
             return None;
         }
         let read_only = resolved_node.read_only;

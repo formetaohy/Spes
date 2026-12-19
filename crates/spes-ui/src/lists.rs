@@ -1017,8 +1017,7 @@ impl Ui {
                     return None;
                 }
                 let resolved = self.resolved.get(&list)?;
-                if !resolved.visible || resolved.disabled || resolved.style.display == Display::None
-                {
+                if !resolved.is_shown() || resolved.disabled {
                     return None;
                 }
                 let index = self.document.node(id).scope()?.index();
@@ -1072,9 +1071,10 @@ impl Ui {
             && self.document.node(list).reorderable()
             && self.document.node(list).list_source().is_some()
             && self.lists.contains_key(&list)
-            && self.resolved.get(&list).is_some_and(|resolved| {
-                resolved.visible && !resolved.disabled && resolved.style.display != Display::None
-            })
+            && self
+                .resolved
+                .get(&list)
+                .is_some_and(|resolved| resolved.is_shown() && !resolved.disabled)
     }
 
     fn reorder_list_at(&self, point: Point) -> Option<NodeId> {

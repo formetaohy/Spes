@@ -12,11 +12,9 @@ enum Collection {
 }
 
 fn is_visible_enabled(ui: &Ui, id: NodeId) -> bool {
-    ui.resolved.get(&id).is_some_and(|resolved| {
-        resolved.visible
-            && !resolved.disabled
-            && resolved.style.display != spes_document::Display::None
-    })
+    ui.resolved
+        .get(&id)
+        .is_some_and(|resolved| resolved.is_shown() && !resolved.disabled)
 }
 
 impl Ui {

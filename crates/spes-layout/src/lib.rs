@@ -48,6 +48,7 @@ pub struct LayoutEngine {
     subtree_bounds: HashMap<NodeId, Rect>,
     transform_specs: HashMap<NodeId, StyleTransform>,
     meta: HashMap<NodeId, LayoutMeta>,
+    orders: HashMap<NodeId, i32>,
     sticky_states: HashMap<NodeId, StuckState>,
     transform_dirty: HashSet<NodeId>,
     scroll_offsets: HashMap<NodeId, Point>,
@@ -354,6 +355,7 @@ impl LayoutEngine {
             subtree_bounds: HashMap::new(),
             transform_specs: HashMap::new(),
             meta: HashMap::new(),
+            orders: HashMap::new(),
             sticky_states: HashMap::new(),
             transform_dirty: HashSet::new(),
             scroll_offsets: HashMap::new(),
@@ -415,6 +417,7 @@ impl LayoutEngine {
         self.subtree_bounds.clear();
         self.transform_specs.clear();
         self.meta.clear();
+        self.orders.clear();
         self.sticky_states.clear();
         self.transform_dirty.clear();
         self.scroll_offsets.clear();
@@ -441,6 +444,7 @@ impl LayoutEngine {
                 .style;
             self.transform_specs.insert(id, StyleTransform::of(style));
             self.meta.insert(id, LayoutMeta::of(style));
+            self.orders.insert(id, style.order);
         }
         self.built = true;
         self.viewport = Size::ZERO;
@@ -473,6 +477,7 @@ impl LayoutEngine {
         self.transform_specs
             .insert(id, StyleTransform::of(&resolved_node.style));
         self.meta.insert(id, LayoutMeta::of(&resolved_node.style));
+        self.orders.insert(id, resolved_node.style.order);
         self.local_overrides.remove(&id);
         self.layout_box_changes.remove(&id);
         self.display_dirty.remove(&id);
@@ -517,6 +522,7 @@ impl LayoutEngine {
             self.subtree_bounds.remove(id);
             self.transform_specs.remove(id);
             self.meta.remove(id);
+            self.orders.remove(id);
             self.sticky_states.remove(id);
             self.transform_dirty.remove(id);
             self.scroll_offsets.remove(id);
@@ -559,9 +565,17 @@ impl LayoutEngine {
 
     pub fn sync_children(&mut self, document: &Document, parent: NodeId) {
         let parent_taffy = self.nodes[&parent];
-        let children: Vec<taffy::NodeId> = document
-            .node(parent)
-            .children()
+        let mut document_children = document.node(parent).children().to_vec();
+        let reorder = self.styles.get(&parent).is_some_and(|style| {
+            matches!(
+                style.display,
+                taffy::style::Display::Flex | taffy::style::Display::Grid
+            )
+        });
+        if reorder {
+            document_children.sort_by_key(|id| self.orders.get(id).copied().unwrap_or(0));
+        }
+        let children: Vec<taffy::NodeId> = document_children
             .iter()
             .filter_map(|child| self.nodes.get(child).copied())
             .collect();
@@ -569,6 +583,12 @@ impl LayoutEngine {
             .set_children(parent_taffy, &children)
             .expect("taffy accepts the document children");
         self.dirty_roots.insert(parent);
+    }
+
+    pub fn resync_order(&mut self, document: &Document, id: NodeId) {
+        if let Some(parent) = document.node(id).parent() {
+            self.sync_children(document, parent);
+        }
     }
 
     pub fn update_node(
@@ -614,6 +634,10 @@ impl LayoutEngine {
         let meta = LayoutMeta::of(&resolved_node.style);
         if self.meta.get(&id) != Some(&meta) {
             self.meta.insert(id, meta);
+            changed = true;
+        }
+        if self.orders.get(&id) != Some(&resolved_node.style.order) {
+            self.orders.insert(id, resolved_node.style.order);
             changed = true;
         }
         if changed {
@@ -2192,7 +2216,13 @@ fn subgrid_style(
     };
     let mut item_index = 0usize;
     let mut found = None;
-    for child in document.node(parent_id).children() {
+    let mut children: Vec<NodeId> = document.node(parent_id).children().to_vec();
+    children.sort_by_key(|child| {
+        resolved
+            .get(child)
+            .map_or(0, |resolved| resolved.style.order)
+    });
+    for child in &children {
         let child_resolved = resolved.get(child)?;
         if !child_resolved.visible
             || child_resolved.style.display == DocumentDisplay::None
@@ -2286,8 +2316,18 @@ fn build_tree(
     if resolved_node.style.overflow == DocumentOverflow::Scroll {
         scroll_nodes.insert(id);
     }
-    let children: Vec<taffy::NodeId> = node
-        .children()
+    let mut ordered: Vec<NodeId> = node.children().to_vec();
+    if matches!(
+        style.display,
+        taffy::style::Display::Flex | taffy::style::Display::Grid
+    ) {
+        ordered.sort_by_key(|child| {
+            resolved
+                .get(child)
+                .map_or(0, |resolved| resolved.style.order)
+        });
+    }
+    let children: Vec<taffy::NodeId> = ordered
         .iter()
         .map(|child| {
             build_tree(

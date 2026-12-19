@@ -41,7 +41,7 @@ pub use popover::{
     POPOVER_Z_INDEX, PopoverAlign, PopoverPlacement, PopoverSide, PopoverSpec, PopupKind,
     popup_kind,
 };
-pub use query::{ContainerQuery, QuerySnapAxis, ScrollEdge, StuckState};
+pub use query::{ContainerQuery, QueryOrientation, QuerySnapAxis, ScrollEdge, StuckState};
 pub use range::NumericValue;
 pub use spes_locale::{Catalog, Locale};
 pub use stacking::{PaintStep, forms_stacking_context, paint_order, paint_steps};
@@ -52,14 +52,15 @@ pub use style::{
     Direction, Display, Easing, FieldSizing, FilterMatrix, FlexWrap, Float, FontFeature,
     FontStretch, FontStyle, FontVariation, Gradient, GradientDirection, GradientKind, GradientStop,
     GridAutoFlow, GridAxisPlacement, GridPlacement, GridRepeat, GridTemplateArea,
-    GridTemplateAreas, GridTrack, GridTrackBreadth, ImageBackground, ImageFit, Insets, Justify,
-    LayoutAnchors, LineBreak, LiveRegion, MaskMode, Overflow, OverflowWrap, OverscrollBehavior,
-    Position, PositionArea, PositionAreaAxis, PositionTryFallback, PositionTryOrder,
-    PositionTryTactic, Role, ScrollSnapAlign, ScrollSnapAxis, ScrollSnapStrictness, ScrollSnapType,
-    SnapAlign, SortDirection, Spring, StateFlags, StateStyles, StepPosition, Style, StyleBinding,
-    StyleLayer, StylePatch, TextAlign, TextDecoration, TextDirection, TextIndent, TextOverflow,
-    TextStyle, TextStylePatch, TextTransform, TextWrap, Transition, TryTactic, UnderlineStyle,
-    ViewTransitionSpec, VisualStyle, VisualStylePatch, WordBreak,
+    GridTemplateAreas, GridTrack, GridTrackBreadth, ImageBackground, ImageFit, InheritedView,
+    Insets, Justify, LayoutAnchors, LineBreak, LiveRegion, MaskMode, Overflow, OverflowWrap,
+    OverscrollBehavior, PointerEvents, Position, PositionArea, PositionAreaAxis,
+    PositionTryFallback, PositionTryOrder, PositionTryTactic, Role, ScrollSnapAlign,
+    ScrollSnapAxis, ScrollSnapStrictness, ScrollSnapType, SnapAlign, SortDirection, Spring,
+    StateFlags, StateStyles, StepPosition, Style, StyleBinding, StyleLayer, StylePatch, TextAlign,
+    TextDecoration, TextDirection, TextIndent, TextOverflow, TextStyle, TextStyleMask,
+    TextStylePatch, TextTransform, TextWrap, Transition, TryTactic, UnderlineStyle,
+    VariableBinding, ViewTransitionSpec, Visibility, VisualStyle, VisualStylePatch, WordBreak,
 };
 pub use theme::{ColorScheme, ThemeSet};
 pub use timer::TimerSpec;
