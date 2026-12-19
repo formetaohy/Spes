@@ -113,7 +113,13 @@ impl ImageAtlas {
         self.pixels.len()
     }
 
-    fn key(&self, store: &ImageStore, name: &str, target: Option<Size>) -> Option<RasterKey> {
+    fn key(
+        &self,
+        store: &ImageStore,
+        name: &str,
+        target: Option<Size>,
+        frame: u32,
+    ) -> Option<RasterKey> {
         let asset = store.asset(name)?;
         let size = asset.size?;
         if asset.vector {
@@ -131,6 +137,7 @@ impl ImageAtlas {
                 version: asset.version,
                 width,
                 height,
+                frame: 0,
             })
         } else {
             Some(RasterKey {
@@ -138,12 +145,23 @@ impl ImageAtlas {
                 version: asset.version,
                 width: 0,
                 height: 0,
+                frame: if asset.animation.is_some() { frame } else { 0 },
             })
         }
     }
 
     pub fn touch(&mut self, store: &mut ImageStore, name: &str, target: Option<Size>) -> bool {
-        let Some(key) = self.key(store, name, target) else {
+        self.touch_at(store, name, target, 0)
+    }
+
+    pub fn touch_at(
+        &mut self,
+        store: &mut ImageStore,
+        name: &str,
+        target: Option<Size>,
+        frame: u32,
+    ) -> bool {
+        let Some(key) = self.key(store, name, target, frame) else {
             return false;
         };
         let Some(entry) = self.entries.get_mut(&key) else {
@@ -160,16 +178,27 @@ impl ImageAtlas {
         name: &str,
         target: Option<Size>,
     ) -> Option<AtlasImage> {
-        let key = self.key(store, name, target)?;
+        self.image_at(store, name, target, 0)
+    }
+
+    pub fn image_at(
+        &mut self,
+        store: &mut ImageStore,
+        name: &str,
+        target: Option<Size>,
+        frame: u32,
+    ) -> Option<AtlasImage> {
+        let key = self.key(store, name, target, frame)?;
         if let Some(entry) = self.entries.get_mut(&key) {
             entry.last_used = self.frame;
             let image = entry.image;
             store.touch_key(&key);
             return Some(image);
         }
-        let data = store.raster_data(
+        let data = store.raster_frame(
             name,
             (key.width > 0 && key.height > 0).then_some((key.width, key.height)),
+            key.frame,
         )?;
         Some(self.insert(key, &data))
     }

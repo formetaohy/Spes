@@ -99,6 +99,14 @@ pub enum UiEvent {
         node: NodeId,
         value: Date,
     },
+    TimeChanged {
+        node: NodeId,
+        value: spes_data::Time,
+    },
+    DateTimeChanged {
+        node: NodeId,
+        value: spes_data::DateTime,
+    },
     ExpandChanged {
         node: NodeId,
         expanded: bool,

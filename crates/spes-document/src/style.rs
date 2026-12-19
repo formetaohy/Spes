@@ -408,6 +408,8 @@ pub enum Role {
     ComboBox,
     Select,
     DateInput,
+    TimeInput,
+    DateTimeInput,
     ListBox,
     Option,
     Log,
@@ -421,6 +423,21 @@ impl Role {
 
     pub fn is_date_input(self) -> bool {
         self == Self::DateInput
+    }
+
+    pub fn is_time_input(self) -> bool {
+        self == Self::TimeInput
+    }
+
+    pub fn is_datetime_input(self) -> bool {
+        self == Self::DateTimeInput
+    }
+
+    pub fn is_temporal_input(self) -> bool {
+        matches!(
+            self,
+            Self::DateInput | Self::TimeInput | Self::DateTimeInput
+        )
     }
 
     pub fn is_text_input(self) -> bool {

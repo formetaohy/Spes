@@ -180,6 +180,7 @@ pub struct SemanticsNode {
     pub numeric: Option<NumericValue>,
     pub value_writable: bool,
     pub date_writable: bool,
+    pub time_writable: bool,
     pub orientation: Option<Direction>,
     pub multiselectable: bool,
     pub selectable: bool,
@@ -924,6 +925,8 @@ impl Builder<'_> {
                 | Role::ComboBox
                 | Role::Select
                 | Role::DateInput
+                | Role::TimeInput
+                | Role::DateTimeInput
         );
         let numeric = value.numeric;
         let value_writable = numeric.is_some()
@@ -932,6 +935,10 @@ impl Builder<'_> {
             && !value.read_only
             && matches!(node.value_binding(), Some(Binding::Path(_)));
         let date_writable = role.is_date_input()
+            && !value.disabled
+            && !value.read_only
+            && matches!(node.value_binding(), Some(Binding::Path(_)));
+        let time_writable = matches!(role, Role::TimeInput | Role::DateTimeInput)
             && !value.disabled
             && !value.read_only
             && matches!(node.value_binding(), Some(Binding::Path(_)));
@@ -1000,6 +1007,18 @@ impl Builder<'_> {
                     .as_ref()
                     .and_then(|date| date.value())
                     .map(spes_data::format_date)
+            } else if role.is_time_input() {
+                value
+                    .time
+                    .as_ref()
+                    .and_then(|time| time.value())
+                    .map(spes_data::format_time)
+            } else if role.is_datetime_input() {
+                value
+                    .datetime
+                    .as_ref()
+                    .and_then(|datetime| datetime.value())
+                    .map(spes_data::format_datetime)
             } else {
                 value.text.clone()
             }
@@ -1046,7 +1065,7 @@ impl Builder<'_> {
                 || role.is_toggle()
                 || role.is_header()
                 || role.is_select()
-                || role.is_date_input()
+                || role.is_temporal_input()
                 || role == Role::Option
                 || (role == Role::TreeItem && value.expanded.is_some()));
         let rich_node = rich_document.is_some();
@@ -1151,6 +1170,7 @@ impl Builder<'_> {
                     numeric: None,
                     value_writable: false,
                     date_writable: false,
+                    time_writable: false,
                     orientation: None,
                     multiselectable: false,
                     selectable: false,
@@ -1264,12 +1284,15 @@ impl Builder<'_> {
                 Some(self.select.is_some_and(|select| select.select == id))
             } else if role.is_date_input() {
                 Some(self.date.is_some_and(|date| date.input == id))
+            } else if role.is_temporal_input() {
+                None
             } else {
                 value.expanded
             },
             numeric,
             value_writable,
             date_writable,
+            time_writable,
             orientation,
             multiselectable: value.multiselectable,
             selectable,

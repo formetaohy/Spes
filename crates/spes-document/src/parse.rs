@@ -1232,10 +1232,10 @@ fn parse_node(table: &Table, scope: Option<&Scope>, name: Option<String>) -> Nod
             "a select node derives its text from its options"
         );
         NodeKind::Text
-    } else if role == Some(Role::DateInput) {
+    } else if role.is_some_and(Role::is_temporal_input) {
         assert!(
             !table.contains_key("text") && !table.contains_key("spans"),
-            "a date input node derives its text from its value"
+            "a temporal input node derives its text from its value"
         );
         NodeKind::Text
     } else {
@@ -1268,7 +1268,7 @@ fn parse_node(table: &Table, scope: Option<&Scope>, name: Option<String>) -> Nod
             Node::new_container(name)
         }
         NodeKind::Text => {
-            if matches!(role, Some(Role::Select | Role::DateInput)) {
+            if role.is_some_and(|role| role.is_select() || role.is_temporal_input()) {
                 Node::new_text(name, Template::literal(""))
             } else {
                 assert!(
@@ -1304,16 +1304,19 @@ fn parse_node(table: &Table, scope: Option<&Scope>, name: Option<String>) -> Nod
     if let Some(rule) = &validation {
         let allowed = kind == NodeKind::Text
             || role.is_some_and(|role| {
-                role.is_text_input() || role.is_select() || role.is_date_input() || role.is_toggle()
+                role.is_text_input()
+                    || role.is_select()
+                    || role.is_temporal_input()
+                    || role.is_toggle()
             });
         assert!(
             allowed,
-            "a validation rule targets a text input, date input, select or toggle node"
+            "a validation rule targets a text input, temporal input, select or toggle node"
         );
-        if role.is_some_and(|role| Role::is_toggle(role) || Role::is_date_input(role)) {
+        if role.is_some_and(|role| Role::is_toggle(role) || role.is_temporal_input()) {
             assert!(
                 !rule.text_rules(),
-                "a toggle or date input validation only declares required"
+                "a toggle or temporal input validation only declares required"
             );
         }
     }
@@ -1360,19 +1363,28 @@ fn parse_node(table: &Table, scope: Option<&Scope>, name: Option<String>) -> Nod
     let checked = table.get("checked").map(Binding::parse_toml);
     let selected = table.get("selected").map(Binding::parse_toml);
     let expanded = table.get("expanded").map(Binding::parse_toml);
-    let date_input = role == Some(Role::DateInput);
+    let temporal_input = role.is_some_and(Role::is_temporal_input);
     let value = match table.get("value") {
-        Some(value) if date_input => Some(parse_date_binding(value)),
+        Some(value) if temporal_input => Some(parse_temporal_binding(
+            role.expect("the role exists"),
+            value,
+        )),
         Some(value) => Some(Binding::parse_toml(value)),
         None => None,
     };
     let min = match table.get("min") {
-        Some(value) if date_input => Some(parse_date_binding(value)),
+        Some(value) if temporal_input => Some(parse_temporal_binding(
+            role.expect("the role exists"),
+            value,
+        )),
         Some(value) => Some(Binding::parse_toml(value)),
         None => None,
     };
     let max = match table.get("max") {
-        Some(value) if date_input => Some(parse_date_binding(value)),
+        Some(value) if temporal_input => Some(parse_temporal_binding(
+            role.expect("the role exists"),
+            value,
+        )),
         Some(value) => Some(Binding::parse_toml(value)),
         None => None,
     };
@@ -1556,6 +1568,15 @@ fn parse_spans(value: &Toml) -> Vec<TextSpan> {
         .collect()
 }
 
+fn parse_temporal_binding(role: Role, value: &Toml) -> Binding {
+    match role {
+        Role::DateInput => parse_date_binding(value),
+        Role::TimeInput => parse_time_binding(value),
+        Role::DateTimeInput => parse_datetime_binding(value),
+        _ => panic!("the role {role:?} is not a temporal input"),
+    }
+}
+
 fn parse_date_binding(value: &Toml) -> Binding {
     match value {
         Toml::String(text) => {
@@ -1573,6 +1594,51 @@ fn parse_date_binding(value: &Toml) -> Binding {
             other => panic!("a date input bound is a calendar date, found {other:?}"),
         },
         other => panic!("a date input bound is an ISO date string or a data path, found {other:?}"),
+    }
+}
+
+fn parse_time_binding(value: &Toml) -> Binding {
+    match value {
+        Toml::String(text) => {
+            if text.starts_with('{') && text.ends_with('}') && text.len() >= 2 {
+                Binding::Path(Path::parse(&text[1..text.len() - 1]))
+            } else {
+                let time = spes_data::parse_time(text)
+                    .unwrap_or_else(|| panic!("a time input bound {text:?} is an ISO clock time"));
+                Binding::Literal(Value::Time(time))
+            }
+        }
+        Toml::Datetime(_) => match Value::from_toml(value.clone()) {
+            Value::Time(time) => Binding::Literal(Value::Time(time)),
+            other => panic!("a time input bound is a clock time, found {other:?}"),
+        },
+        other => {
+            panic!("a time input bound is an ISO time string or a data path, found {other:?}")
+        }
+    }
+}
+
+fn parse_datetime_binding(value: &Toml) -> Binding {
+    match value {
+        Toml::String(text) => {
+            if text.starts_with('{') && text.ends_with('}') && text.len() >= 2 {
+                Binding::Path(Path::parse(&text[1..text.len() - 1]))
+            } else {
+                let datetime = spes_data::parse_datetime(text).unwrap_or_else(|| {
+                    panic!("a datetime input bound {text:?} is an ISO date and time")
+                });
+                Binding::Literal(Value::DateTime(datetime))
+            }
+        }
+        Toml::Datetime(_) => match Value::from_toml(value.clone()) {
+            Value::DateTime(datetime) => Binding::Literal(Value::DateTime(datetime)),
+            other => panic!("a datetime input bound is a date and time, found {other:?}"),
+        },
+        other => {
+            panic!(
+                "a datetime input bound is an ISO datetime string or a data path, found {other:?}"
+            )
+        }
     }
 }
 
@@ -2511,6 +2577,8 @@ fn parse_role(name: &str) -> Role {
         "combo_box" => Role::ComboBox,
         "select" => Role::Select,
         "date_input" => Role::DateInput,
+        "time_input" => Role::TimeInput,
+        "date_time_input" | "datetime_input" => Role::DateTimeInput,
         "list_box" => Role::ListBox,
         "option" => Role::Option,
         "log" => Role::Log,

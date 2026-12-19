@@ -1,6 +1,6 @@
 use crate::loader::{
-    Completion, FileFingerprint, Job, LoadMode, Notifier, RasterKey, StreamCounters, WatchEntry,
-    WatchThread, submit,
+    Completion, DecodedImage, FileFingerprint, Job, LoadMode, Notifier, RasterKey, StreamCounters,
+    WatchEntry, WatchThread, submit,
 };
 use resvg::tiny_skia::{Pixmap, Transform};
 use resvg::usvg;
@@ -73,8 +73,52 @@ impl ImageSource {
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct ImageIntrinsic {
     pub id: u64,
+    pub version: u64,
     pub size: Size,
     pub vector: bool,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct AnimationTiming {
+    delays_ms: Vec<f32>,
+    loop_count: Option<u32>,
+}
+
+impl AnimationTiming {
+    pub(crate) fn new(delays_ms: Vec<f32>, loop_count: Option<u32>) -> Self {
+        assert!(
+            !delays_ms.is_empty(),
+            "an animated image carries at least one frame"
+        );
+        assert!(
+            delays_ms.iter().all(|delay| *delay >= 1.0),
+            "animation frame delays are positive milliseconds"
+        );
+        Self {
+            delays_ms,
+            loop_count,
+        }
+    }
+
+    pub fn frame_count(&self) -> usize {
+        self.delays_ms.len()
+    }
+
+    pub fn delays_ms(&self) -> &[f32] {
+        &self.delays_ms
+    }
+
+    pub fn delay_ms(&self, frame: usize) -> f32 {
+        self.delays_ms[frame]
+    }
+
+    pub fn loop_count(&self) -> Option<u32> {
+        self.loop_count
+    }
+
+    pub fn total_ms(&self) -> f32 {
+        self.delays_ms.iter().sum()
+    }
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -103,6 +147,8 @@ pub(crate) struct ImageAsset {
     pub size: Option<Size>,
     pub vector: bool,
     pub decoded: Option<Arc<ImageData>>,
+    pub frames: Option<Vec<Arc<ImageData>>>,
+    pub animation: Option<AnimationTiming>,
     pub rasters: HashMap<RasterKey, RasterEntry>,
     pub last_used: u64,
     pub watch_generation: Option<Arc<AtomicU64>>,
@@ -221,6 +267,8 @@ impl ImageStore {
                         size: Some(size),
                         vector: false,
                         decoded: None,
+                        frames: None,
+                        animation: None,
                         rasters: HashMap::new(),
                         last_used: self.frame,
                         watch_generation: None,
@@ -242,6 +290,8 @@ impl ImageStore {
                         size: Some(size),
                         vector: true,
                         decoded: None,
+                        frames: None,
+                        animation: None,
                         rasters: HashMap::new(),
                         last_used: self.frame,
                         watch_generation: None,
@@ -262,6 +312,8 @@ impl ImageStore {
                         size: None,
                         vector: false,
                         decoded: None,
+                        frames: None,
+                        animation: None,
                         rasters: HashMap::new(),
                         last_used: self.frame,
                         watch_generation: None,
@@ -297,6 +349,8 @@ impl ImageStore {
                 size: None,
                 vector: true,
                 decoded: None,
+                frames: None,
+                animation: None,
                 rasters: HashMap::new(),
                 last_used: self.frame,
                 watch_generation: None,
@@ -330,6 +384,8 @@ impl ImageStore {
                 size: None,
                 vector: false,
                 decoded: None,
+                frames: None,
+                animation: None,
                 rasters: HashMap::new(),
                 last_used: self.frame,
                 watch_generation: None,
@@ -366,6 +422,8 @@ impl ImageStore {
                 size: None,
                 vector: false,
                 decoded: None,
+                frames: None,
+                animation: None,
                 rasters: HashMap::new(),
                 last_used: self.frame,
                 watch_generation: Some(Arc::clone(&generation)),
@@ -411,6 +469,8 @@ impl ImageStore {
                 size: None,
                 vector: false,
                 decoded: None,
+                frames: None,
+                animation: None,
                 rasters: HashMap::new(),
                 last_used: self.frame,
                 watch_generation: None,
@@ -509,6 +569,7 @@ impl ImageStore {
         self.assets.get(name).and_then(|asset| {
             asset.size.map(|size| ImageIntrinsic {
                 id: asset.id,
+                version: asset.version,
                 size,
                 vector: asset.vector,
             })
@@ -520,6 +581,7 @@ impl ImageStore {
         match asset.size {
             Some(size) => Some(ImageState::Ready(ImageIntrinsic {
                 id: asset.id,
+                version: asset.version,
                 size,
                 vector: asset.vector,
             })),
@@ -531,6 +593,19 @@ impl ImageStore {
                 total: asset.progress.as_ref().and_then(|progress| progress.total),
             }),
         }
+    }
+
+    pub fn animation_timing(&self, name: &str) -> Option<&AnimationTiming> {
+        self.assets.get(name)?.animation.as_ref()
+    }
+
+    pub fn is_animated(&self, name: &str) -> bool {
+        self.animation_timing(name).is_some()
+    }
+
+    pub fn animation_frame_count(&self, name: &str) -> Option<usize> {
+        self.animation_timing(name)
+            .map(AnimationTiming::frame_count)
     }
 
     pub fn progress(&self, name: &str) -> Option<(u64, Option<u64>)> {
@@ -574,6 +649,15 @@ impl ImageStore {
         name: &str,
         target: Option<(u32, u32)>,
     ) -> Option<Arc<ImageData>> {
+        self.raster_frame(name, target, 0)
+    }
+
+    pub(crate) fn raster_frame(
+        &mut self,
+        name: &str,
+        target: Option<(u32, u32)>,
+        frame_index: u32,
+    ) -> Option<Arc<ImageData>> {
         let frame = self.frame;
         enum Pending {
             None,
@@ -597,6 +681,7 @@ impl ImageStore {
                         version: asset.version,
                         width,
                         height,
+                        frame: 0,
                     };
                     if let Some(entry) = asset.rasters.get_mut(&key) {
                         entry.last_used = frame;
@@ -611,7 +696,12 @@ impl ImageStore {
                 }
                 AssetSource::Encoded(bytes) => {
                     asset.size?;
-                    if let Some(data) = &asset.decoded {
+                    if asset.animation.is_some() {
+                        if let Some(frames) = &asset.frames {
+                            let index = (frame_index as usize) % frames.len();
+                            return Some(Arc::clone(&frames[index]));
+                        }
+                    } else if let Some(data) = &asset.decoded {
                         return Some(Arc::clone(data));
                     }
                     let key = (asset.id, asset.version);
@@ -680,12 +770,10 @@ impl ImageStore {
                     AssetSource::Encoded(bytes) => Arc::clone(bytes),
                     _ => panic!("a raster reload carries its encoded source"),
                 });
-                let size = Size::new(data.width as f32, data.height as f32);
-                let data = Arc::new(data);
                 record.source = AssetSource::Encoded(bytes);
-                record.size = Some(size);
+                record.size = Some(data.size());
                 record.vector = false;
-                record.decoded = Some(data);
+                set_decoded(record, data);
                 record.rasters.clear();
                 record.progress = None;
                 if mode == LoadMode::Reload {
@@ -759,10 +847,11 @@ impl ImageStore {
                 if record.id != asset || record.version != version {
                     return false;
                 }
-                if record.decoded.is_some() {
+                if record.decoded.is_some() || record.frames.is_some() {
                     return false;
                 }
-                record.decoded = Some(Arc::new(data));
+                record.size = Some(data.size());
+                set_decoded(record, data);
                 true
             }
             Completion::Failed {
@@ -802,7 +891,11 @@ impl ImageStore {
             match &asset.source {
                 AssetSource::Raster(data) => total += data.bytes(),
                 AssetSource::Encoded(_) => {
-                    if let Some(data) = &asset.decoded {
+                    if let Some(frames) = &asset.frames {
+                        for frame in frames {
+                            total += frame.bytes();
+                        }
+                    } else if let Some(data) = &asset.decoded {
                         total += data.bytes();
                     }
                 }
@@ -820,17 +913,24 @@ impl ImageStore {
     pub fn evict_oldest(&mut self) -> bool {
         enum Victim {
             Decoded(String),
+            Frames(String),
             Raster(String, RasterKey),
         }
         let mut best: Option<(u64, Victim)> = None;
         for (name, asset) in &self.assets {
-            if matches!(asset.source, AssetSource::Encoded(_))
-                && asset.decoded.is_some()
-                && asset.last_used < self.frame
-            {
-                let key = (asset.last_used, Victim::Decoded(name.clone()));
-                if best.as_ref().is_none_or(|(time, _)| key.0 < *time) {
-                    best = Some(key);
+            if matches!(asset.source, AssetSource::Encoded(_)) && asset.last_used < self.frame {
+                let victim = if asset.frames.is_some() {
+                    Some(Victim::Frames(name.clone()))
+                } else if asset.decoded.is_some() {
+                    Some(Victim::Decoded(name.clone()))
+                } else {
+                    None
+                };
+                if let Some(victim) = victim {
+                    let key = (asset.last_used, victim);
+                    if best.as_ref().is_none_or(|(time, _)| key.0 < *time) {
+                        best = Some(key);
+                    }
                 }
             }
             if matches!(asset.source, AssetSource::Vector(_)) {
@@ -852,12 +952,31 @@ impl ImageStore {
                 let asset = self.assets.get_mut(&name).expect("the victim asset exists");
                 asset.decoded = None;
             }
+            Victim::Frames(name) => {
+                let asset = self.assets.get_mut(&name).expect("the victim asset exists");
+                asset.frames = None;
+            }
             Victim::Raster(name, key) => {
                 let asset = self.assets.get_mut(&name).expect("the victim asset exists");
                 asset.rasters.remove(&key);
             }
         }
         true
+    }
+}
+
+fn set_decoded(record: &mut ImageAsset, decoded: DecodedImage) {
+    match decoded {
+        DecodedImage::Static(data) => {
+            record.decoded = Some(Arc::new(data));
+            record.frames = None;
+            record.animation = None;
+        }
+        DecodedImage::Animated { frames, timing } => {
+            record.decoded = None;
+            record.frames = Some(frames.into_iter().map(Arc::new).collect());
+            record.animation = Some(timing);
+        }
     }
 }
 
@@ -930,6 +1049,53 @@ mod tests {
             .write_to(&mut bytes, image::ImageFormat::Png)
             .unwrap();
         bytes.into_inner()
+    }
+
+    fn gif(frames: &[([u8; 4], u16)], repeat: image::codecs::gif::Repeat) -> Vec<u8> {
+        use image::codecs::gif::GifEncoder;
+        use image::{Delay, Frame, RgbaImage};
+        let mut bytes = Vec::new();
+        {
+            let mut encoder = GifEncoder::new(&mut bytes);
+            encoder.set_repeat(repeat).unwrap();
+            for (color, delay_ms) in frames {
+                let mut image = RgbaImage::new(2, 2);
+                for pixel in image.pixels_mut() {
+                    *pixel = image::Rgba(*color);
+                }
+                encoder
+                    .encode_frame(Frame::from_parts(
+                        image,
+                        0,
+                        0,
+                        Delay::from_numer_denom_ms(u32::from(*delay_ms), 1),
+                    ))
+                    .unwrap();
+            }
+        }
+        bytes
+    }
+
+    fn apng(frames: &[([u8; 4], u16)], plays: u32) -> Vec<u8> {
+        use png::{BitDepth, ColorType, Encoder};
+        let mut bytes = Vec::new();
+        {
+            let mut encoder = Encoder::new(&mut bytes, 2, 2);
+            encoder.set_color(ColorType::Rgba);
+            encoder.set_depth(BitDepth::Eight);
+            encoder.set_animated(frames.len() as u32, plays).unwrap();
+            let mut writer = encoder.write_header().unwrap();
+            for (color, delay_ms) in frames {
+                writer.set_frame_delay(*delay_ms, 1000).unwrap();
+                let mut data = Vec::new();
+                for _ in 0..4 {
+                    data.extend_from_slice(color);
+                }
+                writer.write_image_data(&data).unwrap();
+            }
+            writer.finish().unwrap();
+        }
+        bytes
     }
 
     #[test]
@@ -1080,6 +1246,114 @@ mod tests {
                 break;
             }
             assert!(Instant::now() < deadline, "watched image hot reloaded");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn decodes_animated_gif_and_apng_frames_with_delays() {
+        let mut store = ImageStore::new();
+        let gif_bytes = gif(
+            &[([255, 0, 0, 255], 40), ([0, 0, 255, 255], 80)],
+            image::codecs::gif::Repeat::Infinite,
+        );
+        store.insert("gif", ImageSource::Encoded(gif_bytes));
+        wait_ready(&mut store, "gif");
+        assert!(store.is_animated("gif"));
+        let timing = store.animation_timing("gif").unwrap().clone();
+        assert_eq!(timing.frame_count(), 2);
+        assert_eq!(timing.delays_ms(), &[40.0, 80.0]);
+        assert_eq!(timing.loop_count(), None);
+        assert_eq!(timing.total_ms(), 120.0);
+        let first = store.raster_frame("gif", None, 0).unwrap();
+        let second = store.raster_frame("gif", None, 1).unwrap();
+        assert_eq!(&first.pixels()[..4], &[255, 0, 0, 255]);
+        assert_eq!(&second.pixels()[..4], &[0, 0, 255, 255]);
+
+        let apng_bytes = apng(&[([10, 20, 30, 255], 50), ([40, 50, 60, 255], 150)], 3);
+        store.insert("apng", ImageSource::Encoded(apng_bytes));
+        wait_ready(&mut store, "apng");
+        assert!(store.is_animated("apng"));
+        let timing = store.animation_timing("apng").unwrap().clone();
+        assert_eq!(timing.frame_count(), 2);
+        assert_eq!(timing.delays_ms(), &[50.0, 150.0]);
+        assert_eq!(timing.loop_count(), Some(3));
+        let second = store.raster_frame("apng", None, 1).unwrap();
+        assert_eq!(&second.pixels()[..4], &[40, 50, 60, 255]);
+
+        store.insert("still", ImageSource::Encoded(png(2, 2, [1, 2, 3, 255])));
+        wait_ready(&mut store, "still");
+        assert!(!store.is_animated("still"));
+    }
+
+    #[test]
+    fn evicts_animated_frames_under_budget_and_reloads_lazily() {
+        let mut store = ImageStore::new();
+        let gif_bytes = gif(
+            &[([200, 0, 0, 255], 30), ([0, 200, 0, 255], 60)],
+            image::codecs::gif::Repeat::Infinite,
+        );
+        store.insert("anim", ImageSource::Encoded(gif_bytes));
+        wait_ready(&mut store, "anim");
+        let budget = store.memory_bytes();
+        assert!(budget >= 2 * 2 * 2 * 4);
+        store.begin_frame();
+        assert!(store.evict_oldest());
+        assert_eq!(store.memory_bytes(), 0);
+        assert!(store.is_animated("anim"));
+        assert!(store.raster_frame("anim", None, 0).is_none());
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            store.poll();
+            if let Some(frame) = store.raster_frame("anim", None, 1) {
+                assert_eq!(&frame.pixels()[..4], &[0, 200, 0, 255]);
+                break;
+            }
+            assert!(Instant::now() < deadline, "evicted animation reloaded");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    }
+
+    #[test]
+    fn watches_animated_files_for_hot_reload() {
+        let unique = format!(
+            "spes-image-animated-reload-{}-{}.gif",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        );
+        let path = std::env::temp_dir().join(unique);
+        let replace = image::codecs::gif::Repeat::Infinite;
+        std::fs::write(&path, gif(&[([255, 0, 0, 255], 40)], replace)).unwrap();
+        let mut store = ImageStore::new();
+        store.watch_path("watched", &path);
+        wait_ready(&mut store, "watched");
+        assert!(!store.is_animated("watched"));
+        let first_version = store.assets.get("watched").unwrap().version;
+
+        std::thread::sleep(Duration::from_millis(25));
+        std::fs::write(
+            &path,
+            gif(&[([0, 0, 255, 255], 20), ([0, 255, 0, 255], 30)], replace),
+        )
+        .unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            store.poll();
+            let asset = store.assets.get("watched").unwrap();
+            if asset.version > first_version {
+                assert!(store.is_animated("watched"));
+                let timing = store.animation_timing("watched").unwrap();
+                assert_eq!(timing.frame_count(), 2);
+                assert_eq!(timing.delays_ms(), &[20.0, 30.0]);
+                let frame = store.raster_frame("watched", None, 1).unwrap();
+                assert_eq!(&frame.pixels()[..4], &[0, 255, 0, 255]);
+                break;
+            }
+            assert!(Instant::now() < deadline, "animated image hot reloaded");
             std::thread::sleep(Duration::from_millis(5));
         }
         let _ = std::fs::remove_file(&path);

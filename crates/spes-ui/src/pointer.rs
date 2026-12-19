@@ -559,6 +559,12 @@ impl Ui {
             self.focus_ring_dirty = true;
         }
         self.focused = next_focus;
+        self.sync_temporal_focus(next_focus);
+        if let Some(hit) = hit
+            && next_focus == Some(hit)
+        {
+            self.begin_temporal_pointer_segment(hit, event.position);
+        }
         self.focus_visible = false;
         self.apply_state_change(
             resources,

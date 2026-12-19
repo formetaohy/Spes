@@ -2762,6 +2762,7 @@ mod tests {
             atlas,
             images: &mut images,
             image_atlas: &mut image_atlas,
+            image_frames: &std::collections::HashMap::new(),
             scale,
             viewport: Size::new(width, height),
         })

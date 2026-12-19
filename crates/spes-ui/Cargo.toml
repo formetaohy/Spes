@@ -21,3 +21,6 @@ spes-paint = { workspace = true }
 spes-text = { workspace = true }
 spes-transfer = { workspace = true }
 unicode-segmentation = { workspace = true }
+
+[dev-dependencies]
+image = { workspace = true }

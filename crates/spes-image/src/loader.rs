@@ -1,8 +1,8 @@
-use crate::source::{ImageData, parse_svg_result, rasterize_svg_result};
+use crate::source::{AnimationTiming, ImageData, parse_svg_result, rasterize_svg_result};
 use spes_geometry::Size;
 use std::collections::VecDeque;
 use std::fs;
-use std::io::Read;
+use std::io::{Cursor, Read};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::Sender;
@@ -52,6 +52,25 @@ pub(crate) struct RasterKey {
     pub version: u64,
     pub width: u32,
     pub height: u32,
+    pub frame: u32,
+}
+
+pub(crate) enum DecodedImage {
+    Static(ImageData),
+    Animated {
+        frames: Vec<ImageData>,
+        timing: AnimationTiming,
+    },
+}
+
+impl DecodedImage {
+    pub fn size(&self) -> Size {
+        let data = match self {
+            Self::Static(data) => data,
+            Self::Animated { frames, .. } => &frames[0],
+        };
+        Size::new(data.width() as f32, data.height() as f32)
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -136,7 +155,7 @@ pub(crate) enum Completion {
         generation: Option<u64>,
         mode: LoadMode,
         source: Option<Arc<[u8]>>,
-        data: ImageData,
+        data: DecodedImage,
     },
     VectorLoaded {
         name: String,
@@ -158,7 +177,7 @@ pub(crate) enum Completion {
         name: String,
         asset: u64,
         version: u64,
-        data: ImageData,
+        data: DecodedImage,
     },
     Failed {
         name: String,
@@ -436,7 +455,7 @@ fn execute(job: Job) -> Completion {
 }
 
 enum PathContent {
-    Raster(Arc<[u8]>, ImageData),
+    Raster(Arc<[u8]>, DecodedImage),
     Vector(String, Size),
 }
 
@@ -457,11 +476,115 @@ fn read_path(path: &Path) -> Result<PathContent, String> {
     Ok(PathContent::Raster(source, data))
 }
 
-fn decode_encoded(bytes: &[u8]) -> Result<ImageData, String> {
+fn decode_encoded(bytes: &[u8]) -> Result<DecodedImage, String> {
+    let format = image::guess_format(bytes).map_err(|error| format!("decode failed: {error}"))?;
+    match format {
+        image::ImageFormat::Gif => decode_gif(bytes),
+        image::ImageFormat::Png => decode_png(bytes),
+        _ => decode_static(bytes),
+    }
+}
+
+fn decode_static(bytes: &[u8]) -> Result<DecodedImage, String> {
     let decoded =
         image::load_from_memory(bytes).map_err(|error| format!("decode failed: {error}"))?;
     let rgba = decoded.to_rgba8();
-    Ok(ImageData::new(rgba.width(), rgba.height(), rgba.into_raw()))
+    Ok(DecodedImage::Static(ImageData::new(
+        rgba.width(),
+        rgba.height(),
+        rgba.into_raw(),
+    )))
+}
+
+fn decode_gif(bytes: &[u8]) -> Result<DecodedImage, String> {
+    use image::AnimationDecoder;
+    use image::codecs::gif::GifDecoder;
+    let decoder =
+        GifDecoder::new(Cursor::new(bytes)).map_err(|error| format!("decode failed: {error}"))?;
+    let loop_count = loop_count(decoder.loop_count());
+    let frames = decoder
+        .into_frames()
+        .collect_frames()
+        .map_err(|error| format!("decode failed: {error}"))?;
+    if frames.len() <= 1 {
+        return frames
+            .into_iter()
+            .next()
+            .map(|frame| DecodedImage::Static(frame_data(frame)))
+            .ok_or_else(|| "decode failed: the GIF carries no frames".to_string());
+    }
+    animated(frames, loop_count)
+}
+
+fn decode_png(bytes: &[u8]) -> Result<DecodedImage, String> {
+    use image::AnimationDecoder;
+    use image::codecs::png::PngDecoder;
+    let decoder =
+        PngDecoder::new(Cursor::new(bytes)).map_err(|error| format!("decode failed: {error}"))?;
+    let is_animated = decoder
+        .is_apng()
+        .map_err(|error| format!("decode failed: {error}"))?;
+    if !is_animated {
+        return decode_static(bytes);
+    }
+    let decoder = decoder
+        .apng()
+        .map_err(|error| format!("decode failed: {error}"))?;
+    let loop_count = loop_count(decoder.loop_count());
+    let frames = decoder
+        .into_frames()
+        .collect_frames()
+        .map_err(|error| format!("decode failed: {error}"))?;
+    if frames.len() <= 1 {
+        return frames
+            .into_iter()
+            .next()
+            .map(|frame| DecodedImage::Static(frame_data(frame)))
+            .ok_or_else(|| "decode failed: the APNG carries no frames".to_string());
+    }
+    animated(frames, loop_count)
+}
+
+fn loop_count(loop_count: image::metadata::LoopCount) -> Option<u32> {
+    match loop_count {
+        image::metadata::LoopCount::Infinite => None,
+        image::metadata::LoopCount::Finite(count) => Some(count.get()),
+    }
+}
+
+fn frame_data(frame: image::Frame) -> ImageData {
+    let buffer = frame.into_buffer();
+    ImageData::new(buffer.width(), buffer.height(), buffer.into_raw())
+}
+
+fn animated(frames: Vec<image::Frame>, loop_count: Option<u32>) -> Result<DecodedImage, String> {
+    let mut delay_ms = Vec::with_capacity(frames.len());
+    let mut data = Vec::with_capacity(frames.len());
+    for frame in frames {
+        let (numerator, denominator) = frame.delay().numer_denom_ms();
+        let delay = if denominator == 0 {
+            1.0
+        } else {
+            (numerator as f32 / denominator as f32).max(1.0)
+        };
+        let buffer = frame.into_buffer();
+        data.push(ImageData::new(
+            buffer.width(),
+            buffer.height(),
+            buffer.into_raw(),
+        ));
+        delay_ms.push(delay);
+    }
+    let first = &data[0];
+    for frame in &data[1..] {
+        if frame.width() != first.width() || frame.height() != first.height() {
+            return Err("decode failed: animation frames have different dimensions".to_string());
+        }
+    }
+    Ok(DecodedImage::Animated {
+        frames: data,
+        timing: AnimationTiming::new(delay_ms, loop_count),
+    })
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]

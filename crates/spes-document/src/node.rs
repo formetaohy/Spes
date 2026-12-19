@@ -8,8 +8,9 @@ use crate::style::{
 use crate::validation::Validation;
 use crate::window::WindowAction;
 use spes_data::{
-    Date, Path, RichDocument, Scope, Store, Template, Value, Weekday, format_date, parse_date,
-    path_dependencies, resolve_value,
+    Date, DateTime, Path, RichDocument, Scope, Store, Template, Time, Value, Weekday, format_date,
+    format_datetime, format_time, parse_date, parse_datetime, parse_time, path_dependencies,
+    resolve_value,
 };
 use spes_input::KeyChord;
 use std::borrow::Cow;
@@ -97,6 +98,8 @@ pub struct ResolvedNode {
     pub size_of_set: Option<u32>,
     pub select: Option<ResolvedSelect>,
     pub date: Option<ResolvedDate>,
+    pub time: Option<ResolvedTime>,
+    pub datetime: Option<ResolvedDateTime>,
     pub style: Style,
 }
 
@@ -183,6 +186,66 @@ impl ResolvedDate {
 
     pub fn is_enabled(&self, date: Date) -> bool {
         self.min.is_none_or(|min| date >= min) && self.max.is_none_or(|max| date <= max)
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct ResolvedTime {
+    value: Option<Time>,
+    min: Option<Time>,
+    max: Option<Time>,
+    display: String,
+}
+
+impl ResolvedTime {
+    pub fn value(&self) -> Option<Time> {
+        self.value
+    }
+
+    pub fn min(&self) -> Option<Time> {
+        self.min
+    }
+
+    pub fn max(&self) -> Option<Time> {
+        self.max
+    }
+
+    pub fn display(&self) -> &str {
+        &self.display
+    }
+
+    pub fn is_enabled(&self, time: Time) -> bool {
+        self.min.is_none_or(|min| time >= min) && self.max.is_none_or(|max| time <= max)
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct ResolvedDateTime {
+    value: Option<DateTime>,
+    min: Option<DateTime>,
+    max: Option<DateTime>,
+    display: String,
+}
+
+impl ResolvedDateTime {
+    pub fn value(&self) -> Option<DateTime> {
+        self.value
+    }
+
+    pub fn min(&self) -> Option<DateTime> {
+        self.min
+    }
+
+    pub fn max(&self) -> Option<DateTime> {
+        self.max
+    }
+
+    pub fn display(&self) -> &str {
+        &self.display
+    }
+
+    pub fn is_enabled(&self, datetime: DateTime) -> bool {
+        self.min.is_none_or(|min| datetime >= min) && self.max.is_none_or(|max| datetime <= max)
     }
 }
 
@@ -954,10 +1017,10 @@ impl Node {
                 "a text_input text must bind a single data path without span styling"
             );
         }
-        if role == Some(Role::DateInput) {
+        if role.is_some_and(Role::is_temporal_input) {
             assert!(
                 self.kind == NodeKind::Text,
-                "a date_input role requires a text node"
+                "a temporal input role requires a text node"
             );
         }
         self.role = role;
@@ -1175,21 +1238,65 @@ impl Node {
             step,
             jump,
         };
-        if self.role == Some(Role::DateInput) {
+        if self.role.is_some_and(Role::is_temporal_input) {
             assert!(
                 matches!(self.range.value, Some(Binding::Path(_))),
-                "a date input binds value to a data path"
+                "a temporal input binds value to a data path"
             );
             assert!(
                 self.range.step.is_none() && self.range.jump.is_none(),
-                "a date input has no numeric step or jump"
+                "a temporal input has no numeric step or jump"
             );
-            for binding in [&self.range.min, &self.range.max].into_iter().flatten() {
-                assert!(
-                    matches!(binding, Binding::Path(_) | Binding::Literal(Value::Date(_))),
-                    "a date input bound is a calendar date or a data path"
-                );
-            }
+            let allowed = match self.role {
+                Some(Role::DateInput) => {
+                    matches!(
+                        self.range.min.as_ref(),
+                        None | Some(Binding::Path(_) | Binding::Literal(Value::Date(_)))
+                    )
+                }
+                Some(Role::TimeInput) => {
+                    matches!(
+                        self.range.min.as_ref(),
+                        None | Some(Binding::Path(_) | Binding::Literal(Value::Time(_)))
+                    )
+                }
+                Some(Role::DateTimeInput) => {
+                    matches!(
+                        self.range.min.as_ref(),
+                        None | Some(Binding::Path(_) | Binding::Literal(Value::DateTime(_)))
+                    )
+                }
+                _ => unreachable!("the node role is a temporal input"),
+            };
+            assert!(
+                allowed,
+                "a temporal input lower bound matches its value kind"
+            );
+            let allowed_max = match self.role {
+                Some(Role::DateInput) => {
+                    matches!(
+                        self.range.max.as_ref(),
+                        None | Some(Binding::Path(_) | Binding::Literal(Value::Date(_)))
+                    )
+                }
+                Some(Role::TimeInput) => {
+                    matches!(
+                        self.range.max.as_ref(),
+                        None | Some(Binding::Path(_) | Binding::Literal(Value::Time(_)))
+                    )
+                }
+                Some(Role::DateTimeInput) => {
+                    matches!(
+                        self.range.max.as_ref(),
+                        None | Some(Binding::Path(_) | Binding::Literal(Value::DateTime(_)))
+                    )
+                }
+                _ => unreachable!("the node role is a temporal input"),
+            };
+            assert!(
+                allowed_max,
+                "a temporal input upper bound matches its value kind"
+            );
         }
         self
     }
@@ -1666,11 +1773,20 @@ impl Node {
         let date = role
             .is_date_input()
             .then(|| self.resolve_date(store, scope));
-        if let Some(resolved) = &date {
-            let shown = if resolved.display().is_empty() {
+        let time = (role == Role::TimeInput).then(|| self.resolve_time(store, scope));
+        let datetime = (role == Role::DateTimeInput).then(|| self.resolve_datetime(store, scope));
+        for display in [
+            date.as_ref().map(ResolvedDate::display),
+            time.as_ref().map(ResolvedTime::display),
+            datetime.as_ref().map(ResolvedDateTime::display),
+        ]
+        .into_iter()
+        .flatten()
+        {
+            let shown = if display.is_empty() {
                 placeholder.clone().unwrap_or_default()
             } else {
-                resolved.display().to_string()
+                display.to_string()
             };
             text = Some(shown);
             spans.clear();
@@ -1704,6 +1820,36 @@ impl Node {
                 error = Some("date is after maximum".to_string());
             }
             error
+        } else if let Some(resolved) = &time {
+            let mut error = self.validate(resolved.display());
+            if error.is_none()
+                && let (Some(value), Some(min)) = (resolved.value(), resolved.min())
+                && value < min
+            {
+                error = Some("time is before minimum".to_string());
+            }
+            if error.is_none()
+                && let (Some(value), Some(max)) = (resolved.value(), resolved.max())
+                && value > max
+            {
+                error = Some("time is after maximum".to_string());
+            }
+            error
+        } else if let Some(resolved) = &datetime {
+            let mut error = self.validate(resolved.display());
+            if error.is_none()
+                && let (Some(value), Some(min)) = (resolved.value(), resolved.min())
+                && value < min
+            {
+                error = Some("datetime is before minimum".to_string());
+            }
+            if error.is_none()
+                && let (Some(value), Some(max)) = (resolved.value(), resolved.max())
+                && value > max
+            {
+                error = Some("datetime is after maximum".to_string());
+            }
+            error
         } else if let Some(resolved) = &select {
             self.validate(resolved.display())
         } else if role.is_toggle() {
@@ -1715,7 +1861,7 @@ impl Node {
         flags.invalid = validation_error.is_some();
         let mut style = self.resolve_style_with(store, scope, flags, active_variants);
         if role.is_select()
-            || role.is_date_input()
+            || role.is_temporal_input()
             || (role.is_text_input() && role != Role::MultilineTextInput && document.is_none())
         {
             style.text.wrap = crate::style::TextWrap::None;
@@ -1757,6 +1903,8 @@ impl Node {
             size_of_set: None,
             select,
             date,
+            time,
+            datetime,
             style,
         }
     }
@@ -1790,6 +1938,66 @@ impl Node {
             max,
             display: value.map(format_date).unwrap_or_default(),
             week_start: self.week_start,
+        }
+    }
+
+    fn resolve_time(&self, store: &Store, scope: Option<&Scope>) -> ResolvedTime {
+        let read = |binding: &Option<Binding>| -> Option<Time> {
+            let binding = binding.as_ref()?;
+            match binding.resolve_scoped(store, scope).as_ref() {
+                Value::Null => None,
+                Value::Time(time) => Some(*time),
+                Value::Text(text) if text.is_empty() => None,
+                Value::Text(text) => Some(parse_time(text).unwrap_or_else(|| {
+                    panic!("a time input binding {text:?} is an ISO clock time")
+                })),
+                other => panic!("a time input binding resolves to a time, found {other:?}"),
+            }
+        };
+        let value = read(&self.range.value);
+        let min = read(&self.range.min);
+        let max = read(&self.range.max);
+        if let (Some(min), Some(max)) = (min, max) {
+            assert!(
+                min <= max,
+                "a time input minimum does not exceed its maximum"
+            );
+        }
+        ResolvedTime {
+            value,
+            min,
+            max,
+            display: value.map(format_time).unwrap_or_default(),
+        }
+    }
+
+    fn resolve_datetime(&self, store: &Store, scope: Option<&Scope>) -> ResolvedDateTime {
+        let read = |binding: &Option<Binding>| -> Option<DateTime> {
+            let binding = binding.as_ref()?;
+            match binding.resolve_scoped(store, scope).as_ref() {
+                Value::Null => None,
+                Value::DateTime(datetime) => Some(*datetime),
+                Value::Text(text) if text.is_empty() => None,
+                Value::Text(text) => Some(parse_datetime(text).unwrap_or_else(|| {
+                    panic!("a datetime input binding {text:?} is an ISO date and time")
+                })),
+                other => panic!("a datetime input binding resolves to a datetime, found {other:?}"),
+            }
+        };
+        let value = read(&self.range.value);
+        let min = read(&self.range.min);
+        let max = read(&self.range.max);
+        if let (Some(min), Some(max)) = (min, max) {
+            assert!(
+                min <= max,
+                "a datetime input minimum does not exceed its maximum"
+            );
+        }
+        ResolvedDateTime {
+            value,
+            min,
+            max,
+            display: value.map(format_datetime).unwrap_or_default(),
         }
     }
 

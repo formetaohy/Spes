@@ -136,6 +136,7 @@ pub struct Scene {
     layers: Vec<SceneLayer>,
     batches: Vec<Batch>,
     markers: Vec<SceneMarker>,
+    image_names: HashSet<String>,
 }
 
 impl Scene {
@@ -171,6 +172,10 @@ impl Scene {
         &self.markers
     }
 
+    pub fn image_names(&self) -> &HashSet<String> {
+        &self.image_names
+    }
+
     pub fn set_markers(&mut self, markers: Vec<SceneMarker>) {
         self.markers = markers;
     }
@@ -187,6 +192,7 @@ impl Scene {
         self.layers.clear();
         self.batches.clear();
         self.markers.clear();
+        self.image_names.clear();
     }
 
     pub fn finalize_bounds(&mut self, viewport: Rect) {
@@ -330,6 +336,7 @@ pub struct PaintInput<'a> {
     pub atlas: &'a mut GlyphAtlas,
     pub images: &'a mut ImageStore,
     pub image_atlas: &'a mut ImageAtlas,
+    pub image_frames: &'a HashMap<String, u32>,
     pub scale: f32,
     pub viewport: Size,
 }
@@ -392,6 +399,7 @@ struct PreparedNode {
 struct ImageRef {
     name: String,
     target: Option<Size>,
+    frame: u32,
 }
 
 struct NodeFragment {
@@ -465,6 +473,7 @@ impl ScenePainter {
             atlas,
             images,
             image_atlas,
+            image_frames,
             scale,
             viewport,
         } = input;
@@ -488,6 +497,7 @@ impl ScenePainter {
             atlas,
             images,
             image_atlas,
+            image_frames,
             scale,
             viewport,
             scene: Scene::new(),
@@ -532,6 +542,7 @@ struct Assembler<'a> {
     atlas: &'a mut GlyphAtlas,
     images: &'a mut ImageStore,
     image_atlas: &'a mut ImageAtlas,
+    image_frames: &'a HashMap<String, u32>,
     scale: f32,
     viewport: Size,
     scene: Scene,
@@ -672,9 +683,13 @@ impl Assembler<'_> {
             }
         }
         for image in &fragment.image_refs {
+            let frame = self.image_frames.get(&image.name).copied().unwrap_or(0);
+            if image.frame != frame {
+                return false;
+            }
             if !self
                 .image_atlas
-                .touch(self.images, &image.name, image.target)
+                .touch_at(self.images, &image.name, image.target, frame)
             {
                 return false;
             }
@@ -785,11 +800,15 @@ impl Assembler<'_> {
                     atlas: self.atlas,
                     images: self.images,
                     image_atlas: self.image_atlas,
+                    image_frames: self.image_frames,
                 }));
                 self.fragments.insert(id, Rc::clone(&fragment));
                 fragment
             }
         };
+        for image in &fragment.image_refs {
+            self.scene.image_names.insert(image.name.clone());
+        }
         let layer_base = if fixed { 0 } else { parent_layer };
         let mut active_layer = layer_base;
         let mut layer_parent = None;
@@ -1001,6 +1020,7 @@ struct FragmentBuildInput<'a> {
     atlas: &'a mut GlyphAtlas,
     images: &'a mut ImageStore,
     image_atlas: &'a mut ImageAtlas,
+    image_frames: &'a HashMap<String, u32>,
 }
 
 fn build_fragment(input: FragmentBuildInput<'_>) -> NodeFragment {
@@ -1019,6 +1039,7 @@ fn build_fragment(input: FragmentBuildInput<'_>) -> NodeFragment {
         atlas,
         images,
         image_atlas,
+        image_frames,
     } = input;
     let node = document.node(node_id);
     let style = &resolved.style;
@@ -1082,6 +1103,7 @@ fn build_fragment(input: FragmentBuildInput<'_>) -> NodeFragment {
         atlas,
         images,
         image_atlas,
+        image_frames,
         scale,
         outer: Vec::new(),
         inner: Vec::new(),
@@ -1362,6 +1384,7 @@ struct FragmentBuilder<'a> {
     atlas: &'a mut GlyphAtlas,
     images: &'a mut ImageStore,
     image_atlas: &'a mut ImageAtlas,
+    image_frames: &'a HashMap<String, u32>,
     scale: f32,
     outer: Vec<DrawOp>,
     inner: Vec<DrawOp>,
@@ -1517,9 +1540,11 @@ impl FragmentBuilder<'_> {
             self.image_refs.push(ImageRef {
                 name: image.source.clone(),
                 target: None,
+                frame: 0,
             });
             return;
         };
+        let frame = self.image_frames.get(&image.source).copied().unwrap_or(0);
         let slice = image.slice;
         if slice.top > 0.0 || slice.right > 0.0 || slice.bottom > 0.0 || slice.left > 0.0 {
             self.paint_nine_slice(rect, style, image, intrinsic);
@@ -1552,8 +1577,12 @@ impl FragmentBuilder<'_> {
         self.image_refs.push(ImageRef {
             name: image.source.clone(),
             target,
+            frame,
         });
-        let Some(tile) = self.image_atlas.image(self.images, &image.source, target) else {
+        let Some(tile) = self
+            .image_atlas
+            .image_at(self.images, &image.source, target, frame)
+        else {
             return;
         };
         let uv = crop_uv(tile, fractions);
@@ -1569,11 +1598,16 @@ impl FragmentBuilder<'_> {
     ) {
         let slice = image.slice;
         let target = intrinsic.vector.then(|| pixel_size(rect.size, self.scale));
+        let frame = self.image_frames.get(&image.source).copied().unwrap_or(0);
         self.image_refs.push(ImageRef {
             name: image.source.clone(),
             target,
+            frame,
         });
-        let Some(tile) = self.image_atlas.image(self.images, &image.source, target) else {
+        let Some(tile) = self
+            .image_atlas
+            .image_at(self.images, &image.source, target, frame)
+        else {
             return;
         };
         let base = if intrinsic.vector {
@@ -2188,6 +2222,7 @@ mod tests {
             atlas: &mut atlas,
             images: &mut images,
             image_atlas: &mut image_atlas,
+            image_frames: &HashMap::new(),
             scale: 1.0,
             viewport: Size::new(width, height),
         })
@@ -2246,6 +2281,7 @@ mod tests {
             atlas: &mut atlas,
             images: &mut images,
             image_atlas: &mut image_atlas,
+            image_frames: &HashMap::new(),
             scale: 1.0,
             viewport: Size::new(200.0, 100.0),
         })
@@ -2484,6 +2520,7 @@ mod tests {
             atlas: &mut atlas,
             images: &mut images,
             image_atlas: &mut image_atlas,
+            image_frames: &HashMap::new(),
             scale: 1.0,
             viewport: Size::new(200.0, 100.0),
         })
@@ -2617,6 +2654,7 @@ mod tests {
                 atlas: &mut self.atlas,
                 images: &mut self.images,
                 image_atlas: &mut self.image_atlas,
+                image_frames: &HashMap::new(),
                 scale: 1.0,
                 viewport: Size::new(220.0, 140.0),
             })
@@ -2642,6 +2680,7 @@ mod tests {
             atlas: &mut GlyphAtlas::new(256),
             images: &mut images,
             image_atlas: &mut ImageAtlas::new(256),
+            image_frames: &HashMap::new(),
             scale: 1.0,
             viewport: Size::new(220.0, 140.0),
         })
@@ -2922,6 +2961,7 @@ mod tests {
             atlas: &mut atlas,
             images: &mut images,
             image_atlas: &mut image_atlas,
+            image_frames: &HashMap::new(),
             scale: 1.0,
             viewport: Size::new(100.0, 100.0),
         })

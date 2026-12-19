@@ -1,3 +1,4 @@
+use std::cmp::Ordering;
 use time::{Date, Month, Time, UtcOffset, Weekday};
 use toml::value::Datetime as TomlDatetime;
 
@@ -40,6 +41,39 @@ impl DateTime {
             Self::Local { .. } => None,
             Self::Offset { offset, .. } => Some(offset),
         }
+    }
+
+    pub fn with_date(self, date: Date) -> Self {
+        match self {
+            Self::Local { time, .. } => Self::Local { date, time },
+            Self::Offset { time, offset, .. } => Self::Offset { date, time, offset },
+        }
+    }
+
+    pub fn with_time(self, time: Time) -> Self {
+        match self {
+            Self::Local { date, .. } => Self::Local { date, time },
+            Self::Offset { date, offset, .. } => Self::Offset { date, time, offset },
+        }
+    }
+}
+
+impl Ord for DateTime {
+    fn cmp(&self, other: &Self) -> Ordering {
+        (self.date(), self.time())
+            .cmp(&(other.date(), other.time()))
+            .then_with(|| match (self.offset(), other.offset()) {
+                (Some(left), Some(right)) => left.whole_seconds().cmp(&right.whole_seconds()),
+                (None, None) => Ordering::Equal,
+                (None, Some(_)) => Ordering::Less,
+                (Some(_), None) => Ordering::Greater,
+            })
+    }
+}
+
+impl PartialOrd for DateTime {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
     }
 }
 

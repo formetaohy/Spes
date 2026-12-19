@@ -161,6 +161,8 @@ fn role(role: Role) -> AccessRole {
         Role::ComboBox => AccessRole::ComboBox,
         Role::Select => AccessRole::ComboBox,
         Role::DateInput => AccessRole::DateInput,
+        Role::TimeInput => AccessRole::TimeInput,
+        Role::DateTimeInput => AccessRole::DateTimeInput,
         Role::ListBox => AccessRole::ListBox,
         Role::Option => AccessRole::ListBoxOption,
         Role::Log => AccessRole::Log,
@@ -603,6 +605,11 @@ fn build_node(node: &SemanticsNode, scale: f32) -> (Node, Vec<(AccessNodeId, Nod
         accessibility.add_action(Action::SetValue);
     }
     if node.date_writable {
+        accessibility.add_action(Action::SetValue);
+    }
+    if node.time_writable {
+        accessibility.add_action(Action::Increment);
+        accessibility.add_action(Action::Decrement);
         accessibility.add_action(Action::SetValue);
     }
     if node.scrollable {
@@ -2880,6 +2887,99 @@ mod tests {
         assert_eq!(
             find(&update, dialog.id).popup_for(),
             Some(semantic_access_node_id(field.into()))
+        );
+    }
+
+    #[test]
+    fn time_and_datetime_inputs_expose_semantics_and_actions() {
+        let mut ui = Ui::from_toml(
+            r##"
+            [data]
+            alarm = 07:30:00
+            meeting = 2026-12-19T10:00:00
+
+            [ui]
+            width = 360
+            height = 240
+
+            [[ui.children]]
+            name = "alarm"
+            role = "time_input"
+            label = "Alarm"
+            value = "{alarm}"
+            min = "06:00:00"
+            max = "18:00:00"
+            focusable = true
+            pointer = true
+            width = 200
+            height = 34
+
+            [[ui.children]]
+            name = "meeting"
+            role = "date_time_input"
+            label = "Meeting"
+            value = "{meeting}"
+            focusable = true
+            pointer = true
+            width = 240
+            height = 34
+            "##,
+            Size::new(360.0, 240.0),
+        );
+        let alarm = ui.document().find("alarm").unwrap();
+        let meeting = ui.document().find("meeting").unwrap();
+        let (update, _) = full_update(&ui);
+        let alarm_node = find(&update, alarm);
+        assert_eq!(alarm_node.role(), AccessRole::TimeInput);
+        assert_eq!(alarm_node.value(), Some("07:30:00"));
+        assert_eq!(alarm_node.has_popup(), None);
+        assert!(alarm_node.supports_action(Action::Increment));
+        assert!(alarm_node.supports_action(Action::Decrement));
+        assert!(alarm_node.supports_action(Action::SetValue));
+        let set_alarm = action(
+            Action::SetValue,
+            Some(&ActionData::Value("08:15:30".into())),
+        )
+        .unwrap();
+        assert!(ui.semantic_action(alarm, set_alarm).is_some());
+        assert_eq!(
+            ui.store()
+                .expect(&spes_data::Path::parse("alarm"))
+                .display_text(),
+            "08:15:30"
+        );
+        assert_eq!(
+            action(Action::Increment, None),
+            Some(SemanticAction::Increment)
+        );
+        assert!(
+            ui.semantic_action(alarm, SemanticAction::Increment)
+                .is_some()
+        );
+        assert_eq!(
+            ui.store()
+                .expect(&spes_data::Path::parse("alarm"))
+                .display_text(),
+            "09:15:30"
+        );
+
+        let meeting_node = find(&update, meeting);
+        assert_eq!(meeting_node.role(), AccessRole::DateTimeInput);
+        assert_eq!(meeting_node.value(), Some("2026-12-19T10:00:00"));
+        assert!(meeting_node.supports_action(Action::Increment));
+        assert!(meeting_node.supports_action(Action::Decrement));
+        assert!(meeting_node.supports_action(Action::SetValue));
+        let set_meeting = action(
+            Action::SetValue,
+            Some(&ActionData::Value("2027-01-02T03:04:05".into())),
+        )
+        .unwrap();
+        assert!(ui.semantic_action(meeting, set_meeting).is_some());
+        assert_eq!(
+            ui.store()
+                .expect(&spes_data::Path::parse("meeting"))
+                .display_text(),
+            "2027-01-02T03:04:05"
         );
     }
 

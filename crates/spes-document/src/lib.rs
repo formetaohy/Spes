@@ -29,8 +29,9 @@ pub use menu::{
     menu_label_segments, menu_mnemonic,
 };
 pub use node::{
-    Binding, Node, NodeEvent, NodeId, NodeKind, ResolvedDate, ResolvedNode, ResolvedSelect,
-    ResolvedSpan, SelectOption, SemanticMode, TableColumn, TableSpec, TextSpan, TreeSpec,
+    Binding, Node, NodeEvent, NodeId, NodeKind, ResolvedDate, ResolvedDateTime, ResolvedNode,
+    ResolvedSelect, ResolvedSpan, ResolvedTime, SelectOption, SemanticMode, TableColumn, TableSpec,
+    TextSpan, TreeSpec,
 };
 pub use parse::{
     DocumentFile, parse_document, text_style_patch_from_properties, text_style_patch_to_properties,

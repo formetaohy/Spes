@@ -3417,6 +3417,7 @@ name = "spes-image"
 version = "0.1.0"
 dependencies = [
  "image",
+ "png",
  "resvg",
  "spes-geometry",
 ]
@@ -3537,6 +3538,7 @@ dependencies = [
 name = "spes-ui"
 version = "0.1.0"
 dependencies = [
+ "image",
  "spes-color",
  "spes-data",
  "spes-document",

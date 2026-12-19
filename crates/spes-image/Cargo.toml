@@ -13,3 +13,6 @@ workspace = true
 image = { workspace = true }
 resvg = { workspace = true }
 spes-geometry = { workspace = true }
+
+[dev-dependencies]
+png = "0.18"

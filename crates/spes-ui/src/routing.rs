@@ -289,6 +289,9 @@ impl Ui {
         if let Some(event) = self.select_key_with(resources, &input) {
             return event;
         }
+        if let Some(event) = self.temporal_input_key_with(resources, &input) {
+            return event;
+        }
         if let Some(event) = self.date_input_key_with(resources, &input) {
             return event;
         }
@@ -384,6 +387,7 @@ impl Ui {
                 let Some(old) = self.focused.take() else {
                     return Some(UiEvent::UnhandledKey(input));
                 };
+                self.sync_temporal_focus(None);
                 self.cancel_preedit_for(Some(old));
                 self.focus_visible = false;
                 self.focus_ring_dirty = true;

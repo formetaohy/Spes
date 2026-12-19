@@ -2,6 +2,7 @@ mod animation;
 mod date;
 mod dependencies;
 mod events;
+mod image_animation;
 mod input;
 mod layout_animation;
 mod lists;
@@ -17,6 +18,7 @@ mod select;
 mod selection;
 mod semantics;
 mod tables;
+mod temporal;
 mod text_selection;
 mod tooltip;
 mod trees;
@@ -135,6 +137,9 @@ pub struct Ui {
     menu_overlay: Option<menu::MenuOverlay>,
     select_overlay: Option<select::SelectOverlay>,
     date_overlay: Option<date::DateOverlay>,
+    temporal_edit: Option<temporal::TemporalEdit>,
+    image_playback: HashMap<String, image_animation::ImagePlayback>,
+    image_paused: HashSet<String>,
     client_menu_bar_enabled: bool,
     menu_bar: Option<menu::ClientMenuBar>,
     menu_scroll_restore: Vec<(NodeId, Point)>,
@@ -241,6 +246,9 @@ impl Ui {
             menu_overlay: None,
             select_overlay: None,
             date_overlay: None,
+            temporal_edit: None,
+            image_playback: HashMap::new(),
+            image_paused: HashSet::new(),
             client_menu_bar_enabled: false,
             menu_bar: None,
             menu_scroll_restore: Vec::new(),
@@ -431,6 +439,9 @@ impl Ui {
         self.menu_overlay = None;
         self.select_overlay = None;
         self.date_overlay = None;
+        self.temporal_edit = None;
+        self.image_playback.clear();
+        self.image_paused.clear();
         self.menu_bar = None;
         self.menu_scroll_restore.clear();
         self.popover_focus.clear();
@@ -774,6 +785,7 @@ impl Ui {
         }
         if self.focused == Some(id) {
             self.focused = None;
+            self.sync_temporal_focus(None);
             self.focus_visible = false;
             self.focus_ring_dirty = true;
         }
@@ -1097,6 +1109,7 @@ impl Ui {
         }
         resources.poll_images();
         let delta = self.clock.advance(seconds);
+        let image_changed = self.advance_images_with(resources, delta.elapsed_ms);
         if self.tooltip.is_some() {
             self.update_with(resources);
         }
@@ -1105,7 +1118,7 @@ impl Ui {
         self.advance_selection_with(resources, delta.elapsed_ms);
         let ids: Vec<NodeId> = self.animations.keys().copied().collect();
         let font_changed = self.sync_fonts(resources);
-        let mut scene_changed = self.sync_shared(resources) || font_changed;
+        let mut scene_changed = self.sync_shared(resources) || font_changed || image_changed;
         let mut transform_changed = false;
         let layout_animation_changed = self.step_layout_animations(delta);
         if layout_animation_changed {
@@ -1257,6 +1270,7 @@ impl Ui {
                 (state.touch && !state.active) || state.auto_scroll != Point::ZERO
             })
             || self.selection_auto_scrolling()
+            || self.images_animating()
     }
 
     pub fn motion_time(&self) -> f32 {
@@ -1295,6 +1309,11 @@ impl Ui {
                 self.generation += 1;
             }
             return;
+        }
+        if self.reset_image_playback() {
+            self.scene_painter.invalidate_images();
+            self.paint_scene(resources);
+            self.generation += 1;
         }
         self.update_with(resources);
         let animation_ids: Vec<NodeId> = self.animations.keys().copied().collect();
@@ -1443,6 +1462,7 @@ impl Ui {
         }
         self.apply_table_node_meta(id, &mut resolved, flags, &active);
         self.apply_tree_node_meta(id, &mut resolved);
+        self.apply_temporal_meta(id, &mut resolved);
         if is_text_input {
             self.editable_nodes.insert(id);
             self.pending_editable.insert(id);
@@ -1485,6 +1505,7 @@ impl Ui {
         };
         self.apply_table_node_meta(id, &mut resolved, flags, &active);
         self.apply_tree_node_meta(id, &mut resolved);
+        self.apply_temporal_meta(id, &mut resolved);
         let target_visual = VisualStyle::of(&resolved.style);
         let current_visual = VisualStyle::of(&old.style);
         let animatable = match transition {
@@ -1617,6 +1638,14 @@ impl Ui {
 
     fn paint_scene(&mut self, resources: &mut UiResources) {
         self.sync_focused_editor_scroll(resources, false);
+        let previous_names: HashSet<String> = self.scene.image_names().iter().cloned().collect();
+        image_animation::sync_image_playback(
+            &mut self.image_playback,
+            self.reduce_motion,
+            &resources.images,
+            &previous_names,
+        );
+        let image_frames = self.image_frames();
         let Self {
             document,
             resolved,
@@ -1627,6 +1656,8 @@ impl Ui {
             focus_visible,
             scene,
             scene_painter,
+            image_playback,
+            reduce_motion,
             scale,
             viewport,
             diagnostic_markers,
@@ -1651,6 +1682,7 @@ impl Ui {
             atlas,
             images,
             image_atlas,
+            image_frames: &image_frames,
             scale: *scale,
             viewport: *viewport,
         });
@@ -1684,6 +1716,12 @@ impl Ui {
         } else {
             scene.set_markers(Vec::new());
         }
+        image_animation::sync_image_playback(
+            image_playback,
+            *reduce_motion,
+            images,
+            scene.image_names(),
+        );
         resources.enforce_image_budget();
         self.atlas_placement = resources.atlas.placement();
         self.image_placement = resources.image_atlas.placement();
@@ -2038,6 +2076,7 @@ impl Ui {
         if self.focused != old {
             self.events.push(UiEvent::FocusChanged(target));
         }
+        self.sync_temporal_focus(target);
         self.focus_ring_dirty = true;
         self.apply_state_change(resources, &[old, target]);
         true
@@ -2074,7 +2113,7 @@ impl Ui {
             || role.is_toggle()
             || role.is_header()
             || role.is_select()
-            || role.is_date_input()
+            || role.is_temporal_input()
             || role == spes_document::Role::Option
             || (role == spes_document::Role::TreeItem && resolved.expanded.is_some())
     }
@@ -2095,7 +2134,7 @@ impl Ui {
                 && !self.is_editable(id)
                 && !role.is_toggle()
                 && !role.is_select()
-                && !role.is_date_input()
+                && !role.is_temporal_input()
             {
                 continue;
             }
@@ -2435,7 +2474,7 @@ impl Ui {
                     || node.on_click().is_some()
                     || node.focusable()
                     || node.role().is_text_input()
-                    || node.role().is_date_input()
+                    || node.role().is_temporal_input()
                 {
                     return WindowAction::None;
                 }
@@ -2699,6 +2738,7 @@ impl Ui {
             self.cancel_preedit_for(old);
             self.finish_edit_session();
             self.focused = focus;
+            self.sync_temporal_focus(focus);
             self.focus_visible = next_visible;
             self.focus_ring_dirty = true;
             self.apply_state_change(resources, &[old, focus]);
@@ -2741,6 +2781,7 @@ impl Ui {
             self.cancel_preedit_for(old);
             self.finish_edit_session();
             self.focused = Some(next);
+            self.sync_temporal_focus(Some(next));
             self.focus_visible = true;
             self.focus_ring_dirty = true;
             self.apply_state_change(resources, &[old, Some(next)]);
@@ -2814,6 +2855,7 @@ impl Ui {
         self.cancel_preedit_for(old);
         self.finish_edit_session();
         self.focused = Some(next);
+        self.sync_temporal_focus(Some(next));
         self.focus_visible = true;
         self.focus_ring_dirty = true;
         self.apply_state_change(resources, &[old, Some(next)]);
@@ -4030,6 +4072,12 @@ impl Ui {
                 if role.is_date_input() {
                     return ui.date_semantic_set_value_with(resources, id, text);
                 }
+                if role.is_time_input() {
+                    return ui.time_semantic_set_value_with(resources, id, text);
+                }
+                if role.is_datetime_input() {
+                    return ui.datetime_semantic_set_value_with(resources, id, text);
+                }
                 if !ui.is_editable_enabled(id) {
                     return None;
                 }
@@ -4044,6 +4092,16 @@ impl Ui {
                 Some(UiEvent::TextChanged { node: id, text })
             }
             SemanticAction::Increment | SemanticAction::Decrement => {
+                if role.is_time_input() || role.is_datetime_input() {
+                    let direction = match action {
+                        SemanticAction::Increment => 1.0,
+                        SemanticAction::Decrement => -1.0,
+                        _ => {
+                            unreachable!("the temporal adjustment action is increment or decrement")
+                        }
+                    };
+                    return ui.temporal_semantic_step_with(resources, id, direction);
+                }
                 if !ui.is_range_writable(id) {
                     return None;
                 }
