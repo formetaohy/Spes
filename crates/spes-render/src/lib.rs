@@ -40,6 +40,7 @@ use wgpu::{
 
 const INITIAL_CAPACITY: usize = 256;
 const INITIAL_CLIPS: usize = 64;
+const INITIAL_PATHS: usize = 512;
 const INITIAL_GRADIENTS: usize = 32;
 const INITIAL_STOPS: usize = 128;
 const INITIAL_BATCHES: usize = 32;
@@ -213,6 +214,7 @@ struct DiagnosticsState {
 struct Capacities {
     instances: usize,
     clips: usize,
+    paths: usize,
     gradients: usize,
     stops: usize,
     batches: usize,
@@ -223,6 +225,7 @@ impl Capacities {
         Self {
             instances: INITIAL_CAPACITY,
             clips: INITIAL_CLIPS,
+            paths: INITIAL_PATHS,
             gradients: INITIAL_GRADIENTS,
             stops: INITIAL_STOPS,
             batches: INITIAL_BATCHES,
@@ -233,6 +236,7 @@ impl Capacities {
         self,
         instances: usize,
         clips: usize,
+        paths: usize,
         gradients: usize,
         stops: usize,
         batches: usize,
@@ -247,6 +251,7 @@ impl Capacities {
         Self {
             instances: grow(self.instances, instances, INITIAL_CAPACITY),
             clips: grow(self.clips, clips, INITIAL_CLIPS),
+            paths: grow(self.paths, paths, INITIAL_PATHS),
             gradients: grow(self.gradients, gradients, INITIAL_GRADIENTS),
             stops: grow(self.stops, stops, INITIAL_STOPS),
             batches: grow(self.batches, batches, INITIAL_BATCHES),
@@ -258,6 +263,7 @@ struct Buffers {
     uniforms: Buffer,
     instances: Buffer,
     clips: Buffer,
+    paths: Buffer,
     gradients: Buffer,
     gradient_stops: Buffer,
     indices: Buffer,
@@ -310,6 +316,12 @@ impl Resources {
             usage: BufferUsages::STORAGE | BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
+        let path_buffer = device.create_buffer(&BufferDescriptor {
+            label: Some("spes.path_edges"),
+            size: (capacities.paths * size_of::<spes_paint::PathEdge>()) as u64,
+            usage: BufferUsages::STORAGE | BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
         let gradient_buffer = device.create_buffer(&BufferDescriptor {
             label: Some("spes.gradients"),
             size: (capacities.gradients * size_of::<GradientInfo>()) as u64,
@@ -353,6 +365,7 @@ impl Resources {
             uniforms: uniform_buffer,
             instances: instance_buffer,
             clips: clip_buffer,
+            paths: path_buffer,
             gradients: gradient_buffer,
             gradient_stops: stop_buffer,
             indices: index_buffer,
@@ -502,6 +515,10 @@ fn render_bind_group(
                             .expect("a uniform struct is non-empty"),
                     ),
                 }),
+            },
+            BindGroupEntry {
+                binding: 11,
+                resource: buffers.paths.as_entire_binding(),
             },
         ],
     })
@@ -706,6 +723,11 @@ impl Renderer {
                 texture_entry(8),
                 sampler_entry(9),
                 dynamic_uniform_entry(10, ShaderStages::VERTEX),
+                storage_entry(
+                    11,
+                    BufferBindingType::Storage { read_only: true },
+                    ShaderStages::FRAGMENT,
+                ),
             ],
         });
         let composite_layout = device.create_bind_group_layout(&BindGroupLayoutDescriptor {
@@ -721,6 +743,11 @@ impl Renderer {
                     ShaderStages::FRAGMENT,
                 ),
                 sampler_entry(5),
+                storage_entry(
+                    6,
+                    BufferBindingType::Storage { read_only: true },
+                    ShaderStages::FRAGMENT,
+                ),
             ],
         });
         let blur_layout = device.create_bind_group_layout(&BindGroupLayoutDescriptor {
@@ -1355,6 +1382,7 @@ impl Renderer {
         let capacities = self.capacities.fit(
             count,
             scene.clips().len(),
+            scene.path_edges().len(),
             scene.gradients().len(),
             scene.gradient_stops().len(),
             scene.batches().len(),
@@ -1434,6 +1462,13 @@ impl Renderer {
                 &self.resources.buffers.clips,
                 0,
                 bytemuck::cast_slice(scene.clips()),
+            );
+        }
+        if !scene.path_edges().is_empty() {
+            queue.write_buffer(
+                &self.resources.buffers.paths,
+                0,
+                bytemuck::cast_slice(scene.path_edges()),
             );
         }
         if !scene.gradients().is_empty() {
@@ -2283,6 +2318,10 @@ impl Renderer {
                 BindGroupEntry {
                     binding: 5,
                     resource: BindingResource::Sampler(&self.sampler),
+                },
+                BindGroupEntry {
+                    binding: 6,
+                    resource: self.resources.buffers.paths.as_entire_binding(),
                 },
             ],
         });
@@ -4550,5 +4589,97 @@ mod tests {
         assert!(renderer.stats().markers.is_empty());
         assert!(renderer.stats().budget.is_none());
         assert!(!renderer.request_capture());
+    }
+
+    #[test]
+    fn renders_vector_paths_strokes_clip_paths_and_antialiasing() {
+        let source = r##"
+            [ui]
+            width = 240
+            height = 120
+            background = "#000000"
+
+            [[ui.children]]
+            name = "diamond"
+            position = "absolute"
+            left = 10
+            top = 10
+            width = 100
+            height = 100
+            path = "M 50 0 L 100 50 L 50 100 L 0 50 Z"
+            background = { from = "#ff0000", to = "#0000ff", direction = "horizontal" }
+            border_width = 4
+            border_color = "#00ff00"
+
+            [[ui.children]]
+            name = "wedge"
+            position = "absolute"
+            left = 120
+            top = 10
+            width = 60
+            height = 60
+            path = "M 30 0 L 60 30 L 30 60 L 0 30 Z"
+            background = "#00ff00"
+
+            [[ui.children]]
+            name = "clip"
+            position = "absolute"
+            left = 190
+            top = 20
+            width = 40
+            height = 80
+            clip_path = "M 20 0 L 40 80 L 0 80 Z"
+
+            [[ui.children.children]]
+            name = "inner"
+            position = "absolute"
+            left = 0
+            top = 0
+            width = 40
+            height = 80
+            opacity = 0.5
+            background = "#ffffff"
+            "##;
+        for backend in Backend::ALL {
+            let Some(gpu) = open_backend(backend) else {
+                continue;
+            };
+            let mut ui = Ui::from_toml(source, Size::new(240.0, 120.0));
+            let pixels = render_ui(&mut ui, &gpu, 240, 120);
+            let center = pixel(&pixels, 240, 60, 60);
+            assert!(
+                center[0] > 60 && center[2] > 60 && center[1] < 60,
+                "path gradient center on {backend:?}: {center:?}"
+            );
+            let stroke = pixel(&pixels, 240, 35, 35);
+            assert!(
+                stroke[1] > 180 && stroke[0] < 80 && stroke[2] < 80,
+                "path stroke on {backend:?}: {stroke:?}"
+            );
+            let corner = pixel(&pixels, 240, 12, 12);
+            assert!(
+                corner[0] < 40 && corner[1] < 40 && corner[2] < 40,
+                "path corner outside on {backend:?}: {corner:?}"
+            );
+            let wedge_center = pixel(&pixels, 240, 150, 40);
+            assert!(
+                wedge_center[1] > 200 && wedge_center[0] < 60 && wedge_center[2] < 60,
+                "filled path on {backend:?}: {wedge_center:?}"
+            );
+            let partial = (20..40)
+                .map(|y| pixel(&pixels, 240, 133, y))
+                .find(|p| p[1] > 20 && p[1] < 235);
+            assert!(partial.is_some(), "antialiased path edge on {backend:?}");
+            let inside = pixel(&pixels, 240, 210, 60);
+            assert!(
+                inside[0] > 90 && inside[1] > 90 && inside[2] > 90,
+                "clip path interior on {backend:?}: {inside:?}"
+            );
+            let outside = pixel(&pixels, 240, 194, 30);
+            assert!(
+                outside[0] < 40 && outside[1] < 40 && outside[2] < 40,
+                "clip path exterior on {backend:?}: {outside:?}"
+            );
+        }
     }
 }

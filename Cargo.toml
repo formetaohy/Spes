@@ -25,6 +25,7 @@ arboard = { version = "3.7", default-features = false, features = ["image-data",
 bytemuck = { version = "1", features = ["derive"] }
 fontique = { version = "0.14", default-features = false, features = ["std", "system", "fontconfig-dlopen"] }
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp", "gif", "tiff"] }
+kurbo = "0.13"
 muda = { version = "0.22", default-features = false }
 notify-rust = "4.19"
 opener = { version = "0.9", features = ["reveal"] }

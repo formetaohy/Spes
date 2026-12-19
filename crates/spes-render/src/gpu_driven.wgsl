@@ -27,8 +27,8 @@ struct Instance {
     clip_index: u32,
     page: u32,
     border_styles: u32,
-    pad0: u32,
-    pad1: u32,
+    path_first: u32,
+    path_count: u32,
     bounds: vec4<f32>,
     transform: vec4<f32>,
     translate: vec4<f32>,
@@ -74,7 +74,7 @@ fn is_visible(index: u32) -> bool {
         || (instance.border_widths.y > 0.0 && instance.border_right.a > 0.0)
         || (instance.border_widths.z > 0.0 && instance.border_bottom.a > 0.0)
         || (instance.border_widths.w > 0.0 && instance.border_left.a > 0.0);
-    if (instance.kind == 0u) {
+    if (instance.kind == 0u || instance.kind == 5u) {
         if (instance.gradient == 0u && instance.color.a <= 0.0 && !border_visible) {
             return false;
         }

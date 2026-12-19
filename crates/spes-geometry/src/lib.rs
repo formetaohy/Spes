@@ -1,3 +1,7 @@
+mod path;
+
+pub use path::{PathData, PathStroke};
+
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct Point {
     pub x: f32,

@@ -2415,7 +2415,9 @@ impl Ui {
                 continue;
             };
             let local = self.layout.transform(id).inverse().apply(point);
-            if !rect.rounded_contains(local, resolved.style.radius) {
+            if !resolved.style.contains_shape(*rect, local)
+                || !resolved.style.contains_clip_path(*rect, local)
+            {
                 continue;
             }
             if self.clipped_by_ancestor(id, point) {
@@ -2444,15 +2446,21 @@ impl Ui {
             if !resolved.visible || resolved.style.display == Display::None {
                 return true;
             }
-            if matches!(resolved.style.overflow, Overflow::Hidden | Overflow::Scroll) {
+            if matches!(resolved.style.overflow, Overflow::Hidden | Overflow::Scroll)
+                || resolved.style.clip_path.is_some()
+            {
                 let rect = self
                     .layout
                     .rect(ancestor)
                     .expect("every document node has a layout rect");
                 let local = self.layout.transform(ancestor).inverse().apply(point);
-                if !rect
-                    .inset(resolved.style.border_width)
-                    .rounded_contains(local, resolved.style.clip_radius())
+                if !resolved.style.contains_clip_path(*rect, local) {
+                    return true;
+                }
+                if matches!(resolved.style.overflow, Overflow::Hidden | Overflow::Scroll)
+                    && !rect
+                        .inset(resolved.style.border_width)
+                        .rounded_contains(local, resolved.style.clip_radius())
                 {
                     return true;
                 }
@@ -2707,7 +2715,9 @@ impl Ui {
                 continue;
             };
             let local = self.layout.transform(id).inverse().apply(point);
-            if !rect.rounded_contains(local, resolved.style.radius) {
+            if !resolved.style.contains_shape(*rect, local)
+                || !resolved.style.contains_clip_path(*rect, local)
+            {
                 continue;
             }
             if self.clipped_by_ancestor(id, point) {
@@ -3705,7 +3715,15 @@ impl Ui {
                 continue;
             };
             let local = self.layout.transform(id).inverse().apply(point);
-            if !rect.contains(local) || self.clipped_by_ancestor(id, point) {
+            let inside = if resolved.style.path.is_some() {
+                resolved.style.contains_shape(*rect, local)
+            } else {
+                rect.contains(local)
+            };
+            if !inside
+                || !resolved.style.contains_clip_path(*rect, local)
+                || self.clipped_by_ancestor(id, point)
+            {
                 continue;
             }
             if self
@@ -12651,5 +12669,132 @@ mod tests {
         assert_eq!(end.border_style.top, spes_document::BorderStyle::Dashed);
         assert!(end.shadows[0].inset);
         assert_eq!(end.shadows[0].color.a, 1.0);
+    }
+
+    #[test]
+    fn vector_paths_clip_bounds_hit_test_and_animate() {
+        let source = r##"
+            [data]
+            bound_path = "M 0 0 L 30 0 L 30 30 L 0 30 Z"
+
+            [animations]
+            morph = { duration_ms = 100, keyframes = [
+                { at = 0, path = "M 0 50 L 50 0 L 100 50 L 50 100 Z", background = "#ff0000" },
+                { at = 1, path = "M 10 10 L 90 10 L 90 90 L 10 90 Z", background = "#0000ff" },
+            ] }
+
+            [ui]
+            width = 320
+            height = 220
+            background = "#000000"
+
+            [[ui.children]]
+            name = "diamond"
+            position = "absolute"
+            left = 10
+            top = 10
+            width = 80
+            height = 80
+            pointer = true
+            path = "M 50 0 L 100 50 L 50 100 L 0 50 Z"
+            background = { from = "#ff0000", to = "#0000ff", direction = "horizontal" }
+            border_width = 4
+            border_color = "#00ff00"
+
+            [[ui.children]]
+            name = "clipper"
+            position = "absolute"
+            left = 130
+            top = 10
+            width = 100
+            height = 100
+            pointer = true
+            clip_path = "M 25 25 L 75 25 L 75 75 L 25 75 Z"
+
+            [[ui.children.children]]
+            name = "clipped"
+            position = "absolute"
+            left = 0
+            top = 0
+            width = 100
+            height = 100
+            pointer = true
+            background = "#ffffff"
+
+            [[ui.children]]
+            name = "bound"
+            position = "absolute"
+            left = 10
+            top = 130
+            width = 40
+            height = 40
+            path = "{bound_path}"
+            background = "#ffffff"
+
+            [[ui.children]]
+            name = "morphing"
+            position = "absolute"
+            left = 130
+            top = 120
+            width = 100
+            height = 100
+            pointer = true
+            path = "M 0 50 L 50 0 L 100 50 L 50 100 Z"
+            background = "#ff0000"
+            animation = "morph"
+
+            [[ui.children]]
+            name = "turned"
+            position = "absolute"
+            left = 240
+            top = 130
+            width = 60
+            height = 60
+            pointer = true
+            rotate = 90
+            path = "M 0 0 L 60 0 L 60 20 L 0 20 Z"
+            background = "#00ff00"
+            "##;
+        let mut ui = Ui::from_toml(source, Size::new(320.0, 220.0));
+        let diamond = ui.document().find("diamond").unwrap();
+        let clipper = ui.document().find("clipper").unwrap();
+        let clipped = ui.document().find("clipped").unwrap();
+        let bound = ui.document().find("bound").unwrap();
+        let morphing = ui.document().find("morphing").unwrap();
+        let turned = ui.document().find("turned").unwrap();
+        assert!(ui.resolved(diamond).unwrap().style.path.is_some());
+        assert_eq!(
+            ui.bounds(diamond).copied(),
+            Some(Rect::new(10.0, 10.0, 100.0, 100.0))
+        );
+        assert_eq!(ui.hit_test(Point::new(95.0, 50.0)), Some(diamond));
+        assert_eq!(ui.hit_test(Point::new(12.0, 12.0)), None);
+        assert_eq!(
+            ui.bounds(clipper).copied(),
+            Some(Rect::new(155.0, 35.0, 50.0, 50.0))
+        );
+        assert_eq!(ui.hit_test(Point::new(132.0, 12.0)), None);
+        assert_eq!(ui.hit_test(Point::new(180.0, 60.0)), Some(clipped));
+        assert_eq!(ui.hit_test(Point::new(290.0, 160.0)), Some(turned));
+        assert_eq!(ui.hit_test(Point::new(250.0, 160.0)), None);
+        let semantics = ui.semantics();
+        let semantic_diamond = semantics
+            .nodes
+            .iter()
+            .find(|node| node.id == diamond)
+            .unwrap();
+        assert_eq!(semantic_diamond.bounds, *ui.bounds(diamond).unwrap());
+        assert_eq!(
+            ui.bounds(bound).copied(),
+            Some(Rect::new(10.0, 130.0, 30.0, 30.0))
+        );
+        let start = ui.resolved(morphing).unwrap().style.path.clone().unwrap();
+        ui.advance(0.05);
+        let middle = ui.resolved(morphing).unwrap().style.path.clone().unwrap();
+        assert_ne!(middle, start);
+        assert_eq!(middle.bounds(), Rect::new(5.0, 5.0, 90.0, 90.0));
+        ui.advance(0.05);
+        let end = ui.resolved(morphing).unwrap().style.path.clone().unwrap();
+        assert_eq!(end.bounds(), Rect::new(10.0, 10.0, 80.0, 80.0));
     }
 }

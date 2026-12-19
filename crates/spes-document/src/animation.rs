@@ -462,6 +462,8 @@ mod tests {
     fn base() -> VisualStyle {
         VisualStyle {
             background: Background::None,
+            path: None,
+            clip_path: None,
             border_color: crate::style::BorderColors::all(spes_color::Color::BLACK),
             border_style: crate::style::BorderStyles::default(),
             radius: spes_geometry::Corners::ZERO,

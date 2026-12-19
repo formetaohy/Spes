@@ -226,27 +226,45 @@ fn sticky_shift(meta: &LayoutMeta, base: Rect, block: Rect, scope: &StickyScope)
 }
 
 fn effect_rect(rect: Rect, style: &Style) -> Rect {
-    if rect.is_empty() {
-        return rect;
+    let shape = style.shape_rect(rect);
+    if shape.is_empty() {
+        return shape;
     }
-    let mut bounds = rect;
+    let mut bounds = shape;
+    if style.path.is_some() {
+        let width = style
+            .border_width
+            .top
+            .max(style.border_width.right)
+            .max(style.border_width.bottom)
+            .max(style.border_width.left);
+        if width > 0.0 {
+            let margin = width * 2.0;
+            bounds = Rect::new(
+                shape.origin.x - margin,
+                shape.origin.y - margin,
+                shape.size.width + margin * 2.0,
+                shape.size.height + margin * 2.0,
+            );
+        }
+    }
     for shadow in &style.shadows {
         let spread = shadow.spread;
-        let shape = Rect::new(
-            rect.origin.x + shadow.x - spread,
-            rect.origin.y + shadow.y - spread,
-            rect.size.width + spread * 2.0,
-            rect.size.height + spread * 2.0,
+        let shadow_shape = Rect::new(
+            shape.origin.x + shadow.x - spread,
+            shape.origin.y + shadow.y - spread,
+            shape.size.width + spread * 2.0,
+            shape.size.height + spread * 2.0,
         );
-        if shape.is_empty() {
+        if shadow_shape.is_empty() {
             continue;
         }
         let padding = shadow.blur * 1.5 + 1.0;
         bounds = bounds.union(Rect::new(
-            shape.origin.x - padding,
-            shape.origin.y - padding,
-            shape.size.width + padding * 2.0,
-            shape.size.height + padding * 2.0,
+            shadow_shape.origin.x - padding,
+            shadow_shape.origin.y - padding,
+            shadow_shape.size.width + padding * 2.0,
+            shadow_shape.size.height + padding * 2.0,
         ));
     }
     bounds
@@ -858,7 +876,7 @@ impl LayoutEngine {
         let spec = StyleTransform::of(style);
         self.transform_specs.insert(id, spec);
         let transform = parent_transform * spec.local(rect);
-        let visual = transform.bounds(rect);
+        let visual = transform.bounds(style.visual_rect(rect));
         let effect = transform.bounds(effect_rect(rect, style));
         let mut changed = false;
         if self.transforms.get(&id) != Some(&transform) {

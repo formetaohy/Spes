@@ -27,8 +27,8 @@ struct Instance {
     clip_index: u32,
     page: u32,
     border_styles: u32,
-    pad0: u32,
-    pad1: u32,
+    path_first: u32,
+    path_count: u32,
     bounds: vec4<f32>,
     transform: vec4<f32>,
     translate: vec4<f32>,
@@ -42,9 +42,14 @@ struct ClipData {
     inverse: vec4<f32>,
     inverse_translate: vec4<f32>,
     parent: u32,
-    pad0: u32,
-    pad1: u32,
-    pad2: u32,
+    shape_kind: u32,
+    path_first: u32,
+    path_count: u32,
+};
+
+struct PathEdge {
+    a: vec2<f32>,
+    b: vec2<f32>,
 };
 
 struct GradientInfo {
@@ -82,6 +87,7 @@ struct LayerUniforms {
 };
 
 @group(0) @binding(10) var<uniform> layer: LayerUniforms;
+@group(0) @binding(11) var<storage, read> path_edges: array<PathEdge>;
 
 struct VertexOut {
     @builtin(position) position: vec4<f32>,
@@ -170,6 +176,46 @@ fn shape_field(local: vec2<f32>, shape: vec4<f32>, radii_input: vec4<f32>) -> Sh
         gradient = vec2<f32>(0.0, select(-1.0, 1.0, point.y >= 0.0));
     }
     return ShapeField(distance, gradient);
+}
+
+fn path_field(point: vec2<f32>, first: u32, count: u32) -> ShapeField {
+    var winding = 0;
+    var min_dist_sq = 1e20;
+    var gradient = vec2<f32>(0.0, 1.0);
+    for (var i = 0u; i < count; i = i + 1u) {
+        let edge = path_edges[first + i];
+        let a = edge.a;
+        let b = edge.b;
+        let ab = b - a;
+        let ap = point - a;
+        if (a.y <= point.y) {
+            if (b.y > point.y && ab.x * ap.y - ab.y * ap.x > 0.0) {
+                winding = winding + 1;
+            }
+        } else {
+            if (b.y <= point.y && ab.x * ap.y - ab.y * ap.x < 0.0) {
+                winding = winding - 1;
+            }
+        }
+        let length_sq = dot(ab, ab);
+        var t = 0.0;
+        if (length_sq > 0.0000001) {
+            t = clamp(dot(ap, ab) / length_sq, 0.0, 1.0);
+        }
+        let delta = point - (a + ab * t);
+        let distance_sq = dot(delta, delta);
+        if (distance_sq < min_dist_sq) {
+            min_dist_sq = distance_sq;
+            if (distance_sq > 0.0000000001) {
+                gradient = delta / sqrt(distance_sq);
+            } else if (length_sq > 0.0000001) {
+                gradient = vec2<f32>(-ab.y, ab.x) / sqrt(length_sq);
+            }
+        }
+    }
+    let distance = sqrt(min_dist_sq);
+    let inside = winding != 0;
+    return ShapeField(select(distance, -distance, inside), gradient);
 }
 
 fn border_side_width(widths: vec4<f32>, side: u32) -> f32 {
@@ -316,7 +362,10 @@ fn clip_coverage(clip_index: u32, logical: vec2<f32>) -> f32 {
         }
         let clip = clips[current];
         let local = apply_inverse(clip.inverse, clip.inverse_translate, logical);
-        let field = shape_field(local, clip.rect, clip.radii);
+        var field = shape_field(local, clip.rect, clip.radii);
+        if (clip.shape_kind == 1u) {
+            field = path_field(local, clip.path_first, clip.path_count);
+        }
         coverage = min(coverage, field_coverage(field, clip.inverse, 0.0));
         current = clip.parent;
     }
@@ -409,7 +458,10 @@ fn fs_main(input: VertexOut) -> @location(0) vec4<f32> {
         return vec4<f32>(instance.color.rgb * alpha, alpha) * clip_cov;
     }
     if (instance.kind == 2u) {
-        let field = shape_field(local, instance.shape, instance.radii);
+        var field = shape_field(local, instance.shape, instance.radii);
+        if (instance.path_count > 0u) {
+            field = path_field(local, instance.path_first, instance.path_count);
+        }
         let outer = field_coverage(field, instance.inverse, 0.0);
         if (outer <= 0.0) {
             discard;
@@ -475,6 +527,19 @@ fn fs_main(input: VertexOut) -> @location(0) vec4<f32> {
         }
         let color = instance.color;
         return vec4<f32>(color.rgb * color.a, color.a) * coverage * clip_cov;
+    }
+    if (instance.kind == 5u) {
+        let field = path_field(local, instance.path_first, instance.path_count);
+        let outer = field_coverage(field, instance.inverse, 0.0);
+        if (outer <= 0.0) {
+            discard;
+        }
+        var fill = instance.color;
+        if (instance.gradient != 0u) {
+            fill = gradient_color(instance.gradient - 1u, local, instance.shape);
+        }
+        let premultiplied = vec4<f32>(fill.rgb * fill.a, fill.a);
+        return premultiplied * outer * clip_cov;
     }
     let field = shape_field(local, instance.shape, instance.radii);
     let outer = field_coverage(field, instance.inverse, 0.0);

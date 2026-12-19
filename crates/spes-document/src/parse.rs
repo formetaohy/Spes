@@ -29,7 +29,7 @@ use crate::validation::Validation;
 use crate::window::{WindowAction, WindowSpec};
 use spes_color::Color;
 use spes_data::{Computed, Expression, Path, Scope, ScopeBinding, Store, Template, Value};
-use spes_geometry::{Corners, Edges};
+use spes_geometry::{Corners, Edges, PathData};
 use spes_input::KeyChord;
 use spes_locale::{Catalog, Locale};
 use std::collections::{BTreeMap, HashMap};
@@ -1268,6 +1268,8 @@ const NODE_KEYS: &[&str] = &[
     "scroll_margin",
     "overscroll_behavior",
     "background",
+    "path",
+    "clip_path",
     "box_shadow",
     "radius",
     "opacity",
@@ -2418,6 +2420,8 @@ pub(crate) fn apply_style_property(patch: &mut StylePatch, key: &str, value: &Va
             })
         }
         "background" => patch.background = Some(parse_background(value)),
+        "path" => patch.path = Some(parse_path(value)),
+        "clip_path" => patch.clip_path = Some(parse_path(value)),
         "box_shadow" => patch.shadows = Some(parse_box_shadows(value)),
         "radius" => patch.radius = Some(parse_corners(value)),
         "opacity" => {
@@ -2978,6 +2982,8 @@ fn parse_animation(name: &str, table: &Table, stack: &mut Vec<String>) -> Animat
                     matches!(
                         key.as_str(),
                         "background"
+                            | "path"
+                            | "clip_path"
                             | "border_color"
                             | "border_style"
                             | "radius"
@@ -3156,6 +3162,14 @@ fn timeline_number(value: &Toml) -> f32 {
         Toml::Float(number) => *number as f32,
         other => panic!("a timeline number is numeric, found {other:?}"),
     }
+}
+
+fn parse_path(value: &Value) -> Option<PathData> {
+    let text = value.as_text().trim();
+    if text.is_empty() || text == "none" {
+        return None;
+    }
+    Some(PathData::parse(text))
 }
 
 fn parse_filter_matrix(value: &Value) -> FilterMatrix {
