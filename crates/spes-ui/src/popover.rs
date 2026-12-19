@@ -232,10 +232,19 @@ impl Ui {
     }
 
     fn popover_focus_target(&self, id: NodeId) -> Option<NodeId> {
-        self.document
-            .preorder()
-            .into_iter()
-            .find(|candidate| self.is_within(id, *candidate) && self.is_focusable_node(*candidate))
+        let mut first = None;
+        for candidate in self.document.preorder() {
+            if !self.is_within(id, candidate) || !self.is_focusable_node(candidate) {
+                continue;
+            }
+            if self.document.node(candidate).autofocus() {
+                return Some(candidate);
+            }
+            if first.is_none() {
+                first = Some(candidate);
+            }
+        }
+        first
     }
 
     fn set_popover_focus(&mut self, resources: &mut UiResources, target: Option<NodeId>) -> bool {
@@ -245,6 +254,9 @@ impl Ui {
         let old = self.focused;
         self.cancel_preedit_for(old);
         self.focused = target;
+        if let Some(target) = target {
+            self.remember_roving_focus(target);
+        }
         self.focus_visible = target.is_some();
         self.focus_ring_dirty = true;
         self.events.push(UiEvent::FocusChanged(target));

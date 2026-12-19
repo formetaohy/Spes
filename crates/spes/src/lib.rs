@@ -6,6 +6,7 @@ pub use spes_gpu as gpu;
 pub use spes_image as image;
 pub use spes_input as input;
 pub use spes_layout as layout;
+pub use spes_locale as locale;
 pub use spes_paint as paint;
 pub use spes_platform as platform;
 pub use spes_render as render;

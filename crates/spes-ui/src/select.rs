@@ -25,6 +25,12 @@ pub(crate) struct SelectRow {
     enabled: bool,
 }
 
+#[derive(Clone, Copy)]
+struct SelectAppearance {
+    color_scheme: ColorScheme,
+    high_contrast: bool,
+}
+
 pub(crate) struct SelectOverlay {
     pub(crate) select: NodeId,
     pub(crate) root: NodeId,
@@ -35,6 +41,7 @@ pub(crate) struct SelectOverlay {
     pub(crate) active: usize,
     resolved: ResolvedSelect,
     color_scheme: ColorScheme,
+    high_contrast: bool,
     width: f32,
     height: f32,
     pending_scroll: Option<Point>,
@@ -99,10 +106,27 @@ impl SelectPalette {
             }
         }
     }
+
+    fn high_contrast() -> Self {
+        Self {
+            surface: Color::from_rgba8(0, 0, 0, 255),
+            border: Color::from_rgba8(255, 255, 255, 255),
+            shadow: Color::from_rgba8(0, 0, 0, 0),
+            text: Color::from_rgba8(255, 255, 255, 255),
+            disabled: Color::from_rgba8(160, 160, 160, 255),
+            hover: Color::from_rgba8(48, 48, 48, 255),
+            selected: Color::from_rgba8(255, 255, 0, 255),
+            active: Color::from_rgba8(0, 128, 128, 255),
+        }
+    }
 }
 
-fn palette(color_scheme: ColorScheme) -> SelectPalette {
-    SelectPalette::new(color_scheme == ColorScheme::Dark)
+fn palette(color_scheme: ColorScheme, high_contrast: bool) -> SelectPalette {
+    if high_contrast {
+        SelectPalette::high_contrast()
+    } else {
+        SelectPalette::new(color_scheme == ColorScheme::Dark)
+    }
 }
 
 fn state_layer(background: Color) -> StateStyles {
@@ -201,13 +225,15 @@ fn backdrop_node() -> Node {
 fn build_overlay(
     document: &mut spes_document::Document,
     viewport: spes_geometry::Size,
-    color_scheme: ColorScheme,
+    appearance: SelectAppearance,
     select: NodeId,
     resolved: &ResolvedSelect,
     active: usize,
     anchor: Rect,
 ) -> SelectOverlay {
-    let palette = palette(color_scheme);
+    let color_scheme = appearance.color_scheme;
+    let high_contrast = appearance.high_contrast;
+    let palette = palette(color_scheme, high_contrast);
     let multi = document.node(select).multiselectable();
     let max_width = (viewport.width - MARGIN * 2.0).max(MIN_WIDTH);
     let width = anchor.size.width.max(MIN_WIDTH).min(max_width);
@@ -321,6 +347,7 @@ fn build_overlay(
         active,
         resolved: resolved.clone(),
         color_scheme,
+        high_contrast,
         width,
         height,
         pending_scroll: None,
@@ -368,7 +395,10 @@ impl Ui {
             self.remove_select_overlay();
             return;
         };
-        if overlay.resolved == *resolved_select && overlay.color_scheme == self.color_scheme {
+        if overlay.resolved == *resolved_select
+            && overlay.color_scheme == self.color_scheme
+            && overlay.high_contrast == self.high_contrast
+        {
             return;
         }
         let previous = self
@@ -402,7 +432,10 @@ impl Ui {
         let mut next = build_overlay(
             &mut self.document,
             self.viewport,
-            self.color_scheme,
+            SelectAppearance {
+                color_scheme: self.color_scheme,
+                high_contrast: self.high_contrast,
+            },
             select,
             resolved_select,
             previous_active,
@@ -530,7 +563,10 @@ impl Ui {
         let overlay = build_overlay(
             &mut self.document,
             self.viewport,
-            self.color_scheme,
+            SelectAppearance {
+                color_scheme: self.color_scheme,
+                high_contrast: self.high_contrast,
+            },
             id,
             &resolved,
             active,
@@ -579,7 +615,7 @@ impl Ui {
         let old_option = overlay.rows[old].option;
         let new_option = row.option;
         let resolved = overlay.resolved.clone();
-        let palette = palette(self.color_scheme);
+        let palette = palette(self.color_scheme, self.high_contrast);
         let old_selected = resolved.is_selected(old_option);
         let new_selected = resolved.is_selected(new_option);
         let old_enabled = overlay.rows[old].enabled;

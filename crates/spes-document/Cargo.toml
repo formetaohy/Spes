@@ -16,4 +16,5 @@ spes-color = { workspace = true }
 spes-data = { workspace = true }
 spes-geometry = { workspace = true }
 spes-input = { workspace = true }
+spes-locale = { workspace = true }
 toml = { workspace = true }

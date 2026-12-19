@@ -31,6 +31,7 @@ spes-document = { workspace = true }
 spes-geometry = { workspace = true }
 spes-gpu = { workspace = true }
 spes-image = { workspace = true }
+spes-locale = { workspace = true }
 spes-render = { workspace = true }
 spes-text = { workspace = true }
 spes-transfer = { workspace = true }
@@ -59,6 +60,7 @@ windows-sys = { version = "0.52", features = [
     "Win32_System_DataExchange",
     "Win32_System_Memory",
     "Win32_System_Ole",
+    "Win32_UI_Accessibility",
     "Win32_UI_Shell",
     "Win32_UI_WindowsAndMessaging",
 ] }

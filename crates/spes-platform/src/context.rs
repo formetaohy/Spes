@@ -2,6 +2,7 @@ use crate::clipboard::Clipboard;
 use crate::system::{FileDialogOptions, MessageDialogOptions, SystemRequestId, validate_url};
 use crate::{AttentionRequest, RuntimeEvent, ViewId, WindowChrome, WindowOptions};
 use spes_image::ImageData;
+use spes_locale::Locale;
 use spes_render::RenderDiagnosticsConfig;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -77,6 +78,17 @@ impl RuntimeContext {
 
     pub fn set_chrome(&self, view: ViewId, chrome: WindowChrome) {
         self.send(RuntimeEvent::SetWindowChrome { view, chrome });
+    }
+
+    pub fn set_locale(&self, view: ViewId, locale: Locale) {
+        self.send(RuntimeEvent::SetLocale { view, locale });
+    }
+
+    pub fn set_high_contrast(&self, view: ViewId, high_contrast: bool) {
+        self.send(RuntimeEvent::SetHighContrast {
+            view,
+            high_contrast,
+        });
     }
 
     pub fn set_fullscreen(&self, view: ViewId, fullscreen: bool) {

@@ -19,6 +19,7 @@ pub use scope::{
     Scope, ScopeBinding, TreeItemScope, concrete_path, path_dependencies, resolve_path,
     resolve_value,
 };
+pub use spes_locale::{Catalog, Length, Locale, Localizer, MessageArg};
 pub use store::Store;
 pub use template::Template;
 pub use temporal::{

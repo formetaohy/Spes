@@ -16,6 +16,7 @@ use slotmap::SlotMap;
 use spes_data::{Path, Scope, ScopeBinding, Template, TreeItemScope, Value};
 use spes_geometry::Edges;
 use spes_input::KeyChord;
+use spes_locale::Catalog;
 use std::collections::{BTreeMap, HashMap};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -81,6 +82,7 @@ pub struct Document {
     app_menu: Option<String>,
     menu_revision: u64,
     window: WindowSpec,
+    catalog: Catalog,
 }
 
 impl Document {
@@ -105,9 +107,18 @@ impl Document {
             app_menu: None,
             menu_revision: 0,
             window: WindowSpec::default(),
+            catalog: Catalog::default(),
         };
         document.register_name(root_id);
         document
+    }
+
+    pub fn catalog(&self) -> &Catalog {
+        &self.catalog
+    }
+
+    pub fn set_catalog(&mut self, catalog: Catalog) {
+        self.catalog = catalog;
     }
 
     pub fn theme(&self) -> &ThemeSet {

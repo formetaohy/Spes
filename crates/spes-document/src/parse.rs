@@ -30,6 +30,7 @@ use spes_color::Color;
 use spes_data::{Path, Scope, ScopeBinding, Store, Template, Value};
 use spes_geometry::{Corners, Edges};
 use spes_input::KeyChord;
+use spes_locale::{Catalog, Locale};
 use std::collections::{BTreeMap, HashMap};
 use toml::Value as Toml;
 
@@ -62,10 +63,16 @@ pub fn parse_document(text: &str) -> DocumentFile {
                     | "menus"
                     | "app_menu"
                     | "window"
+                    | "i18n"
             ),
             "unknown document section {key:?}"
         );
     }
+    let catalog = match root.get("i18n") {
+        Some(Toml::Table(table)) => parse_i18n(table),
+        Some(other) => panic!("i18n must be a table, found {other:?}"),
+        None => Catalog::default(),
+    };
     let mut data_value = match root.get("data") {
         Some(value) => Value::from_toml(value.clone()),
         None => Value::Table(BTreeMap::new()),
@@ -79,6 +86,9 @@ pub fn parse_document(text: &str) -> DocumentFile {
     };
     let mut light_theme = None;
     let mut dark_theme = None;
+    let mut high_contrast_theme = None;
+    let mut light_high_contrast_theme = None;
+    let mut dark_high_contrast_theme = None;
     if let Some(themes) = root.get("themes") {
         let table = themes.as_table().expect("the document themes is a table");
         for (name, value) in table {
@@ -90,11 +100,18 @@ pub fn parse_document(text: &str) -> DocumentFile {
             match name.as_str() {
                 "light" => light_theme = Some(tokens),
                 "dark" => dark_theme = Some(tokens),
+                "high_contrast" => high_contrast_theme = Some(tokens),
+                "light_high_contrast" => light_high_contrast_theme = Some(tokens),
+                "dark_high_contrast" => dark_high_contrast_theme = Some(tokens),
                 other => panic!("unknown theme variant {other:?}"),
             }
         }
     }
-    let theme = ThemeSet::new(base_theme, light_theme, dark_theme);
+    let theme = ThemeSet::new(base_theme, light_theme, dark_theme).with_high_contrast(
+        high_contrast_theme,
+        light_high_contrast_theme,
+        dark_high_contrast_theme,
+    );
     if !theme.is_empty() {
         assert!(
             !data_table.contains_key("theme"),
@@ -233,6 +250,7 @@ pub fn parse_document(text: &str) -> DocumentFile {
             menus,
             app_menu,
             window,
+            catalog,
         },
     );
     DocumentFile {
@@ -326,6 +344,44 @@ struct DocumentSections {
     menus: HashMap<String, crate::menu::Menu>,
     app_menu: Option<String>,
     window: WindowSpec,
+    catalog: Catalog,
+}
+
+fn parse_i18n(table: &Table) -> Catalog {
+    for key in table.keys() {
+        assert!(
+            matches!(key.as_str(), "default" | "messages"),
+            "unknown i18n property {key:?}"
+        );
+    }
+    let mut catalog = match table.get("default") {
+        Some(value) => Catalog::new(Locale::parse(
+            value.as_str().expect("the i18n default locale is a string"),
+        )),
+        None => Catalog::default(),
+    };
+    if let Some(messages) = table.get("messages") {
+        let locales = messages
+            .as_table()
+            .expect("the i18n messages section maps locales to tables");
+        for (locale, entries) in locales {
+            let locale = Locale::parse(locale);
+            let entries = entries
+                .as_table()
+                .unwrap_or_else(|| panic!("the {locale} message catalog is a table"));
+            for (key, pattern) in entries {
+                catalog.insert_message(
+                    locale.clone(),
+                    key.clone(),
+                    pattern
+                        .as_str()
+                        .unwrap_or_else(|| panic!("the message {locale}.{key} is a string"))
+                        .to_string(),
+                );
+            }
+        }
+    }
+    catalog
 }
 
 fn build_document(ui: &Table, sections: DocumentSections) -> Document {
@@ -340,6 +396,7 @@ fn build_document(ui: &Table, sections: DocumentSections) -> Document {
         menus,
         app_menu,
         window,
+        catalog,
     } = sections;
     let expander = Expander {
         components: &components,
@@ -359,6 +416,7 @@ fn build_document(ui: &Table, sections: DocumentSections) -> Document {
     document.set_menus(menus);
     document.set_app_menu(app_menu);
     document.set_window(window);
+    document.set_catalog(catalog);
     document.validate_interactions();
     document
 }
@@ -1035,6 +1093,10 @@ const NODE_KEYS: &[&str] = &[
     "disabled",
     "validate",
     "focusable",
+    "tab_index",
+    "autofocus",
+    "access_key",
+    "keyboard_shortcut",
     "role",
     "label",
     "description",
@@ -1334,6 +1396,31 @@ fn parse_node(table: &Table, scope: Option<&Scope>, name: Option<String>) -> Nod
         .get("focusable")
         .map(|value| value.as_bool().expect("focusable is a bool"))
         .unwrap_or(false);
+    let tab_index = table.get("tab_index").map(|value| {
+        i32::try_from(value.as_integer().expect("tab_index is an integer"))
+            .expect("tab_index fits in a 32-bit integer")
+    });
+    let autofocus = table
+        .get("autofocus")
+        .map(|value| value.as_bool().expect("autofocus is a bool"))
+        .unwrap_or(false);
+    let access_key = table.get("access_key").map(|value| {
+        let key = value.as_str().expect("access_key is a string");
+        assert_eq!(
+            key.chars().count(),
+            1,
+            "access_key is a single character, found {key:?}"
+        );
+        key.to_string()
+    });
+    let keyboard_shortcut = table.get("keyboard_shortcut").map(|value| {
+        let shortcut = value.as_str().expect("keyboard_shortcut is a string");
+        assert!(
+            !shortcut.is_empty(),
+            "keyboard_shortcut is a non-empty display string"
+        );
+        shortcut.to_string()
+    });
     let label = table
         .get("label")
         .map(|value| Template::parse(value.as_str().expect("label is a string template")));
@@ -1501,6 +1588,10 @@ fn parse_node(table: &Table, scope: Option<&Scope>, name: Option<String>) -> Nod
         .with_disabled(disabled)
         .with_validation(validation)
         .with_focusable(focusable)
+        .with_tab_index(tab_index)
+        .with_autofocus(autofocus)
+        .with_access_key(access_key)
+        .with_keyboard_shortcut(keyboard_shortcut)
         .with_role(role)
         .with_select(select_options)
         .with_label(label)
@@ -1772,19 +1863,20 @@ fn parse_node_style(table: &Table) -> StyleLayer {
     for (key, value) in table {
         match key.as_str() {
             "name" | "kind" | "text" | "spans" | "visible" | "disabled" | "validate"
-            | "focusable" | "role" | "label" | "description" | "placeholder" | "tooltip"
-            | "labelled_by" | "described_by" | "controls" | "owns" | "active_descendant"
-            | "error_message" | "checked" | "selected" | "expanded" | "value" | "week_start"
-            | "options" | "min" | "max" | "step" | "jump" | "on_change" | "on_focus"
-            | "on_blur" | "on_hover" | "on_leave" | "on_scroll" | "on_submit"
-            | "on_pointer_down" | "on_pointer_move" | "on_pointer_up" | "on_pointer_cancel"
-            | "on_pinch" | "on_rotate" | "on_pan" | "on_double_tap" | "on_key_down"
-            | "on_key_up" | "multiselectable" | "sort" | "required" | "read_only" | "live"
-            | "animation" | "states" | "variants" | "transition" | "children" | "for_each"
-            | "item_extent" | "columns" | "item_key" | "table" | "table_header" | "table_row"
-            | "table_cell" | "table_filter" | "tree" | "on_click" | "on_drop" | "on_reorder"
-            | "reorderable" | "window_action" | "drop_target" | "modal" | "drag_source"
-            | "popover" | "keys" | "menu" | "context_menu" => {}
+            | "focusable" | "tab_index" | "autofocus" | "access_key" | "keyboard_shortcut"
+            | "role" | "label" | "description" | "placeholder" | "tooltip" | "labelled_by"
+            | "described_by" | "controls" | "owns" | "active_descendant" | "error_message"
+            | "checked" | "selected" | "expanded" | "value" | "week_start" | "options" | "min"
+            | "max" | "step" | "jump" | "on_change" | "on_focus" | "on_blur" | "on_hover"
+            | "on_leave" | "on_scroll" | "on_submit" | "on_pointer_down" | "on_pointer_move"
+            | "on_pointer_up" | "on_pointer_cancel" | "on_pinch" | "on_rotate" | "on_pan"
+            | "on_double_tap" | "on_key_down" | "on_key_up" | "multiselectable" | "sort"
+            | "required" | "read_only" | "live" | "animation" | "states" | "variants"
+            | "transition" | "children" | "for_each" | "item_extent" | "columns" | "item_key"
+            | "table" | "table_header" | "table_row" | "table_cell" | "table_filter" | "tree"
+            | "on_click" | "on_drop" | "on_reorder" | "reorderable" | "window_action"
+            | "drop_target" | "modal" | "drag_source" | "popover" | "keys" | "menu"
+            | "context_menu" => {}
             _ => parse_style_entry(&mut layer, key, value, is_style_property),
         }
     }

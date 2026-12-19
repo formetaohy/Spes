@@ -2,6 +2,7 @@ mod accessibility;
 mod chrome;
 mod clipboard;
 mod context;
+mod contrast;
 mod drag;
 mod drag_source;
 mod input;
@@ -20,6 +21,7 @@ pub use schedule::FramePacer;
 use schedule::earliest_deadline;
 pub use shell::TrayOptions;
 pub use spes_image::ImageData;
+pub use spes_locale::{Locale, system_locale};
 pub use state::{MonitorRect, WindowConstraints, WindowState, clamp_position};
 pub use system::{
     FileDialogFilter, FileDialogKind, FileDialogOptions, FileDialogResult, MessageDialogButtons,
@@ -210,6 +212,14 @@ pub enum RuntimeEvent {
         view: ViewId,
         chrome: WindowChrome,
     },
+    SetLocale {
+        view: ViewId,
+        locale: Locale,
+    },
+    SetHighContrast {
+        view: ViewId,
+        high_contrast: bool,
+    },
     SetFullscreen {
         view: ViewId,
         fullscreen: bool,
@@ -290,6 +300,8 @@ pub struct WindowOptions {
     pub color_space: ColorSpacePreference,
     pub state_file: Option<PathBuf>,
     pub reduce_motion: Option<bool>,
+    pub high_contrast: Option<bool>,
+    pub locale: Option<Locale>,
     pub chrome: WindowChrome,
     pub constraints: WindowConstraints,
 }
@@ -306,6 +318,8 @@ impl Default for WindowOptions {
             color_space: ColorSpacePreference::Auto,
             state_file: None,
             reduce_motion: None,
+            high_contrast: None,
+            locale: None,
             chrome: WindowChrome::default(),
             constraints: WindowConstraints::default(),
         }
@@ -795,6 +809,9 @@ impl<A: Application> Runtime<A> {
         let color_scheme = chrome::effective_scheme(options.chrome.theme, &window);
         self.application.open(id, &options, &mut self.context);
         self.application.ui(id).set_color_scheme(color_scheme);
+        if let Some(locale) = options.locale.clone() {
+            self.application.ui(id).set_locale(locale);
+        }
         if !shell::Shell::native_app_menu_supported() {
             self.application.ui(id).set_client_menu_bar(true);
         }
@@ -802,6 +819,10 @@ impl<A: Application> Runtime<A> {
             .reduce_motion
             .unwrap_or_else(motion::system_reduce_motion);
         self.application.ui(id).set_reduce_motion(reduce_motion);
+        let high_contrast = options
+            .high_contrast
+            .unwrap_or_else(contrast::system_high_contrast);
+        self.application.ui(id).set_high_contrast(high_contrast);
         let proxy = self.proxy.clone();
         self.application
             .ui(id)
@@ -1818,6 +1839,19 @@ impl<A: Application> ApplicationHandler<RuntimeEvent> for Runtime<A> {
                 self.application.ui(view).set_color_scheme(scheme);
                 self.emit(view, None);
             }
+            RuntimeEvent::SetLocale { view, locale } => {
+                if self.application.ui(view).set_locale(locale) {
+                    self.emit(view, None);
+                }
+            }
+            RuntimeEvent::SetHighContrast {
+                view,
+                high_contrast,
+            } => {
+                if self.application.ui(view).set_high_contrast(high_contrast) {
+                    self.emit(view, None);
+                }
+            }
             RuntimeEvent::SetFullscreen { view, fullscreen } => {
                 self.apply_fullscreen(view, fullscreen);
             }
@@ -2450,6 +2484,8 @@ impl<A: Application> ApplicationHandler<RuntimeEvent> for Runtime<A> {
                 }
                 let reduce_motion = motion::system_reduce_motion();
                 self.sync_motion_preference(id, reduce_motion);
+                let high_contrast = contrast::system_high_contrast();
+                self.application.ui(id).set_high_contrast(high_contrast);
                 self.sync_monitor(id);
                 self.sync_surface_display(id);
                 self.sync_ime(id);

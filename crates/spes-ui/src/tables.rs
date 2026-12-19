@@ -412,7 +412,7 @@ impl Ui {
         {
             let row_value = self.table_row_value(edit.table, edit.source);
             let text = table_field_text(row_value, spec.columns()[edit.column].field());
-            resolved.validation_error = validation.validate(&text);
+            resolved.validation_error = validation.validate(&text, self.store.localizer());
             resolved.required = validation.required();
             if resolved.validation_error.is_some() {
                 let mut invalid = flags;
@@ -491,7 +491,7 @@ impl Ui {
                 if let Some(validation) = spec.columns()[column].validation() {
                     let row_value = self.table_row_value(table, source);
                     let text = table_field_text(row_value, spec.columns()[column].field());
-                    resolved.validation_error = validation.validate(&text);
+                    resolved.validation_error = validation.validate(&text, self.store.localizer());
                     resolved.required = validation.required();
                     if resolved.validation_error.is_some() {
                         let mut invalid = flags;

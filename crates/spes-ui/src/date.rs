@@ -3,8 +3,8 @@ use crate::input::{Key, KeyInput, KeyState, NamedKey, PointerEvent};
 use crate::pointer::PointerOutcome;
 use spes_color::Color;
 use spes_data::{
-    Date, Month, Template, Value, Weekday, add_days, add_months, days_in_month, month_name,
-    parse_date, resolve_path, today, weekday_offset, weekday_short,
+    Date, Month, Template, Value, Weekday, add_days, add_months, days_in_month, parse_date,
+    resolve_path, today, weekday_offset,
 };
 use spes_document::{
     Align, Background, Binding, BorderColors, BoxShadow, ColorScheme, CursorStyle, Dimension,
@@ -13,6 +13,10 @@ use spes_document::{
     TextWrap,
 };
 use spes_geometry::{Corners, Edges, Rect};
+use spes_locale::{
+    Length, Locale, Localizer, MESSAGE_DATE_CHOOSE, MESSAGE_DATE_NEXT_MONTH,
+    MESSAGE_DATE_PREVIOUS_MONTH,
+};
 
 const OVERLAY_Z_INDEX: i32 = 100_000;
 const MARGIN: f32 = 4.0;
@@ -50,6 +54,8 @@ pub(crate) struct DateOverlay {
     pub(crate) active: Date,
     resolved: ResolvedDate,
     color_scheme: ColorScheme,
+    high_contrast: bool,
+    locale: Locale,
 }
 
 impl DateOverlay {
@@ -135,10 +141,31 @@ impl DatePalette {
             }
         }
     }
+
+    fn high_contrast() -> Self {
+        Self {
+            surface: Color::from_rgba8(0, 0, 0, 255),
+            border: Color::from_rgba8(255, 255, 255, 255),
+            shadow: Color::from_rgba8(0, 0, 0, 0),
+            text: Color::from_rgba8(255, 255, 255, 255),
+            muted: Color::from_rgba8(230, 230, 230, 255),
+            disabled: Color::from_rgba8(160, 160, 160, 255),
+            hover: Color::from_rgba8(48, 48, 48, 255),
+            selected: Color::from_rgba8(255, 255, 0, 255),
+            selected_text: Color::from_rgba8(0, 0, 0, 255),
+            active: Color::from_rgba8(64, 64, 64, 255),
+            accent: Color::from_rgba8(0, 255, 255, 255),
+            today: Color::from_rgba8(64, 64, 64, 255),
+        }
+    }
 }
 
-fn palette(color_scheme: ColorScheme) -> DatePalette {
-    DatePalette::new(color_scheme == ColorScheme::Dark)
+fn palette(color_scheme: ColorScheme, high_contrast: bool) -> DatePalette {
+    if high_contrast {
+        DatePalette::high_contrast()
+    } else {
+        DatePalette::new(color_scheme == ColorScheme::Dark)
+    }
 }
 
 fn hover_states(background: Color) -> StateStyles {
@@ -244,21 +271,18 @@ fn nav_button(
     button
 }
 
-fn day_label(date: Date) -> String {
-    let month = month_name(date.month());
-    format!("{month} {}, {}", date.day(), date.year())
-}
-
 fn build_overlay(
     document: &mut spes_document::Document,
     color_scheme: ColorScheme,
+    high_contrast: bool,
+    localizer: &Localizer,
     input: NodeId,
     resolved: &ResolvedDate,
-    year: i32,
-    month: Month,
     active: Date,
 ) -> DateOverlay {
-    let palette = palette(color_scheme);
+    let palette = palette(color_scheme, high_contrast);
+    let year = active.year();
+    let month = active.month();
     let week_start = resolved.week_start();
     let root = document.root();
     let overlay_root = document.add_node(root, overlay_root_node());
@@ -300,7 +324,9 @@ fn build_overlay(
         Node::new_container(None)
             .with_style(panel_style)
             .with_role(Some(Role::Dialog))
-            .with_label(Some(Template::literal("Choose date")))
+            .with_label(Some(Template::literal(
+                localizer.message(MESSAGE_DATE_CHOOSE),
+            )))
             .with_popup_for(Some(input)),
     );
     let header = document.add_node(
@@ -316,12 +342,18 @@ fn build_overlay(
             ..Style::default()
         }),
     );
-    let prev = nav_button(document, header, &palette, "Previous month", "‹");
+    let prev = nav_button(
+        document,
+        header,
+        &palette,
+        &localizer.message(MESSAGE_DATE_PREVIOUS_MONTH),
+        "‹",
+    );
     document.add_node(
         header,
         Node::new_text(
             None,
-            Template::literal(format!("{} {}", month_name(month), year)),
+            Template::literal(localizer.format_month_year(year, u8::from(month))),
         )
         .with_style(Style {
             flex_grow: 1.0,
@@ -329,7 +361,13 @@ fn build_overlay(
             ..Style::default()
         }),
     );
-    let next = nav_button(document, header, &palette, "Next month", "›");
+    let next = nav_button(
+        document,
+        header,
+        &palette,
+        &localizer.message(MESSAGE_DATE_NEXT_MONTH),
+        "›",
+    );
     let week_row = document.add_node(
         panel,
         Node::new_container(None)
@@ -348,7 +386,11 @@ fn build_overlay(
         let weekday = week_start.nth_next(index);
         document.add_node(
             week_row,
-            Node::new_text(None, Template::literal(weekday_short(weekday))).with_style(Style {
+            Node::new_text(
+                None,
+                Template::literal(localizer.format_weekday_short(weekday)),
+            )
+            .with_style(Style {
                 width: Dimension::Length(CELL_WIDTH),
                 height: Dimension::Length(WEEKDAY_HEIGHT),
                 text: text_style(palette.muted, 11.0, 500),
@@ -425,7 +467,9 @@ fn build_overlay(
             let mut node = Node::new_container(None)
                 .with_style(style)
                 .with_role(Some(Role::Button))
-                .with_label(Some(Template::literal(day_label(date))))
+                .with_label(Some(Template::literal(
+                    localizer.format_date(date, Length::Long),
+                )))
                 .with_selected(Some(Binding::Literal(Value::Bool(selected))));
             if enabled && !selected {
                 node = node.with_states(hover_states(palette.hover));
@@ -461,6 +505,8 @@ fn build_overlay(
         active,
         resolved: resolved.clone(),
         color_scheme,
+        high_contrast,
+        locale: localizer.locale().clone(),
     }
 }
 
@@ -521,7 +567,7 @@ impl Ui {
         self.update_with(resources);
     }
 
-    fn rebuild_date_overlay_with(&mut self, year: i32, month: Month, active: Date) -> bool {
+    fn rebuild_date_overlay_with(&mut self, active: Date) -> bool {
         let Some(overlay) = self.date_overlay.as_ref() else {
             return false;
         };
@@ -535,24 +581,18 @@ impl Ui {
         let next = build_overlay(
             &mut self.document,
             color_scheme,
+            self.high_contrast,
+            self.store.localizer(),
             input,
             &resolved,
-            year,
-            month,
             active,
         );
         self.date_overlay = Some(next);
         true
     }
 
-    fn set_date_view_with(
-        &mut self,
-        resources: &mut UiResources,
-        year: i32,
-        month: Month,
-        active: Date,
-    ) -> bool {
-        if !self.rebuild_date_overlay_with(year, month, active) {
+    fn set_date_view_with(&mut self, resources: &mut UiResources, active: Date) -> bool {
+        if !self.rebuild_date_overlay_with(active) {
             return false;
         }
         self.update_with(resources);
@@ -566,7 +606,7 @@ impl Ui {
         let Some(next) = shift_active(overlay.active, days) else {
             return false;
         };
-        self.set_date_view_with(resources, next.year(), next.month(), next)
+        self.set_date_view_with(resources, next)
     }
 
     fn shift_date_active_months_with(&mut self, resources: &mut UiResources, months: i32) -> bool {
@@ -576,7 +616,7 @@ impl Ui {
         let Some(next) = month_shift_active(overlay.active, months) else {
             return false;
         };
-        self.set_date_view_with(resources, next.year(), next.month(), next)
+        self.set_date_view_with(resources, next)
     }
 
     fn jump_date_active_week_with(&mut self, resources: &mut UiResources, end: bool) -> bool {
@@ -589,7 +629,7 @@ impl Ui {
         } else {
             week_start_active(overlay.active, week_start)
         };
-        self.set_date_view_with(resources, next.year(), next.month(), next)
+        self.set_date_view_with(resources, next)
     }
 
     fn jump_date_active_month_with(&mut self, resources: &mut UiResources, end: bool) -> bool {
@@ -598,7 +638,7 @@ impl Ui {
         };
         let (first, last) = month_bounds(overlay.active.year(), overlay.active.month());
         let next = if end { last } else { first };
-        self.set_date_view_with(resources, next.year(), next.month(), next)
+        self.set_date_view_with(resources, next)
     }
 
     pub(crate) fn open_date_with(&mut self, resources: &mut UiResources, id: NodeId) -> bool {
@@ -635,10 +675,10 @@ impl Ui {
         let overlay = build_overlay(
             &mut self.document,
             self.color_scheme,
+            self.high_contrast,
+            self.store.localizer(),
             id,
             &resolved,
-            active.year(),
-            active.month(),
             active,
         );
         self.date_overlay = Some(overlay);
@@ -666,20 +706,21 @@ impl Ui {
             self.remove_date_overlay();
             return;
         };
-        if overlay.resolved == resolved && overlay.color_scheme == self.color_scheme {
+        if overlay.resolved == resolved
+            && overlay.color_scheme == self.color_scheme
+            && overlay.high_contrast == self.high_contrast
+            && overlay.locale == *self.store.localizer().locale()
+        {
             return;
         }
         let previous = self.date_overlay.take().expect("the date overlay is open");
         let value_changed = previous.resolved.value() != resolved.value();
-        let (year, month, active) = if value_changed && let Some(value) = resolved.value() {
-            (value.year(), value.month(), value)
+        let active = if value_changed && let Some(value) = resolved.value() {
+            value
+        } else if resolved.is_enabled(previous.active) {
+            previous.active
         } else {
-            let active = if resolved.is_enabled(previous.active) {
-                previous.active
-            } else {
-                resolved.value().unwrap_or(previous.active)
-            };
-            (active.year(), active.month(), active)
+            resolved.value().unwrap_or(previous.active)
         };
         if self.document.contains(previous.root) {
             self.document.remove_node(previous.root);
@@ -687,10 +728,10 @@ impl Ui {
         let next = build_overlay(
             &mut self.document,
             self.color_scheme,
+            self.high_contrast,
+            self.store.localizer(),
             input,
             &resolved,
-            year,
-            month,
             active,
         );
         self.date_overlay = Some(next);
@@ -790,13 +831,13 @@ impl Ui {
             let Some(next) = month_shift_active(overlay.active, -1) else {
                 return false;
             };
-            return self.set_date_view_with(resources, next.year(), next.month(), next);
+            return self.set_date_view_with(resources, next);
         }
         if id == overlay.next {
             let Some(next) = month_shift_active(overlay.active, 1) else {
                 return false;
             };
-            return self.set_date_view_with(resources, next.year(), next.month(), next);
+            return self.set_date_view_with(resources, next);
         }
         false
     }
@@ -1164,6 +1205,29 @@ mod tests {
             Value::Date(parse_date("2026-01-15").unwrap())
         );
         assert_eq!(date_of(&ui, "changes"), Value::Int(0));
+    }
+
+    #[test]
+    fn date_overlay_rebuilds_with_high_contrast_palette() {
+        let mut ui = Ui::from_toml(DATE, Size::new(420.0, 360.0));
+        let field = ui.document().find("birthday").unwrap();
+        ui.set_focus(Some(field));
+        ui.key(press(NamedKey::ArrowDown));
+        assert!(ui.date_open());
+        let panel = ui.date_overlay.as_ref().unwrap().panel;
+        let spes_document::Background::Solid(normal) = ui.resolved(panel).unwrap().style.background
+        else {
+            panic!("the calendar panel has a solid background");
+        };
+        assert!(normal.to_rgba8()[0] > 200);
+        assert!(ui.set_high_contrast(true));
+        let panel = ui.date_overlay.as_ref().unwrap().panel;
+        let spes_document::Background::Solid(contrast) =
+            ui.resolved(panel).unwrap().style.background
+        else {
+            panic!("the contrast calendar panel has a solid background");
+        };
+        assert_eq!(contrast.to_rgba8(), [0, 0, 0, 255]);
     }
 
     #[test]

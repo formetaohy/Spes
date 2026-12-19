@@ -13,6 +13,11 @@ use spes_data::{
     resolve_value,
 };
 use spes_input::KeyChord;
+use spes_locale::{
+    MESSAGE_VALIDATION_DATE_AFTER_MAX, MESSAGE_VALIDATION_DATE_BEFORE_MIN,
+    MESSAGE_VALIDATION_DATETIME_AFTER_MAX, MESSAGE_VALIDATION_DATETIME_BEFORE_MIN,
+    MESSAGE_VALIDATION_TIME_AFTER_MAX, MESSAGE_VALIDATION_TIME_BEFORE_MIN,
+};
 use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap};
 
@@ -813,6 +818,8 @@ pub struct Node {
     live: LiveRegion,
     validation: Option<Validation>,
     focusable: bool,
+    tab_index: Option<i32>,
+    autofocus: bool,
     role: Option<Role>,
     style: Style,
     style_bindings: Vec<StyleBinding>,
@@ -867,6 +874,8 @@ impl Node {
             live: LiveRegion::Off,
             validation: None,
             focusable: false,
+            tab_index: None,
+            autofocus: false,
             role: None,
             style: Style::default(),
             style_bindings: Vec::new(),
@@ -1380,6 +1389,16 @@ impl Node {
         self
     }
 
+    pub fn with_tab_index(mut self, tab_index: Option<i32>) -> Self {
+        self.tab_index = tab_index;
+        self
+    }
+
+    pub fn with_autofocus(mut self, autofocus: bool) -> Self {
+        self.autofocus = autofocus;
+        self
+    }
+
     pub fn with_keyboard_shortcut(mut self, keyboard_shortcut: Option<String>) -> Self {
         self.keyboard_shortcut = keyboard_shortcut;
         self
@@ -1463,6 +1482,14 @@ impl Node {
 
     pub fn focusable(&self) -> bool {
         self.focusable
+    }
+
+    pub fn tab_index(&self) -> Option<i32> {
+        self.tab_index
+    }
+
+    pub fn autofocus(&self) -> bool {
+        self.autofocus
     }
 
     pub fn role(&self) -> Role {
@@ -1846,56 +1873,72 @@ impl Node {
         });
         let read_only = self.read_only.resolve_scoped(store, scope).as_bool();
         let validation_error = if let Some(resolved) = &date {
-            let mut error = self.validate(resolved.display());
+            let mut error = self.validate(resolved.display(), store);
             if error.is_none()
                 && let (Some(value), Some(min)) = (resolved.value(), resolved.min())
                 && value < min
             {
-                error = Some("date is before minimum".to_string());
+                error = Some(
+                    store
+                        .localizer()
+                        .message(MESSAGE_VALIDATION_DATE_BEFORE_MIN),
+                );
             }
             if error.is_none()
                 && let (Some(value), Some(max)) = (resolved.value(), resolved.max())
                 && value > max
             {
-                error = Some("date is after maximum".to_string());
+                error = Some(store.localizer().message(MESSAGE_VALIDATION_DATE_AFTER_MAX));
             }
             error
         } else if let Some(resolved) = &time {
-            let mut error = self.validate(resolved.display());
+            let mut error = self.validate(resolved.display(), store);
             if error.is_none()
                 && let (Some(value), Some(min)) = (resolved.value(), resolved.min())
                 && value < min
             {
-                error = Some("time is before minimum".to_string());
+                error = Some(
+                    store
+                        .localizer()
+                        .message(MESSAGE_VALIDATION_TIME_BEFORE_MIN),
+                );
             }
             if error.is_none()
                 && let (Some(value), Some(max)) = (resolved.value(), resolved.max())
                 && value > max
             {
-                error = Some("time is after maximum".to_string());
+                error = Some(store.localizer().message(MESSAGE_VALIDATION_TIME_AFTER_MAX));
             }
             error
         } else if let Some(resolved) = &datetime {
-            let mut error = self.validate(resolved.display());
+            let mut error = self.validate(resolved.display(), store);
             if error.is_none()
                 && let (Some(value), Some(min)) = (resolved.value(), resolved.min())
                 && value < min
             {
-                error = Some("datetime is before minimum".to_string());
+                error = Some(
+                    store
+                        .localizer()
+                        .message(MESSAGE_VALIDATION_DATETIME_BEFORE_MIN),
+                );
             }
             if error.is_none()
                 && let (Some(value), Some(max)) = (resolved.value(), resolved.max())
                 && value > max
             {
-                error = Some("datetime is after maximum".to_string());
+                error = Some(
+                    store
+                        .localizer()
+                        .message(MESSAGE_VALIDATION_DATETIME_AFTER_MAX),
+                );
             }
             error
         } else if let Some(resolved) = &select {
-            self.validate(resolved.display())
+            self.validate(resolved.display(), store)
         } else if role.is_toggle() {
-            self.validate_checked(checked.unwrap_or(false))
+            self.validate_checked(checked.unwrap_or(false), store)
         } else {
-            self.validate(text.as_deref().unwrap_or(""))
+            self.validate(text.as_deref().unwrap_or(""), store)
         };
         flags.disabled = disabled;
         flags.invalid = validation_error.is_some();
@@ -2099,10 +2142,10 @@ impl Node {
         }
     }
 
-    fn validate_checked(&self, checked: bool) -> Option<String> {
+    fn validate_checked(&self, checked: bool, store: &Store) -> Option<String> {
         self.validation
             .as_ref()
-            .and_then(|validation| validation.validate_checked(checked))
+            .and_then(|validation| validation.validate_checked(checked, store.localizer()))
     }
 
     fn resolve_numeric(&self, role: Role, store: &Store, scope: Option<&Scope>) -> NumericValue {
@@ -2123,10 +2166,10 @@ impl Node {
         NumericValue::new(value, min, max, step, jump)
     }
 
-    fn validate(&self, text: &str) -> Option<String> {
+    fn validate(&self, text: &str, store: &Store) -> Option<String> {
         self.validation
             .as_ref()
-            .and_then(|validation| validation.validate(text))
+            .and_then(|validation| validation.validate(text, store.localizer()))
     }
 
     pub fn dependencies(&self) -> Vec<Path> {

@@ -18,6 +18,7 @@ spes-gpu = { workspace = true }
 spes-image = { workspace = true }
 spes-input = { workspace = true }
 spes-layout = { workspace = true }
+spes-locale = { workspace = true }
 spes-paint = { workspace = true }
 spes-platform = { workspace = true }
 spes-render = { workspace = true }

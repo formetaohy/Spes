@@ -1,0 +1,22 @@
+[package]
+name = "spes-locale"
+version.workspace = true
+edition.workspace = true
+description.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+fluent-bundle = { workspace = true }
+fluent-langneg = { workspace = true }
+icu_calendar = { workspace = true }
+icu_datetime = { workspace = true }
+icu_decimal = { workspace = true }
+icu_locale = { workspace = true }
+sys-locale = { workspace = true }
+time = { workspace = true }
+unic-langid = { workspace = true }
+writeable = { workspace = true }

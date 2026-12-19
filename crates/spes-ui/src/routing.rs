@@ -1,7 +1,7 @@
 use super::{Ui, UiEvent, UiResources, sanitize_single_line};
 use crate::input::{Key, KeyInput, KeyState, Modifiers, NamedKey};
 use spes_data::{Path, Scope, ScopeBinding, Value};
-use spes_document::{ActionOp, Command, NodeEvent, NodeId};
+use spes_document::{ActionOp, Command, Display, NodeEvent, NodeId};
 use spes_text::{EditorMotion, RichTextEditor};
 use std::collections::BTreeMap;
 
@@ -251,6 +251,27 @@ impl Ui {
             .map(|(_, action)| action.clone())
     }
 
+    fn access_key_with(&mut self, resources: &mut UiResources, key: char) -> Option<UiEvent> {
+        let lowered: Vec<char> = key.to_lowercase().collect();
+        let id = self.document.preorder().into_iter().find(|id| {
+            let node = self.document.node(*id);
+            let matches = node
+                .access_key()
+                .and_then(|access| access.chars().next())
+                .is_some_and(|access| access.to_lowercase().collect::<Vec<_>>() == lowered);
+            if !matches || !self.in_focus_scope(*id) {
+                return false;
+            }
+            self.resolved.get(id).is_some_and(|resolved| {
+                resolved.visible && !resolved.disabled && resolved.style.display != Display::None
+            })
+        })?;
+        if self.is_focusable_node(id) {
+            self.set_focus_with(resources, Some(id));
+        }
+        Some(self.click_event_with(resources, id, Modifiers::default()))
+    }
+
     pub fn key(&mut self, input: KeyInput) -> Option<UiEvent> {
         self.with_resources(|ui, resources| ui.key_with(resources, input))
     }
@@ -284,6 +305,22 @@ impl Ui {
         }
         if input.state == KeyState::Pressed && self.menu_bar_mnemonic_with(resources, &input) {
             return None;
+        }
+        if input.state == KeyState::Pressed
+            && !input.repeat
+            && input.modifiers.alt
+            && !input.modifiers.control
+            && !input.modifiers.super_key
+            && let Key::Character(text) = &input.key
+            && text.chars().count() == 1
+        {
+            let character = text
+                .chars()
+                .next()
+                .expect("the access key character exists");
+            if let Some(event) = self.access_key_with(resources, character) {
+                return Some(event);
+            }
         }
         let editable = self.focused.filter(|id| self.is_editable_enabled(*id));
         if let Some(id) = editable {

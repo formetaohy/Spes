@@ -1,6 +1,8 @@
 use crate::path::Path;
 use crate::value::Value;
+use spes_locale::Localizer;
 use std::collections::HashMap;
+use std::rc::Rc;
 
 const HISTORY_LIMIT: usize = 256;
 
@@ -77,6 +79,7 @@ pub struct Store {
     undo_stack: Vec<HistoryEntry>,
     redo_stack: Vec<HistoryEntry>,
     transaction: Option<Transaction>,
+    localizer: Rc<Localizer>,
 }
 
 impl Store {
@@ -88,7 +91,16 @@ impl Store {
             undo_stack: Vec::new(),
             redo_stack: Vec::new(),
             transaction: None,
+            localizer: Rc::new(Localizer::default()),
         }
+    }
+
+    pub fn localizer(&self) -> &Localizer {
+        &self.localizer
+    }
+
+    pub fn set_localizer(&mut self, localizer: Rc<Localizer>) {
+        self.localizer = localizer;
     }
 
     pub fn root(&self) -> &Value {

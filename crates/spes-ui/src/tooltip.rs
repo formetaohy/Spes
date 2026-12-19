@@ -96,17 +96,25 @@ impl Ui {
         {
             return None;
         }
-        let (background, foreground, shadow) = match self.color_scheme {
-            ColorScheme::Dark => (
-                Color::from_rgba8(38, 38, 42, 246),
-                Color::from_rgba8(246, 246, 248, 255),
-                Color::from_rgba8(0, 0, 0, 120),
-            ),
-            ColorScheme::Light => (
-                Color::from_rgba8(252, 252, 253, 255),
-                Color::from_rgba8(24, 24, 27, 255),
-                Color::from_rgba8(0, 0, 0, 50),
-            ),
+        let (background, foreground, shadow) = if self.high_contrast {
+            (
+                Color::from_rgba8(0, 0, 0, 255),
+                Color::from_rgba8(255, 255, 255, 255),
+                Color::from_rgba8(0, 0, 0, 0),
+            )
+        } else {
+            match self.color_scheme {
+                ColorScheme::Dark => (
+                    Color::from_rgba8(38, 38, 42, 246),
+                    Color::from_rgba8(246, 246, 248, 255),
+                    Color::from_rgba8(0, 0, 0, 120),
+                ),
+                ColorScheme::Light => (
+                    Color::from_rgba8(252, 252, 253, 255),
+                    Color::from_rgba8(24, 24, 27, 255),
+                    Color::from_rgba8(0, 0, 0, 50),
+                ),
+            }
         };
         let text_style = TextStyle {
             color: foreground,

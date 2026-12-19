@@ -65,6 +65,7 @@ pub(crate) struct MenuOverlay {
     resolved: ResolvedMenu,
     anchor: MenuAnchor,
     color_scheme: spes_document::ColorScheme,
+    high_contrast: bool,
     panels: Vec<MenuPanel>,
     previous_focus: Option<NodeId>,
     pending_submenu: Option<MenuHover>,
@@ -85,6 +86,7 @@ pub(crate) struct ClientMenuBar {
     root: NodeId,
     resolved: ResolvedMenu,
     color_scheme: spes_document::ColorScheme,
+    high_contrast: bool,
     entries: Vec<ClientMenuEntry>,
 }
 
@@ -182,7 +184,18 @@ struct MenuPalette {
 }
 
 impl MenuPalette {
-    fn new(dark: bool) -> Self {
+    fn new(dark: bool, high_contrast: bool) -> Self {
+        if high_contrast {
+            return Self {
+                surface: Color::from_rgba8(0, 0, 0, 255),
+                border: Color::from_rgba8(255, 255, 255, 255),
+                shadow: Color::from_rgba8(0, 0, 0, 0),
+                text: Color::from_rgba8(255, 255, 255, 255),
+                disabled: Color::from_rgba8(160, 160, 160, 255),
+                shortcut: Color::from_rgba8(230, 230, 230, 255),
+                hover: Color::from_rgba8(255, 255, 0, 255),
+            };
+        }
         if dark {
             Self {
                 surface: Color::from_rgba8(32, 32, 38, 248),
@@ -743,7 +756,10 @@ impl Ui {
                 }
             }
         };
-        let palette = MenuPalette::new(self.color_scheme == spes_document::ColorScheme::Dark);
+        let palette = MenuPalette::new(
+            self.color_scheme == spes_document::ColorScheme::Dark,
+            self.high_contrast,
+        );
         let root = self.document.root();
         let overlay_root = self.document.add_node(root, overlay_root_node());
         let top = if self.menu_bar.is_some() {
@@ -839,6 +855,7 @@ impl Ui {
             resolved: spec.resolved,
             anchor: spec.anchor,
             color_scheme: self.color_scheme,
+            high_contrast: self.high_contrast,
             panels,
             previous_focus: spec.previous_focus,
             pending_submenu: None,
@@ -897,7 +914,10 @@ impl Ui {
             self.close_menu_with(resources);
             return;
         }
-        if resolved == overlay.resolved && overlay.color_scheme == self.color_scheme {
+        if resolved == overlay.resolved
+            && overlay.color_scheme == self.color_scheme
+            && overlay.high_contrast == self.high_contrast
+        {
             if let MenuAnchor::BarEntry(_) = overlay.anchor {
                 let node = bar_entry.expect("the bar entry exists");
                 let previous = overlay.bar_entry;
@@ -1064,7 +1084,10 @@ impl Ui {
         if panel_count > panel_index + 1 {
             self.truncate_panels_with(resources, panel_index + 1);
         }
-        let palette = MenuPalette::new(self.color_scheme == spes_document::ColorScheme::Dark);
+        let palette = MenuPalette::new(
+            self.color_scheme == spes_document::ColorScheme::Dark,
+            self.high_contrast,
+        );
         let row_bounds = self
             .layout
             .visual_bounds(row_node)
@@ -1935,6 +1958,7 @@ impl Ui {
             && bar.name == name
             && bar.resolved == resolved
             && bar.color_scheme == self.color_scheme
+            && bar.high_contrast == self.high_contrast
             && self.document.contains(bar.root)
         {
             return;
@@ -1944,7 +1968,10 @@ impl Ui {
         {
             self.document.remove_node(bar.root);
         }
-        let palette = MenuPalette::new(self.color_scheme == spes_document::ColorScheme::Dark);
+        let palette = MenuPalette::new(
+            self.color_scheme == spes_document::ColorScheme::Dark,
+            self.high_contrast,
+        );
         let bar_style = Style {
             display: Display::Flex,
             direction: Direction::Row,
@@ -2052,6 +2079,7 @@ impl Ui {
             root: bar_root,
             resolved,
             color_scheme: self.color_scheme,
+            high_contrast: self.high_contrast,
             entries,
         });
     }

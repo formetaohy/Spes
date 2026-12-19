@@ -51,11 +51,13 @@ use spes_document::{
 use spes_geometry::{Corners, Edges, Point, Rect, Size};
 use spes_image::{ImageSource, ImageStore};
 use spes_layout::{LayoutEngine, text_format, text_format_with_patch};
+use spes_locale::{Locale, Localizer};
 use spes_paint::{PaintInput, Scene, ScenePainter};
 use spes_text::{RichTextEditor, TextEditor};
 use spes_transfer::{DropEffect, TransferData};
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
+use std::rc::Rc;
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 use unicode_segmentation::UnicodeSegmentation;
@@ -108,6 +110,8 @@ pub struct Ui {
     focused: Option<NodeId>,
     focus_visible: bool,
     focus_ring_dirty: bool,
+    roving_focus: HashMap<NodeId, NodeId>,
+    autofocus_consumed: HashSet<NodeId>,
     active_modal: Option<NodeId>,
     modal_focus: Vec<(NodeId, Option<NodeId>)>,
     animations: HashMap<NodeId, NodeAnimation>,
@@ -115,6 +119,7 @@ pub struct Ui {
     clock: MotionClock,
     paused: bool,
     reduce_motion: bool,
+    relocalize: bool,
     editors: HashMap<NodeId, TextEditor>,
     rich_editors: HashMap<NodeId, RichTextEditor>,
     scrolls: HashMap<NodeId, ScrollState>,
@@ -132,6 +137,7 @@ pub struct Ui {
     ime_preedit: Option<(String, Option<(usize, usize)>)>,
     debug_overlay: Option<NodeId>,
     color_scheme: ColorScheme,
+    high_contrast: bool,
     drag_target: Option<NodeId>,
     diagnostic_markers: bool,
     menu_overlay: Option<menu::MenuOverlay>,
@@ -179,12 +185,18 @@ impl Ui {
             };
             table.insert(
                 "theme".to_string(),
-                document.theme().resolve(ColorScheme::Light),
+                document.theme().resolve_with(ColorScheme::Light, false),
             );
         }
+        let localizer = Rc::new(Localizer::new(
+            document.catalog(),
+            document.catalog().default_locale().clone(),
+        ));
+        let mut store = Store::new(data);
+        store.set_localizer(localizer);
         let mut ui = Self {
             document,
-            store: Store::new(data),
+            store,
             history_pointers: HashSet::new(),
             edit_session: None,
             edit_session_serial: 0,
@@ -217,6 +229,8 @@ impl Ui {
             focused: None,
             focus_visible: false,
             focus_ring_dirty: false,
+            roving_focus: HashMap::new(),
+            autofocus_consumed: HashSet::new(),
             active_modal: None,
             modal_focus: Vec::new(),
             animations: HashMap::new(),
@@ -224,6 +238,7 @@ impl Ui {
             clock: MotionClock::default(),
             paused: false,
             reduce_motion: false,
+            relocalize: false,
             editors: HashMap::new(),
             rich_editors: HashMap::new(),
             scrolls: HashMap::new(),
@@ -241,6 +256,7 @@ impl Ui {
             ime_preedit: None,
             debug_overlay: None,
             color_scheme: ColorScheme::Light,
+            high_contrast: false,
             drag_target: None,
             diagnostic_markers: false,
             menu_overlay: None,
@@ -416,11 +432,14 @@ impl Ui {
         self.focused = None;
         self.focus_visible = false;
         self.focus_ring_dirty = false;
+        self.roving_focus.clear();
+        self.autofocus_consumed.clear();
         self.edit_session = None;
         self.active_modal = None;
         self.modal_focus.clear();
         self.clock.reset();
         self.paused = false;
+        self.relocalize = false;
         self.editors.clear();
         self.rich_editors.clear();
         self.scrolls.clear();
@@ -455,6 +474,7 @@ impl Ui {
         self.reconcile_layout(resources, false, false);
         self.sync_popover_focus(resources);
         self.sync_modal_focus(resources);
+        self.sync_autofocus(resources);
         self.scene_painter.invalidate_all();
         self.paint_scene(resources);
         self.document.take_changes();
@@ -789,6 +809,9 @@ impl Ui {
             self.focus_visible = false;
             self.focus_ring_dirty = true;
         }
+        self.roving_focus.retain(|container, owner| {
+            *container != id && *owner != id && self.document.contains(*container)
+        });
     }
 
     fn reconcile_layout(
@@ -948,11 +971,22 @@ impl Ui {
                 scene_changed |= outcome.scene_changed;
             }
         }
+        if std::mem::take(&mut self.relocalize) {
+            let ids = self.document.preorder();
+            for id in ids {
+                if self.document.contains(id) && self.resolved.contains_key(&id) {
+                    let outcome = self.recompute_node(resources, id);
+                    layout_changed |= outcome.layout_changed;
+                    scene_changed |= outcome.scene_changed;
+                }
+            }
+        }
         scene_changed |= std::mem::take(&mut self.focus_ring_dirty);
         let reconciled = self.reconcile_layout(resources, layout_changed, scene_changed);
         let popover_focus_changed = self.sync_popover_focus(resources);
         let modal_focus_changed = self.sync_modal_focus(resources);
-        if reconciled || modal_focus_changed || popover_focus_changed {
+        let autofocus_changed = self.sync_autofocus(resources);
+        if reconciled || modal_focus_changed || popover_focus_changed || autofocus_changed {
             self.paint_scene(resources);
             self.generation += 1;
         }
@@ -2024,10 +2058,169 @@ impl Ui {
     }
 
     fn first_focusable_in_scope(&self, scope: NodeId) -> Option<NodeId> {
-        self.document
-            .preorder()
-            .into_iter()
-            .find(|id| self.is_within(scope, *id) && self.is_focusable_node(*id))
+        let mut first = None;
+        for id in self.document.preorder() {
+            if !self.is_within(scope, id) || !self.is_focusable_node(id) {
+                continue;
+            }
+            if self.document.node(id).autofocus() {
+                return Some(id);
+            }
+            if first.is_none() {
+                first = Some(id);
+            }
+        }
+        first
+    }
+
+    fn sync_autofocus(&mut self, resources: &mut UiResources) -> bool {
+        if let Some(focused) = self.focused {
+            if self.document.contains(focused) && self.document.node(focused).autofocus() {
+                self.autofocus_consumed.insert(focused);
+            }
+            return false;
+        }
+        let target = self.document.preorder().into_iter().find(|id| {
+            self.is_focusable_node(*id)
+                && self.in_focus_scope(*id)
+                && self.document.node(*id).autofocus()
+                && !self.autofocus_consumed.contains(id)
+        });
+        let Some(target) = target else {
+            return false;
+        };
+        self.autofocus_consumed.insert(target);
+        let old = self.focused;
+        self.cancel_preedit_for(old);
+        self.finish_edit_session();
+        self.focused = Some(target);
+        self.focus_visible = true;
+        self.focus_ring_dirty = true;
+        self.events.push(UiEvent::FocusChanged(Some(target)));
+        self.remember_roving_focus(target);
+        self.sync_temporal_focus(Some(target));
+        self.apply_state_change(resources, &[old, Some(target)]);
+        true
+    }
+
+    fn roving_container(&self, id: NodeId) -> Option<NodeId> {
+        let node = self.document.node(id);
+        let role = node.role();
+        match role {
+            Role::Radio => {
+                let mut current = node.parent();
+                while let Some(candidate) = current {
+                    let candidate_role = self.document.node(candidate).role();
+                    if candidate_role == Role::RadioGroup {
+                        return Some(candidate);
+                    }
+                    current = self.document.node(candidate).parent();
+                }
+                node.parent().filter(|parent| {
+                    self.document.node(*parent).children().iter().any(|child| {
+                        *child != id && self.document.node(*child).role() == Role::Radio
+                    })
+                })
+            }
+            Role::Tab => node
+                .parent()
+                .filter(|parent| self.document.node(*parent).role() == Role::TabList),
+            Role::ListItem => node
+                .parent()
+                .filter(|parent| self.document.node(*parent).role() == Role::List),
+            Role::TreeItem => {
+                let mut current = node.parent();
+                while let Some(candidate) = current {
+                    let candidate_role = self.document.node(candidate).role();
+                    if candidate_role == Role::Tree {
+                        return Some(candidate);
+                    }
+                    current = self.document.node(candidate).parent();
+                }
+                None
+            }
+            Role::Cell | Role::ColumnHeader | Role::RowHeader => {
+                let mut current = node.parent();
+                while let Some(candidate) = current {
+                    if self.document.node(candidate).role() == Role::Table {
+                        return Some(candidate);
+                    }
+                    current = self.document.node(candidate).parent();
+                }
+                None
+            }
+            _ => None,
+        }
+    }
+
+    fn roving_members(&self, container: NodeId) -> Vec<NodeId> {
+        let node = self.document.node(container);
+        let container_role = node.role();
+        let member = |id: &NodeId| match container_role {
+            Role::RadioGroup => self.document.node(*id).role() == Role::Radio,
+            Role::TabList => self.document.node(*id).role() == Role::Tab,
+            Role::List => self.document.node(*id).role() == Role::ListItem,
+            Role::Tree => self.document.node(*id).role() == Role::TreeItem,
+            Role::Table => matches!(
+                self.document.node(*id).role(),
+                Role::Cell | Role::ColumnHeader | Role::RowHeader
+            ),
+            _ => self.document.node(*id).role() == Role::Radio,
+        };
+        let container_is_composite = matches!(
+            container_role,
+            Role::RadioGroup | Role::TabList | Role::List | Role::Tree | Role::Table
+        );
+        if container_is_composite {
+            self.document
+                .subtree(container)
+                .into_iter()
+                .filter(|id| *id != container && member(id))
+                .filter(|id| self.is_focusable_node(*id) && self.in_focus_scope(*id))
+                .collect()
+        } else {
+            node.children()
+                .iter()
+                .copied()
+                .filter(|id| member(id))
+                .filter(|id| self.is_focusable_node(*id) && self.in_focus_scope(*id))
+                .collect()
+        }
+    }
+
+    fn is_roving_stop(&self, id: NodeId) -> bool {
+        if self.document.node(id).tab_index().is_some() {
+            return true;
+        }
+        let Some(container) = self.roving_container(id) else {
+            return true;
+        };
+        let members = self.roving_members(container);
+        if members.is_empty() {
+            return true;
+        }
+        if let Some(focused) = self.focused
+            && members.contains(&focused)
+        {
+            return focused == id;
+        }
+        if let Some(last) = self.roving_focus.get(&container)
+            && members.contains(last)
+        {
+            return *last == id;
+        }
+        let selected = members.iter().copied().find(|member| {
+            self.resolved.get(member).is_some_and(|resolved| {
+                resolved.checked == Some(true) || resolved.selected == Some(true)
+            })
+        });
+        selected.unwrap_or(members[0]) == id
+    }
+
+    fn remember_roving_focus(&mut self, id: NodeId) {
+        if let Some(container) = self.roving_container(id) {
+            self.roving_focus.insert(container, id);
+        }
     }
 
     fn sync_modal_focus(&mut self, resources: &mut UiResources) -> bool {
@@ -2073,6 +2266,9 @@ impl Ui {
         self.finish_edit_session();
         self.focused = target;
         self.focus_visible = target.is_some();
+        if let Some(target) = target {
+            self.remember_roving_focus(target);
+        }
         if self.focused != old {
             self.events.push(UiEvent::FocusChanged(target));
         }
@@ -2738,6 +2934,9 @@ impl Ui {
             self.cancel_preedit_for(old);
             self.finish_edit_session();
             self.focused = focus;
+            if let Some(focus) = focus {
+                self.remember_roving_focus(focus);
+            }
             self.sync_temporal_focus(focus);
             self.focus_visible = next_visible;
             self.focus_ring_dirty = true;
@@ -2747,10 +2946,31 @@ impl Ui {
     }
 
     fn focus_order(&self) -> Vec<NodeId> {
-        self.document
-            .preorder()
+        let mut positive: Vec<(i32, usize, NodeId)> = Vec::new();
+        let mut natural = Vec::new();
+        for (order, id) in self.document.preorder().into_iter().enumerate() {
+            if !self.is_focusable_node(id) || !self.in_focus_scope(id) {
+                continue;
+            }
+            match self.document.node(id).tab_index() {
+                Some(index) if index < 0 => continue,
+                Some(index) if index > 0 => {
+                    if self.is_roving_stop(id) {
+                        positive.push((index, order, id));
+                    }
+                }
+                _ => {
+                    if self.is_roving_stop(id) {
+                        natural.push(id);
+                    }
+                }
+            }
+        }
+        positive.sort_by_key(|(index, order, _)| (*index, *order));
+        positive
             .into_iter()
-            .filter(|id| self.is_focusable_node(*id) && self.in_focus_scope(*id))
+            .map(|(_, _, id)| id)
+            .chain(natural)
             .collect()
     }
 
@@ -2781,6 +3001,7 @@ impl Ui {
             self.cancel_preedit_for(old);
             self.finish_edit_session();
             self.focused = Some(next);
+            self.remember_roving_focus(next);
             self.sync_temporal_focus(Some(next));
             self.focus_visible = true;
             self.focus_ring_dirty = true;
@@ -2803,8 +3024,11 @@ impl Ui {
             current_rect.origin.y + current_rect.size.height * 0.5,
         );
         let mut best: Option<(f32, NodeId)> = None;
-        for candidate in self.focus_order() {
-            if candidate == current {
+        for candidate in self.document.preorder() {
+            if candidate == current
+                || !self.is_focusable_node(candidate)
+                || !self.in_focus_scope(candidate)
+            {
                 continue;
             }
             let Some(rect) = self.layout.visual_bounds(candidate) else {
@@ -2855,6 +3079,7 @@ impl Ui {
         self.cancel_preedit_for(old);
         self.finish_edit_session();
         self.focused = Some(next);
+        self.remember_roving_focus(next);
         self.sync_temporal_focus(Some(next));
         self.focus_visible = true;
         self.focus_ring_dirty = true;
@@ -3138,6 +3363,25 @@ impl Ui {
         self.color_scheme
     }
 
+    pub fn locale(&self) -> &Locale {
+        self.store.localizer().locale()
+    }
+
+    pub fn set_locale(&mut self, locale: Locale) -> bool {
+        self.with_resources(|ui, resources| ui.set_locale_with(resources, locale))
+    }
+
+    fn set_locale_with(&mut self, resources: &mut UiResources, locale: Locale) -> bool {
+        if self.store.localizer().locale() == &locale {
+            return false;
+        }
+        let localizer = Rc::new(Localizer::new(self.document.catalog(), locale));
+        self.store.set_localizer(localizer);
+        self.relocalize = true;
+        self.update_with(resources);
+        true
+    }
+
     pub fn set_diagnostic_markers(&mut self, enabled: bool) {
         if self.diagnostic_markers == enabled {
             return;
@@ -3160,13 +3404,36 @@ impl Ui {
                 return false;
             }
             ui.color_scheme = scheme;
-            if !ui.document.theme().is_empty() {
-                let resolved = ui.document.theme().resolve(scheme);
-                ui.store.set_exact(&Path::parse("theme"), resolved);
-            }
+            ui.apply_theme_tokens();
             ui.update_with(resources);
             true
         })
+    }
+
+    pub fn high_contrast(&self) -> bool {
+        self.high_contrast
+    }
+
+    pub fn set_high_contrast(&mut self, high_contrast: bool) -> bool {
+        self.with_resources(|ui, resources| {
+            if ui.high_contrast == high_contrast {
+                return false;
+            }
+            ui.high_contrast = high_contrast;
+            ui.apply_theme_tokens();
+            ui.update_with(resources);
+            true
+        })
+    }
+
+    fn apply_theme_tokens(&mut self) {
+        if !self.document.theme().is_empty() {
+            let resolved = self
+                .document
+                .theme()
+                .resolve_with(self.color_scheme, self.high_contrast);
+            self.store.set_exact(&Path::parse("theme"), resolved);
+        }
     }
 
     pub fn select_all(&mut self) -> bool {
@@ -8372,6 +8639,380 @@ mod tests {
         };
         assert_eq!(color.to_rgba8(), [0xff, 0xff, 0xff, 0xff]);
         assert!(!ui.set_color_scheme(ColorScheme::Dark));
+    }
+
+    #[test]
+    fn high_contrast_theme_variants_compose_with_color_scheme() {
+        let source = r##"
+            [theme]
+            accent = "#112233"
+
+            [themes.dark]
+            accent = "#eeeeee"
+
+            [themes.light_high_contrast]
+            accent = "#ffff00"
+
+            [themes.dark_high_contrast]
+            accent = "#00ffff"
+
+            [ui]
+            width = 40
+            height = 40
+            background = "$accent"
+            "##;
+        let mut ui = Ui::from_toml(source, Size::new(40.0, 40.0));
+        let root = ui.document().root();
+        let accent = |ui: &Ui| {
+            let spes_document::Background::Solid(color) =
+                ui.resolved(root).unwrap().style.background
+            else {
+                panic!("the root theme background is solid");
+            };
+            color.to_rgba8()
+        };
+        assert!(!ui.high_contrast());
+        assert_eq!(accent(&ui), [0x11, 0x22, 0x33, 0xff]);
+        assert!(ui.set_high_contrast(true));
+        assert!(ui.high_contrast());
+        assert_eq!(accent(&ui), [0xff, 0xff, 0x00, 0xff]);
+        assert!(ui.set_color_scheme(ColorScheme::Dark));
+        assert_eq!(accent(&ui), [0x00, 0xff, 0xff, 0xff]);
+        assert!(ui.set_high_contrast(false));
+        assert_eq!(accent(&ui), [0xee, 0xee, 0xee, 0xff]);
+        assert!(!ui.set_high_contrast(false));
+    }
+
+    #[test]
+    fn i18n_formats_templates_and_switches_locale_preserving_focus() {
+        let source = r##"
+            [data]
+            name = "Ada"
+            count = 1234
+            date = 2026-01-15
+            field_text = ""
+
+            [i18n]
+            default = "en-US"
+
+            [i18n.messages."en-US"]
+            greeting = "Hello, { $name }!"
+
+            [i18n.messages."zh-CN"]
+            greeting = "你好，{ $name }！"
+            spes-validation-required = "必填"
+            spes-date-choose = "选择日期"
+
+            [ui]
+            width = 400
+            height = 300
+            direction = "column"
+
+            [[ui.children]]
+            name = "label"
+            text = "{@greeting name=name}"
+            width = 200
+            height = 20
+
+            [[ui.children]]
+            name = "amount"
+            text = "{count|number}"
+            width = 200
+            height = 20
+
+            [[ui.children]]
+            name = "day"
+            text = "{date|date:long}"
+            width = 200
+            height = 20
+
+            [[ui.children]]
+            name = "field"
+            role = "text_input"
+            text = "{field_text}"
+            label = "Name"
+            validate = { required = true }
+            focusable = true
+            width = 160
+            height = 24
+
+            [[ui.children]]
+            name = "button"
+            role = "button"
+            label = "Action"
+            focusable = true
+            pointer = true
+            width = 80
+            height = 24
+
+            [[ui.children]]
+            name = "birthday"
+            role = "date_input"
+            value = "{date}"
+            focusable = true
+            width = 160
+            height = 24
+        "##;
+        let mut ui = Ui::from_toml(source, Size::new(400.0, 300.0));
+        let label = ui.document().find("label").unwrap();
+        let amount = ui.document().find("amount").unwrap();
+        let day = ui.document().find("day").unwrap();
+        let field = ui.document().find("field").unwrap();
+        let button = ui.document().find("button").unwrap();
+        let birthday = ui.document().find("birthday").unwrap();
+        assert_eq!(ui.locale().as_str(), "en-US");
+        assert_eq!(
+            ui.resolved(label).unwrap().text.as_deref(),
+            Some("Hello, Ada!")
+        );
+        assert_eq!(ui.resolved(amount).unwrap().text.as_deref(), Some("1,234"));
+        assert_eq!(
+            ui.resolved(day).unwrap().text.as_deref(),
+            Some("January 15, 2026")
+        );
+        assert_eq!(ui.validation_error(field), Some("value is required"));
+
+        ui.set_focus(Some(button));
+        assert!(ui.set_locale(spes_locale::Locale::parse("zh-CN")));
+        assert!(!ui.set_locale(spes_locale::Locale::parse("zh-CN")));
+        assert_eq!(ui.locale().as_str(), "zh-CN");
+        assert_eq!(ui.focused(), Some(button));
+        assert_eq!(
+            ui.resolved(label).unwrap().text.as_deref(),
+            Some("你好，Ada！")
+        );
+        assert_ne!(
+            ui.resolved(day).unwrap().text.as_deref(),
+            Some("January 15, 2026")
+        );
+        assert_eq!(ui.validation_error(field), Some("必填"));
+        ui.set_focus(Some(birthday));
+        ui.key(KeyInput::new(
+            Key::Named(NamedKey::ArrowDown),
+            KeyState::Pressed,
+        ));
+        assert!(ui.date_open());
+        let semantics = ui.semantics();
+        let dialog = semantics
+            .nodes
+            .iter()
+            .find(|node| node.role == Role::Dialog)
+            .expect("the calendar dialog is semantic");
+        assert_eq!(dialog.label.as_deref(), Some("选择日期"));
+        assert!(ui.set_locale(spes_locale::Locale::parse("de-DE")));
+        assert_eq!(ui.focused(), Some(birthday));
+        assert_eq!(
+            ui.resolved(label).unwrap().text.as_deref(),
+            Some("Hello, Ada!")
+        );
+        assert_eq!(ui.resolved(amount).unwrap().text.as_deref(), Some("1.234"));
+        let semantics = ui.semantics();
+        let dialog = semantics
+            .nodes
+            .iter()
+            .find(|node| node.role == Role::Dialog)
+            .expect("the calendar dialog rebuilds for the new locale");
+        assert_eq!(dialog.label.as_deref(), Some("Choose date"));
+    }
+
+    #[test]
+    fn tab_order_roving_focus_autofocus_and_access_keys() {
+        let source = r##"
+            [data]
+            choice_a = false
+            choice_b = false
+            tab_one = true
+            tab_two = false
+            clicks = 0
+
+            [actions]
+            bump = { add = { path = "clicks", by = 1 } }
+
+            [ui]
+            width = 400
+            height = 300
+
+            [[ui.children]]
+            name = "auto"
+            role = "button"
+            label = "Auto"
+            focusable = true
+            autofocus = true
+            access_key = "A"
+            on_click = "bump"
+            pointer = true
+            width = 80
+            height = 20
+
+            [[ui.children]]
+            name = "positive_two"
+            role = "button"
+            label = "Two"
+            focusable = true
+            tab_index = 2
+            width = 80
+            height = 20
+
+            [[ui.children]]
+            name = "normal"
+            role = "button"
+            label = "Normal"
+            focusable = true
+            width = 80
+            height = 20
+
+            [[ui.children]]
+            name = "positive_one"
+            role = "button"
+            label = "One"
+            focusable = true
+            tab_index = 1
+            width = 80
+            height = 20
+
+            [[ui.children]]
+            name = "skipped"
+            role = "button"
+            label = "Skipped"
+            focusable = true
+            tab_index = -1
+            width = 80
+            height = 20
+
+            [[ui.children]]
+            name = "radios"
+            role = "radio_group"
+            direction = "row"
+            width = 200
+            height = 30
+
+            [[ui.children.children]]
+            name = "radio_a"
+            role = "radio"
+            checked = "{choice_a}"
+            focusable = true
+            on_change = "bump"
+            width = 30
+            height = 30
+
+            [[ui.children.children]]
+            name = "radio_b"
+            role = "radio"
+            checked = "{choice_b}"
+            focusable = true
+            on_change = "bump"
+            width = 30
+            height = 30
+
+            [[ui.children]]
+            name = "tabs"
+            role = "tab_list"
+            direction = "row"
+            width = 200
+            height = 30
+
+            [[ui.children.children]]
+            name = "tab_one"
+            role = "tab"
+            selected = "{tab_one}"
+            focusable = true
+            width = 60
+            height = 30
+
+            [[ui.children.children]]
+            name = "tab_two"
+            role = "tab"
+            selected = "{tab_two}"
+            focusable = true
+            width = 60
+            height = 30
+        "##;
+        let mut ui = Ui::from_toml(source, Size::new(400.0, 300.0));
+        let auto = ui.document().find("auto").unwrap();
+        let positive_one = ui.document().find("positive_one").unwrap();
+        let positive_two = ui.document().find("positive_two").unwrap();
+        let normal = ui.document().find("normal").unwrap();
+        let skipped = ui.document().find("skipped").unwrap();
+        let radio_a = ui.document().find("radio_a").unwrap();
+        let radio_b = ui.document().find("radio_b").unwrap();
+        let tab_one = ui.document().find("tab_one").unwrap();
+        let tab_two = ui.document().find("tab_two").unwrap();
+        let tab = KeyInput::new(Key::Named(NamedKey::Tab), KeyState::Pressed);
+        assert_eq!(ui.focused(), Some(auto));
+
+        let alt_a = KeyInput::new(Key::Character("a".into()), KeyState::Pressed).with_modifiers(
+            Modifiers {
+                alt: true,
+                ..Modifiers::default()
+            },
+        );
+        assert_eq!(ui.key(alt_a), Some(UiEvent::Click(auto)));
+        assert_eq!(ui.store().expect(&Path::parse("clicks")).as_int(), 1);
+
+        ui.set_focus(None);
+        assert_eq!(
+            ui.key(tab.clone()),
+            Some(UiEvent::FocusChanged(Some(positive_one)))
+        );
+        assert_eq!(
+            ui.key(tab.clone()),
+            Some(UiEvent::FocusChanged(Some(positive_two)))
+        );
+        assert_eq!(ui.key(tab.clone()), Some(UiEvent::FocusChanged(Some(auto))));
+        assert_eq!(
+            ui.key(tab.clone()),
+            Some(UiEvent::FocusChanged(Some(normal)))
+        );
+        assert_eq!(
+            ui.key(tab.clone()),
+            Some(UiEvent::FocusChanged(Some(radio_a)))
+        );
+        assert_eq!(
+            ui.key(tab.clone()),
+            Some(UiEvent::FocusChanged(Some(tab_one)))
+        );
+        assert_eq!(
+            ui.key(tab.clone()),
+            Some(UiEvent::FocusChanged(Some(positive_one)))
+        );
+        let shift_tab =
+            KeyInput::new(Key::Named(NamedKey::Tab), KeyState::Pressed).with_modifiers(Modifiers {
+                shift: true,
+                ..Modifiers::default()
+            });
+        assert_eq!(
+            ui.key(shift_tab),
+            Some(UiEvent::FocusChanged(Some(tab_one)))
+        );
+
+        assert_eq!(
+            ui.key(tab.clone()),
+            Some(UiEvent::FocusChanged(Some(positive_one)))
+        );
+        ui.set_focus(Some(radio_a));
+        assert_eq!(
+            ui.key(KeyInput::new(
+                Key::Named(NamedKey::ArrowRight),
+                KeyState::Pressed
+            )),
+            Some(UiEvent::FocusChanged(Some(radio_b)))
+        );
+        assert!(ui.store().expect(&Path::parse("choice_b")).as_bool());
+        assert!(!ui.store().expect(&Path::parse("choice_a")).as_bool());
+        assert_eq!(ui.focused(), Some(radio_b));
+        ui.set_focus(Some(tab_one));
+        assert_eq!(
+            ui.key(KeyInput::new(
+                Key::Named(NamedKey::ArrowRight),
+                KeyState::Pressed
+            )),
+            Some(UiEvent::FocusChanged(Some(tab_two)))
+        );
+        assert!(ui.store().expect(&Path::parse("tab_two")).as_bool());
+        assert!(!ui.store().expect(&Path::parse("tab_one")).as_bool());
+        ui.set_focus(Some(skipped));
+        assert_eq!(ui.focused(), Some(skipped));
+        assert_eq!(ui.key(tab), Some(UiEvent::FocusChanged(Some(positive_one))));
     }
 
     #[test]

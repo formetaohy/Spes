@@ -42,6 +42,7 @@ pub use popover::{
 };
 pub use query::SizeQuery;
 pub use range::NumericValue;
+pub use spes_locale::{Catalog, Locale};
 pub use stacking::{PaintStep, forms_stacking_context, paint_order, paint_steps};
 pub use style::{
     Align, AlignContent, AlignSelf, Background, BlendMode, BorderColors, BorderStyle, BorderStyles,

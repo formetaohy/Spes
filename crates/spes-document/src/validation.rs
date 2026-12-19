@@ -1,5 +1,10 @@
 use regex::Regex;
 use spes_data::Value;
+use spes_locale::{
+    Localizer, MESSAGE_VALIDATION_PATTERN, MESSAGE_VALIDATION_REQUIRED,
+    MESSAGE_VALIDATION_SELECTION_REQUIRED, MESSAGE_VALIDATION_TOO_LONG,
+    MESSAGE_VALIDATION_TOO_SHORT,
+};
 
 #[derive(Clone, Debug)]
 pub struct Validation {
@@ -75,37 +80,43 @@ impl Validation {
         self.min_length.is_some() || self.max_length.is_some() || self.regex.is_some()
     }
 
-    pub fn validate_checked(&self, checked: bool) -> Option<String> {
+    pub fn validate_checked(&self, checked: bool, localizer: &Localizer) -> Option<String> {
         if self.required && !checked {
             return Some(
                 self.message
                     .clone()
-                    .unwrap_or_else(|| "selection is required".to_string()),
+                    .unwrap_or_else(|| localizer.message(MESSAGE_VALIDATION_SELECTION_REQUIRED)),
             );
         }
         None
     }
 
-    pub fn validate(&self, text: &str) -> Option<String> {
-        let fail = |detail: &str| Some(self.message.clone().unwrap_or_else(|| detail.to_string()));
+    pub fn validate(&self, text: &str, localizer: &Localizer) -> Option<String> {
+        let fail = |detail: &str| {
+            Some(
+                self.message
+                    .clone()
+                    .unwrap_or_else(|| localizer.message(detail)),
+            )
+        };
         if self.required && text.is_empty() {
-            return fail("value is required");
+            return fail(MESSAGE_VALIDATION_REQUIRED);
         }
         let length = text.chars().count();
         if let Some(min) = self.min_length
             && length < min
         {
-            return fail("value is too short");
+            return fail(MESSAGE_VALIDATION_TOO_SHORT);
         }
         if let Some(max) = self.max_length
             && length > max
         {
-            return fail("value is too long");
+            return fail(MESSAGE_VALIDATION_TOO_LONG);
         }
         if let Some(regex) = &self.regex
             && !regex.is_match(text)
         {
-            return fail("value does not match the required pattern");
+            return fail(MESSAGE_VALIDATION_PATTERN);
         }
         None
     }

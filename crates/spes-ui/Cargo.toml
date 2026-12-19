@@ -17,6 +17,7 @@ spes-geometry = { workspace = true }
 spes-image = { workspace = true }
 spes-input = { workspace = true }
 spes-layout = { workspace = true }
+spes-locale = { workspace = true }
 spes-paint = { workspace = true }
 spes-text = { workspace = true }
 spes-transfer = { workspace = true }

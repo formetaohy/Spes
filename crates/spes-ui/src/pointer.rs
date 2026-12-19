@@ -602,6 +602,9 @@ impl Ui {
             self.focus_ring_dirty = true;
         }
         self.focused = next_focus;
+        if let Some(focus) = next_focus {
+            self.remember_roving_focus(focus);
+        }
         self.sync_temporal_focus(next_focus);
         if let Some(hit) = hit
             && next_focus == Some(hit)

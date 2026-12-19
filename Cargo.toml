@@ -12,6 +12,15 @@ repository = "https://github.com/formetaohy/Spes"
 [workspace.dependencies]
 accesskit = "0.25"
 accesskit_winit = "0.34"
+fluent-bundle = "0.16"
+fluent-langneg = "0.13"
+icu_calendar = "2.4"
+icu_datetime = { version = "2.4", default-features = false, features = ["compiled_data"] }
+icu_decimal = { version = "2.4", default-features = false, features = ["compiled_data", "ryu"] }
+icu_locale = "2.4"
+sys-locale = "0.3"
+unic-langid = "0.9"
+writeable = "0.6"
 arboard = { version = "3.7", default-features = false, features = ["image-data", "wayland-data-control"] }
 bytemuck = { version = "1", features = ["derive"] }
 fontique = { version = "0.14", default-features = false, features = ["std", "system", "fontconfig-dlopen"] }
@@ -42,6 +51,7 @@ spes-gpu = { version = "0.1.0", path = "crates/spes-gpu" }
 spes-image = { version = "0.1.0", path = "crates/spes-image" }
 spes-input = { version = "0.1.0", path = "crates/spes-input" }
 spes-layout = { version = "0.1.0", path = "crates/spes-layout" }
+spes-locale = { version = "0.1.0", path = "crates/spes-locale" }
 spes-paint = { version = "0.1.0", path = "crates/spes-paint" }
 spes-platform = { version = "0.1.0", path = "crates/spes-platform" }
 spes-render = { version = "0.1.0", path = "crates/spes-render" }

@@ -1,10 +1,11 @@
-use super::{Ui, UiEvent, UiResources};
+﻿use super::{Ui, UiEvent, UiResources};
 use crate::input::{Key, KeyInput, KeyState, NamedKey};
 use spes_data::{Value, resolve_path};
 use spes_document::{Binding, NodeId, Role, SortDirection};
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Collection {
     TabList,
+    RadioGroup,
     List,
     Tree,
     Table,
@@ -273,6 +274,24 @@ impl Ui {
                 .parent()
                 .filter(|parent| self.document.node(*parent).role() == Role::TabList)
                 .map(|parent| (Collection::TabList, parent)),
+            Role::Radio => {
+                let mut current = self.document.node(id).parent();
+                while let Some(candidate) = current {
+                    if self.document.node(candidate).role() == Role::RadioGroup {
+                        return Some((Collection::RadioGroup, candidate));
+                    }
+                    current = self.document.node(candidate).parent();
+                }
+                self.document
+                    .node(id)
+                    .parent()
+                    .filter(|parent| {
+                        self.document.node(*parent).children().iter().any(|child| {
+                            *child != id && self.document.node(*child).role() == Role::Radio
+                        })
+                    })
+                    .map(|parent| (Collection::RadioGroup, parent))
+            }
             Role::ListItem => self
                 .document
                 .node(id)
@@ -295,19 +314,24 @@ impl Ui {
 
     fn list_items(&self, collection: Collection, container: NodeId) -> Vec<NodeId> {
         match collection {
-            Collection::TabList | Collection::List => {
-                let expected = if collection == Collection::TabList {
-                    Role::Tab
-                } else {
-                    Role::ListItem
+            Collection::TabList | Collection::List | Collection::RadioGroup => {
+                let expected = match collection {
+                    Collection::TabList => Role::Tab,
+                    Collection::RadioGroup => Role::Radio,
+                    _ => Role::ListItem,
                 };
-                self.document
-                    .node(container)
-                    .children()
-                    .iter()
-                    .copied()
+                let source = if collection == Collection::RadioGroup
+                    && self.document.node(container).role() == Role::RadioGroup
+                {
+                    self.document.subtree(container)
+                } else {
+                    self.document.node(container).children().to_vec()
+                };
+                source
+                    .into_iter()
                     .filter(|child| {
-                        self.document.node(*child).role() == expected
+                        (collection != Collection::RadioGroup || *child != container)
+                            && self.document.node(*child).role() == expected
                             && is_visible_enabled(self, *child)
                     })
                     .collect()
@@ -410,10 +434,37 @@ impl Ui {
         }
         match collection {
             Collection::TabList => self.tab_key_with(resources, &items, &input.key),
+            Collection::RadioGroup => self.radio_key_with(resources, &items, &input.key),
             Collection::List => self.list_key_with(resources, &items, &input.key),
             Collection::Tree => self.tree_key_with(resources, &items, &input.key),
             Collection::Table => self.table_key_with(resources, container, &items, &input.key),
         }
+    }
+
+    fn radio_key_with(
+        &mut self,
+        resources: &mut UiResources,
+        items: &[NodeId],
+        key: &Key,
+    ) -> Option<Option<UiEvent>> {
+        let focused = self.focused?;
+        let index = items.iter().position(|item| *item == focused)?;
+        let target_index = match key {
+            Key::Named(NamedKey::ArrowLeft | NamedKey::ArrowUp) => {
+                (index + items.len() - 1) % items.len()
+            }
+            Key::Named(NamedKey::ArrowRight | NamedKey::ArrowDown) => (index + 1) % items.len(),
+            Key::Named(NamedKey::Home) => 0,
+            Key::Named(NamedKey::End) => items.len() - 1,
+            _ => return None,
+        };
+        let target = items[target_index];
+        if target == focused {
+            return Some(None);
+        }
+        let event = self.focus_structural_item(resources, target);
+        self.toggle_checked_with(resources, target);
+        Some(event)
     }
 
     fn tab_key_with(

@@ -444,7 +444,9 @@ impl Ui {
             return;
         }
         let active = self.active_temporal_segment(id, role);
-        let accent = if self.color_scheme == ColorScheme::Dark {
+        let accent = if self.high_contrast {
+            Color::from_rgba8(0, 255, 255, 255)
+        } else if self.color_scheme == ColorScheme::Dark {
             Color::from_rgba8(96, 165, 250, 255)
         } else {
             Color::from_rgba8(37, 99, 235, 255)
