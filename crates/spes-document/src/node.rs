@@ -204,6 +204,8 @@ pub struct Node {
     list: Option<ListSpec>,
     on_click: Option<String>,
     on_drop: Option<String>,
+    on_reorder: Option<String>,
+    reorderable: bool,
     keymap: HashMap<KeyChord, String>,
     window_action: WindowAction,
     drop_target: bool,
@@ -256,6 +258,8 @@ impl Node {
             list: None,
             on_click: None,
             on_drop: None,
+            on_reorder: None,
+            reorderable: false,
             keymap: HashMap::new(),
             window_action: WindowAction::None,
             drop_target: false,
@@ -506,6 +510,16 @@ impl Node {
         self
     }
 
+    pub(crate) fn with_on_reorder(mut self, action: Option<String>) -> Self {
+        self.on_reorder = action;
+        self
+    }
+
+    pub(crate) fn with_reorderable(mut self, reorderable: bool) -> Self {
+        self.reorderable = reorderable;
+        self
+    }
+
     pub(crate) fn with_window_action(mut self, action: WindowAction) -> Self {
         self.window_action = action;
         self
@@ -731,6 +745,14 @@ impl Node {
         self.on_drop.as_deref()
     }
 
+    pub fn on_reorder(&self) -> Option<&str> {
+        self.on_reorder.as_deref()
+    }
+
+    pub fn reorderable(&self) -> bool {
+        self.reorderable
+    }
+
     pub fn window_action(&self) -> WindowAction {
         self.window_action
     }
@@ -923,6 +945,11 @@ impl Node {
             });
         }
         let text = (!self.text.is_empty()).then_some(text);
+        let role = self.role();
+        assert!(
+            !role.is_password() || document.is_none(),
+            "a password input binds plain text"
+        );
         let label = self
             .label
             .as_ref()
@@ -939,7 +966,6 @@ impl Node {
             .tooltip
             .as_ref()
             .map(|template| template.resolve_scoped(store, scope));
-        let role = self.role();
         let numeric = role
             .is_range()
             .then(|| self.resolve_numeric(role, store, scope));

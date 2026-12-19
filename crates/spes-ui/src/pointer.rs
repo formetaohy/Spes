@@ -557,6 +557,13 @@ impl Ui {
                 events.push(value_event);
             }
         }
+        if !is_touch
+            && let Some(hit) = hit
+            && !editor_used
+            && !self.is_slider_writable(hit)
+        {
+            self.begin_reorder_candidate(event.pointer, event.position, hit);
+        }
         if (old_focused != next_focus || cancelled) && !editor_used {
             self.refresh_editor_scene(resources);
         }
@@ -606,6 +613,24 @@ impl Ui {
             let target = self.drag_scrollbar(resources, drag, event.position);
             events.push(UiEvent::Pointer { event, target });
             return PointerOutcome { target, events };
+        }
+
+        if event.kind != PointerKind::Touch
+            && let Some((active, list)) = self.reorder.as_ref().and_then(|state| {
+                (state.pointer == event.pointer).then_some((state.active, state.list))
+            })
+        {
+            let advanced = self.advance_reorder_with(resources, event.pointer, event.position);
+            if active || advanced {
+                events.push(UiEvent::Pointer {
+                    event,
+                    target: Some(list),
+                });
+                return PointerOutcome {
+                    target: Some(list),
+                    events,
+                };
+            }
         }
 
         if event.kind != PointerKind::Touch {
@@ -714,6 +739,51 @@ impl Ui {
         cancelled: bool,
     ) -> PointerOutcome {
         let is_touch = event.kind == PointerKind::Touch;
+        if !is_touch
+            && self
+                .reorder
+                .as_ref()
+                .is_some_and(|state| state.pointer == event.pointer && state.active)
+        {
+            let list = self
+                .reorder
+                .as_ref()
+                .expect("a reorder drag is active")
+                .list;
+            let old_hovered = self
+                .pointers
+                .get(&event.pointer)
+                .and_then(|state| state.hovered);
+            let old_down = self
+                .pointers
+                .get(&event.pointer)
+                .and_then(|state| state.down);
+            let hit = self.hit_test_current(event.position);
+            if let Some(state) = self.pointers.get_mut(&event.pointer) {
+                state.active = false;
+                state.position = event.position;
+                state.down = None;
+                state.scrollbar = None;
+                state.touch_scroll = None;
+                state.hovered = hit;
+            }
+            self.apply_state_change(resources, &[old_hovered, hit, old_down]);
+            self.finish_reorder_with(resources, event.pointer, event.position, cancelled);
+            return PointerOutcome {
+                target: Some(list),
+                events: vec![UiEvent::Pointer {
+                    event,
+                    target: Some(list),
+                }],
+            };
+        }
+        if self
+            .reorder
+            .as_ref()
+            .is_some_and(|state| state.pointer == event.pointer)
+        {
+            self.reorder = None;
+        }
         let Some(state) = self.pointers.get(&event.pointer) else {
             return PointerOutcome {
                 target: None,

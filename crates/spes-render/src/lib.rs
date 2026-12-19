@@ -3475,6 +3475,61 @@ mod tests {
     }
 
     #[test]
+    fn renders_per_edge_border_widths_and_colors() {
+        let source = r##"
+            [ui]
+            width = 120
+            height = 80
+            background = "#000000"
+
+            [[ui.children]]
+            name = "box"
+            position = "absolute"
+            left = 20
+            top = 10
+            width = 60
+            height = 44
+            background = "#808080"
+            border_width = { top = 8, right = 6, bottom = 4, left = 2 }
+            border_color = ["#ff0000", "#00ff00", "#0000ff", "#ffffff"]
+            "##;
+        for backend in Backend::ALL {
+            let Some(gpu) = open_backend(backend) else {
+                continue;
+            };
+            let mut ui = Ui::from_toml(source, Size::new(120.0, 80.0));
+            let pixels = render_ui(&mut ui, &gpu, 120, 80);
+            let top = pixel(&pixels, 120, 50, 12);
+            let right = pixel(&pixels, 120, 77, 32);
+            let bottom = pixel(&pixels, 120, 50, 51);
+            let left = pixel(&pixels, 120, 21, 32);
+            let center = pixel(&pixels, 120, 50, 32);
+            assert!(
+                top[0] > 200 && top[1] < 40 && top[2] < 40,
+                "top border on {backend:?}: {top:?}"
+            );
+            assert!(
+                right[1] > 200 && right[0] < 40 && right[2] < 40,
+                "right border on {backend:?}: {right:?}"
+            );
+            assert!(
+                bottom[2] > 200 && bottom[0] < 40 && bottom[1] < 40,
+                "bottom border on {backend:?}: {bottom:?}"
+            );
+            assert!(
+                left[0] > 200 && left[1] > 200 && left[2] > 200,
+                "left border on {backend:?}: {left:?}"
+            );
+            assert!(
+                (100..=160).contains(&center[0])
+                    && (100..=160).contains(&center[1])
+                    && (100..=160).contains(&center[2]),
+                "center fill on {backend:?}: {center:?}"
+            );
+        }
+    }
+
+    #[test]
     fn renders_group_opacity_blur_backdrop_and_blend_modes() {
         let source = r##"
             [ui]

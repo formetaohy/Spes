@@ -367,7 +367,7 @@ fn build_panel(
         height: Dimension::Length(height),
         background: Background::Solid(palette.surface),
         border_width: Edges::all(1.0),
-        border_color: palette.border,
+        border_color: spes_document::BorderColors::all(palette.border),
         radius: Corners::all(8.0),
         shadows: vec![BoxShadow {
             x: 0.0,

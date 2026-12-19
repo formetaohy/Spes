@@ -1,11 +1,35 @@
-use super::{ChangeOutcome, Ui, UiResources};
-use spes_data::{Path, Scope, resolve_path, resolve_value};
-use spes_document::{Direction, NodeId};
-use spes_geometry::{Edges, Point, Rect};
+use super::{ChangeOutcome, Ui, UiEvent, UiResources};
+use crate::input::{Key, KeyInput, KeyState, NamedKey, PointerId};
+use spes_color::Color;
+use spes_data::{Path, Scope, Value, resolve_path, resolve_value};
+use spes_document::{
+    Background, Dimension, Direction, Display, Insets, Node, NodeId, Position, Style,
+};
+use spes_geometry::{Corners, Edges, Point, Rect};
 use std::collections::{BTreeMap, HashMap, HashSet};
 
 const DEFAULT_ITEM_EXTENT: f32 = 32.0;
 const RECYCLE_LIMIT: usize = 16;
+const REORDER_Z_INDEX: i32 = 70_000;
+const REORDER_SLOP: f32 = 4.0;
+const REORDER_LINE: f32 = 2.0;
+
+pub(crate) struct ReorderDrag {
+    pub pointer: PointerId,
+    pub list: NodeId,
+    pub from: usize,
+    pub start: Point,
+    pub active: bool,
+    pub target: Option<usize>,
+    pub indicator: Option<NodeId>,
+    pub indicator_rect: Option<Rect>,
+}
+
+#[derive(Clone, Copy)]
+struct ReorderPlacement {
+    target: usize,
+    indicator: Rect,
+}
 
 #[derive(Clone, Debug)]
 struct ListAnchor {
@@ -879,6 +903,428 @@ impl Ui {
         true
     }
 
+    fn list_data_path(&self, list: NodeId) -> Path {
+        assert!(
+            self.document.contains(list),
+            "list node {list:?} belongs to the document"
+        );
+        let source = self
+            .document
+            .node(list)
+            .list_source()
+            .cloned()
+            .unwrap_or_else(|| panic!("node {list:?} is a list container"));
+        let scope = self.document.node(list).scope().cloned();
+        resolve_path(&source, scope.as_ref())
+    }
+
+    fn list_item_count(&self, list: NodeId) -> usize {
+        let source = self.list_data_path(list);
+        self.store.expect(&source).as_list().len()
+    }
+
+    pub(crate) fn reorder_candidate_at(&self, hit: NodeId) -> Option<(NodeId, usize)> {
+        let mut current = Some(hit);
+        while let Some(id) = current {
+            if self.is_editable(id)
+                || self.is_slider_writable(id)
+                || self.document.node(id).drag_source().is_some()
+            {
+                return None;
+            }
+            let parent = self.document.node(id).parent()?;
+            if let Some(list) = self.document.node(parent).parent()
+                && let Some(content) = self.document.list_content(list)
+                && content == parent
+            {
+                if !self.document.node(list).reorderable() {
+                    return None;
+                }
+                let resolved = self.resolved.get(&list)?;
+                if !resolved.visible || resolved.disabled || resolved.style.display == Display::None
+                {
+                    return None;
+                }
+                let index = self.document.node(id).scope()?.index();
+                return Some((list, index));
+            }
+            current = self.document.node(id).parent();
+        }
+        None
+    }
+
+    pub(crate) fn begin_reorder_candidate(
+        &mut self,
+        pointer: PointerId,
+        position: Point,
+        hit: NodeId,
+    ) -> bool {
+        if self.reorder.is_some() {
+            return false;
+        }
+        let Some((list, from)) = self.reorder_candidate_at(hit) else {
+            return false;
+        };
+        let count = self.list_item_count(list);
+        if count < 2 || from >= count {
+            return false;
+        }
+        self.reorder = Some(ReorderDrag {
+            pointer,
+            list,
+            from,
+            start: position,
+            active: false,
+            target: None,
+            indicator: None,
+            indicator_rect: None,
+        });
+        true
+    }
+
+    pub(crate) fn advance_reorder_with(
+        &mut self,
+        resources: &mut UiResources,
+        pointer: PointerId,
+        position: Point,
+    ) -> bool {
+        let Some(state) = self.reorder.as_ref() else {
+            return false;
+        };
+        if state.pointer != pointer {
+            return false;
+        }
+        let start = state.start;
+        if !state.active && (position.x - start.x).hypot(position.y - start.y) <= REORDER_SLOP {
+            return false;
+        }
+        let list = state.list;
+        let from = state.from;
+        let placement = self.reorder_placement(list, from, position);
+        let color = self
+            .resolved
+            .get(&list)
+            .map_or(Color::from_rgba8(59, 130, 246, 255), |resolved| {
+                resolved.style.focus_ring_color
+            });
+        let existing = self.reorder.as_ref().and_then(|state| state.indicator);
+        let previous_rect = self.reorder.as_ref().and_then(|state| state.indicator_rect);
+        let mut created = None;
+        let mut changed = false;
+        if let Some(placement) = placement
+            && (previous_rect != Some(placement.indicator)
+                || existing.is_none_or(|id| !self.document.contains(id)))
+        {
+            let style = reorder_indicator_style(placement.indicator, color);
+            if let Some(id) = existing.filter(|id| self.document.contains(*id)) {
+                self.document.set_style(id, style);
+            } else {
+                created = Some(self.document.add_node(
+                    self.document.root(),
+                    Node::new_container(None).with_style(style),
+                ));
+            }
+            changed = true;
+        }
+        if let Some(state) = self.reorder.as_mut() {
+            state.active = true;
+            if let Some(id) = created {
+                state.indicator = Some(id);
+            }
+            if let Some(placement) = placement {
+                state.target = Some(placement.target);
+                state.indicator_rect = Some(placement.indicator);
+            }
+        }
+        if changed {
+            self.update_with(resources);
+        }
+        true
+    }
+
+    fn reorder_placement(
+        &self,
+        list: NodeId,
+        from: usize,
+        point: Point,
+    ) -> Option<ReorderPlacement> {
+        let resolved = self.resolved.get(&list)?;
+        let rect = *self.layout.rect(list)?;
+        let transform = self.layout.transform(list);
+        let local = transform.inverse().apply(point);
+        let view = self.lists.get(&list)?;
+        let count = view.keys.len();
+        if count == 0 {
+            return None;
+        }
+        let inner = rect
+            .inset(resolved.style.border_width)
+            .inset(resolved.style.padding);
+        let target;
+        let indicator_local;
+        if let Some(columns) = self.document.node(list).list_columns() {
+            let mut best: Option<(usize, f32, Rect)> = None;
+            for (&index, &root) in &view.slots {
+                let Some(slot) = self.layout.rect(root).copied() else {
+                    continue;
+                };
+                if slot.contains(local) {
+                    best = Some((index, 0.0, slot));
+                    break;
+                }
+                let center = Point::new(
+                    slot.origin.x + slot.size.width * 0.5,
+                    slot.origin.y + slot.size.height * 0.5,
+                );
+                let distance = (center.x - local.x).powi(2) + (center.y - local.y).powi(2);
+                if best.is_none_or(|(_, best_distance, _)| distance < best_distance) {
+                    best = Some((index, distance, slot));
+                }
+            }
+            let (index, _, slot) = best?;
+            let _ = columns;
+            target = index.min(count - 1);
+            indicator_local = Rect::new(
+                slot.origin.x - 1.0,
+                slot.origin.y - 1.0,
+                slot.size.width + 2.0,
+                slot.size.height + 2.0,
+            );
+        } else {
+            let vertical = resolved.style.direction == Direction::Column;
+            let mut boundary = None;
+            for (&index, &root) in &view.slots {
+                let Some(slot) = self.layout.rect(root).copied() else {
+                    continue;
+                };
+                let center = if vertical {
+                    slot.origin.y + slot.size.height * 0.5
+                } else {
+                    slot.origin.x + slot.size.width * 0.5
+                };
+                let pointer_main = if vertical { local.y } else { local.x };
+                if pointer_main < center {
+                    boundary = Some(index);
+                    break;
+                }
+            }
+            let boundary = boundary
+                .unwrap_or_else(|| view.slots.keys().next_back().map_or(0, |index| index + 1))
+                .min(count);
+            target = if from < boundary {
+                boundary.saturating_sub(1)
+            } else {
+                boundary
+            }
+            .min(count - 1);
+            let offset = self.layout.scroll_offset(list);
+            if vertical {
+                let y = if let Some(slot) = view
+                    .slots
+                    .get(&boundary)
+                    .and_then(|root| self.layout.rect(*root))
+                {
+                    slot.origin.y
+                } else if boundary > 0
+                    && let Some(slot) = view
+                        .slots
+                        .get(&(boundary - 1))
+                        .and_then(|root| self.layout.rect(*root))
+                {
+                    slot.bottom()
+                } else {
+                    inner.origin.y - offset.y
+                };
+                indicator_local = Rect::new(
+                    inner.origin.x,
+                    y - REORDER_LINE * 0.5,
+                    inner.size.width.max(REORDER_LINE),
+                    REORDER_LINE,
+                );
+            } else {
+                let x = if let Some(slot) = view
+                    .slots
+                    .get(&boundary)
+                    .and_then(|root| self.layout.rect(*root))
+                {
+                    slot.origin.x
+                } else if boundary > 0
+                    && let Some(slot) = view
+                        .slots
+                        .get(&(boundary - 1))
+                        .and_then(|root| self.layout.rect(*root))
+                {
+                    slot.right()
+                } else {
+                    inner.origin.x - offset.x
+                };
+                indicator_local = Rect::new(
+                    x - REORDER_LINE * 0.5,
+                    inner.origin.y,
+                    REORDER_LINE,
+                    inner.size.height.max(REORDER_LINE),
+                );
+            }
+        }
+        Some(ReorderPlacement {
+            target,
+            indicator: transform.bounds(indicator_local),
+        })
+    }
+
+    pub(crate) fn reorder_list_item_with(
+        &mut self,
+        resources: &mut UiResources,
+        list: NodeId,
+        from: usize,
+        to: usize,
+    ) -> bool {
+        let path = self.list_data_path(list);
+        let count = self.store.expect(&path).as_list().len();
+        assert!(
+            from < count,
+            "reorder source index {from} lies within the list length {count}"
+        );
+        assert!(
+            to < count,
+            "reorder destination index {to} lies within the list length {count}"
+        );
+        if from == to {
+            return false;
+        }
+        self.finish_edit_session();
+        self.store.begin_transaction("Reorder");
+        let changed = self.store.modify(&path, |slot| {
+            let Value::List(items) = slot else {
+                panic!("reorder expects a list at {path}, found {slot:?}");
+            };
+            let item = items.remove(from);
+            items.insert(to, item);
+        });
+        if changed {
+            self.events.push(UiEvent::Reorder {
+                node: list,
+                from,
+                to,
+            });
+            self.update_with(resources);
+            if let Some(action) = self.document.node(list).on_reorder().map(str::to_string) {
+                self.invoke_action_with(resources, &action, Some(list));
+            }
+        }
+        self.store.commit_transaction();
+        changed
+    }
+
+    pub fn move_list_item(&mut self, list: NodeId, from: usize, to: usize) -> bool {
+        self.with_resources(|ui, resources| ui.reorder_list_item_with(resources, list, from, to))
+    }
+
+    pub(crate) fn reorder_key_with(
+        &mut self,
+        resources: &mut UiResources,
+        input: &KeyInput,
+    ) -> bool {
+        if input.state != KeyState::Pressed
+            || !input.modifiers.alt
+            || input.modifiers.control
+            || input.modifiers.super_key
+        {
+            return false;
+        }
+        let Some(focused) = self.focused else {
+            return false;
+        };
+        let Some((list, from)) = self.reorder_candidate_at(focused) else {
+            return false;
+        };
+        let count = self.list_item_count(list);
+        let columns = self.document.node(list).list_columns();
+        let direction = self
+            .resolved
+            .get(&list)
+            .map_or(Direction::Column, |resolved| resolved.style.direction);
+        let to = match (&input.key, columns, direction) {
+            (Key::Named(NamedKey::ArrowUp), Some(columns), _) => from.checked_sub(columns),
+            (Key::Named(NamedKey::ArrowDown), Some(columns), _) => {
+                let next = from + columns;
+                (next < count).then_some(next)
+            }
+            (Key::Named(NamedKey::ArrowLeft), Some(columns), _) => {
+                (from % columns > 0).then(|| from - 1)
+            }
+            (Key::Named(NamedKey::ArrowRight), Some(columns), _) => {
+                (from % columns + 1 < columns && from + 1 < count).then(|| from + 1)
+            }
+            (Key::Named(NamedKey::ArrowUp), None, Direction::Column) => from.checked_sub(1),
+            (Key::Named(NamedKey::ArrowDown), None, Direction::Column) => {
+                let next = from + 1;
+                (next < count).then_some(next)
+            }
+            (Key::Named(NamedKey::ArrowLeft), None, Direction::Row) => from.checked_sub(1),
+            (Key::Named(NamedKey::ArrowRight), None, Direction::Row) => {
+                let next = from + 1;
+                (next < count).then_some(next)
+            }
+            _ => None,
+        };
+        let Some(to) = to else {
+            return false;
+        };
+        self.reorder_list_item_with(resources, list, from, to);
+        true
+    }
+
+    pub(crate) fn finish_reorder_with(
+        &mut self,
+        resources: &mut UiResources,
+        pointer: PointerId,
+        position: Point,
+        cancelled: bool,
+    ) -> bool {
+        let Some(state) = self.reorder.take() else {
+            return false;
+        };
+        if state.pointer != pointer {
+            self.reorder = Some(state);
+            return false;
+        }
+        if !state.active {
+            return false;
+        }
+        let list = state.list;
+        let from = state.from;
+        let mut removed = false;
+        if let Some(id) = state.indicator
+            && self.document.contains(id)
+        {
+            self.document.remove_node(id);
+            removed = true;
+        }
+        let target = if cancelled {
+            None
+        } else {
+            self.reorder_placement(list, from, position)
+                .map(|placement| placement.target)
+        };
+        let moved = target
+            .is_some_and(|to| to != from && self.reorder_list_item_with(resources, list, from, to));
+        if !moved && removed {
+            self.update_with(resources);
+        }
+        true
+    }
+
+    pub(crate) fn cancel_reorder_with(&mut self, resources: &mut UiResources) {
+        if let Some(state) = self.reorder.take()
+            && let Some(id) = state.indicator
+            && self.document.contains(id)
+        {
+            self.document.remove_node(id);
+            self.update_with(resources);
+        }
+    }
+
     fn item_keys(
         &self,
         source: &Path,
@@ -982,5 +1428,24 @@ fn set_main_offset(offset: &mut Point, direction: Direction, value: f32) {
     match direction {
         Direction::Column => offset.y = value,
         Direction::Row => offset.x = value,
+    }
+}
+
+fn reorder_indicator_style(rect: Rect, color: Color) -> Style {
+    Style {
+        display: Display::Flex,
+        position: Position::Fixed,
+        z_index: Some(REORDER_Z_INDEX),
+        inset: Insets {
+            left: Dimension::Length(rect.origin.x),
+            top: Dimension::Length(rect.origin.y),
+            ..Insets::default()
+        },
+        width: Dimension::Length(rect.size.width.max(1.0)),
+        height: Dimension::Length(rect.size.height.max(1.0)),
+        background: Background::Solid(color),
+        radius: Corners::all(1.0),
+        pointer: false,
+        ..Style::default()
     }
 }

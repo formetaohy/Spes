@@ -368,6 +368,7 @@ pub enum Role {
     TextInput,
     MultilineTextInput,
     SearchInput,
+    PasswordInput,
     List,
     ListItem,
     Checkbox,
@@ -404,8 +405,12 @@ impl Role {
     pub fn is_text_input(self) -> bool {
         matches!(
             self,
-            Self::TextInput | Self::MultilineTextInput | Self::SearchInput
+            Self::TextInput | Self::MultilineTextInput | Self::SearchInput | Self::PasswordInput
         )
+    }
+
+    pub fn is_password(self) -> bool {
+        self == Self::PasswordInput
     }
 
     pub fn is_toggle(self) -> bool {
@@ -865,6 +870,41 @@ impl Default for Insets {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct BorderColors {
+    pub top: Color,
+    pub right: Color,
+    pub bottom: Color,
+    pub left: Color,
+}
+
+impl BorderColors {
+    pub const fn all(color: Color) -> Self {
+        Self {
+            top: color,
+            right: color,
+            bottom: color,
+            left: color,
+        }
+    }
+
+    pub fn lerp(self, other: Self, t: f32) -> Self {
+        let t = t.clamp(0.0, 1.0);
+        Self {
+            top: self.top.lerp(other.top, t),
+            right: self.right.lerp(other.right, t),
+            bottom: self.bottom.lerp(other.bottom, t),
+            left: self.left.lerp(other.left, t),
+        }
+    }
+}
+
+impl From<Color> for BorderColors {
+    fn from(color: Color) -> Self {
+        Self::all(color)
+    }
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct Style {
     pub display: Display,
@@ -919,7 +959,7 @@ pub struct Style {
     pub background: Background,
     pub shadows: Vec<BoxShadow>,
     pub radius: Corners,
-    pub border_color: Color,
+    pub border_color: BorderColors,
     pub scrollbar_color: Color,
     pub text: TextStyle,
     pub opacity: f32,
@@ -1002,7 +1042,7 @@ impl Default for Style {
             background: Background::None,
             shadows: Vec::new(),
             radius: Corners::ZERO,
-            border_color: Color::BLACK,
+            border_color: BorderColors::all(Color::BLACK),
             scrollbar_color: Color::from_rgba8(128, 128, 128, 140),
             text: TextStyle::default(),
             opacity: 1.0,
@@ -1052,7 +1092,7 @@ pub struct StylePatch {
     pub padding: Option<Edges>,
     pub margin: Option<Edges>,
     pub border_width: Option<Edges>,
-    pub border_color: Option<Color>,
+    pub border_color: Option<BorderColors>,
     pub scrollbar_color: Option<Color>,
     pub flex_grow: Option<f32>,
     pub flex_shrink: Option<f32>,
@@ -1565,7 +1605,7 @@ pub struct StateStyles {
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct VisualStylePatch {
     pub background: Option<Background>,
-    pub border_color: Option<Color>,
+    pub border_color: Option<BorderColors>,
     pub radius: Option<Corners>,
     pub text_color: Option<Color>,
     pub opacity: Option<f32>,
@@ -1760,7 +1800,7 @@ impl VisualStylePatch {
 #[derive(Clone, Debug, PartialEq)]
 pub struct VisualStyle {
     pub background: Background,
-    pub border_color: Color,
+    pub border_color: BorderColors,
     pub radius: Corners,
     pub text_color: Color,
     pub opacity: f32,

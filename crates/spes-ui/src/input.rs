@@ -94,6 +94,11 @@ pub enum UiEvent {
     PopoverDismissed {
         node: NodeId,
     },
+    Reorder {
+        node: NodeId,
+        from: usize,
+        to: usize,
+    },
     Undo {
         label: String,
     },

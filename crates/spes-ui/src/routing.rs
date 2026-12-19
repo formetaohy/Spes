@@ -233,6 +233,12 @@ impl Ui {
             return None;
         }
         if input.state == KeyState::Pressed
+            && input.modifiers.alt
+            && self.reorder_key_with(resources, &input)
+        {
+            return None;
+        }
+        if input.state == KeyState::Pressed
             && !input.repeat
             && input.modifiers.command()
             && !input.modifiers.alt
@@ -476,7 +482,9 @@ impl Ui {
                                 return EditableOutcome::Consumed(None);
                             }
                             'b' | 'i' | 'u' => {
-                                self.toggle_selection_style(resources, id, shortcut);
+                                if !self.document.node(id).role().is_password() {
+                                    self.toggle_selection_style(resources, id, shortcut);
+                                }
                                 return EditableOutcome::Consumed(None);
                             }
                             'z' => {

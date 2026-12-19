@@ -3,6 +3,41 @@ use parley::editing::{Cursor, Selection};
 use parley::{Affinity, Layout};
 use spes_geometry::{Rect, Size};
 use std::ops::Range;
+use unicode_segmentation::UnicodeSegmentation;
+
+const MASK_CHARACTER: &str = crate::MASK_CHARACTER;
+
+struct MaskMap {
+    display: String,
+    boundaries: Vec<usize>,
+}
+
+impl MaskMap {
+    fn new(content: &str) -> Self {
+        let mut boundaries: Vec<usize> = content
+            .grapheme_indices(true)
+            .map(|(offset, _)| offset)
+            .collect();
+        boundaries.push(content.len());
+        Self {
+            display: crate::mask_text(content),
+            boundaries,
+        }
+    }
+
+    fn to_display(&self, offset: usize) -> usize {
+        let cluster = self
+            .boundaries
+            .partition_point(|boundary| *boundary <= offset);
+        let cluster = cluster.saturating_sub(1).min(self.boundaries.len() - 1);
+        cluster * MASK_CHARACTER.len()
+    }
+
+    fn to_real(&self, display_offset: usize) -> usize {
+        let cluster = (display_offset / MASK_CHARACTER.len()).min(self.boundaries.len() - 1);
+        self.boundaries[cluster]
+    }
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum EditorMotion {
@@ -60,6 +95,7 @@ pub struct TextEditor {
     focus: usize,
     focus_affinity: Affinity,
     preedit: Option<Range<usize>>,
+    masked: bool,
     revision: u64,
     undo: Vec<EditorSnapshot>,
     redo: Vec<EditorSnapshot>,
@@ -88,6 +124,7 @@ impl TextEditor {
             focus: end,
             focus_affinity: Affinity::Downstream,
             preedit: None,
+            masked: false,
             revision: 1,
             undo: Vec::new(),
             redo: Vec::new(),
@@ -114,6 +151,7 @@ impl TextEditor {
             focus: 0,
             focus_affinity: Affinity::Downstream,
             preedit: None,
+            masked: false,
             revision: 1,
             undo: Vec::new(),
             redo: Vec::new(),
@@ -206,6 +244,24 @@ impl TextEditor {
 
     pub fn has_preedit(&self) -> bool {
         self.preedit.is_some()
+    }
+
+    pub fn masked(&self) -> bool {
+        self.masked
+    }
+
+    pub fn set_masked(&mut self, masked: bool) -> bool {
+        if self.masked == masked {
+            return false;
+        }
+        self.masked = masked;
+        self.layout_dirty = true;
+        self.touch();
+        true
+    }
+
+    fn mask_map(&self) -> Option<MaskMap> {
+        self.masked.then(|| MaskMap::new(&self.content))
     }
 
     pub fn has_selection(&self) -> bool {
@@ -473,20 +529,29 @@ impl TextEditor {
             return false;
         }
         self.ensure_layout(engine);
-        let previous = {
+        let map = self.mask_map();
+        let focus_display = map
+            .as_ref()
+            .map_or(self.focus, |mask| mask.to_display(self.focus));
+        let (previous_index, previous_affinity) = {
             let layout = self.layout.as_ref().expect("the editor layout exists");
-            Cursor::from_byte_index(layout, self.focus, self.focus_affinity).previous_visual(layout)
+            let previous = Cursor::from_byte_index(layout, focus_display, self.focus_affinity)
+                .previous_visual(layout);
+            (previous.index(), previous.affinity())
         };
-        if previous.index() == self.focus {
+        let previous_index = map
+            .as_ref()
+            .map_or(previous_index, |mask| mask.to_real(previous_index));
+        if previous_index == self.focus {
             return false;
         }
         self.preedit = None;
         self.record();
-        self.replace(previous.index(), self.focus, "");
-        self.anchor = previous.index();
-        self.anchor_affinity = previous.affinity();
-        self.focus = previous.index();
-        self.focus_affinity = previous.affinity();
+        self.replace(previous_index, self.focus, "");
+        self.anchor = previous_index;
+        self.anchor_affinity = previous_affinity;
+        self.focus = previous_index;
+        self.focus_affinity = previous_affinity;
         self.touch();
         true
     }
@@ -507,16 +572,25 @@ impl TextEditor {
             return false;
         }
         self.ensure_layout(engine);
-        let next = {
+        let map = self.mask_map();
+        let focus_display = map
+            .as_ref()
+            .map_or(self.focus, |mask| mask.to_display(self.focus));
+        let next_index = {
             let layout = self.layout.as_ref().expect("the editor layout exists");
-            Cursor::from_byte_index(layout, self.focus, self.focus_affinity).next_visual(layout)
+            Cursor::from_byte_index(layout, focus_display, self.focus_affinity)
+                .next_visual(layout)
+                .index()
         };
-        if next.index() == self.focus {
+        let next_index = map
+            .as_ref()
+            .map_or(next_index, |mask| mask.to_real(next_index));
+        if next_index == self.focus {
             return false;
         }
         self.preedit = None;
         self.record();
-        self.replace(self.focus, next.index(), "");
+        self.replace(self.focus, next_index, "");
         self.anchor = self.focus;
         self.anchor_affinity = Affinity::Downstream;
         self.focus_affinity = Affinity::Downstream;
@@ -540,20 +614,28 @@ impl TextEditor {
             return false;
         }
         self.ensure_layout(engine);
-        let previous = {
+        let map = self.mask_map();
+        let focus_display = map
+            .as_ref()
+            .map_or(self.focus, |mask| mask.to_display(self.focus));
+        let previous_index = {
             let layout = self.layout.as_ref().expect("the editor layout exists");
-            Cursor::from_byte_index(layout, self.focus, self.focus_affinity)
+            Cursor::from_byte_index(layout, focus_display, self.focus_affinity)
                 .previous_visual_word(layout)
+                .index()
         };
-        if previous.index() == self.focus || previous.index() > self.focus {
+        let previous_index = map
+            .as_ref()
+            .map_or(previous_index, |mask| mask.to_real(previous_index));
+        if previous_index >= self.focus {
             return false;
         }
         self.preedit = None;
         self.record();
-        self.replace(previous.index(), self.focus, "");
-        self.anchor = previous.index();
+        self.replace(previous_index, self.focus, "");
+        self.anchor = previous_index;
         self.anchor_affinity = Affinity::Downstream;
-        self.focus = previous.index();
+        self.focus = previous_index;
         self.focus_affinity = Affinity::Downstream;
         self.touch();
         true
@@ -575,17 +657,25 @@ impl TextEditor {
             return false;
         }
         self.ensure_layout(engine);
-        let next = {
+        let map = self.mask_map();
+        let focus_display = map
+            .as_ref()
+            .map_or(self.focus, |mask| mask.to_display(self.focus));
+        let next_index = {
             let layout = self.layout.as_ref().expect("the editor layout exists");
-            Cursor::from_byte_index(layout, self.focus, self.focus_affinity)
+            Cursor::from_byte_index(layout, focus_display, self.focus_affinity)
                 .next_visual_word(layout)
+                .index()
         };
-        if next.index() == self.focus || next.index() < self.focus {
+        let next_index = map
+            .as_ref()
+            .map_or(next_index, |mask| mask.to_real(next_index));
+        if next_index <= self.focus {
             return false;
         }
         self.preedit = None;
         self.record();
-        self.replace(self.focus, next.index(), "");
+        self.replace(self.focus, next_index, "");
         self.anchor = self.focus;
         self.anchor_affinity = Affinity::Downstream;
         self.focus_affinity = Affinity::Downstream;
@@ -599,10 +689,20 @@ impl TextEditor {
 
     pub fn move_cursor(&mut self, engine: &mut TextEngine, motion: EditorMotion, extend: bool) {
         self.ensure_layout(engine);
+        let map = self.mask_map();
+        let display_len = map
+            .as_ref()
+            .map_or(self.content.len(), |mask| mask.display.len());
+        let anchor_display = map
+            .as_ref()
+            .map_or(self.anchor, |mask| mask.to_display(self.anchor));
+        let focus_display = map
+            .as_ref()
+            .map_or(self.focus, |mask| mask.to_display(self.focus));
         let layout = self.layout.as_ref().expect("the editor layout exists");
         let selection = Selection::new(
-            Cursor::from_byte_index(layout, self.anchor, self.anchor_affinity),
-            Cursor::from_byte_index(layout, self.focus, self.focus_affinity),
+            Cursor::from_byte_index(layout, anchor_display, self.anchor_affinity),
+            Cursor::from_byte_index(layout, focus_display, self.focus_affinity),
         );
         let next = match motion {
             EditorMotion::Left => selection.previous_visual(layout, extend),
@@ -622,8 +722,7 @@ impl TextEditor {
                 }
             }
             EditorMotion::BufferEnd => {
-                let cursor =
-                    Cursor::from_byte_index(layout, self.content.len(), Affinity::Downstream);
+                let cursor = Cursor::from_byte_index(layout, display_len, Affinity::Downstream);
                 if extend {
                     selection.extend(cursor)
                 } else {
@@ -631,10 +730,16 @@ impl TextEditor {
                 }
             }
         };
-        let anchor = next.anchor().index();
+        let anchor_display = next.anchor().index();
         let anchor_affinity = next.anchor().affinity();
-        let focus = next.focus().index();
+        let focus_display = next.focus().index();
         let focus_affinity = next.focus().affinity();
+        let anchor = map
+            .as_ref()
+            .map_or(anchor_display, |mask| mask.to_real(anchor_display));
+        let focus = map
+            .as_ref()
+            .map_or(focus_display, |mask| mask.to_real(focus_display));
         if anchor != self.anchor
             || focus != self.focus
             || anchor_affinity != self.anchor_affinity
@@ -651,11 +756,14 @@ impl TextEditor {
     pub fn click(&mut self, engine: &mut TextEngine, x: f32, y: f32, width: f32) {
         self.set_width(width);
         self.ensure_layout(engine);
+        let map = self.mask_map();
         let cursor = {
             let layout = self.layout.as_ref().expect("the editor layout exists");
             Cursor::from_point(layout, x, y)
         };
-        let index = cursor.index();
+        let index = map
+            .as_ref()
+            .map_or(cursor.index(), |mask| mask.to_real(cursor.index()));
         let affinity = cursor.affinity();
         if self.anchor != index
             || self.focus != index
@@ -673,11 +781,14 @@ impl TextEditor {
     pub fn drag(&mut self, engine: &mut TextEngine, x: f32, y: f32, width: f32) {
         self.set_width(width);
         self.ensure_layout(engine);
+        let map = self.mask_map();
         let cursor = {
             let layout = self.layout.as_ref().expect("the editor layout exists");
             Cursor::from_point(layout, x, y)
         };
-        let index = cursor.index();
+        let index = map
+            .as_ref()
+            .map_or(cursor.index(), |mask| mask.to_real(cursor.index()));
         let affinity = cursor.affinity();
         if self.focus != index || self.focus_affinity != affinity {
             self.focus = index;
@@ -689,30 +800,52 @@ impl TextEditor {
     pub fn select_word_at(&mut self, engine: &mut TextEngine, x: f32, y: f32, width: f32) {
         self.set_width(width);
         self.ensure_layout(engine);
+        let map = self.mask_map();
         let (anchor, focus) = {
             let layout = self.layout.as_ref().expect("the editor layout exists");
             let selection = Selection::word_from_point(layout, x, y);
             (selection.anchor(), selection.focus())
         };
+        let anchor = map
+            .as_ref()
+            .map_or((anchor.index(), anchor.affinity()), |mask| {
+                (mask.to_real(anchor.index()), anchor.affinity())
+            });
+        let focus = map
+            .as_ref()
+            .map_or((focus.index(), focus.affinity()), |mask| {
+                (mask.to_real(focus.index()), focus.affinity())
+            });
         self.set_selection_cursors(anchor, focus);
     }
 
     pub fn select_line_at(&mut self, engine: &mut TextEngine, x: f32, y: f32, width: f32) {
         self.set_width(width);
         self.ensure_layout(engine);
+        let map = self.mask_map();
         let (anchor, focus) = {
             let layout = self.layout.as_ref().expect("the editor layout exists");
             let selection = Selection::hard_line_from_point(layout, x, y);
             (selection.anchor(), selection.focus())
         };
+        let anchor = map
+            .as_ref()
+            .map_or((anchor.index(), anchor.affinity()), |mask| {
+                (mask.to_real(anchor.index()), anchor.affinity())
+            });
+        let focus = map
+            .as_ref()
+            .map_or((focus.index(), focus.affinity()), |mask| {
+                (mask.to_real(focus.index()), focus.affinity())
+            });
         self.set_selection_cursors(anchor, focus);
     }
 
-    fn set_selection_cursors(&mut self, anchor: Cursor, focus: Cursor) {
-        let anchor_index = anchor.index();
-        let anchor_affinity = anchor.affinity();
-        let focus_index = focus.index();
-        let focus_affinity = focus.affinity();
+    fn set_selection_cursors(
+        &mut self,
+        (anchor_index, anchor_affinity): (usize, Affinity),
+        (focus_index, focus_affinity): (usize, Affinity),
+    ) {
         if self.anchor != anchor_index
             || self.focus != focus_index
             || self.anchor_affinity != anchor_affinity
@@ -856,10 +989,17 @@ impl TextEditor {
             self.layout_dirty = true;
         }
         self.ensure_layout(engine);
+        let map = self.mask_map();
         let layout = self.layout.as_ref().expect("the editor layout exists");
         let shaped = convert_layout(layout);
-        let anchor = Cursor::from_byte_index(layout, self.anchor, self.anchor_affinity);
-        let focus = Cursor::from_byte_index(layout, self.focus, self.focus_affinity);
+        let anchor_display = map
+            .as_ref()
+            .map_or(self.anchor, |mask| mask.to_display(self.anchor));
+        let focus_display = map
+            .as_ref()
+            .map_or(self.focus, |mask| mask.to_display(self.focus));
+        let anchor = Cursor::from_byte_index(layout, anchor_display, self.anchor_affinity);
+        let focus = Cursor::from_byte_index(layout, focus_display, self.focus_affinity);
         let selection = Selection::new(anchor, focus);
         let mut selection_rects = Vec::new();
         selection.geometry_with(layout, |rect, _| {
@@ -867,9 +1007,15 @@ impl TextEditor {
         });
         let mut preedit_rects = Vec::new();
         if let Some(range) = self.preedit.clone() {
+            let start = map
+                .as_ref()
+                .map_or(range.start, |mask| mask.to_display(range.start));
+            let end = map
+                .as_ref()
+                .map_or(range.end, |mask| mask.to_display(range.end));
             let preedit = Selection::new(
-                Cursor::from_byte_index(layout, range.start, Affinity::Downstream),
-                Cursor::from_byte_index(layout, range.end, Affinity::Downstream),
+                Cursor::from_byte_index(layout, start, Affinity::Downstream),
+                Cursor::from_byte_index(layout, end, Affinity::Downstream),
             );
             preedit.geometry_with(layout, |rect, _| {
                 preedit_rects.push(rect_from_bbox(rect));
@@ -895,6 +1041,12 @@ impl TextEditor {
             return;
         }
         self.layout_dirty = false;
+        if self.masked {
+            let mask = MaskMap::new(&self.content);
+            let layout = engine.build_layout(&[(&mask.display, &self.format)], self.width);
+            self.layout = Some(layout);
+            return;
+        }
         let spans: Vec<(String, TextFormat)> = if self.content.is_empty() {
             vec![(String::new(), self.format.clone())]
         } else {
@@ -1146,6 +1298,40 @@ mod tests {
         assert_eq!(editor.content(), "a世界!d");
         editor.backspace(&mut engine);
         assert_eq!(editor.content(), "a世界d");
+    }
+
+    #[test]
+    fn masked_editor_shapes_bullets_and_edits_real_content() {
+        let mut engine = TextEngine::new();
+        let base = format(20.0);
+        let text = "a👨‍👩‍👧‍👦b";
+        let mut editor = TextEditor::new(&mut engine, text, &base, Some(220.0));
+        assert!(editor.set_masked(true));
+        assert!(!editor.set_masked(true));
+        let layout = editor.layout(&mut engine, text, &base, Some(220.0));
+        assert_eq!(layout.glyphs.len(), 3);
+        assert!(layout.size.width > 0.0);
+        editor.move_cursor(&mut engine, EditorMotion::Left, false);
+        assert_eq!(editor.selection_offsets().1, "a👨‍👩‍👧‍👦".len());
+        editor.move_cursor(&mut engine, EditorMotion::Left, false);
+        assert_eq!(editor.selection_offsets().1, 1);
+        assert!(editor.insert("x"));
+        assert_eq!(editor.content(), "ax👨‍👩‍👧‍👦b");
+        let layout = editor.layout(&mut engine, "ax👨‍👩‍👧‍👦b", &base, Some(220.0));
+        assert_eq!(layout.glyphs.len(), 4);
+        editor.select_all();
+        let layout = editor.layout(&mut engine, "ax👨‍👩‍👧‍👦b", &base, Some(220.0));
+        assert!(!layout.selection.is_empty());
+        editor.click(&mut engine, 1000.0, layout.size.height * 0.5, 220.0);
+        let end = editor.content().len();
+        assert_eq!(editor.selection_offsets(), (end, end));
+        editor.set_masked(false);
+        let layout = editor.layout(&mut engine, "ax👨‍👩‍👧‍👦b", &base, Some(220.0));
+        assert!(layout.glyphs.len() >= 4);
+        let mut wide = TextEditor::new(&mut engine, "Ada Lovelace", &base, Some(180.0));
+        assert!(wide.set_masked(true));
+        let layout = wide.layout(&mut engine, "Ada Lovelace", &base, Some(180.0));
+        assert_eq!(layout.glyphs.len(), 12);
     }
 
     fn layout_with(editor: &mut TextEditor, engine: &mut TextEngine, format: &TextFormat) {

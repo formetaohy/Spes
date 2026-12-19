@@ -319,8 +319,8 @@ impl KeyframeAnimation {
 }
 
 pub(crate) enum NodeAnimation {
-    Transition(VisualAnimation),
-    Keyframes(KeyframeAnimation),
+    Transition(Box<VisualAnimation>),
+    Keyframes(Box<KeyframeAnimation>),
 }
 
 impl NodeAnimation {

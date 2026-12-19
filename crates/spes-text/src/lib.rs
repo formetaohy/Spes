@@ -21,3 +21,10 @@ pub use rich::{
     RichLeafSpan, RichOutlineKind, RichOutlineNode, RichStaticText, RichTableContext,
     RichTextEditor, layout_rich_document, rich_semantic_text,
 };
+
+pub const MASK_CHARACTER: &str = "•";
+
+pub fn mask_text(content: &str) -> String {
+    use unicode_segmentation::UnicodeSegmentation;
+    MASK_CHARACTER.repeat(content.graphemes(true).count())
+}

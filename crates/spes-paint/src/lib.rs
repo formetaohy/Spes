@@ -29,16 +29,19 @@ pub struct Instance {
     pub clip: [f32; 4],
     pub radii: [f32; 4],
     pub color: [f32; 4],
-    pub border_color: [f32; 4],
+    pub border_top: [f32; 4],
+    pub border_right: [f32; 4],
+    pub border_bottom: [f32; 4],
+    pub border_left: [f32; 4],
     pub uv: [f32; 4],
     pub params: [f32; 4],
-    pub border_width: f32,
+    pub border_widths: [f32; 4],
     pub kind: u32,
     pub gradient: u32,
     pub flags: u32,
     pub clip_index: u32,
     pub page: u32,
-    pub pad: [u32; 2],
+    pub pad: [u32; 3],
     pub bounds: [f32; 4],
     pub transform: [f32; 4],
     pub translate: [f32; 4],
@@ -887,16 +890,19 @@ impl Assembler<'_> {
                             clip: [0.0; 4],
                             radii: radii.as_array(),
                             color: [0.0; 4],
-                            border_color: style.focus_ring_color.linear_array(),
+                            border_top: style.focus_ring_color.linear_array(),
+                            border_right: style.focus_ring_color.linear_array(),
+                            border_bottom: style.focus_ring_color.linear_array(),
+                            border_left: style.focus_ring_color.linear_array(),
                             uv: [0.0; 4],
                             params: [0.0; 4],
-                            border_width: width,
+                            border_widths: [width; 4],
                             kind: KIND_RECT,
                             gradient: 0,
                             flags: 0,
                             clip_index: 0,
                             page: 0,
-                            pad: [0; 2],
+                            pad: [0; 3],
                             bounds: [0.0; 4],
                             transform: [1.0, 0.0, 0.0, 1.0],
                             translate: [0.0; 4],
@@ -1226,6 +1232,13 @@ fn build_fragment(input: FragmentBuildInput<'_>) -> NodeFragment {
                 content_rect,
             });
         } else if let Some(content) = resolved.text.as_deref() {
+            let masked;
+            let (content, spans) = if document.node(node_id).role().is_password() {
+                masked = spes_text::mask_text(content);
+                (masked.as_str(), &[][..])
+            } else {
+                (content, resolved.spans.as_slice())
+            };
             let mut brush = Brush {
                 ops: &mut builder.inner,
                 text: builder.text,
@@ -1236,7 +1249,7 @@ fn build_fragment(input: FragmentBuildInput<'_>) -> NodeFragment {
             brush.text(TextDraw {
                 color: resolved.style.text.color,
                 content,
-                spans: &resolved.spans,
+                spans,
                 style,
                 content_rect,
             });
@@ -1317,16 +1330,19 @@ impl FragmentBuilder<'_> {
                 clip: [0.0; 4],
                 radii: style.radius.as_array(),
                 color,
-                border_color: style.border_color.linear_array(),
+                border_top: style.border_color.top.linear_array(),
+                border_right: style.border_color.right.linear_array(),
+                border_bottom: style.border_color.bottom.linear_array(),
+                border_left: style.border_color.left.linear_array(),
                 uv: [0.0; 4],
                 params: [0.0; 4],
-                border_width: border_width(style),
+                border_widths: border_widths(style),
                 kind: KIND_RECT,
                 gradient: 0,
                 flags: 0,
                 clip_index: 0,
                 page: 0,
-                pad: [0; 2],
+                pad: [0; 3],
                 bounds: [0.0; 4],
                 transform: [1.0, 0.0, 0.0, 1.0],
                 translate: [0.0; 4],
@@ -1371,16 +1387,19 @@ impl FragmentBuilder<'_> {
                 clip: [0.0; 4],
                 radii: radii.as_array(),
                 color: shadow.color.linear_array(),
-                border_color: [0.0; 4],
+                border_top: [0.0; 4],
+                border_right: [0.0; 4],
+                border_bottom: [0.0; 4],
+                border_left: [0.0; 4],
                 uv: [0.0; 4],
                 params: [shadow.blur, 0.0, 0.0, 0.0],
-                border_width: 0.0,
+                border_widths: [0.0; 4],
                 kind: KIND_SHADOW,
                 gradient: 0,
                 flags: 0,
                 clip_index: 0,
                 page: 0,
-                pad: [0; 2],
+                pad: [0; 3],
                 bounds: [0.0; 4],
                 transform: [1.0, 0.0, 0.0, 1.0],
                 translate: [0.0; 4],
@@ -1533,16 +1552,19 @@ impl FragmentBuilder<'_> {
                 clip: [0.0; 4],
                 radii: radii.as_array(),
                 color: [1.0; 4],
-                border_color: [0.0; 4],
+                border_top: [0.0; 4],
+                border_right: [0.0; 4],
+                border_bottom: [0.0; 4],
+                border_left: [0.0; 4],
                 uv,
                 params: [0.0; 4],
-                border_width: 0.0,
+                border_widths: [0.0; 4],
                 kind: KIND_IMAGE,
                 gradient: 0,
                 flags: 0,
                 clip_index: 0,
                 page: 0,
-                pad: [0; 2],
+                pad: [0; 3],
                 bounds: [0.0; 4],
                 transform: [1.0, 0.0, 0.0, 1.0],
                 translate: [0.0; 4],
@@ -1554,23 +1576,13 @@ impl FragmentBuilder<'_> {
     }
 }
 
-fn border_width(style: &Style) -> f32 {
-    let widths = [
+fn border_widths(style: &Style) -> [f32; 4] {
+    [
         style.border_width.top,
         style.border_width.right,
         style.border_width.bottom,
         style.border_width.left,
-    ];
-    let minimum = widths.iter().copied().fold(f32::INFINITY, f32::min);
-    let maximum = widths.iter().copied().fold(0.0_f32, f32::max);
-    if maximum == 0.0 {
-        return 0.0;
-    }
-    assert!(
-        (maximum - minimum).abs() < f32::EPSILON,
-        "per-edge border widths are not supported by the rounded rect shader"
-    );
-    maximum
+    ]
 }
 
 struct Brush<'a> {
@@ -1753,16 +1765,19 @@ impl Brush<'_> {
                 clip: [0.0; 4],
                 radii: [0.0; 4],
                 color: color.linear_array(),
-                border_color: [0.0; 4],
+                border_top: [0.0; 4],
+                border_right: [0.0; 4],
+                border_bottom: [0.0; 4],
+                border_left: [0.0; 4],
                 uv: entry.uv,
                 params: [0.0; 4],
-                border_width: 0.0,
+                border_widths: [0.0; 4],
                 kind: KIND_GLYPH,
                 gradient: 0,
                 flags: if entry.color { FLAG_COLOR_GLYPH } else { 0 },
                 clip_index: 0,
                 page: entry.page,
-                pad: [0; 2],
+                pad: [0; 3],
                 bounds: [0.0; 4],
                 transform: [1.0, 0.0, 0.0, 1.0],
                 translate: [0.0; 4],
@@ -1781,16 +1796,19 @@ impl Brush<'_> {
                 clip: [0.0; 4],
                 radii: radius.as_array(),
                 color: color.linear_array(),
-                border_color: [0.0; 4],
+                border_top: [0.0; 4],
+                border_right: [0.0; 4],
+                border_bottom: [0.0; 4],
+                border_left: [0.0; 4],
                 uv: [0.0; 4],
                 params: [0.0; 4],
-                border_width: 0.0,
+                border_widths: [0.0; 4],
                 kind: KIND_RECT,
                 gradient: 0,
                 flags: 0,
                 clip_index: 0,
                 page: 0,
-                pad: [0; 2],
+                pad: [0; 3],
                 bounds: [0.0; 4],
                 transform: [1.0, 0.0, 0.0, 1.0],
                 translate: [0.0; 4],

@@ -14,10 +14,13 @@ struct Instance {
     clip: vec4<f32>,
     radii: vec4<f32>,
     color: vec4<f32>,
-    border_color: vec4<f32>,
+    border_top: vec4<f32>,
+    border_right: vec4<f32>,
+    border_bottom: vec4<f32>,
+    border_left: vec4<f32>,
     uv: vec4<f32>,
     params: vec4<f32>,
-    border_width: f32,
+    border_widths: vec4<f32>,
     kind: u32,
     gradient: u32,
     flags: u32,
@@ -25,6 +28,7 @@ struct Instance {
     page: u32,
     pad0: u32,
     pad1: u32,
+    pad2: u32,
     bounds: vec4<f32>,
     transform: vec4<f32>,
     translate: vec4<f32>,
@@ -66,15 +70,15 @@ fn is_visible(index: u32) -> bool {
     if (instance.bounds.z <= 0.0 || instance.bounds.w <= 0.0) {
         return false;
     }
+    let border_visible = (instance.border_widths.x > 0.0 && instance.border_top.a > 0.0)
+        || (instance.border_widths.y > 0.0 && instance.border_right.a > 0.0)
+        || (instance.border_widths.z > 0.0 && instance.border_bottom.a > 0.0)
+        || (instance.border_widths.w > 0.0 && instance.border_left.a > 0.0);
     if (instance.kind == 0u) {
-        if (
-            instance.gradient == 0u
-            && instance.color.a <= 0.0
-            && instance.border_color.a <= 0.0
-        ) {
+        if (instance.gradient == 0u && instance.color.a <= 0.0 && !border_visible) {
             return false;
         }
-    } else if (instance.color.a <= 0.0 && instance.border_color.a <= 0.0) {
+    } else if (instance.color.a <= 0.0 && !border_visible) {
         return false;
     }
     let left = max(instance.bounds.x, instance.clip.x);

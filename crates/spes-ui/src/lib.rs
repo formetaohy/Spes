@@ -124,6 +124,7 @@ pub struct Ui {
     tooltip: Option<tooltip::TooltipState>,
     tooltip_dismissed: Option<NodeId>,
     popover_focus: Vec<(NodeId, Option<NodeId>)>,
+    reorder: Option<lists::ReorderDrag>,
     last_click: Option<ClickRecord>,
 }
 
@@ -211,6 +212,7 @@ impl Ui {
             tooltip: None,
             tooltip_dismissed: None,
             popover_focus: Vec::new(),
+            reorder: None,
             last_click: None,
         };
         ui.initialize_lists();
@@ -289,6 +291,12 @@ impl Ui {
     }
 
     fn rebuild(&mut self, resources: &mut UiResources) {
+        if let Some(state) = self.reorder.take()
+            && let Some(id) = state.indicator
+            && self.document.contains(id)
+        {
+            self.document.remove_node(id);
+        }
         self.resolved.clear();
         self.query_states.clear();
         self.dependencies.clear();
@@ -323,7 +331,7 @@ impl Ui {
                 animation.current().apply(&mut resolved.style);
                 if animation.is_driven() || (!self.reduce_motion && !animation.is_done()) {
                     self.animations
-                        .insert(id, NodeAnimation::Keyframes(animation));
+                        .insert(id, NodeAnimation::Keyframes(Box::new(animation)));
                 }
             }
             if node.role().is_text_input() {
@@ -859,6 +867,7 @@ impl Ui {
                 self.sync_rich_editor(id, &document, false);
                 continue;
             }
+            let masked = self.document.node(id).role().is_password();
             let Some((text, rich, format)) = self.resolved.get(&id).map(|resolved| {
                 let base = &resolved.style.text;
                 let rich = resolved
@@ -876,11 +885,12 @@ impl Ui {
             };
             match self.editors.entry(id) {
                 std::collections::hash_map::Entry::Vacant(entry) => {
-                    let editor = if rich.is_empty() {
+                    let mut editor = if rich.is_empty() {
                         TextEditor::new(&mut resources.text, &text, &format, None)
                     } else {
                         TextEditor::new_rich(&mut resources.text, &rich, &format, None)
                     };
+                    editor.set_masked(masked);
                     entry.insert(editor);
                 }
                 std::collections::hash_map::Entry::Occupied(_) => {
@@ -924,15 +934,18 @@ impl Ui {
         format: &spes_text::TextFormat,
         external: bool,
     ) {
+        let masked = self.document.node(id).role().is_password();
         let Some(editor) = self.editors.get_mut(&id) else {
-            let editor = if rich.is_empty() {
+            let mut editor = if rich.is_empty() {
                 TextEditor::new(&mut resources.text, text, format, None)
             } else {
                 TextEditor::new_rich(&mut resources.text, rich, format, None)
             };
+            editor.set_masked(masked);
             self.editors.insert(id, editor);
             return;
         };
+        editor.set_masked(masked);
         if external {
             if editor.cancel_preedit() {
                 self.ime_preedit = None;
@@ -1224,7 +1237,7 @@ impl Ui {
             self.animations.remove(&node);
         } else {
             self.animations
-                .insert(node, NodeAnimation::Keyframes(animation));
+                .insert(node, NodeAnimation::Keyframes(Box::new(animation)));
         }
         self.layout.update_node(&self.resolved, node, false);
         self.mark_containing_list(node);
@@ -1277,7 +1290,7 @@ impl Ui {
             animation.current().apply(&mut resolved.style);
             if animation.is_driven() || (!self.reduce_motion && !animation.is_done()) {
                 self.animations
-                    .insert(id, NodeAnimation::Keyframes(animation));
+                    .insert(id, NodeAnimation::Keyframes(Box::new(animation)));
             }
         }
         if is_text_input {
@@ -1342,7 +1355,8 @@ impl Ui {
                     self.animations.remove(&id);
                 } else {
                     next.current().apply(&mut resolved.style);
-                    self.animations.insert(id, NodeAnimation::Transition(next));
+                    self.animations
+                        .insert(id, NodeAnimation::Transition(Box::new(next)));
                 }
             }
         } else if animatable && !self.reduce_motion && current_visual != target_visual {
@@ -1350,7 +1364,7 @@ impl Ui {
             if !animation.is_done() {
                 animation.current().apply(&mut resolved.style);
                 self.animations
-                    .insert(id, NodeAnimation::Transition(animation));
+                    .insert(id, NodeAnimation::Transition(Box::new(animation)));
             }
         }
         let document_changed = old.document != resolved.document;
@@ -2193,6 +2207,7 @@ impl Ui {
     pub fn window_blur(&mut self) {
         self.with_resources(|ui, resources| {
             ui.update_with(resources);
+            ui.cancel_reorder_with(resources);
             let mut nodes = Vec::new();
             ui.clear_pointer_state(&mut nodes);
             nodes.push(ui.key_pressed.take());
@@ -2264,6 +2279,9 @@ impl Ui {
     pub fn cursor_at(&mut self, point: Point) -> CursorStyle {
         self.with_resources(|ui, resources| {
             ui.update_with(resources);
+            if ui.reorder.as_ref().is_some_and(|state| state.active) {
+                return CursorStyle::Grabbing;
+            }
             if ui.scrollbar_hit(point).is_some() {
                 return CursorStyle::Default;
             }
@@ -2624,9 +2642,13 @@ impl Ui {
     }
 
     pub fn copy_selection(&self) -> Option<String> {
+        let id = self.focused?;
+        if self.document.node(id).role().is_password() {
+            return None;
+        }
         self.rich_copy_selection().or_else(|| {
-            self.focused
-                .and_then(|id| self.editors.get(&id))
+            self.editors
+                .get(&id)
                 .and_then(|editor| editor.copy_selection())
         })
     }
@@ -2635,7 +2657,7 @@ impl Ui {
         self.with_resources(|ui, resources| {
             ui.update_with(resources);
             let id = ui.focused?;
-            if !ui.is_editable_enabled(id) {
+            if !ui.is_editable_enabled(id) || ui.document.node(id).role().is_password() {
                 return None;
             }
             if ui.is_rich_node(id) {
@@ -2783,9 +2805,11 @@ impl Ui {
             } else {
                 sanitize_single_line(&plain)
             };
-            let rich = if data.raw_html().is_some()
-                || data.raw_rtf().is_some()
-                || data.raw_markdown().is_some()
+            let role = ui.document.node(id).role();
+            let rich = if !role.is_password()
+                && (data.raw_html().is_some()
+                    || data.raw_rtf().is_some()
+                    || data.raw_markdown().is_some())
             {
                 data.rich_text().map(|rich| {
                     let rich = normalize_rich_text(&rich);
@@ -2827,10 +2851,13 @@ impl Ui {
     }
 
     pub fn selection_transfer(&self) -> Option<TransferData> {
+        let id = self.focused?;
+        if self.document.node(id).role().is_password() {
+            return None;
+        }
         if let Some(transfer) = self.rich_selection_transfer() {
             return Some(transfer);
         }
-        let id = self.focused?;
         let editor = self.editors.get(&id)?;
         let range = editor.selection_range()?;
         let selected = editor.copy_selection()?;
@@ -2933,9 +2960,11 @@ impl Ui {
     }
 
     pub fn selected_spans(&self) -> Option<Vec<(String, spes_text::TextFormat)>> {
-        self.focused
-            .and_then(|id| self.editors.get(&id))
-            .map(TextEditor::formatted_spans)
+        let id = self.focused?;
+        if self.document.node(id).role().is_password() {
+            return None;
+        }
+        self.editors.get(&id).map(TextEditor::formatted_spans)
     }
 
     pub(crate) fn apply_editor_patch(
@@ -2945,6 +2974,9 @@ impl Ui {
         patch: &spes_document::TextStylePatch,
     ) -> bool {
         let converted = text_format_patch(patch);
+        if self.document.node(id).role().is_password() {
+            return false;
+        }
         let Some(editor) = self.editors.get_mut(&id) else {
             return false;
         };
@@ -5385,6 +5417,246 @@ mod tests {
     }
 
     #[test]
+    fn password_input_masks_presentation_semantics_and_clipboard() {
+        let source = r##"
+            [data]
+            secret = "Ada Lovelace"
+
+            [ui]
+            width = 220
+            height = 80
+
+            [[ui.children]]
+            name = "password"
+            role = "password_input"
+            text = "{secret}"
+            width = 180
+            height = 30
+            position = "absolute"
+            left = 10
+            top = 10
+            color = "#ffffff"
+            font_size = 18
+            background = "#000000"
+            pointer = true
+            focusable = true
+            "##;
+        let mut ui = Ui::from_toml(source, Size::new(220.0, 80.0));
+        let field = ui.document().find("password").unwrap();
+        assert_eq!(
+            ui.document().node(field).role(),
+            spes_document::Role::PasswordInput
+        );
+        let glyphs = ui
+            .scene()
+            .instances()
+            .iter()
+            .filter(|instance| instance.kind == spes_paint::KIND_GLYPH)
+            .count();
+        assert!(glyphs > 0);
+        let masked_glyphs = |secret: &str| -> Vec<[f32; 4]> {
+            let source = source.replace("Ada Lovelace", secret);
+            let rendered = Ui::from_toml(&source, Size::new(220.0, 80.0));
+            rendered
+                .scene()
+                .instances()
+                .iter()
+                .filter(|instance| instance.kind == spes_paint::KIND_GLYPH)
+                .map(|instance| instance.rect)
+                .collect()
+        };
+        let narrow = masked_glyphs("iiii");
+        assert_eq!(narrow.len(), 4);
+        assert_eq!(narrow, masked_glyphs("WWWW"));
+        ui.set_focus(Some(field));
+        let masked = "•".repeat(12);
+        let semantics = ui.semantics();
+        let node = semantics
+            .nodes
+            .iter()
+            .find(|node| node.id == field)
+            .unwrap();
+        assert_eq!(node.role, spes_document::Role::PasswordInput);
+        assert_eq!(node.value.as_deref(), Some(masked.as_str()));
+        let joined: String = node
+            .text_runs
+            .iter()
+            .map(|run| run.value.as_str())
+            .collect();
+        assert_eq!(joined, masked);
+        assert!(
+            node.text_runs
+                .iter()
+                .all(|run| run.value.chars().all(|character| character == '•'))
+        );
+        assert_eq!(
+            node.text_selection,
+            Some(SemanticsTextSelection {
+                anchor: 36,
+                focus: 36
+            })
+        );
+        assert!(ui.select_all());
+        assert_eq!(ui.copy_selection(), None);
+        assert_eq!(ui.cut_selection(), None);
+        assert_eq!(ui.selection_transfer(), None);
+        assert_eq!(ui.selected_spans(), None);
+        assert_eq!(
+            ui.store().expect(&Path::parse("secret")).as_text(),
+            "Ada Lovelace"
+        );
+        ui.semantic_action(
+            field,
+            SemanticAction::SetTextSelection {
+                anchor: 2,
+                focus: 5,
+            },
+        );
+        let semantics = ui.semantics();
+        let node = semantics
+            .nodes
+            .iter()
+            .find(|node| node.id == field)
+            .unwrap();
+        assert_eq!(
+            node.text_selection,
+            Some(SemanticsTextSelection {
+                anchor: 6,
+                focus: 15
+            })
+        );
+        assert_eq!(
+            ui.semantic_action(field, SemanticAction::ReplaceSelectedText("X".into())),
+            Some(UiEvent::TextChanged {
+                node: field,
+                text: "AdXovelace".into()
+            })
+        );
+        assert_eq!(
+            ui.store().expect(&Path::parse("secret")).as_text(),
+            "AdXovelace"
+        );
+        assert_eq!(
+            ui.semantic_action(field, SemanticAction::SetValue("Pässwörd".into())),
+            Some(UiEvent::TextChanged {
+                node: field,
+                text: "Pässwörd".into()
+            })
+        );
+        let semantics = ui.semantics();
+        let node = semantics
+            .nodes
+            .iter()
+            .find(|node| node.id == field)
+            .unwrap();
+        let next_masked = "•".repeat("Pässwörd".chars().count());
+        assert_eq!(node.value.as_deref(), Some(next_masked.as_str()));
+        assert!(
+            ui.paste_transfer(&spes_transfer::TransferData::from_rich(
+                &spes_data::RichText::new(
+                    "!",
+                    vec![spes_data::RichTextSpan::new(
+                        0,
+                        1,
+                        std::collections::BTreeMap::from([(
+                            "color".to_string(),
+                            spes_data::Value::Text("#ff0000".into())
+                        )])
+                    )]
+                )
+            ))
+            .unwrap()
+        );
+        let value = ui.store().expect(&Path::parse("secret"));
+        assert_eq!(value.as_text(), "Pässwörd!");
+        assert!(value.as_rich_text().spans().is_empty());
+    }
+
+    #[test]
+    fn border_edges_and_colors_parse_into_paint_instances() {
+        let source = r##"
+            [ui]
+            width = 160
+            height = 80
+
+            [[ui.children]]
+            name = "box"
+            position = "absolute"
+            left = 10
+            top = 10
+            width = 60
+            height = 44
+            background = "#808080"
+            border_width = { top = 4, right = 3, bottom = 2, left = 1 }
+            border_color = ["#ff0000", "#00ff00", "#0000ff", "#ffffff"]
+
+            [[ui.children]]
+            name = "pair"
+            position = "absolute"
+            left = 90
+            top = 10
+            width = 40
+            height = 30
+            border_width = [5, 1]
+            border_color = ["#112233", "#445566"]
+            "##;
+        let ui = Ui::from_toml(source, Size::new(160.0, 80.0));
+        let box_id = ui.document().find("box").unwrap();
+        let resolved = ui.resolved(box_id).unwrap();
+        assert_eq!(
+            resolved.style.border_width,
+            spes_geometry::Edges::new(4.0, 3.0, 2.0, 1.0)
+        );
+        assert_eq!(
+            resolved.style.border_color.top,
+            spes_color::Color::from_hex("#ff0000")
+        );
+        assert_eq!(
+            resolved.style.border_color.right,
+            spes_color::Color::from_hex("#00ff00")
+        );
+        assert_eq!(
+            resolved.style.border_color.bottom,
+            spes_color::Color::from_hex("#0000ff")
+        );
+        assert_eq!(
+            resolved.style.border_color.left,
+            spes_color::Color::from_hex("#ffffff")
+        );
+        let pair_id = ui.document().find("pair").unwrap();
+        let pair = ui.resolved(pair_id).unwrap();
+        assert_eq!(
+            pair.style.border_width,
+            spes_geometry::Edges::new(5.0, 1.0, 5.0, 1.0)
+        );
+        assert_eq!(pair.style.border_color.top, pair.style.border_color.bottom);
+        assert_eq!(pair.style.border_color.left, pair.style.border_color.right);
+        assert_eq!(
+            pair.style.border_color.top,
+            spes_color::Color::from_hex("#112233")
+        );
+        assert_eq!(
+            pair.style.border_color.right,
+            spes_color::Color::from_hex("#445566")
+        );
+        let instance = ui
+            .scene()
+            .instances()
+            .iter()
+            .find(|instance| instance.rect == [10.0, 10.0, 60.0, 44.0])
+            .expect("the bordered box paints");
+        assert_eq!(instance.border_widths, [4.0, 3.0, 2.0, 1.0]);
+        let linear = |hex: &str| {
+            let [red, green, blue] = spes_color::Color::from_hex(hex).linear_rgb();
+            [red, green, blue, 1.0]
+        };
+        assert_eq!(instance.border_top, linear("#ff0000"));
+        assert_eq!(instance.border_right, linear("#00ff00"));
+        assert_eq!(instance.border_bottom, linear("#0000ff"));
+        assert_eq!(instance.border_left, linear("#ffffff"));
+    }
+
+    #[test]
     fn declarative_actions_and_shortcut_routing() {
         let source = r##"
             [data]
@@ -7589,7 +7861,7 @@ mod tests {
             !ui.scene()
                 .instances()
                 .iter()
-                .any(|instance| instance.border_width == 3.0)
+                .any(|instance| instance.border_widths == [3.0; 4])
         );
         let tab = KeyInput::new(Key::Named(NamedKey::Tab), KeyState::Pressed);
         assert!(matches!(ui.key(tab), Some(UiEvent::FocusChanged(Some(_)))));
@@ -7598,10 +7870,10 @@ mod tests {
             .scene()
             .instances()
             .iter()
-            .find(|instance| instance.border_width == 3.0)
+            .find(|instance| instance.border_widths == [3.0; 4])
             .expect("the focus ring draws on keyboard focus");
         assert_eq!(ring.shape, [6.0, 6.0, 48.0, 28.0]);
-        assert!(ring.border_color[0] > 0.9 && ring.border_color[1] < 0.05);
+        assert!(ring.border_top[0] > 0.9 && ring.border_top[1] < 0.05);
         assert_eq!(ring.color[3], 0.0);
         ui.pointer_down(Point::new(20.0, 20.0));
         assert!(!ui.focus_visible());
@@ -7609,7 +7881,7 @@ mod tests {
             !ui.scene()
                 .instances()
                 .iter()
-                .any(|instance| instance.border_width == 3.0)
+                .any(|instance| instance.border_widths == [3.0; 4])
         );
     }
 
@@ -10294,5 +10566,254 @@ mod tests {
         assert_eq!(ui.scroll_offset(list).unwrap().y, 9900.0);
         let slots = ui.document().node(content).children().to_vec();
         assert_eq!(text_of(&ui, *slots.last().unwrap()), "Item 499 #499");
+    }
+
+    #[test]
+    fn keyed_list_drag_reorder_preserves_nodes_updates_indicator_and_undoes() {
+        let source = r##"
+            [data]
+            items = [
+                { id = "a", label = "Alpha" },
+                { id = "b", label = "Beta" },
+                { id = "c", label = "Gamma" },
+            ]
+            reorders = 0
+
+            [actions.reordered]
+            add = { path = "reorders", by = 1 }
+
+            [ui]
+            width = 200
+            height = 120
+
+            [[ui.children]]
+            name = "list"
+            width = 200
+            height = 120
+            direction = "column"
+            overflow = "scroll"
+            for_each = "items"
+            item_extent = 30
+            item_key = "id"
+            reorderable = true
+            on_reorder = "reordered"
+
+            [[ui.children.children]]
+            width = "100%"
+            height = 30
+            pointer = true
+            focusable = true
+
+            [[ui.children.children.children]]
+            text = "{item.label}"
+            "##;
+        let mut ui = Ui::from_toml(source, Size::new(200.0, 120.0));
+        let list = ui.document().find("list").unwrap();
+        let content = ui.document().list_content(list).unwrap();
+        let initial = ui.document().node(content).children().to_vec();
+        assert_eq!(initial.len(), 3);
+        assert_eq!(ui.pointer_down(Point::new(100.0, 15.0)), Some(initial[0]));
+        ui.pointer_move(Point::new(100.0, 55.0));
+        let root_children = ui.document().node(ui.document().root()).children().to_vec();
+        assert_eq!(root_children.len(), 2);
+        let indicator = *root_children.last().unwrap();
+        assert_eq!(
+            ui.document().node(indicator).style().position,
+            spes_document::Position::Fixed
+        );
+        assert!(ui.cursor_at(Point::new(100.0, 55.0)) == CursorStyle::Grabbing);
+        assert_eq!(ui.pointer_up(Point::new(100.0, 55.0)), None);
+        let root_children = ui.document().node(ui.document().root()).children().to_vec();
+        assert_eq!(root_children, vec![list]);
+        let order: Vec<String> = ui
+            .store()
+            .expect(&Path::parse("items"))
+            .as_list()
+            .iter()
+            .map(|item| {
+                item.get(&spes_data::Segment::Key("id".into()))
+                    .unwrap()
+                    .as_text()
+                    .to_string()
+            })
+            .collect();
+        assert_eq!(order, vec!["b", "a", "c"]);
+        let reordered = ui.document().node(content).children().to_vec();
+        assert_eq!(reordered, vec![initial[1], initial[0], initial[2]]);
+        assert_eq!(ui.store().expect(&Path::parse("reorders")).as_int(), 1);
+        let events = ui.take_events();
+        assert!(events.iter().any(|event| matches!(
+            event,
+            UiEvent::Reorder {
+                node,
+                from: 0,
+                to: 1
+            } if *node == list
+        )));
+        assert!(ui.undo());
+        assert_eq!(ui.undo_label(), None);
+        let order: Vec<String> = ui
+            .store()
+            .expect(&Path::parse("items"))
+            .as_list()
+            .iter()
+            .map(|item| {
+                item.get(&spes_data::Segment::Key("id".into()))
+                    .unwrap()
+                    .as_text()
+                    .to_string()
+            })
+            .collect();
+        assert_eq!(order, vec!["a", "b", "c"]);
+        assert_eq!(ui.store().expect(&Path::parse("reorders")).as_int(), 0);
+        let restored = ui.document().node(content).children().to_vec();
+        assert_eq!(restored, initial);
+        assert_eq!(ui.focused(), Some(initial[0]));
+        let alt_down = KeyInput::new(Key::Named(NamedKey::ArrowDown), KeyState::Pressed)
+            .with_modifiers(Modifiers {
+                alt: true,
+                ..Modifiers::default()
+            });
+        assert_eq!(ui.key(alt_down), None);
+        let order: Vec<String> = ui
+            .store()
+            .expect(&Path::parse("items"))
+            .as_list()
+            .iter()
+            .map(|item| {
+                item.get(&spes_data::Segment::Key("id".into()))
+                    .unwrap()
+                    .as_text()
+                    .to_string()
+            })
+            .collect();
+        assert_eq!(order, vec!["b", "a", "c"]);
+        assert_eq!(ui.focused(), Some(initial[0]));
+        assert!(ui.take_events().iter().any(|event| matches!(
+            event,
+            UiEvent::Reorder {
+                node,
+                from: 0,
+                to: 1
+            } if *node == list
+        )));
+    }
+
+    #[test]
+    fn move_action_and_programmatic_reorder_share_undo_history() {
+        let source = r##"
+            [data]
+            items = ["a", "b", "c"]
+
+            [actions.rotate]
+            move = { path = "items", from = 2, to = 0 }
+
+            [ui]
+            width = 180
+            height = 120
+
+            [[ui.children]]
+            name = "list"
+            width = 180
+            height = 120
+            direction = "row"
+            overflow = "scroll"
+            for_each = "items"
+            item_extent = 60
+            reorderable = true
+
+            [[ui.children.children]]
+            width = 60
+            height = 30
+            pointer = true
+
+            [[ui.children.children.children]]
+            text = "{item}"
+            "##;
+        let mut ui = Ui::from_toml(source, Size::new(180.0, 120.0));
+        let list = ui.document().find("list").unwrap();
+        let content = ui.document().list_content(list).unwrap();
+        let initial = ui.document().node(content).children().to_vec();
+        assert!(ui.invoke_action("rotate", None));
+        let items = |ui: &Ui| -> Vec<String> {
+            ui.store()
+                .expect(&Path::parse("items"))
+                .as_list()
+                .iter()
+                .map(|item| item.as_text().to_string())
+                .collect()
+        };
+        assert_eq!(items(&ui), vec!["c", "a", "b"]);
+        assert_eq!(ui.undo_label(), Some("rotate"));
+        assert!(ui.undo());
+        assert_eq!(items(&ui), vec!["a", "b", "c"]);
+        ui.take_events();
+        assert_eq!(ui.pointer_down(Point::new(30.0, 15.0)), Some(initial[0]));
+        ui.pointer_move(Point::new(170.0, 15.0));
+        assert_eq!(ui.pointer_up(Point::new(170.0, 15.0)), None);
+        assert_eq!(items(&ui), vec!["b", "c", "a"]);
+        let reordered = ui.document().node(content).children().to_vec();
+        assert_eq!(reordered.len(), 3);
+        assert!(ui.take_events().iter().any(|event| matches!(
+            event,
+            UiEvent::Reorder {
+                node,
+                from: 0,
+                to: 2
+            } if *node == list
+        )));
+        assert_eq!(ui.undo_label(), Some("Reorder"));
+        assert!(ui.undo());
+        assert_eq!(items(&ui), vec!["a", "b", "c"]);
+        assert!(ui.move_list_item(list, 2, 0));
+        assert_eq!(items(&ui), vec!["c", "a", "b"]);
+        assert!(ui.undo());
+        assert_eq!(items(&ui), vec!["a", "b", "c"]);
+    }
+
+    #[test]
+    fn grid_list_drag_reorder_targets_cell() {
+        let source = r##"
+            [data]
+            items = ["a", "b", "c", "d"]
+
+            [ui]
+            width = 160
+            height = 120
+
+            [[ui.children]]
+            name = "grid"
+            width = 160
+            height = 120
+            direction = "column"
+            overflow = "scroll"
+            for_each = "items"
+            columns = 2
+            item_extent = 40
+            reorderable = true
+
+            [[ui.children.children]]
+            width = 80
+            height = 40
+            pointer = true
+
+            [[ui.children.children.children]]
+            text = "{item}"
+            "##;
+        let mut ui = Ui::from_toml(source, Size::new(160.0, 120.0));
+        let grid = ui.document().find("grid").unwrap();
+        let content = ui.document().list_content(grid).unwrap();
+        let first = ui.document().node(content).children()[0];
+        assert_eq!(ui.pointer_down(Point::new(20.0, 20.0)), Some(first));
+        ui.pointer_move(Point::new(100.0, 60.0));
+        assert_eq!(ui.pointer_up(Point::new(100.0, 60.0)), None);
+        let items: Vec<String> = ui
+            .store()
+            .expect(&Path::parse("items"))
+            .as_list()
+            .iter()
+            .map(|item| item.as_text().to_string())
+            .collect();
+        assert_eq!(items, vec!["b", "c", "d", "a"]);
     }
 }

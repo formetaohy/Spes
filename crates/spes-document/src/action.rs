@@ -76,6 +76,11 @@ pub enum ActionOp {
         path: Path,
         index: ValueExpr,
     },
+    Move {
+        path: Path,
+        from: ValueExpr,
+        to: ValueExpr,
+    },
     Clear {
         path: Path,
     },
@@ -149,6 +154,30 @@ impl ActionOp {
                         items.len()
                     );
                     items.remove(position);
+                })
+            }
+            Self::Move { path, from, to } => {
+                let target = resolve_path(path, scope);
+                let from = resolve_index(&from.resolve(store, scope), &target);
+                let to = resolve_index(&to.resolve(store, scope), &target);
+                store.modify(&target, |slot| {
+                    let Value::List(items) = slot else {
+                        panic!("move expects a list at {target}, found {slot:?}");
+                    };
+                    assert!(
+                        from < items.len(),
+                        "move source index {from} is outside list length {} at {target}",
+                        items.len()
+                    );
+                    assert!(
+                        to < items.len(),
+                        "move destination index {to} is outside list length {} at {target}",
+                        items.len()
+                    );
+                    if from != to {
+                        let item = items.remove(from);
+                        items.insert(to, item);
+                    }
                 })
             }
             Self::Clear { path } => {
@@ -313,6 +342,27 @@ fn parse_op(name: &str, value: &Toml) -> ActionOp {
                     .expect("a remove operation defines an index"),
             );
             ActionOp::Remove { path, index }
+        }
+        "move" => {
+            let table = value.as_table().expect("a move operation is a table");
+            for key in table.keys() {
+                assert!(
+                    matches!(key.as_str(), "path" | "from" | "to"),
+                    "unknown move property {key:?}"
+                );
+            }
+            let path = parse_path(table.get("path").expect("a move operation defines a path"));
+            let from = ValueExpr::parse(
+                table
+                    .get("from")
+                    .expect("a move operation defines a source index"),
+            );
+            let to = ValueExpr::parse(
+                table
+                    .get("to")
+                    .expect("a move operation defines a destination index"),
+            );
+            ActionOp::Move { path, from, to }
         }
         "clear" => {
             let table = value.as_table().expect("a clear operation is a table");

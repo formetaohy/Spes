@@ -359,6 +359,22 @@ impl Document {
                     "the change handler {name:?} refers to an unknown action"
                 );
             }
+            if let Some(name) = node.on_reorder() {
+                assert!(
+                    document.has_action_or_command(name),
+                    "the reorder handler {name:?} refers to an unknown action"
+                );
+                assert!(
+                    node.reorderable(),
+                    "the reorder handler {name:?} requires a reorderable list"
+                );
+            }
+            if node.reorderable() {
+                assert!(
+                    node.list_source().is_some(),
+                    "reorderable applies to a list container"
+                );
+            }
             if let Some(animation) = node.animation() {
                 assert!(
                     document.animation(animation).is_some(),
@@ -400,6 +416,22 @@ impl Document {
                 assert!(
                     document.has_action_or_command(name),
                     "the change handler {name:?} refers to an unknown action"
+                );
+            }
+            if let Some(name) = template.node.on_reorder() {
+                assert!(
+                    document.has_action_or_command(name),
+                    "the reorder handler {name:?} refers to an unknown action"
+                );
+                assert!(
+                    template.node.reorderable(),
+                    "the reorder handler {name:?} requires a reorderable list"
+                );
+            }
+            if template.node.reorderable() {
+                assert!(
+                    template.node.list_source().is_some(),
+                    "reorderable applies to a list container"
                 );
             }
             if let Some(popover) = template.node.popover() {

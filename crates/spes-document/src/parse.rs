@@ -10,11 +10,11 @@ use crate::node::{Binding, Node, NodeId, NodeKind, NodeRelations, NodeTemplate, 
 use crate::popover::{PopoverPlacement, PopoverSpec};
 use crate::query::SizeQuery;
 use crate::style::{
-    Align, AlignContent, AlignSelf, Background, BlendMode, BoxShadow, CursorStyle, Dimension,
-    Direction, Display, Easing, FilterMatrix, FlexWrap, FontFeature, FontStretch, FontStyle,
-    FontVariation, Gradient, GradientDirection, GradientKind, GradientStop, GridAutoFlow,
-    GridAxisPlacement, GridPlacement, GridTrack, GridTrackBreadth, ImageBackground, ImageFit,
-    Justify, LiveRegion, Overflow, Position, Role, STYLE_PROPERTIES, ScrollSnapAlign,
+    Align, AlignContent, AlignSelf, Background, BlendMode, BorderColors, BoxShadow, CursorStyle,
+    Dimension, Direction, Display, Easing, FilterMatrix, FlexWrap, FontFeature, FontStretch,
+    FontStyle, FontVariation, Gradient, GradientDirection, GradientKind, GradientStop,
+    GridAutoFlow, GridAxisPlacement, GridPlacement, GridTrack, GridTrackBreadth, ImageBackground,
+    ImageFit, Justify, LiveRegion, Overflow, Position, Role, STYLE_PROPERTIES, ScrollSnapAlign,
     ScrollSnapAxis, ScrollSnapStrictness, ScrollSnapType, SnapAlign, Spring, StateStyles, Style,
     StyleBinding, StyleLayer, StylePatch, TextAlign, TextDecoration, TextDirection, TextOverflow,
     TextStylePatch, TextWrap, Transition, UnderlineStyle, VisualStylePatch, is_style_property,
@@ -776,6 +776,8 @@ const NODE_KEYS: &[&str] = &[
     "item_key",
     "on_click",
     "on_drop",
+    "on_reorder",
+    "reorderable",
     "window_action",
     "drop_target",
     "modal",
@@ -967,6 +969,16 @@ fn parse_node(table: &Table, scope: Option<&Scope>, name: Option<String>) -> Nod
             .expect("on_drop is an action name")
             .to_string()
     });
+    let on_reorder = table.get("on_reorder").map(|value| {
+        value
+            .as_str()
+            .expect("on_reorder is an action name")
+            .to_string()
+    });
+    let reorderable = table
+        .get("reorderable")
+        .map(|value| value.as_bool().expect("reorderable is a bool"))
+        .unwrap_or(false);
     let window_action = table
         .get("window_action")
         .map(|value| WindowAction::parse(value.as_str().expect("window_action is a string")))
@@ -1030,6 +1042,8 @@ fn parse_node(table: &Table, scope: Option<&Scope>, name: Option<String>) -> Nod
         .with_animation(animation)
         .with_on_click(on_click)
         .with_on_drop(on_drop)
+        .with_on_reorder(on_reorder)
+        .with_reorderable(reorderable)
         .with_window_action(window_action)
         .with_drop_target(drop_target)
         .with_modal(modal)
@@ -1211,8 +1225,8 @@ fn parse_node_style(table: &Table) -> StyleLayer {
             | "step" | "jump" | "on_change" | "multiselectable" | "sort" | "required"
             | "read_only" | "live" | "animation" | "states" | "variants" | "transition"
             | "children" | "for_each" | "item_extent" | "columns" | "item_key" | "on_click"
-            | "on_drop" | "window_action" | "drop_target" | "modal" | "drag_source" | "popover"
-            | "keys" | "menu" | "context_menu" => {}
+            | "on_drop" | "on_reorder" | "reorderable" | "window_action" | "drop_target"
+            | "modal" | "drag_source" | "popover" | "keys" | "menu" | "context_menu" => {}
             _ => parse_style_entry(&mut layer, key, value, is_style_property),
         }
     }
@@ -1544,7 +1558,7 @@ pub(crate) fn apply_style_property(patch: &mut StylePatch, key: &str, value: &Va
         "padding" => patch.padding = Some(parse_edges(value)),
         "margin" => patch.margin = Some(parse_edges(value)),
         "border_width" => patch.border_width = Some(parse_edges(value)),
-        "border_color" => patch.border_color = Some(parse_color(value)),
+        "border_color" => patch.border_color = Some(parse_border_colors(value)),
         "scrollbar_color" => patch.scrollbar_color = Some(parse_color(value)),
         "flex_grow" => patch.flex_grow = Some(parse_number(value)),
         "flex_shrink" => patch.flex_shrink = Some(parse_number(value)),
@@ -1977,6 +1991,7 @@ fn parse_role(name: &str) -> Role {
         "text_input" => Role::TextInput,
         "multiline_text_input" => Role::MultilineTextInput,
         "search_input" => Role::SearchInput,
+        "password_input" => Role::PasswordInput,
         "list" => Role::List,
         "list_item" => Role::ListItem,
         "checkbox" | "check_box" => Role::Checkbox,
@@ -2775,6 +2790,48 @@ fn parse_corners(value: &Value) -> Corners {
 
 fn parse_color(value: &Value) -> Color {
     Color::from_hex(value.as_text())
+}
+
+fn parse_border_colors(value: &Value) -> BorderColors {
+    match value {
+        Value::Text(_) => BorderColors::all(parse_color(value)),
+        Value::List(items) if items.len() == 2 => {
+            let vertical = parse_color(&items[0]);
+            let horizontal = parse_color(&items[1]);
+            BorderColors {
+                top: vertical,
+                right: horizontal,
+                bottom: vertical,
+                left: horizontal,
+            }
+        }
+        Value::List(items) if items.len() == 4 => BorderColors {
+            top: parse_color(&items[0]),
+            right: parse_color(&items[1]),
+            bottom: parse_color(&items[2]),
+            left: parse_color(&items[3]),
+        },
+        Value::Table(table) => {
+            for key in table.keys() {
+                assert!(
+                    matches!(key.as_str(), "top" | "right" | "bottom" | "left"),
+                    "unknown border_color property {key:?}"
+                );
+            }
+            let side = |key: &str| {
+                table
+                    .get(key)
+                    .unwrap_or_else(|| panic!("border_color table declares {key}"))
+            };
+            BorderColors {
+                top: parse_color(side("top")),
+                right: parse_color(side("right")),
+                bottom: parse_color(side("bottom")),
+                left: parse_color(side("left")),
+            }
+        }
+        other => panic!("expected a border color or color edges, found {other:?}"),
+    }
 }
 
 fn parse_background(value: &Value) -> Background {

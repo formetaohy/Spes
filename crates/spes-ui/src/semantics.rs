@@ -12,6 +12,20 @@ use spes_text::{
 };
 use std::collections::{HashMap, HashSet};
 use std::ops::Range;
+use unicode_segmentation::UnicodeSegmentation;
+
+pub(crate) fn masked_text(content: &str) -> String {
+    spes_text::mask_text(content)
+}
+
+fn masked_byte_offset(content: &str, offset: usize) -> usize {
+    let offset = offset.min(content.len());
+    let clusters = content
+        .grapheme_indices(true)
+        .take_while(|(start, _)| *start < offset)
+        .count();
+    clusters * spes_text::MASK_CHARACTER.len()
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum SemanticId {
@@ -720,16 +734,24 @@ impl Builder<'_> {
         } else {
             value.document.as_ref()
         };
-        let node_value = if editable {
+        let password = role.is_password();
+        let plain_content = if editable {
+            editor.map_or_else(
+                || value.text.clone().unwrap_or_default(),
+                |editor| editor.content().to_string(),
+            )
+        } else {
+            String::new()
+        };
+        let node_value = if editable && password {
+            Some(masked_text(&plain_content))
+        } else if editable {
             Some(if let Some(editor) = rich_editor {
                 editor.semantic_text()
             } else if let Some(document) = rich_document {
                 rich_semantic_text(document)
             } else {
-                editor.map_or_else(
-                    || value.text.clone().unwrap_or_default(),
-                    |editor| editor.content().to_string(),
-                )
+                plain_content.clone()
             })
         } else if value_bearing {
             value.text.clone()
@@ -743,12 +765,19 @@ impl Builder<'_> {
             } else {
                 let (anchor, focus) = editor.map_or_else(
                     || {
-                        let end = node_value.as_deref().map_or(0, str::len);
+                        let end = plain_content.len();
                         (end, end)
                     },
                     TextEditor::selection_offsets,
                 );
-                Some(SemanticsTextSelection { anchor, focus })
+                if password {
+                    Some(SemanticsTextSelection {
+                        anchor: masked_byte_offset(&plain_content, anchor),
+                        focus: masked_byte_offset(&plain_content, focus),
+                    })
+                } else {
+                    Some(SemanticsTextSelection { anchor, focus })
+                }
             }
         } else {
             None
@@ -906,7 +935,16 @@ impl Builder<'_> {
             }
         }
         let text_runs = if editable {
-            if let Some(layout) = &rich_layout {
+            if password {
+                let masked = node_value.as_deref().unwrap_or("");
+                let spans = [(masked.to_string(), base.clone())];
+                let borrowed: Vec<(&str, &TextFormat)> = spans
+                    .iter()
+                    .map(|(text, format)| (text.as_str(), format))
+                    .collect();
+                let layout = layout_text_accessibility(self.text, &borrowed, Some(width));
+                convert_fragments(layout.runs, 0, 0, origin, transform)
+            } else if let Some(layout) = &rich_layout {
                 rich_text_runs(
                     layout,
                     node_value.as_deref().unwrap_or(""),

@@ -14,10 +14,13 @@ struct Instance {
     clip: vec4<f32>,
     radii: vec4<f32>,
     color: vec4<f32>,
-    border_color: vec4<f32>,
+    border_top: vec4<f32>,
+    border_right: vec4<f32>,
+    border_bottom: vec4<f32>,
+    border_left: vec4<f32>,
     uv: vec4<f32>,
     params: vec4<f32>,
-    border_width: f32,
+    border_widths: vec4<f32>,
     kind: u32,
     gradient: u32,
     flags: u32,
@@ -25,6 +28,7 @@ struct Instance {
     page: u32,
     pad0: u32,
     pad1: u32,
+    pad2: u32,
     bounds: vec4<f32>,
     transform: vec4<f32>,
     translate: vec4<f32>,
@@ -325,13 +329,45 @@ fn fs_main(input: VertexOut) -> @location(0) vec4<f32> {
     }
     let fill_premultiplied = vec4<f32>(fill.rgb * fill.a, fill.a);
     var surface = fill_premultiplied;
-    if (instance.border_width > 0.0) {
-        let inner = field_coverage(field, instance.inverse, instance.border_width);
-        let border_premultiplied = vec4<f32>(
-            instance.border_color.rgb * instance.border_color.a,
-            instance.border_color.a,
+    let widths = instance.border_widths;
+    if (widths.x > 0.0 || widths.y > 0.0 || widths.z > 0.0 || widths.w > 0.0) {
+        let inner_size = vec2<f32>(
+            max(instance.shape.z - widths.y - widths.w, 0.0),
+            max(instance.shape.w - widths.x - widths.z, 0.0),
         );
-        surface = mix(border_premultiplied, fill_premultiplied, inner);
+        let inner_shape = vec4<f32>(
+            instance.shape.x + widths.w,
+            instance.shape.y + widths.x,
+            inner_size.x,
+            inner_size.y,
+        );
+        let inner_radii = vec4<f32>(
+            max(instance.radii.x - max(widths.x, widths.w), 0.0),
+            max(instance.radii.y - max(widths.x, widths.y), 0.0),
+            max(instance.radii.z - max(widths.z, widths.y), 0.0),
+            max(instance.radii.w - max(widths.z, widths.w), 0.0),
+        );
+        let inner_field = shape_field(local, inner_shape, inner_radii);
+        var inner_cov = 0.0;
+        if (inner_size.x > 0.0 && inner_size.y > 0.0) {
+            inner_cov = field_coverage(inner_field, instance.inverse, 0.0);
+        }
+        var border_color = instance.border_top;
+        if (abs(inner_field.gradient.x) > abs(inner_field.gradient.y)) {
+            if (inner_field.gradient.x >= 0.0) {
+                border_color = instance.border_right;
+            } else {
+                border_color = instance.border_left;
+            }
+        } else if (inner_field.gradient.y >= 0.0) {
+            border_color = instance.border_bottom;
+        }
+        let border_premultiplied = vec4<f32>(
+            border_color.rgb * border_color.a,
+            border_color.a,
+        );
+        let over_fill = border_premultiplied + fill_premultiplied * (1.0 - border_color.a);
+        surface = mix(fill_premultiplied, over_fill, clamp(1.0 - inner_cov, 0.0, 1.0));
     }
     return surface * outer * clip_cov;
 }

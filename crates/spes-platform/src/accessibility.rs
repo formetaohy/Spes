@@ -122,6 +122,7 @@ fn role(role: Role) -> AccessRole {
         Role::TextInput => AccessRole::TextInput,
         Role::MultilineTextInput => AccessRole::MultilineTextInput,
         Role::SearchInput => AccessRole::SearchInput,
+        Role::PasswordInput => AccessRole::PasswordInput,
         Role::List => AccessRole::List,
         Role::ListItem => AccessRole::ListItem,
         Role::Checkbox => AccessRole::CheckBox,
@@ -1299,6 +1300,102 @@ mod tests {
                 focus: table_start,
             })
         );
+    }
+
+    #[test]
+    fn password_input_masks_accessibility_value_runs_and_selection() {
+        let mut ui = Ui::from_toml(
+            r##"
+            [data]
+            secret = "Ada"
+
+            [ui]
+            width = 200
+            height = 80
+
+            [[ui.children]]
+            name = "password"
+            role = "password_input"
+            text = "{secret}"
+            width = 160
+            height = 30
+            position = "absolute"
+            left = 10
+            top = 10
+            pointer = true
+            focusable = true
+            "##,
+            Size::new(200.0, 80.0),
+        );
+        let field = ui.document().find("password").unwrap();
+        ui.set_focus(Some(field));
+        let semantics = ui.semantics();
+        let editor = semantics
+            .nodes
+            .iter()
+            .find(|node| node.id == field)
+            .unwrap();
+        assert_eq!(editor.value.as_deref(), Some("•••"));
+        assert!(editor.text_runs.iter().all(|run| {
+            run.character_lengths.iter().all(|length| *length == 3)
+                && run.value.chars().all(|character| character == '•')
+        }));
+        let (update, snapshot) = full_update(&ui);
+        let node = find(&update, field);
+        assert_eq!(node.role(), AccessRole::PasswordInput);
+        assert_eq!(node.value(), Some("•••"));
+        assert!(node.supports_action(Action::SetValue));
+        assert!(node.supports_action(Action::ReplaceSelectedText));
+        assert!(node.supports_action(Action::SetTextSelection));
+        check_text_run_nodes(&update, &semantics, field);
+        let run = text_run_node_id(field, 0);
+        let selection = TextSelection {
+            anchor: TextPosition {
+                node: run,
+                character_index: 0,
+            },
+            focus: TextPosition {
+                node: run,
+                character_index: 2,
+            },
+        };
+        let (id, action) = snapshot
+            .action_request(
+                run,
+                Action::SetTextSelection,
+                Some(&ActionData::SetTextSelection(selection)),
+            )
+            .unwrap();
+        assert_eq!(id, field);
+        assert_eq!(
+            action,
+            SemanticAction::SetTextSelection {
+                anchor: 0,
+                focus: 2
+            }
+        );
+        assert_eq!(ui.semantic_action_id(id, action), None);
+        let semantics = ui.semantics();
+        let editor = semantics
+            .nodes
+            .iter()
+            .find(|node| node.id == field)
+            .unwrap();
+        assert_eq!(
+            editor.text_selection,
+            Some(spes_ui::SemanticsTextSelection {
+                anchor: 0,
+                focus: 6
+            })
+        );
+        assert_eq!(
+            ui.semantic_action(field, SemanticAction::ReplaceSelectedText("Z".into())),
+            Some(spes_ui::UiEvent::TextChanged {
+                node: field,
+                text: "Za".into()
+            })
+        );
+        assert_eq!(ui.copy_selection(), None);
     }
 
     #[test]
