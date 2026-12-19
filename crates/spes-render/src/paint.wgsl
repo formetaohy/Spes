@@ -33,6 +33,7 @@ struct Instance {
     pad0: u32,
     pad1: u32,
     pad2: u32,
+    corner_shape: vec4<f32>,
     bounds: vec4<f32>,
     transform: vec4<f32>,
     translate: vec4<f32>,
@@ -49,6 +50,7 @@ struct ClipData {
     shape_kind: u32,
     path_first: u32,
     path_count: u32,
+    corner_shape: vec4<f32>,
 };
 
 struct PathEdge {
@@ -149,40 +151,122 @@ fn vs_main(@builtin(vertex_index) vertex: u32, @builtin(instance_index) instance
     return out;
 }
 
-fn shape_field(local: vec2<f32>, shape: vec4<f32>, radii_input: vec4<f32>) -> ShapeField {
+fn box_field(point: vec2<f32>, half_size: vec2<f32>) -> ShapeField {
+    let q = abs(point) - half_size;
+    if (q.x > 0.0 && q.y > 0.0) {
+        let gradient = normalize(vec2<f32>(
+            select(-1.0, 1.0, point.x >= 0.0) * q.x,
+            select(-1.0, 1.0, point.y >= 0.0) * q.y,
+        ));
+        return ShapeField(length(q), gradient);
+    }
+    if (q.x > q.y) {
+        return ShapeField(
+            q.x,
+            vec2<f32>(select(-1.0, 1.0, point.x >= 0.0), 0.0),
+        );
+    }
+    return ShapeField(q.y, vec2<f32>(0.0, select(-1.0, 1.0, point.y >= 0.0)));
+}
+
+fn shape_field(
+    local: vec2<f32>,
+    shape: vec4<f32>,
+    radii_input: vec4<f32>,
+    shapes: vec4<f32>,
+) -> ShapeField {
     let center = shape.xy + shape.zw * 0.5;
     let half_size = shape.zw * 0.5;
     let limit = min(half_size.x, half_size.y);
     let radii = min(radii_input, vec4<f32>(limit, limit, limit, limit));
     let point = local - center;
     var radius = radii.x;
+    var k = shapes.x;
     if (point.x > 0.0 && point.y < 0.0) {
         radius = radii.y;
+        k = shapes.y;
     } else if (point.x > 0.0 && point.y >= 0.0) {
         radius = radii.z;
+        k = shapes.z;
     } else if (point.x <= 0.0 && point.y >= 0.0) {
         radius = radii.w;
+        k = shapes.w;
+    }
+    if (radius <= 0.0 || k >= 8.0) {
+        return box_field(point, half_size);
     }
     let q = abs(point) - half_size + vec2<f32>(radius, radius);
-    var distance = 0.0;
-    var gradient = vec2<f32>(0.0, 1.0);
-    if (q.x > 0.0 && q.y > 0.0) {
-        distance = length(q) - radius;
-        gradient = normalize(vec2<f32>(
+    if (q.x <= 0.0 || q.y <= 0.0) {
+        if (q.x > q.y) {
+            return ShapeField(
+                q.x - radius,
+                vec2<f32>(select(-1.0, 1.0, point.x >= 0.0), 0.0),
+            );
+        }
+        return ShapeField(
+            q.y - radius,
+            vec2<f32>(0.0, select(-1.0, 1.0, point.y >= 0.0)),
+        );
+    }
+    if (k <= -8.0) {
+        let distance = min(q.x, q.y);
+        if (q.x < q.y) {
+            return ShapeField(
+                distance,
+                vec2<f32>(select(-1.0, 1.0, point.x >= 0.0), 0.0),
+            );
+        }
+        return ShapeField(
+            distance,
+            vec2<f32>(0.0, select(-1.0, 1.0, point.y >= 0.0)),
+        );
+    }
+    if (abs(k - 1.0) <= 0.0001) {
+        let distance = length(q) - radius;
+        let gradient = normalize(vec2<f32>(
             select(-1.0, 1.0, point.x >= 0.0) * q.x,
             select(-1.0, 1.0, point.y >= 0.0) * q.y,
         ));
-    } else if (q.x > q.y) {
-        distance = q.x - radius;
-        gradient = vec2<f32>(select(-1.0, 1.0, point.x >= 0.0), 0.0);
-    } else {
-        distance = q.y - radius;
-        gradient = vec2<f32>(0.0, select(-1.0, 1.0, point.y >= 0.0));
+        return ShapeField(distance, gradient);
     }
-    return ShapeField(distance, gradient);
+    let u = q.x / radius;
+    let v = q.y / radius;
+    var signed_distance = 0.0;
+    var alignment = vec2<f32>(0.0, 1.0);
+    if (k >= 0.0) {
+        if (u > 1.0 || v > 1.0) {
+            return box_field(point, half_size);
+        }
+        let exponent = exp2(clamp(k, 0.0, 8.0));
+        let value = pow(u, exponent) + pow(v, exponent) - 1.0;
+        let derivative = exponent - 1.0;
+        let gx = exponent * pow(max(u, 0.000001), derivative);
+        let gy = exponent * pow(max(v, 0.000001), derivative);
+        let magnitude = max(length(vec2<f32>(gx, gy)), 0.00001);
+        signed_distance = value * radius / magnitude;
+        alignment = normalize(vec2<f32>(
+            select(-1.0, 1.0, point.x >= 0.0) * gx + 0.0000001,
+            select(-1.0, 1.0, point.y >= 0.0) * gy + 0.0000001,
+        ));
+    } else {
+        let exponent = exp2(clamp(-k, 0.0, 8.0));
+        let a = 1.0 - min(u, 1.0);
+        let b = 1.0 - min(v, 1.0);
+        let value = 1.0 - pow(a, exponent) - pow(b, exponent);
+        let derivative = exponent - 1.0;
+        let gx = exponent * pow(max(a, 0.000001), derivative);
+        let gy = exponent * pow(max(b, 0.000001), derivative);
+        let magnitude = max(length(vec2<f32>(gx, gy)), 0.00001);
+        signed_distance = value * radius / magnitude;
+        alignment = normalize(vec2<f32>(
+            select(-1.0, 1.0, point.x >= 0.0) * gx + 0.0000001,
+            select(-1.0, 1.0, point.y >= 0.0) * gy + 0.0000001,
+        ));
+    }
+    return ShapeField(signed_distance, alignment);
 }
 
-fn path_field(point: vec2<f32>, first: u32, count: u32) -> ShapeField {
+fn path_field(point: vec2<f32>, first: u32, count: u32, even_odd: bool) -> ShapeField {
     var winding = 0;
     var min_dist_sq = 1e20;
     var gradient = vec2<f32>(0.0, 1.0);
@@ -218,7 +302,7 @@ fn path_field(point: vec2<f32>, first: u32, count: u32) -> ShapeField {
         }
     }
     let distance = sqrt(min_dist_sq);
-    let inside = winding != 0;
+    let inside = select(winding != 0, winding % 2 != 0, even_odd);
     return ShapeField(select(distance, -distance, inside), gradient);
 }
 
@@ -366,9 +450,14 @@ fn clip_coverage(clip_index: u32, logical: vec2<f32>) -> f32 {
         }
         let clip = clips[current];
         let local = apply_inverse(clip.inverse, clip.inverse_translate, logical);
-        var field = shape_field(local, clip.rect, clip.radii);
-        if (clip.shape_kind == 1u) {
-            field = path_field(local, clip.path_first, clip.path_count);
+        var field = shape_field(local, clip.rect, clip.radii, clip.corner_shape);
+        if (clip.shape_kind >= 1u) {
+            field = path_field(
+                local,
+                clip.path_first,
+                clip.path_count,
+                clip.shape_kind == 2u,
+            );
         }
         coverage = min(coverage, field_coverage(field, clip.inverse, 0.0));
         current = clip.parent;
@@ -470,9 +559,14 @@ fn fs_main(input: VertexOut) -> @location(0) vec4<f32> {
         return vec4<f32>(instance.color.rgb * alpha, alpha) * clip_cov;
     }
     if (instance.kind == 2u) {
-        var field = shape_field(local, instance.shape, instance.radii);
+        var field = shape_field(local, instance.shape, instance.radii, instance.corner_shape);
         if (instance.path_count > 0u) {
-            field = path_field(local, instance.path_first, instance.path_count);
+            field = path_field(
+                local,
+                instance.path_first,
+                instance.path_count,
+                (instance.flags & 2u) != 0u,
+            );
         }
         let outer = field_coverage(field, instance.inverse, 0.0);
         if (outer <= 0.0) {
@@ -489,7 +583,7 @@ fn fs_main(input: VertexOut) -> @location(0) vec4<f32> {
         return surface * outer * clip_cov;
     }
     if (instance.kind == 3u) {
-        let field = shape_field(local, instance.shape, instance.radii);
+        let field = shape_field(local, instance.shape, instance.radii, instance.corner_shape);
         let sigma = instance.params.x * 0.5;
         var coverage = 0.0;
         if (sigma > 0.01) {
@@ -505,7 +599,7 @@ fn fs_main(input: VertexOut) -> @location(0) vec4<f32> {
         return vec4<f32>(color.rgb * color.a, color.a) * coverage * clip_cov;
     }
     if (instance.kind == 4u) {
-        let clip_field = shape_field(local, instance.shape, instance.radii);
+        let clip_field = shape_field(local, instance.shape, instance.radii, instance.corner_shape);
         let inner_mask = field_coverage(clip_field, instance.inverse, 0.0);
         if (inner_mask <= 0.0) {
             discard;
@@ -523,7 +617,7 @@ fn fs_main(input: VertexOut) -> @location(0) vec4<f32> {
         let hole_radii = max(instance.radii - vec4<f32>(spread), vec4<f32>(0.0));
         var hole_cov = 0.0;
         if (hole_size.x > 0.0 && hole_size.y > 0.0) {
-            let hole_field = shape_field(local, hole_shape, hole_radii);
+            let hole_field = shape_field(local, hole_shape, hole_radii, instance.corner_shape);
             let sigma = instance.params.z * 0.5;
             if (sigma > 0.01) {
                 hole_cov = 0.5
@@ -541,7 +635,12 @@ fn fs_main(input: VertexOut) -> @location(0) vec4<f32> {
         return vec4<f32>(color.rgb * color.a, color.a) * coverage * clip_cov;
     }
     if (instance.kind == 5u) {
-        let field = path_field(local, instance.path_first, instance.path_count);
+        let field = path_field(
+            local,
+            instance.path_first,
+            instance.path_count,
+            (instance.flags & 2u) != 0u,
+        );
         let outer = field_coverage(field, instance.inverse, 0.0);
         if (outer <= 0.0) {
             discard;
@@ -553,7 +652,7 @@ fn fs_main(input: VertexOut) -> @location(0) vec4<f32> {
         let premultiplied = vec4<f32>(fill.rgb * fill.a, fill.a);
         return premultiplied * outer * clip_cov;
     }
-    let field = shape_field(local, instance.shape, instance.radii);
+    let field = shape_field(local, instance.shape, instance.radii, instance.corner_shape);
     let outer = field_coverage(field, instance.inverse, 0.0);
     if (outer <= 0.0) {
         discard;
@@ -582,7 +681,7 @@ fn fs_main(input: VertexOut) -> @location(0) vec4<f32> {
             max(instance.radii.z - max(widths.z, widths.y), 0.0),
             max(instance.radii.w - max(widths.z, widths.w), 0.0),
         );
-        let inner_field = shape_field(local, inner_shape, inner_radii);
+        let inner_field = shape_field(local, inner_shape, inner_radii, instance.corner_shape);
         var inner_cov = 0.0;
         if (inner_size.x > 0.0 && inner_size.y > 0.0) {
             inner_cov = field_coverage(inner_field, instance.inverse, 0.0);

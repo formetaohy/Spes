@@ -363,6 +363,29 @@ grid_row = "2"
 background = "#334455"
 
 [[ui.children]]
+name = "anchor_probe"
+position = "absolute"
+left = 520
+top = 230
+width = 80
+height = 24
+anchor_name = "--probe"
+
+[[ui.children]]
+name = "anchor_target"
+position = "absolute"
+position_anchor = "--probe"
+left = "anchor(left)"
+top = "anchor(bottom)"
+width = "anchor-size(--probe width)"
+height = 20
+clip_path = "circle(50% at 50% 50%)"
+radius = 8
+corner_shape = "bevel"
+text = "probe"
+text_transform = "uppercase"
+
+[[ui.children]]
 name = "field_probe"
 role = "text_input"
 text = "{field_text}"
@@ -2138,7 +2161,7 @@ impl Automation {
     }
 
     fn run_modern_css_checks(&mut self, view: ViewId) {
-        let (repeat_ok, gradient_ok, contrast_ok, wrap_ok, scroll_state_ok) = {
+        let (repeat_ok, gradient_ok, contrast_ok, wrap_ok, scroll_state_ok, anchor_ok) = {
             let slot = self.views.get_mut(&view).expect("the main view exists");
             let rect = |ui: &Ui, name: &str| ui.rect(name_of(ui, name)).copied();
             fn name_of(ui: &Ui, name: &str) -> spes_document::NodeId {
@@ -2187,12 +2210,21 @@ impl Automation {
             let stuck = header_color(&slot.ui) == Some(Color::from_hex("#00ff00"));
             slot.ui.scroll_to(scroll, Point::ZERO);
             let reset = header_color(&slot.ui) == Some(Color::from_hex("#ff0000"));
+            let anchor = name_of(&slot.ui, "anchor_target");
+            let anchor_ok = rect(&slot.ui, "anchor_target")
+                == Some(spes_geometry::Rect::new(520.0, 254.0, 80.0, 20.0))
+                && slot.ui.resolved(anchor).is_some_and(|resolved| {
+                    resolved.style.text.transform == spes_document::TextTransform::Uppercase
+                        && resolved.style.corner_shape.top_left.value() == 0.0
+                        && resolved.style.clip_path.is_some()
+                });
             (
                 repeat_ok,
                 gradient_ok,
                 contrast_ok,
                 wrap_ok,
                 initial && moved && stuck && reset,
+                anchor_ok,
             )
         };
         self.check(
@@ -2208,6 +2240,10 @@ impl Automation {
         self.check(
             scroll_state_ok,
             "a sticky scroll-state container query reacts to live scrolling",
+        );
+        self.check(
+            anchor_ok,
+            "anchor functions, corner shapes, clip shapes and text transforms apply in the live window",
         );
     }
 

@@ -92,6 +92,28 @@ fn transition_animatable(transition: Transition) -> bool {
     }
 }
 
+fn apply_visual_to_resolved(
+    resolved: &mut ResolvedNode,
+    parent_effective_zoom: f32,
+    visual: &VisualStyle,
+) -> f32 {
+    let effective_zoom = parent_effective_zoom * visual.zoom;
+    assert!(
+        effective_zoom.is_finite() && effective_zoom > 0.0,
+        "an animated zoom resolves to a positive finite factor"
+    );
+    let ratio = effective_zoom / resolved.effective_zoom;
+    if (ratio - 1.0).abs() > f32::EPSILON {
+        resolved.style.scale_zoom(ratio);
+        for span in &mut resolved.spans {
+            span.style.scale_zoom(ratio);
+        }
+    }
+    resolved.effective_zoom = effective_zoom;
+    visual.apply(&mut resolved.style);
+    ratio
+}
+
 fn resolved_rendered(resolved: &ResolvedNode) -> bool {
     resolved.visible && resolved.style.display != Display::None
 }
@@ -147,6 +169,7 @@ pub struct Ui {
     animations: HashMap<NodeId, NodeAnimation>,
     discrete_pending: HashMap<NodeId, DiscreteTarget>,
     layout_animations: HashMap<NodeId, LayoutAnimation>,
+    zoom_layout_skip: HashSet<NodeId>,
     pending_view_transition: Option<view_transition::PendingViewTransition>,
     view_transition: Option<view_transition::ViewTransition>,
     clock: MotionClock,
@@ -280,6 +303,7 @@ impl Ui {
             animations: HashMap::new(),
             discrete_pending: HashMap::new(),
             layout_animations: HashMap::new(),
+            zoom_layout_skip: HashSet::new(),
             pending_view_transition: None,
             view_transition: None,
             clock: MotionClock::default(),
@@ -432,6 +456,7 @@ impl Ui {
         self.animations.clear();
         self.discrete_pending.clear();
         self.layout_animations.clear();
+        self.zoom_layout_skip.clear();
         self.pending_view_transition = None;
         self.view_transition = None;
         for id in self.document.preorder() {
@@ -447,6 +472,11 @@ impl Ui {
             let dependencies = node_dependencies(node);
             let mut resolved =
                 node.resolve_with_flags_and_variants(&self.store, StateFlags::default(), &active);
+            if let Some(parent) = self.document.node(id).parent()
+                && let Some(parent_resolved) = self.resolved.get(&parent)
+            {
+                resolved.apply_zoom_factor(parent_resolved.effective_zoom);
+            }
             resolved.resolve_color_scheme(self.color_scheme);
             self.apply_table_node_meta(id, &mut resolved, StateFlags::default(), &active);
             self.apply_tree_node_meta(id, &mut resolved);
@@ -461,7 +491,8 @@ impl Ui {
                 if self.reduce_motion {
                     animation.finish();
                 }
-                animation.current().apply(&mut resolved.style);
+                let parent_zoom = self.parent_effective_zoom(id);
+                apply_visual_to_resolved(&mut resolved, parent_zoom, &animation.current());
                 if animation.is_driven() || (!self.reduce_motion && !animation.is_done()) {
                     self.animations
                         .insert(id, NodeAnimation::Keyframes(Box::new(animation)));
@@ -682,8 +713,13 @@ impl Ui {
             if before == after {
                 continue;
             }
+            let parent_zoom = self.parent_effective_zoom(id);
+            let mut zoom_ratio = 1.0;
             if let Some(resolved) = self.resolved.get_mut(&id) {
-                after.apply(&mut resolved.style);
+                zoom_ratio = apply_visual_to_resolved(resolved, parent_zoom, &after);
+            }
+            if (zoom_ratio - 1.0).abs() > f32::EPSILON {
+                self.rescale_descendants_zoom(id, zoom_ratio);
             }
             self.scene_painter.invalidate(id);
             self.layout.update_node(&self.resolved, id, false);
@@ -1342,13 +1378,19 @@ impl Ui {
                 }
             }
             let mut updated = false;
-            if let Some(after) = visual
-                && let Some(resolved) = self.resolved.get_mut(&id)
-            {
-                after.apply(&mut resolved.style);
-                self.scene_painter.invalidate(id);
-                scene_changed = true;
-                updated = true;
+            if let Some(after) = visual {
+                let parent_zoom = self.parent_effective_zoom(id);
+                let mut zoom_ratio = 1.0;
+                if let Some(resolved) = self.resolved.get_mut(&id) {
+                    zoom_ratio = apply_visual_to_resolved(resolved, parent_zoom, &after);
+                    self.scene_painter.invalidate(id);
+                    scene_changed = true;
+                    updated = true;
+                }
+                if (zoom_ratio - 1.0).abs() > f32::EPSILON {
+                    self.rescale_descendants_zoom(id, zoom_ratio);
+                    animation_layout_changed = true;
+                }
             }
             if done {
                 self.animations.remove(&id);
@@ -1552,8 +1594,10 @@ impl Ui {
             }
             animation.finish();
             let style = animation.end_style();
+            let parent_zoom = self.parent_effective_zoom(id);
+            let mut zoom_ratio = 1.0;
             if let Some(resolved) = self.resolved.get_mut(&id) {
-                style.apply(&mut resolved.style);
+                zoom_ratio = apply_visual_to_resolved(resolved, parent_zoom, &style);
                 if let Some(target) = self.discrete_pending.remove(&id) {
                     resolved.visible = target.visible;
                     resolved.style.display = target.display;
@@ -1561,6 +1605,10 @@ impl Ui {
                 self.scene_painter.invalidate(id);
                 reduced_layout_changed |= self.layout.update_node(&self.resolved, id, false);
                 changed = true;
+            }
+            if (zoom_ratio - 1.0).abs() > f32::EPSILON {
+                self.rescale_descendants_zoom(id, zoom_ratio);
+                reduced_layout_changed = true;
             }
             if animation.is_driven() {
                 self.animations.insert(
@@ -1634,8 +1682,13 @@ impl Ui {
             animation.finish();
         }
         let style = animation.current();
+        let parent_zoom = self.parent_effective_zoom(node);
+        let mut zoom_ratio = 1.0;
         if let Some(resolved) = self.resolved.get_mut(&node) {
-            style.apply(&mut resolved.style);
+            zoom_ratio = apply_visual_to_resolved(resolved, parent_zoom, &style);
+        }
+        if (zoom_ratio - 1.0).abs() > f32::EPSILON {
+            self.rescale_descendants_zoom(node, zoom_ratio);
         }
         self.scene_painter.invalidate(node);
         if self.reduce_motion || animation.is_done() {
@@ -1754,9 +1807,14 @@ impl Ui {
         }
         let visual_changed = before != after;
         if visual_changed {
+            let parent_zoom = self.parent_effective_zoom(node);
+            let mut zoom_ratio = 1.0;
             if let Some(resolved) = self.resolved.get_mut(&node) {
-                after.apply(&mut resolved.style);
+                zoom_ratio = apply_visual_to_resolved(resolved, parent_zoom, &after);
                 self.scene_painter.invalidate(node);
+            }
+            if (zoom_ratio - 1.0).abs() > f32::EPSILON {
+                self.rescale_descendants_zoom(node, zoom_ratio);
             }
             self.layout.update_node(&self.resolved, node, false);
             self.mark_containing_list(node);
@@ -1793,7 +1851,13 @@ impl Ui {
         if animation.is_done() {
             return false;
         }
-        animation.current().apply(&mut resolved.style);
+        let parent_zoom = self
+            .document
+            .node(id)
+            .parent()
+            .and_then(|parent| self.resolved.get(&parent))
+            .map_or(1.0, |parent| parent.effective_zoom);
+        apply_visual_to_resolved(resolved, parent_zoom, &animation.current());
         self.animations
             .insert(id, NodeAnimation::Transition(Box::new(animation)));
         true
@@ -1817,6 +1881,11 @@ impl Ui {
                 node.animation().map(str::to_string),
             )
         };
+        if let Some(parent) = self.document.node(id).parent()
+            && let Some(parent_resolved) = self.resolved.get(&parent)
+        {
+            resolved.apply_zoom_factor(parent_resolved.effective_zoom);
+        }
         resolved.resolve_color_scheme(self.color_scheme);
         self.animations.remove(&id);
         self.discrete_pending.remove(&id);
@@ -1831,7 +1900,8 @@ impl Ui {
             if self.reduce_motion {
                 animation.finish();
             }
-            animation.current().apply(&mut resolved.style);
+            let parent_zoom = self.parent_effective_zoom(id);
+            apply_visual_to_resolved(&mut resolved, parent_zoom, &animation.current());
             if animation.is_driven() || (!self.reduce_motion && !animation.is_done()) {
                 self.animations
                     .insert(id, NodeAnimation::Keyframes(Box::new(animation)));
@@ -1883,10 +1953,16 @@ impl Ui {
                 node.list_source().is_some(),
             )
         };
+        if let Some(parent) = self.document.node(id).parent()
+            && let Some(parent_resolved) = self.resolved.get(&parent)
+        {
+            resolved.apply_zoom_factor(parent_resolved.effective_zoom);
+        }
         resolved.resolve_color_scheme(self.color_scheme);
         self.apply_table_node_meta(id, &mut resolved, flags, &active);
         self.apply_tree_node_meta(id, &mut resolved);
         self.apply_temporal_meta(id, &mut resolved);
+        let parent_zoom = self.parent_effective_zoom(id);
         let target_visual = VisualStyle::of(&resolved.style);
         let current_visual = VisualStyle::of(&old.style);
         let animatable = transition_animatable(transition);
@@ -1938,7 +2014,7 @@ impl Ui {
                 || animation.transition_target() == Some(&target_visual);
             if keep {
                 let current = animation.current();
-                current.apply(&mut resolved.style);
+                apply_visual_to_resolved(&mut resolved, parent_zoom, &current);
             } else if self.reduce_motion || !animatable {
                 self.animations.remove(&id);
             } else {
@@ -1947,7 +2023,7 @@ impl Ui {
                 if next.is_done() {
                     self.animations.remove(&id);
                 } else {
-                    next.current().apply(&mut resolved.style);
+                    apply_visual_to_resolved(&mut resolved, parent_zoom, &next.current());
                     self.animations
                         .insert(id, NodeAnimation::Transition(Box::new(next)));
                 }
@@ -1970,7 +2046,7 @@ impl Ui {
             if from != target_visual {
                 let animation = VisualAnimation::new(from, target_visual, transition);
                 if !animation.is_done() {
-                    animation.current().apply(&mut resolved.style);
+                    apply_visual_to_resolved(&mut resolved, parent_zoom, &animation.current());
                     self.animations
                         .insert(id, NodeAnimation::Transition(Box::new(animation)));
                 }
@@ -1990,6 +2066,8 @@ impl Ui {
             || old.style.text != resolved.style.text
             || document_changed;
         let validation_changed = old.validation_error != resolved.validation_error;
+        let old_zoom = old.effective_zoom;
+        let zoom = resolved.effective_zoom;
         let scene_changed = old != resolved;
         let text_value = resolved.text.clone().unwrap_or_default();
         let rich = resolved
@@ -2048,10 +2126,58 @@ impl Ui {
             self.events.push(event);
         }
         self.mark_containing_list(id);
-        let layout_changed = self.layout.update_node(&self.resolved, id, text_changed);
+        let mut layout_changed = self.layout.update_node(&self.resolved, id, text_changed);
+        if (zoom - old_zoom).abs() > f32::EPSILON {
+            self.rescale_descendants_zoom(id, zoom / old_zoom);
+            layout_changed = true;
+        }
         ChangeOutcome {
             layout_changed,
             scene_changed,
+        }
+    }
+
+    fn parent_effective_zoom(&self, id: NodeId) -> f32 {
+        self.document
+            .node(id)
+            .parent()
+            .and_then(|parent| self.resolved.get(&parent))
+            .map_or(1.0, |resolved| resolved.effective_zoom)
+    }
+
+    fn rescale_descendants_zoom(&mut self, root: NodeId, ratio: f32) {
+        assert!(
+            ratio.is_finite() && ratio > 0.0,
+            "a zoom scale ratio is positive and finite"
+        );
+        self.zoom_layout_skip.insert(root);
+        let descendants: Vec<NodeId> = self
+            .document
+            .subtree(root)
+            .into_iter()
+            .filter(|id| *id != root && self.resolved.contains_key(id))
+            .collect();
+        for id in descendants {
+            let resolved = self
+                .resolved
+                .get_mut(&id)
+                .expect("the descendant is resolved");
+            resolved.style.scale_zoom(ratio);
+            for span in &mut resolved.spans {
+                span.style.scale_zoom(ratio);
+            }
+            resolved.effective_zoom *= ratio;
+            self.scene_painter.invalidate(id);
+            self.layout.update_node(&self.resolved, id, false);
+            self.dirty_lists.extend(
+                self.document
+                    .subtree(id)
+                    .into_iter()
+                    .filter(|child| self.list_nodes.contains(child)),
+            );
+        }
+        if self.list_nodes.contains(&root) {
+            self.dirty_lists.insert(root);
         }
     }
 
@@ -2814,7 +2940,11 @@ impl Ui {
                 if matches!(resolved.style.overflow, Overflow::Hidden | Overflow::Scroll)
                     && !rect
                         .inset(resolved.style.border_width)
-                        .rounded_contains(local, resolved.style.clip_radius())
+                        .rounded_contains_with(
+                            local,
+                            resolved.style.clip_radius(),
+                            resolved.style.corner_shape,
+                        )
                 {
                     return true;
                 }

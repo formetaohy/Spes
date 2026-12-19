@@ -33,6 +33,7 @@ struct Instance {
     pad0: u32,
     pad1: u32,
     pad2: u32,
+    corner_shape: vec4<f32>,
     bounds: vec4<f32>,
     transform: vec4<f32>,
     translate: vec4<f32>,

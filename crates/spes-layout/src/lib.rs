@@ -1,6 +1,7 @@
 use spes_color::ColorScheme;
 use spes_document::{
     Align as DocumentAlign, AlignContent as DocumentAlignContent, AlignSelf as DocumentAlignSelf,
+    AnchorFunction, AnchorLength, AnchorSide, AnchorSize, AnchorSizeFunction,
     BoxSizing as DocumentBoxSizing, Clear as DocumentClear, Dimension as DocumentDimension,
     Direction as DocumentDirection, Display as DocumentDisplay, Document,
     FieldSizing as DocumentFieldSizing, FlexWrap as DocumentFlexWrap, Float as DocumentFloat,
@@ -9,9 +10,9 @@ use spes_document::{
     GridRepeat, GridTemplateAreas as DocumentGridTemplateAreas, GridTrack, GridTrackBreadth,
     Insets as DocumentInsets, Justify as DocumentJustify, NodeId, NodeKind,
     Overflow as DocumentOverflow, Position as DocumentPosition, ResolvedNode, StuckState, Style,
-    TextAlign, TextDirection, TextStyle, TextStylePatch, TextWrap, UnderlineStyle,
+    TextAlign, TextDirection, TextStyle, TextStylePatch, TextTransform, TextWrap, UnderlineStyle,
 };
-use spes_geometry::{Edges, Point, Rect, Size, Transform};
+use spes_geometry::{Edges, LengthPercentage as CssLength, Point, Rect, Size, Transform};
 use spes_text::{TextEngine, TextFormat, TextOverflow};
 use std::collections::{HashMap, HashSet};
 use taffy::TaffyTree;
@@ -637,6 +638,10 @@ impl LayoutEngine {
             self.refresh_transforms(document, resolved);
             return &self.rects;
         }
+        let has_anchors = resolved.values().any(|node| !node.style.anchors.is_empty());
+        if has_anchors && !roots.contains(&root) {
+            roots.push(root);
+        }
         let full = roots.contains(&root) || self.local_rects.is_empty();
         let mut ancestors = HashSet::new();
         if !full {
@@ -689,6 +694,20 @@ impl LayoutEngine {
                     })
             })
             .collect();
+        let anchor_ids: Vec<NodeId> = if has_anchors {
+            document
+                .preorder()
+                .into_iter()
+                .filter(|id| {
+                    self.nodes.contains_key(id)
+                        && resolved
+                            .get(id)
+                            .is_some_and(|node| !node.style.anchors.is_empty())
+                })
+                .collect()
+        } else {
+            Vec::new()
+        };
         {
             let mut pass = LayoutPass {
                 document,
@@ -699,9 +718,9 @@ impl LayoutEngine {
                 measured_widths: &mut measured_widths,
             };
             let mut pending_style_change = false;
-            for _ in 0..6 {
+            for _ in 0..8 {
                 pass.run(&mut self.tree, root_taffy, available);
-                if subgrid_ids.is_empty() {
+                if subgrid_ids.is_empty() && anchor_ids.is_empty() {
                     pending_style_change = false;
                     break;
                 }
@@ -725,6 +744,39 @@ impl LayoutEngine {
                         }
                     }
                 }
+                if !anchor_ids.is_empty() {
+                    let world = anchor_world_rects(
+                        document,
+                        resolved,
+                        &self.tree,
+                        &self.nodes,
+                        &self.scroll_offsets,
+                        &self.scroll_nodes,
+                    );
+                    let viewport_rect = Rect::new(0.0, 0.0, viewport.width, viewport.height);
+                    for id in &anchor_ids {
+                        let base = self
+                            .styles
+                            .get(id)
+                            .expect("an anchored node carries a base taffy style");
+                        let style = resolve_anchor_style(
+                            document,
+                            resolved,
+                            *id,
+                            base,
+                            &world,
+                            viewport_rect,
+                        );
+                        let taffy_id = self.nodes[id];
+                        if self
+                            .tree
+                            .style(taffy_id)
+                            .is_ok_and(|current| current != &style)
+                        {
+                            updates.push((*id, style));
+                        }
+                    }
+                }
                 if updates.is_empty() {
                     pending_style_change = false;
                     break;
@@ -732,7 +784,7 @@ impl LayoutEngine {
                 for (id, style) in updates {
                     self.tree
                         .set_style(self.nodes[&id], style)
-                        .expect("the subgrid node is part of the layout tree");
+                        .expect("the updated node is part of the layout tree");
                 }
                 pending_style_change = true;
             }
@@ -1239,6 +1291,348 @@ impl LayoutEngine {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum AnchorProperty {
+    Top,
+    Right,
+    Bottom,
+    Left,
+}
+
+impl AnchorProperty {
+    fn horizontal(self) -> bool {
+        matches!(self, Self::Left | Self::Right)
+    }
+
+    fn inset_from_end(self) -> bool {
+        matches!(self, Self::Right | Self::Bottom)
+    }
+}
+
+struct AnchorRectWalk<'a> {
+    document: &'a Document,
+    resolved: &'a HashMap<NodeId, ResolvedNode>,
+    tree: &'a TaffyTree<NodeId>,
+    nodes: &'a HashMap<NodeId, taffy::NodeId>,
+    scroll_offsets: &'a HashMap<NodeId, Point>,
+    scroll_nodes: &'a HashSet<NodeId>,
+    rects: HashMap<NodeId, Rect>,
+}
+
+impl AnchorRectWalk<'_> {
+    fn walk(&mut self, id: NodeId, origin: Point) {
+        let layout = self
+            .tree
+            .layout(self.nodes[&id])
+            .expect("every document node has a taffy layout");
+        let local = Rect::new(
+            layout.location.x,
+            layout.location.y,
+            layout.size.width,
+            layout.size.height,
+        );
+        let fixed = self
+            .resolved
+            .get(&id)
+            .is_some_and(|node| node.style.position == DocumentPosition::Fixed);
+        let rect = if fixed {
+            local
+        } else {
+            Rect::new(
+                origin.x + local.origin.x,
+                origin.y + local.origin.y,
+                local.size.width,
+                local.size.height,
+            )
+        };
+        self.rects.insert(id, rect);
+        let offset = self.scroll_offsets.get(&id).copied().unwrap_or(Point::ZERO);
+        let child_origin = if self.scroll_nodes.contains(&id) {
+            Point::new(rect.origin.x - offset.x, rect.origin.y - offset.y)
+        } else {
+            rect.origin
+        };
+        for child in self.document.node(id).children() {
+            if self.nodes.contains_key(child) {
+                self.walk(*child, child_origin);
+            }
+        }
+    }
+}
+
+fn anchor_world_rects(
+    document: &Document,
+    resolved: &HashMap<NodeId, ResolvedNode>,
+    tree: &TaffyTree<NodeId>,
+    nodes: &HashMap<NodeId, taffy::NodeId>,
+    scroll_offsets: &HashMap<NodeId, Point>,
+    scroll_nodes: &HashSet<NodeId>,
+) -> HashMap<NodeId, Rect> {
+    let mut walk = AnchorRectWalk {
+        document,
+        resolved,
+        tree,
+        nodes,
+        scroll_offsets,
+        scroll_nodes,
+        rects: HashMap::new(),
+    };
+    walk.walk(document.root(), Point::ZERO);
+    walk.rects
+}
+
+fn anchor_target(
+    explicit: Option<&str>,
+    style: &Style,
+    document: &Document,
+    resolved: &HashMap<NodeId, ResolvedNode>,
+) -> Option<NodeId> {
+    let name = explicit
+        .map(str::to_string)
+        .or_else(|| style.position_anchor.clone())?;
+    let mut found = None;
+    for id in document.preorder() {
+        if resolved
+            .get(&id)
+            .is_some_and(|node| node.style.anchor_names.contains(&name))
+        {
+            found = Some(id);
+        }
+    }
+    found
+}
+
+fn anchor_fallback(fallback: Option<CssLength>, extent: f32, message: &str) -> f32 {
+    fallback
+        .unwrap_or_else(|| panic!("{message}"))
+        .resolve(extent)
+}
+
+fn resolve_anchor_function(
+    function: &AnchorFunction,
+    style: &Style,
+    property: AnchorProperty,
+    containing_block: Rect,
+    world: &HashMap<NodeId, Rect>,
+    document: &Document,
+    resolved: &HashMap<NodeId, ResolvedNode>,
+) -> f32 {
+    let horizontal = property.horizontal();
+    let extent = if horizontal {
+        containing_block.size.width
+    } else {
+        containing_block.size.height
+    };
+    let fallback = || {
+        anchor_fallback(
+            function.fallback,
+            extent,
+            "an anchor() function resolves its anchor or declares a fallback",
+        )
+    };
+    let Some(target) = anchor_target(function.anchor.as_deref(), style, document, resolved) else {
+        return fallback();
+    };
+    let compatible = match function.side {
+        AnchorSide::Percent(_) | AnchorSide::Center | AnchorSide::Start | AnchorSide::End => true,
+        AnchorSide::Left | AnchorSide::Right => horizontal,
+        AnchorSide::Top | AnchorSide::Bottom => !horizontal,
+    };
+    if !compatible {
+        return fallback();
+    }
+    let anchor_rect = *world
+        .get(&target)
+        .expect("an anchor target has a layout rect");
+    let (origin, anchor_origin, anchor_size) = if horizontal {
+        (
+            containing_block.origin.x,
+            anchor_rect.origin.x,
+            anchor_rect.size.width,
+        )
+    } else {
+        (
+            containing_block.origin.y,
+            anchor_rect.origin.y,
+            anchor_rect.size.height,
+        )
+    };
+    let start = anchor_origin - origin;
+    let point = match function.side {
+        AnchorSide::Top | AnchorSide::Left | AnchorSide::Start => start,
+        AnchorSide::Bottom | AnchorSide::Right | AnchorSide::End => start + anchor_size,
+        AnchorSide::Center => start + anchor_size * 0.5,
+        AnchorSide::Percent(percent) => start + anchor_size * percent / 100.0,
+    };
+    if property.inset_from_end() {
+        extent - point
+    } else {
+        point
+    }
+}
+
+fn resolve_anchor_size_function(
+    function: &AnchorSizeFunction,
+    style: &Style,
+    horizontal: bool,
+    containing_block: Size,
+    world: &HashMap<NodeId, Rect>,
+    document: &Document,
+    resolved: &HashMap<NodeId, ResolvedNode>,
+) -> f32 {
+    let extent = if horizontal {
+        containing_block.width
+    } else {
+        containing_block.height
+    };
+    let Some(target) = anchor_target(function.anchor.as_deref(), style, document, resolved) else {
+        return anchor_fallback(
+            function.fallback,
+            extent,
+            "an anchor-size() function resolves its anchor or declares a fallback",
+        );
+    };
+    let anchor_rect = *world
+        .get(&target)
+        .expect("an anchor target has a layout rect");
+    let size = function.size.unwrap_or(if horizontal {
+        AnchorSize::Width
+    } else {
+        AnchorSize::Height
+    });
+    if size.horizontal() {
+        anchor_rect.size.width
+    } else {
+        anchor_rect.size.height
+    }
+}
+
+fn resolve_anchor_length(
+    anchor: &AnchorLength,
+    style: &Style,
+    property: AnchorProperty,
+    containing_block: Rect,
+    world: &HashMap<NodeId, Rect>,
+    document: &Document,
+    resolved: &HashMap<NodeId, ResolvedNode>,
+) -> f32 {
+    match anchor {
+        AnchorLength::Anchor(function) => resolve_anchor_function(
+            function,
+            style,
+            property,
+            containing_block,
+            world,
+            document,
+            resolved,
+        ),
+        AnchorLength::Size(function) => resolve_anchor_size_function(
+            function,
+            style,
+            property.horizontal(),
+            containing_block.size,
+            world,
+            document,
+            resolved,
+        ),
+    }
+}
+
+fn resolve_anchor_style(
+    document: &Document,
+    resolved: &HashMap<NodeId, ResolvedNode>,
+    id: NodeId,
+    base: &TaffyStyle,
+    world: &HashMap<NodeId, Rect>,
+    viewport: Rect,
+) -> TaffyStyle {
+    let node = resolved.get(&id).expect("an anchored node is resolved");
+    let style = &node.style;
+    assert!(
+        matches!(
+            style.position,
+            DocumentPosition::Absolute | DocumentPosition::Fixed
+        ),
+        "anchor positioning applies to absolutely or fixed positioned nodes"
+    );
+    let parent = document
+        .node(id)
+        .parent()
+        .expect("an anchored node has a parent");
+    let parent_rect = *world
+        .get(&parent)
+        .expect("the anchored node parent has a layout rect");
+    let parent_border = resolved
+        .get(&parent)
+        .expect("the parent is resolved")
+        .style
+        .border_width;
+    let containing_block = if style.position == DocumentPosition::Fixed {
+        viewport
+    } else {
+        parent_rect.inset(parent_border)
+    };
+    let mut resolved_style = base.clone();
+    for (anchor, property) in [
+        (style.anchors.top.as_ref(), AnchorProperty::Top),
+        (style.anchors.right.as_ref(), AnchorProperty::Right),
+        (style.anchors.bottom.as_ref(), AnchorProperty::Bottom),
+        (style.anchors.left.as_ref(), AnchorProperty::Left),
+    ] {
+        if let Some(anchor) = anchor {
+            let value = resolve_anchor_length(
+                anchor,
+                style,
+                property,
+                containing_block,
+                world,
+                document,
+                resolved,
+            );
+            let inset = LengthPercentageAuto::length(value);
+            match property {
+                AnchorProperty::Top => resolved_style.inset.top = inset,
+                AnchorProperty::Right => resolved_style.inset.right = inset,
+                AnchorProperty::Bottom => resolved_style.inset.bottom = inset,
+                AnchorProperty::Left => resolved_style.inset.left = inset,
+            }
+        }
+    }
+    let size_extent = containing_block.size;
+    let resolve_size = |function: &AnchorSizeFunction, horizontal: bool| {
+        resolve_anchor_size_function(
+            function,
+            style,
+            horizontal,
+            size_extent,
+            world,
+            document,
+            resolved,
+        )
+    };
+    if let Some(function) = &style.anchors.width {
+        resolved_style.size.width = Dimension::length(resolve_size(function, true));
+    }
+    if let Some(function) = &style.anchors.height {
+        resolved_style.size.height = Dimension::length(resolve_size(function, false));
+    }
+    if let Some(function) = &style.anchors.min_width {
+        resolved_style.min_size.width = LengthPercentageAuto::length(resolve_size(function, true));
+    }
+    if let Some(function) = &style.anchors.max_width {
+        resolved_style.max_size.width = LengthPercentageAuto::length(resolve_size(function, true));
+    }
+    if let Some(function) = &style.anchors.min_height {
+        resolved_style.min_size.height =
+            LengthPercentageAuto::length(resolve_size(function, false));
+    }
+    if let Some(function) = &style.anchors.max_height {
+        resolved_style.max_size.height =
+            LengthPercentageAuto::length(resolve_size(function, false));
+    }
+    resolved_style
+}
+
 struct LayoutPass<'a> {
     document: &'a Document,
     resolved: &'a HashMap<NodeId, ResolvedNode>,
@@ -1727,16 +2121,16 @@ fn taffy_style(style: &Style, visible: bool) -> TaffyStyle {
         },
         aspect_ratio: style.aspect_ratio,
         size: TaffySize {
-            width: dimension(style.width),
-            height: dimension(style.height),
+            width: anchored_dimension(style.width, style.anchors.width.as_ref()),
+            height: anchored_dimension(style.height, style.anchors.height.as_ref()),
         },
         min_size: TaffySize {
-            width: dimension_auto(style.min_width),
-            height: dimension_auto(style.min_height),
+            width: anchored_auto_dimension(style.min_width, style.anchors.min_width.as_ref()),
+            height: anchored_auto_dimension(style.min_height, style.anchors.min_height.as_ref()),
         },
         max_size: TaffySize {
-            width: dimension_auto(style.max_width),
-            height: dimension_auto(style.max_height),
+            width: anchored_auto_dimension(style.max_width, style.anchors.max_width.as_ref()),
+            height: anchored_auto_dimension(style.max_height, style.anchors.max_height.as_ref()),
         },
         padding: TaffyRect {
             left: taffy::style::LengthPercentage::length(style.padding.left),
@@ -1774,10 +2168,10 @@ fn taffy_style(style: &Style, visible: bool) -> TaffyStyle {
             }
         } else {
             TaffyRect {
-                left: dimension_auto(style.inset.left),
-                right: dimension_auto(style.inset.right),
-                top: dimension_auto(style.inset.top),
-                bottom: dimension_auto(style.inset.bottom),
+                left: anchored_inset(style.inset.left, style.anchors.left.as_ref()),
+                right: anchored_inset(style.inset.right, style.anchors.right.as_ref()),
+                top: anchored_inset(style.inset.top, style.anchors.top.as_ref()),
+                bottom: anchored_inset(style.inset.bottom, style.anchors.bottom.as_ref()),
             }
         },
         overflow: TaffyPoint {
@@ -1982,6 +2376,54 @@ fn dimension(value: DocumentDimension) -> Dimension {
     }
 }
 
+fn fallback_dimension(value: CssLength) -> Dimension {
+    match value {
+        CssLength::Px(value) => Dimension::length(value),
+        CssLength::Percent(value) => Dimension::percent(value / 100.0),
+    }
+}
+
+fn fallback_inset(value: CssLength) -> LengthPercentageAuto {
+    match value {
+        CssLength::Px(value) => LengthPercentageAuto::length(value),
+        CssLength::Percent(value) => LengthPercentageAuto::percent(value / 100.0),
+    }
+}
+
+fn anchored_dimension(value: DocumentDimension, anchor: Option<&AnchorSizeFunction>) -> Dimension {
+    match anchor {
+        None => dimension(value),
+        Some(anchor) => anchor
+            .fallback
+            .map_or_else(Dimension::auto, fallback_dimension),
+    }
+}
+
+fn anchored_auto_dimension(
+    value: DocumentDimension,
+    anchor: Option<&AnchorSizeFunction>,
+) -> LengthPercentageAuto {
+    match anchor {
+        None => dimension_auto(value),
+        Some(anchor) => anchor
+            .fallback
+            .map_or_else(LengthPercentageAuto::auto, fallback_inset),
+    }
+}
+
+fn anchored_inset(value: DocumentDimension, anchor: Option<&AnchorLength>) -> LengthPercentageAuto {
+    match anchor {
+        None => dimension_auto(value),
+        Some(anchor) => {
+            let fallback = match anchor {
+                AnchorLength::Anchor(function) => function.fallback,
+                AnchorLength::Size(function) => function.fallback,
+            };
+            fallback.map_or_else(LengthPercentageAuto::auto, fallback_inset)
+        }
+    }
+}
+
 fn dimension_auto(value: DocumentDimension) -> LengthPercentageAuto {
     match value {
         DocumentDimension::Auto => LengthPercentageAuto::auto(),
@@ -2040,6 +2482,12 @@ fn text_overflow(overflow: spes_document::TextOverflow) -> TextOverflow {
 
 pub fn text_format(style: &TextStyle) -> TextFormat {
     TextFormat {
+        transform: match style.transform {
+            TextTransform::None => spes_text::TextTransform::None,
+            TextTransform::Uppercase => spes_text::TextTransform::Uppercase,
+            TextTransform::Lowercase => spes_text::TextTransform::Lowercase,
+            TextTransform::Capitalize => spes_text::TextTransform::Capitalize,
+        },
         family: style.family.clone(),
         size: style.size,
         line_height: style.line_height,

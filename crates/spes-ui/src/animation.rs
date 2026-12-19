@@ -290,6 +290,10 @@ pub(crate) struct KeyframeAnimation {
 }
 
 impl KeyframeAnimation {
+    pub fn animates_zoom(&self) -> bool {
+        self.end_style().zoom != self.base.zoom
+    }
+
     pub fn new(name: String, specification: Animation, base: VisualStyle) -> Self {
         let driven = !specification.is_time_based();
         let done = !driven
@@ -446,6 +450,13 @@ pub(crate) enum NodeAnimation {
 }
 
 impl NodeAnimation {
+    pub fn animates_zoom(&self) -> bool {
+        match self {
+            Self::Transition(animation) => animation.from.zoom != animation.to.zoom,
+            Self::Keyframes(animation) => animation.animates_zoom(),
+        }
+    }
+
     pub fn current(&self) -> VisualStyle {
         match self {
             Self::Transition(animation) => animation.current(),

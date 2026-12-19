@@ -1,6 +1,13 @@
+mod corner;
 mod path;
+mod shape;
 
-pub use path::{PathData, PathStroke};
+pub use corner::{CornerShape, CornerShapes};
+pub use path::{FillRule, PathData, PathStroke};
+pub use shape::{
+    BasicShape, ClipPath, LengthPercentage, LineAxisValue, ReferenceBox, ShapeCommand, ShapeCorner,
+    ShapeCorners, ShapePosition, ShapeRadius, reference_box_rect,
+};
 
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct Point {
@@ -72,6 +79,15 @@ impl Rect {
     }
 
     pub fn rounded_contains(&self, point: Point, radii: Corners) -> bool {
+        self.rounded_contains_with(point, radii, CornerShapes::default())
+    }
+
+    pub fn rounded_contains_with(
+        &self,
+        point: Point,
+        radii: Corners,
+        shapes: CornerShapes,
+    ) -> bool {
         if !self.contains(point) {
             return false;
         }
@@ -80,20 +96,25 @@ impl Rect {
         let dx = point.x - center.x;
         let dy = point.y - center.y;
         let limit = half.width.min(half.height);
-        let radius = if dx > 0.0 && dy < 0.0 {
-            radii.top_right
+        let (radius, shape) = if dx > 0.0 && dy < 0.0 {
+            (radii.top_right, shapes.top_right)
         } else if dx > 0.0 && dy >= 0.0 {
-            radii.bottom_right
+            (radii.bottom_right, shapes.bottom_right)
         } else if dx <= 0.0 && dy >= 0.0 {
-            radii.bottom_left
+            (radii.bottom_left, shapes.bottom_left)
         } else {
-            radii.top_left
+            (radii.top_left, shapes.top_left)
+        };
+        let radius = radius.clamp(0.0, limit);
+        if radius <= 0.0 {
+            return true;
         }
-        .clamp(0.0, limit);
         let qx = dx.abs() - half.width + radius;
         let qy = dy.abs() - half.height + radius;
-        let outside = qx.max(0.0).hypot(qy.max(0.0));
-        qx.max(qy).min(0.0) + outside - radius <= 0.0
+        if qx <= 0.0 || qy <= 0.0 {
+            return true;
+        }
+        shape.contains(qx / radius, qy / radius)
     }
 
     pub fn intersection(&self, other: Self) -> Option<Self> {
@@ -403,5 +424,19 @@ mod tests {
             rect.inset(Edges::new(1.0, 2.0, 3.0, 4.0)),
             Rect::new(4.0, 1.0, 94.0, 56.0)
         );
+    }
+
+    #[test]
+    fn superellipse_corners_follow_corner_shape() {
+        let rect = Rect::new(0.0, 0.0, 100.0, 100.0);
+        let radii = Corners::all(30.0);
+        let bevel = CornerShapes::all(CornerShape::BEVEL);
+        assert!(!rect.rounded_contains_with(Point::new(2.0, 2.0), radii, bevel));
+        assert!(rect.rounded_contains_with(Point::new(20.0, 20.0), radii, bevel));
+        let square = CornerShapes::all(CornerShape::SQUARE);
+        assert!(rect.rounded_contains_with(Point::new(1.0, 1.0), radii, square));
+        let scoop = CornerShapes::all(CornerShape::SCOOP);
+        assert!(!rect.rounded_contains_with(Point::new(20.0, 20.0), radii, scoop));
+        assert!(rect.rounded_contains_with(Point::new(99.0, 50.0), radii, scoop));
     }
 }

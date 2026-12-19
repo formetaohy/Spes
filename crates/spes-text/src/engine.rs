@@ -151,6 +151,143 @@ impl FontVariation {
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum TextTransform {
+    #[default]
+    None,
+    Uppercase,
+    Lowercase,
+    Capitalize,
+}
+
+pub(crate) fn transform_text(text: &str, transform: TextTransform) -> String {
+    let mut output = String::with_capacity(text.len());
+    let mut at_word_start = true;
+    for (_, grapheme) in text.grapheme_indices(true) {
+        match transform {
+            TextTransform::None => output.push_str(grapheme),
+            TextTransform::Uppercase => {
+                for character in grapheme.chars() {
+                    output.extend(character.to_uppercase());
+                }
+            }
+            TextTransform::Lowercase => {
+                for character in grapheme.chars() {
+                    output.extend(character.to_lowercase());
+                }
+            }
+            TextTransform::Capitalize => {
+                let mut upper = at_word_start;
+                for character in grapheme.chars() {
+                    if upper && character.is_alphabetic() {
+                        output.extend(character.to_uppercase());
+                        upper = false;
+                    } else {
+                        if character.is_alphabetic() {
+                            upper = false;
+                        }
+                        output.push(character);
+                    }
+                }
+                at_word_start = !grapheme
+                    .chars()
+                    .any(|character| character.is_alphanumeric());
+            }
+        }
+    }
+    output
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct TextDisplayMap {
+    pub display: String,
+    orig_starts: Vec<usize>,
+    display_starts: Vec<usize>,
+    orig_len: usize,
+}
+
+impl TextDisplayMap {
+    pub fn new(content: &str, transform: TextTransform, masked: bool) -> Option<Self> {
+        if !masked && transform == TextTransform::None {
+            return None;
+        }
+        let mut map = Self {
+            display: String::new(),
+            orig_starts: Vec::new(),
+            display_starts: Vec::new(),
+            orig_len: content.len(),
+        };
+        if masked {
+            for (index, _) in content.grapheme_indices(true) {
+                map.orig_starts.push(index);
+                map.display_starts.push(map.display.len());
+                map.display.push_str(crate::MASK_CHARACTER);
+            }
+        } else {
+            let mut at_word_start = true;
+            for (index, grapheme) in content.grapheme_indices(true) {
+                map.orig_starts.push(index);
+                map.display_starts.push(map.display.len());
+                match transform {
+                    TextTransform::None => map.display.push_str(grapheme),
+                    TextTransform::Uppercase => {
+                        for character in grapheme.chars() {
+                            map.display.extend(character.to_uppercase());
+                        }
+                    }
+                    TextTransform::Lowercase => {
+                        for character in grapheme.chars() {
+                            map.display.extend(character.to_lowercase());
+                        }
+                    }
+                    TextTransform::Capitalize => {
+                        let mut upper = at_word_start;
+                        for character in grapheme.chars() {
+                            if upper && character.is_alphabetic() {
+                                map.display.extend(character.to_uppercase());
+                                upper = false;
+                            } else {
+                                if character.is_alphabetic() {
+                                    upper = false;
+                                }
+                                map.display.push(character);
+                            }
+                        }
+                        at_word_start = !grapheme
+                            .chars()
+                            .any(|character| character.is_alphanumeric());
+                    }
+                }
+            }
+        }
+        map.orig_starts.push(content.len());
+        map.display_starts.push(map.display.len());
+        Some(map)
+    }
+
+    pub fn to_display(&self, offset: usize) -> usize {
+        if offset >= self.orig_len {
+            return self.display.len();
+        }
+        let index = self
+            .orig_starts
+            .partition_point(|boundary| *boundary <= offset)
+            .saturating_sub(1);
+        self.display_starts[index]
+    }
+
+    pub fn to_real(&self, offset: usize) -> usize {
+        if offset >= self.display.len() {
+            return self.orig_len;
+        }
+        let index = self
+            .display_starts
+            .partition_point(|boundary| *boundary <= offset)
+            .saturating_sub(1);
+        self.orig_starts[index]
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub enum UnderlineStyle {
     #[default]
     None,
@@ -183,6 +320,7 @@ pub struct TextFormat {
     pub direction: TextDirection,
     pub letter_spacing: f32,
     pub word_spacing: f32,
+    pub transform: TextTransform,
 }
 
 impl Default for TextFormat {
@@ -204,6 +342,7 @@ impl Default for TextFormat {
             direction: TextDirection::Auto,
             letter_spacing: 0.0,
             word_spacing: 0.0,
+            transform: TextTransform::None,
         }
     }
 }
@@ -538,6 +677,7 @@ struct FormatKey {
     direction: TextDirection,
     letter_spacing_bits: u32,
     word_spacing_bits: u32,
+    transform: TextTransform,
 }
 
 impl FormatKey {
@@ -559,6 +699,7 @@ impl FormatKey {
             direction: format.direction,
             letter_spacing_bits: format.letter_spacing.to_bits(),
             word_spacing_bits: format.word_spacing.to_bits(),
+            transform: format.transform,
         }
     }
 }
@@ -1008,11 +1149,12 @@ fn build_raw_layout(
 ) -> Layout<ShapeBrush> {
     assert!(!spans.is_empty(), "text layout carries at least one span");
     let base = spans[0].1;
-    let mut text = String::new();
-    for (span_text, _) in spans {
-        text.push_str(span_text);
-    }
-    let mut builder = layout_context.ranged_builder(font, &text, 1.0, true);
+    let original: String = spans.iter().map(|(span_text, _)| *span_text).collect();
+    let display = TextDisplayMap::new(&original, base.transform, false);
+    let text = display
+        .as_ref()
+        .map_or(original.as_str(), |map| map.display.as_str());
+    let mut builder = layout_context.ranged_builder(font, text, 1.0, true);
     builder.set_base_direction(match base.direction {
         TextDirection::Auto => BaseDirection::Auto,
         TextDirection::Ltr => BaseDirection::Ltr,
@@ -1021,13 +1163,17 @@ fn build_raw_layout(
     push_defaults(&mut builder, base);
     let mut offset = 0;
     for (index, (span_text, format)) in spans.iter().enumerate() {
-        let end = offset + span_text.len();
-        if end > offset {
-            push_span(&mut builder, format, index, offset..end);
+        let original_end = offset + span_text.len();
+        let (start, end) = match &display {
+            Some(map) => (map.to_display(offset), map.to_display(original_end)),
+            None => (offset, original_end),
+        };
+        if end > start {
+            push_span(&mut builder, format, index, start..end);
         }
-        offset = end;
+        offset = original_end;
     }
-    let mut layout = builder.build(&text);
+    let mut layout = builder.build(text);
     layout.set_alignment(alignment(base.align), AlignmentOptions::default());
     layout
 }
@@ -1393,6 +1539,42 @@ fn alignment(value: TextAlign) -> Alignment {
 }
 
 fn shape_with(
+    font: &mut FontContext,
+    layout_context: &mut LayoutContext<ShapeBrush>,
+    spans: &[(&str, &TextFormat)],
+    max_width: Option<f32>,
+    max_lines: Option<u32>,
+    overflow: TextOverflow,
+) -> ShapedText {
+    let transform = spans
+        .first()
+        .map_or(TextTransform::None, |(_, format)| format.transform);
+    if transform == TextTransform::None {
+        return shape_with_display(font, layout_context, spans, max_width, max_lines, overflow);
+    }
+    let owned: Vec<(String, TextFormat)> = spans
+        .iter()
+        .map(|(text, format)| {
+            let mut format = (*format).clone();
+            format.transform = TextTransform::None;
+            (transform_text(text, transform), format)
+        })
+        .collect();
+    let borrowed: Vec<(&str, &TextFormat)> = owned
+        .iter()
+        .map(|(text, format)| (text.as_str(), format))
+        .collect();
+    shape_with_display(
+        font,
+        layout_context,
+        &borrowed,
+        max_width,
+        max_lines,
+        overflow,
+    )
+}
+
+fn shape_with_display(
     font: &mut FontContext,
     layout_context: &mut LayoutContext<ShapeBrush>,
     spans: &[(&str, &TextFormat)],
@@ -1944,5 +2126,41 @@ mod tests {
         };
         let worded = engine.shape("Hello world", &words, None);
         assert!(worded.size.width > base.size.width + 8.0);
+    }
+
+    #[test]
+    fn transforms_text_and_maps_editor_offsets() {
+        use crate::TextEditor;
+
+        let mut engine = TextEngine::new();
+        let plain = format(20.0);
+        let upper = TextFormat {
+            transform: TextTransform::Uppercase,
+            ..plain.clone()
+        };
+        let capitalize = TextFormat {
+            transform: TextTransform::Capitalize,
+            ..plain.clone()
+        };
+        let base = engine.shape("hello", &plain, None);
+        let shaped_upper = engine.shape("hello", &upper, None);
+        assert_ne!(base.glyphs[0].glyph_id, shaped_upper.glyphs[0].glyph_id);
+        let shaped_capital = engine.shape("hello world", &capitalize, None);
+        let plain_words = engine.shape("hello world", &plain, None);
+        assert_ne!(
+            shaped_capital.glyphs[0].glyph_id,
+            plain_words.glyphs[0].glyph_id
+        );
+        let plain_short = engine.shape("aß", &plain, None);
+        let mut editor = TextEditor::new(&mut engine, "aß", &upper, Some(200.0));
+        let layout = editor.layout(&mut engine, "aß", &upper, Some(200.0));
+        assert!(layout.size.width > plain_short.size.width);
+        assert_ne!(layout.glyphs[0].glyph_id, plain_short.glyphs[0].glyph_id);
+        editor.set_selection_offsets(0, "aß".len());
+        let layout = editor.layout(&mut engine, "aß", &upper, Some(200.0));
+        assert!(!layout.selection.is_empty());
+        editor.click(&mut engine, 199.0, layout.size.height * 0.5, 200.0);
+        assert!(editor.selection_offsets().0 <= "aß".len());
+        assert_eq!(editor.content(), "aß");
     }
 }

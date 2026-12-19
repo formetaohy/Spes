@@ -1,4 +1,4 @@
-use super::{Display, Ui};
+use super::{Display, NodeAnimation, Ui};
 use crate::animation::{ClockDelta, LayoutAnimation};
 use spes_document::{NodeId, Transition};
 
@@ -11,6 +11,22 @@ fn animatable(transition: Transition) -> bool {
 }
 
 impl Ui {
+    fn under_zoom_animation(&self, id: NodeId) -> bool {
+        let mut current = Some(id);
+        while let Some(node) = current {
+            if self.zoom_layout_skip.contains(&node)
+                || self
+                    .animations
+                    .get(&node)
+                    .is_some_and(NodeAnimation::animates_zoom)
+            {
+                return true;
+            }
+            current = self.document.node(node).parent();
+        }
+        false
+    }
+
     pub(crate) fn sync_layout_animations(&mut self) -> bool {
         let changes = self.layout.take_layout_box_changes();
         let mut changed = false;
@@ -27,6 +43,7 @@ impl Ui {
                 .unwrap_or(old);
             let settled = self.reduce_motion
                 || previous == new
+                || self.under_zoom_animation(id)
                 || self.document.node(id).popover().is_some()
                 || !self.resolved.get(&id).is_some_and(|resolved| {
                     resolved.visible && resolved.style.display != Display::None
@@ -54,6 +71,7 @@ impl Ui {
             if self.reduce_motion
                 || !self.document.contains(id)
                 || !visible
+                || self.under_zoom_animation(id)
                 || self.document.node(id).popover().is_some()
                 || !animatable(self.document.node(id).transition())
             {
@@ -65,6 +83,7 @@ impl Ui {
         if changed {
             self.layout.refresh_animated(&self.document);
         }
+        self.zoom_layout_skip.clear();
         changed
     }
 

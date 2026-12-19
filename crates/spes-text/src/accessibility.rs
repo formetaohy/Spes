@@ -1,4 +1,4 @@
-use crate::engine::{ShapeBrush, TextEngine, TextFormat};
+use crate::engine::{ShapeBrush, TextDisplayMap, TextEngine, TextFormat, transform_text};
 use crate::rich::RichLeafLayout;
 use parley::Layout;
 use spes_color::Color;
@@ -264,15 +264,19 @@ pub fn layout_text_accessibility(
     width: Option<f32>,
 ) -> TextAccessibilityLayout {
     assert!(!spans.is_empty(), "laid out text carries at least one span");
-    let mut text = String::new();
-    let mut styles = Vec::with_capacity(spans.len());
-    for (content, format) in spans {
-        text.push_str(content);
-        styles.push(TextAccessibilityStyle {
+    let original: String = spans.iter().map(|(content, _)| *content).collect();
+    let base_transform = spans[0].1.transform;
+    let display = TextDisplayMap::new(&original, base_transform, false);
+    let text = display
+        .as_ref()
+        .map_or_else(|| original.clone(), |map| map.display.clone());
+    let styles: Vec<TextAccessibilityStyle> = spans
+        .iter()
+        .map(|(_, format)| TextAccessibilityStyle {
             format: (*format).clone(),
             background: None,
-        });
-    }
+        })
+        .collect();
     let layout = engine.build_parley_layout(spans, width);
     let lines = collect_lines(&layout);
     build_runs(&text, &lines, &styles)
@@ -287,7 +291,8 @@ pub(crate) fn rich_leaf_accessibility(leaf: &RichLeafLayout) -> TextAccessibilit
             background: span.background,
         })
         .collect();
-    build_runs(&leaf.text, &leaf.shaped.lines, &styles)
+    let text = transform_text(&leaf.text, leaf.format.transform);
+    build_runs(&text, &leaf.shaped.lines, &styles)
 }
 
 #[cfg(test)]

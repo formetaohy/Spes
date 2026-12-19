@@ -6,7 +6,7 @@ use spes_document::{
     MaskMode, NodeId, NodeKind, Overflow, Position, ResolvedNode, ResolvedSpan, Style,
     TextOverflow,
 };
-use spes_geometry::{Corners, Edges, PathData, PathStroke, Point, Rect, Size, Transform};
+use spes_geometry::{Corners, Edges, FillRule, PathData, PathStroke, Point, Rect, Size, Transform};
 use spes_image::{AtlasImage, ImageAtlas, ImageIntrinsic, ImageStore};
 use spes_layout::{LayoutEngine, text_format, text_format_with_patch};
 use spes_text::{
@@ -23,6 +23,7 @@ pub const KIND_SHADOW: u32 = 3;
 pub const KIND_INSET_SHADOW: u32 = 4;
 pub const KIND_PATH: u32 = 5;
 pub const FLAG_COLOR_GLYPH: u32 = 1;
+pub const FLAG_EVEN_ODD: u32 = 2;
 
 #[repr(C)]
 #[derive(Clone, Copy, Debug, PartialEq, Pod, Zeroable)]
@@ -56,6 +57,7 @@ pub struct Instance {
     pub path_count: u32,
     pub border_gradient: u32,
     pub pad: [u32; 3],
+    pub corner_shape: [f32; 4],
     pub bounds: [f32; 4],
     pub transform: [f32; 4],
     pub translate: [f32; 4],
@@ -83,6 +85,7 @@ pub struct Backdrop {
     pub filter: FilterMatrix,
     pub shape: Rect,
     pub radii: Corners,
+    pub corner_shape: [f32; 4],
     pub transform: Transform,
     pub bounds: Rect,
 }
@@ -121,6 +124,7 @@ pub struct ClipData {
     pub shape_kind: u32,
     pub path_first: u32,
     pub path_count: u32,
+    pub corner_shape: [f32; 4],
 }
 
 #[repr(C)]
@@ -229,6 +233,7 @@ impl Scene {
             shape_kind: 0,
             path_first: 0,
             path_count: 0,
+            corner_shape: [1.0; 4],
         });
         let viewport = Rect::new(
             viewport_clip.rect[0],
@@ -541,10 +546,12 @@ enum ClipParent {
 struct LocalClip {
     rect: Rect,
     radii: Corners,
+    corner_shape: [f32; 4],
     parent: ClipParent,
     pass_through: bool,
     transformed: bool,
     path: Option<Rc<Vec<PathEdge>>>,
+    path_kind: u32,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -585,6 +592,7 @@ struct ImageRef {
 struct NodeFragment {
     rect: Rect,
     radii: Corners,
+    corner_shape: [f32; 4],
     scroll_offset: Point,
     scroll_range: Size,
     is_editor: bool,
@@ -900,6 +908,7 @@ impl Assembler<'_> {
             shape_kind: 0,
             path_first: 0,
             path_count: 0,
+            corner_shape: [1.0; 4],
         });
         let root_clip = ClipState {
             bounds: viewport,
@@ -1141,6 +1150,7 @@ impl Assembler<'_> {
                     filter: props.backdrop_filter,
                     shape: rect,
                     radii: fragment.radii,
+                    corner_shape: fragment.corner_shape,
                     transform,
                     bounds: transform.bounds(rect),
                 });
@@ -1178,7 +1188,7 @@ impl Assembler<'_> {
                 Some(path) => {
                     let first = self.scene.path_edges.len() as u32;
                     self.scene.path_edges.extend_from_slice(path);
-                    (1, first, path.len() as u32)
+                    (local.path_kind, first, path.len() as u32)
                 }
                 None => (0, 0, 0),
             };
@@ -1191,6 +1201,7 @@ impl Assembler<'_> {
                 shape_kind,
                 path_first,
                 path_count,
+                corner_shape: local.corner_shape,
             });
             let bounds = if local.pass_through {
                 clip.bounds
@@ -1259,6 +1270,7 @@ impl Assembler<'_> {
                             path_count: 0,
                             border_gradient: 0,
                             pad: [0; 3],
+                            corner_shape: style.corner_shape.as_values(),
                             bounds: [0.0; 4],
                             transform: [1.0, 0.0, 0.0, 1.0],
                             translate: [0.0; 4],
@@ -1432,7 +1444,7 @@ fn build_fragment(input: FragmentBuildInput<'_>) -> NodeFragment {
     let content = rect.inset(style.border_width);
     let viewport_rect = Rect::new(0.0, 0.0, viewport.width, viewport.height);
     let tolerance = (0.1 / scale).clamp(0.02, 0.25);
-    let clip_path = style.clip_path.as_ref().map(|path| {
+    let clip_path = style.resolved_clip_path(rect).map(|path| {
         let bounds = path.bounds();
         let world = Rect::new(
             rect.origin.x + bounds.origin.x,
@@ -1440,7 +1452,15 @@ fn build_fragment(input: FragmentBuildInput<'_>) -> NodeFragment {
             bounds.size.width,
             bounds.size.height,
         );
-        (world, Rc::new(path_edges(path, rect.origin, tolerance)))
+        let path_kind = match path.fill_rule() {
+            FillRule::NonZero => 1,
+            FillRule::EvenOdd => 2,
+        };
+        (
+            world,
+            Rc::new(path_edges(&path, rect.origin, tolerance)),
+            path_kind,
+        )
     });
     let mut clips = Vec::new();
     let mut body_base = ClipRef::Incoming;
@@ -1448,14 +1468,16 @@ fn build_fragment(input: FragmentBuildInput<'_>) -> NodeFragment {
         clips.push(LocalClip {
             rect: viewport_rect,
             radii: Corners::ZERO,
+            corner_shape: [1.0; 4],
             parent: ClipParent::Root,
             pass_through: true,
             transformed: false,
             path: None,
+            path_kind: 0,
         });
         body_base = ClipRef::Local(0);
     }
-    if let Some((bounds, edges)) = clip_path {
+    if let Some((bounds, edges, path_kind)) = clip_path {
         let parent = match body_base {
             ClipRef::Local(index) => ClipParent::Local(index),
             ClipRef::Incoming => ClipParent::Incoming,
@@ -1464,10 +1486,12 @@ fn build_fragment(input: FragmentBuildInput<'_>) -> NodeFragment {
         clips.push(LocalClip {
             rect: bounds,
             radii: Corners::ZERO,
+            corner_shape: [1.0; 4],
             parent,
             pass_through: false,
             transformed: true,
             path: Some(edges),
+            path_kind,
         });
         body_base = ClipRef::Local(index);
     }
@@ -1481,10 +1505,12 @@ fn build_fragment(input: FragmentBuildInput<'_>) -> NodeFragment {
         clips.push(LocalClip {
             rect: content,
             radii: style.clip_radius(),
+            corner_shape: style.corner_shape.as_values(),
             parent,
             pass_through: false,
             transformed: true,
             path: None,
+            path_kind: 0,
         });
         ClipRef::Local(index)
     } else {
@@ -1519,12 +1545,20 @@ fn build_fragment(input: FragmentBuildInput<'_>) -> NodeFragment {
             for layer in style.background.layers().iter().rev() {
                 match layer {
                     BackgroundLayer::Solid(color) => {
-                        builder.emit_path(rect, Rc::clone(&fill_edges), *color, None, shape_bounds);
+                        builder.emit_path(
+                            rect,
+                            Rc::clone(&fill_edges),
+                            path.fill_rule(),
+                            *color,
+                            None,
+                            shape_bounds,
+                        );
                     }
                     BackgroundLayer::Gradient(gradient) => {
                         builder.emit_path(
                             rect,
                             Rc::clone(&fill_edges),
+                            path.fill_rule(),
                             gradient.stops[0].color,
                             Some(gradient.clone()),
                             shape_bounds,
@@ -1564,7 +1598,14 @@ fn build_fragment(input: FragmentBuildInput<'_>) -> NodeFragment {
                         bounds.size.height,
                     );
                     let edges = Rc::new(path_edges(&outline, rect.origin, tolerance));
-                    builder.emit_path(rect, edges, first, style.border_gradient.clone(), world);
+                    builder.emit_path(
+                        rect,
+                        edges,
+                        FillRule::NonZero,
+                        first,
+                        style.border_gradient.clone(),
+                        world,
+                    );
                 }
             }
         }
@@ -1910,6 +1951,7 @@ fn build_fragment(input: FragmentBuildInput<'_>) -> NodeFragment {
     NodeFragment {
         rect,
         radii: style.radius,
+        corner_shape: style.corner_shape.as_values(),
         scroll_offset,
         scroll_range,
         is_editor: has_editor,
@@ -1956,6 +1998,7 @@ impl FragmentBuilder<'_> {
         &mut self,
         rect: Rect,
         edges: Rc<Vec<PathEdge>>,
+        fill_rule: FillRule,
         color: Color,
         gradient: Option<Gradient>,
         bounds: Rect,
@@ -1983,7 +2026,11 @@ impl FragmentBuilder<'_> {
                 border_widths: [0.0; 4],
                 kind: KIND_PATH,
                 gradient: 0,
-                flags: 0,
+                flags: if fill_rule == FillRule::EvenOdd {
+                    FLAG_EVEN_ODD
+                } else {
+                    0
+                },
                 clip_index: 0,
                 page: 0,
                 border_styles: 0,
@@ -1991,6 +2038,7 @@ impl FragmentBuilder<'_> {
                 path_count: 0,
                 border_gradient: 0,
                 pad: [0; 3],
+                corner_shape: [1.0; 4],
                 bounds: [0.0; 4],
                 transform: [1.0, 0.0, 0.0, 1.0],
                 translate: [0.0; 4],
@@ -2054,6 +2102,7 @@ impl FragmentBuilder<'_> {
                 path_count: 0,
                 border_gradient: 0,
                 pad: [0; 3],
+                corner_shape: style.corner_shape.as_values(),
                 bounds: [0.0; 4],
                 transform: [1.0, 0.0, 0.0, 1.0],
                 translate: [0.0; 4],
@@ -2117,6 +2166,7 @@ impl FragmentBuilder<'_> {
                 path_count: 0,
                 border_gradient: 0,
                 pad: [0; 3],
+                corner_shape: style.corner_shape.as_values(),
                 bounds: [0.0; 4],
                 transform: [1.0, 0.0, 0.0, 1.0],
                 translate: [0.0; 4],
@@ -2161,6 +2211,7 @@ impl FragmentBuilder<'_> {
                 path_count: 0,
                 border_gradient: 0,
                 pad: [0; 3],
+                corner_shape: style.corner_shape.as_values(),
                 bounds: [0.0; 4],
                 transform: [1.0, 0.0, 0.0, 1.0],
                 translate: [0.0; 4],
@@ -2229,7 +2280,13 @@ impl FragmentBuilder<'_> {
             return;
         };
         let uv = crop_uv(tile, fractions);
-        self.push_image(draw_rect, rect, style.radius, uv);
+        self.push_image(
+            draw_rect,
+            rect,
+            style.radius,
+            style.corner_shape.as_values(),
+            uv,
+        );
     }
 
     fn paint_nine_slice(
@@ -2313,12 +2370,25 @@ impl FragmentBuilder<'_> {
                     mix(tile.uv[0], tile.uv[2], us[column + 1]),
                     mix(tile.uv[1], tile.uv[3], vs[row + 1]),
                 ];
-                self.push_image(piece, rect, style.radius, uv);
+                self.push_image(
+                    piece,
+                    rect,
+                    style.radius,
+                    style.corner_shape.as_values(),
+                    uv,
+                );
             }
         }
     }
 
-    fn push_image(&mut self, quad: Rect, shape: Rect, radii: Corners, uv: [f32; 4]) {
+    fn push_image(
+        &mut self,
+        quad: Rect,
+        shape: Rect,
+        radii: Corners,
+        corner_shape: [f32; 4],
+        uv: [f32; 4],
+    ) {
         self.outer.push(DrawOp {
             instance: Instance {
                 rect: quad.as_array(),
@@ -2343,6 +2413,7 @@ impl FragmentBuilder<'_> {
                 path_count: 0,
                 border_gradient: 0,
                 pad: [0; 3],
+                corner_shape,
                 bounds: [0.0; 4],
                 transform: [1.0, 0.0, 0.0, 1.0],
                 translate: [0.0; 4],
@@ -2645,6 +2716,7 @@ impl Brush<'_> {
                 path_count: 0,
                 border_gradient: 0,
                 pad: [0; 3],
+                corner_shape: [1.0; 4],
                 bounds: [0.0; 4],
                 transform: [1.0, 0.0, 0.0, 1.0],
                 translate: [0.0; 4],
@@ -2682,6 +2754,7 @@ impl Brush<'_> {
                 path_count: 0,
                 border_gradient: 0,
                 pad: [0; 3],
+                corner_shape: [1.0; 4],
                 bounds: [0.0; 4],
                 transform: [1.0, 0.0, 0.0, 1.0],
                 translate: [0.0; 4],

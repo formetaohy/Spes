@@ -2,7 +2,7 @@ use crate::accessibility::{TextAccessibilityLayout, rich_leaf_accessibility};
 use crate::editor::EditorMotion;
 use crate::engine::{
     FontFeature, FontStretch, FontStyle, FontVariation, ShapeBrush, ShapedText, TextAlign,
-    TextDecoration, TextEngine, TextFormat, UnderlineStyle,
+    TextDecoration, TextDisplayMap, TextEngine, TextFormat, UnderlineStyle,
 };
 use parley::editing::{Cursor, Selection};
 use parley::{Affinity, Layout};
@@ -407,6 +407,18 @@ fn paragraph_links(paragraph: &RichParagraph) -> Vec<(Range<usize>, String)> {
     links
 }
 
+fn leaf_map(leaf: &RichLeafLayout) -> Option<TextDisplayMap> {
+    TextDisplayMap::new(&leaf.text, leaf.format.transform, false)
+}
+
+fn leaf_display_byte(leaf: &RichLeafLayout, byte: usize) -> usize {
+    leaf_map(leaf).map_or(byte, |map| map.to_display(byte))
+}
+
+fn leaf_real_byte(leaf: &RichLeafLayout, byte: usize) -> usize {
+    leaf_map(leaf).map_or(byte, |map| map.to_real(byte))
+}
+
 fn leaf_range_rects(
     engine: &mut TextEngine,
     leaf: &RichLeafLayout,
@@ -417,6 +429,8 @@ fn leaf_range_rects(
     if start >= end {
         return Vec::new();
     }
+    let start = leaf_display_byte(leaf, start);
+    let end = leaf_display_byte(leaf, end);
     let layout = build_leaf_parley(engine, leaf);
     let selection = Selection::new(
         Cursor::from_byte_index(&layout, start, Affinity::Downstream),
@@ -936,6 +950,8 @@ pub fn rich_range_rects(
         if local_start >= local_end {
             continue;
         }
+        let local_start = leaf_display_byte(leaf, local_start);
+        let local_end = leaf_display_byte(leaf, local_end);
         let parley_layout = build_leaf_parley(engine, leaf);
         let selection = Selection::new(
             Cursor::from_byte_index(&parley_layout, local_start, Affinity::Downstream),
@@ -1232,7 +1248,8 @@ fn rect_from_bbox(bbox: parley::BoundingBox) -> Rect {
 fn hit_leaf_byte(engine: &mut TextEngine, leaf: &RichLeafLayout, x: f32, y: f32) -> usize {
     let layout = build_leaf_parley(engine, leaf);
     let cursor = Cursor::from_point(&layout, x, y);
-    clamp_byte(&leaf.text, cursor.index())
+    let byte = leaf_real_byte(leaf, cursor.index());
+    clamp_byte(&leaf.text, byte)
 }
 
 fn hit_leaf_index(layout: &RichDocumentLayout, x: f32, y: f32) -> usize {
@@ -1283,8 +1300,9 @@ fn hit_leaf_index(layout: &RichDocumentLayout, x: f32, y: f32) -> usize {
 
 fn caret_in_leaf(engine: &mut TextEngine, leaf: &RichLeafLayout, byte: usize) -> Rect {
     let layout = build_leaf_parley(engine, leaf);
-    let cursor =
-        Cursor::from_byte_index(&layout, clamp_byte(&leaf.text, byte), Affinity::Downstream);
+    let byte = clamp_byte(&leaf.text, byte);
+    let byte = leaf_display_byte(leaf, byte);
+    let cursor = Cursor::from_byte_index(&layout, byte, Affinity::Downstream);
     let rect = rect_from_bbox(cursor.geometry(&layout, 1.0));
     Rect::new(
         leaf.origin.x + rect.origin.x,
@@ -1301,8 +1319,9 @@ fn motion_in_leaf(
     motion: EditorMotion,
 ) -> usize {
     let layout = build_leaf_parley(engine, leaf);
-    let cursor =
-        Cursor::from_byte_index(&layout, clamp_byte(&leaf.text, byte), Affinity::Downstream);
+    let byte = clamp_byte(&leaf.text, byte);
+    let display_byte = leaf_display_byte(leaf, byte);
+    let cursor = Cursor::from_byte_index(&layout, display_byte, Affinity::Downstream);
     let selection = Selection::new(cursor, cursor);
     let next = match motion {
         EditorMotion::Left => selection.previous_visual(&layout, false),
@@ -1318,14 +1337,14 @@ fn motion_in_leaf(
             Cursor::from_byte_index(&layout, 0, Affinity::Downstream),
         ),
         EditorMotion::BufferEnd => {
-            let end = leaf.text.len();
+            let end = leaf_map(leaf).map_or(leaf.text.len(), |map| map.display.len());
             Selection::new(
                 Cursor::from_byte_index(&layout, end, Affinity::Downstream),
                 Cursor::from_byte_index(&layout, end, Affinity::Downstream),
             )
         }
     };
-    let index = next.focus().index();
+    let index = leaf_real_byte(leaf, next.focus().index());
     clamp_byte(&leaf.text, index)
 }
 
@@ -3395,11 +3414,11 @@ impl RichTextEditor {
             Selection::word_from_point(&parley_layout, x - leaf.origin.x, y - leaf.origin.y);
         let anchor = RichDocumentPos {
             leaf: leaf_index,
-            byte: clamp_byte(&leaf.text, selection.anchor().index()),
+            byte: clamp_byte(&leaf.text, leaf_real_byte(leaf, selection.anchor().index())),
         };
         let focus = RichDocumentPos {
             leaf: leaf_index,
-            byte: clamp_byte(&leaf.text, selection.focus().index()),
+            byte: clamp_byte(&leaf.text, leaf_real_byte(leaf, selection.focus().index())),
         };
         self.set_selection(anchor, focus)
     }
@@ -3423,11 +3442,11 @@ impl RichTextEditor {
             Selection::hard_line_from_point(&parley_layout, x - leaf.origin.x, y - leaf.origin.y);
         let anchor = RichDocumentPos {
             leaf: leaf_index,
-            byte: clamp_byte(&leaf.text, selection.anchor().index()),
+            byte: clamp_byte(&leaf.text, leaf_real_byte(leaf, selection.anchor().index())),
         };
         let focus = RichDocumentPos {
             leaf: leaf_index,
-            byte: clamp_byte(&leaf.text, selection.focus().index()),
+            byte: clamp_byte(&leaf.text, leaf_real_byte(leaf, selection.focus().index())),
         };
         self.set_selection(anchor, focus)
     }
@@ -3457,11 +3476,11 @@ impl RichTextEditor {
         self.set_selection(
             RichDocumentPos {
                 leaf: 0,
-                byte: clamp_byte(&leaf.text, selection.anchor().index()),
+                byte: clamp_byte(&leaf.text, leaf_real_byte(leaf, selection.anchor().index())),
             },
             RichDocumentPos {
                 leaf: 0,
-                byte: clamp_byte(&leaf.text, selection.focus().index()),
+                byte: clamp_byte(&leaf.text, leaf_real_byte(leaf, selection.focus().index())),
             },
         )
     }
@@ -3737,6 +3756,8 @@ impl RichTextEditor {
             if range_start >= range_end {
                 continue;
             }
+            let range_start = leaf_display_byte(leaf, range_start);
+            let range_end = leaf_display_byte(leaf, range_end);
             let parley_layout = build_leaf_parley(engine, leaf);
             let selection = Selection::new(
                 Cursor::from_byte_index(&parley_layout, range_start, Affinity::Downstream),

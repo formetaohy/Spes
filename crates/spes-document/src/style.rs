@@ -1,6 +1,9 @@
 use spes_color::{Color, ColorScheme};
 use spes_data::{Expression, Path, Scope, Store, Value, path_dependencies, resolve_value};
-use spes_geometry::{Corners, Edges, PathData, Point, Rect};
+use spes_geometry::{
+    ClipPath, CornerShapes, Corners, Edges, LengthPercentage, PathData, Point, Rect,
+    reference_box_rect,
+};
 use std::borrow::Cow;
 use std::num::NonZeroU32;
 
@@ -170,6 +173,133 @@ pub struct GridTemplateAreas {
 impl GridTemplateAreas {
     pub fn is_empty(&self) -> bool {
         self.row_count == 0
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum AnchorSide {
+    Top,
+    Right,
+    Bottom,
+    Left,
+    Center,
+    Start,
+    End,
+    Percent(f32),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AnchorSize {
+    Width,
+    Height,
+    Inline,
+    Block,
+    SelfInline,
+    SelfBlock,
+}
+
+impl AnchorSize {
+    pub fn horizontal(self) -> bool {
+        matches!(self, Self::Width | Self::Inline | Self::SelfInline)
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct AnchorFunction {
+    pub anchor: Option<String>,
+    pub side: AnchorSide,
+    pub fallback: Option<LengthPercentage>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct AnchorSizeFunction {
+    pub anchor: Option<String>,
+    pub size: Option<AnchorSize>,
+    pub fallback: Option<LengthPercentage>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum AnchorLength {
+    Anchor(AnchorFunction),
+    Size(AnchorSizeFunction),
+}
+
+impl AnchorLength {
+    pub fn scaled(self, factor: f32) -> Self {
+        let scale_fallback = |fallback: Option<LengthPercentage>| {
+            fallback.map(|value| match value {
+                LengthPercentage::Px(value) => LengthPercentage::Px(value * factor),
+                other => other,
+            })
+        };
+        match self {
+            Self::Anchor(function) => Self::Anchor(AnchorFunction {
+                fallback: scale_fallback(function.fallback),
+                ..function
+            }),
+            Self::Size(function) => Self::Size(AnchorSizeFunction {
+                fallback: scale_fallback(function.fallback),
+                ..function
+            }),
+        }
+    }
+}
+
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct LayoutAnchors {
+    pub top: Option<AnchorLength>,
+    pub right: Option<AnchorLength>,
+    pub bottom: Option<AnchorLength>,
+    pub left: Option<AnchorLength>,
+    pub width: Option<AnchorSizeFunction>,
+    pub height: Option<AnchorSizeFunction>,
+    pub min_width: Option<AnchorSizeFunction>,
+    pub max_width: Option<AnchorSizeFunction>,
+    pub min_height: Option<AnchorSizeFunction>,
+    pub max_height: Option<AnchorSizeFunction>,
+}
+
+impl LayoutAnchors {
+    pub fn is_empty(&self) -> bool {
+        self.top.is_none()
+            && self.right.is_none()
+            && self.bottom.is_none()
+            && self.left.is_none()
+            && self.width.is_none()
+            && self.height.is_none()
+            && self.min_width.is_none()
+            && self.max_width.is_none()
+            && self.min_height.is_none()
+            && self.max_height.is_none()
+    }
+
+    pub fn scaled(&mut self, factor: f32) {
+        for inset in [
+            &mut self.top,
+            &mut self.right,
+            &mut self.bottom,
+            &mut self.left,
+        ] {
+            if let Some(value) = inset.take() {
+                *inset = Some(value.scaled(factor));
+            }
+        }
+        for function in [
+            &mut self.width,
+            &mut self.height,
+            &mut self.min_width,
+            &mut self.max_width,
+            &mut self.min_height,
+            &mut self.max_height,
+        ]
+        .into_iter()
+        .flatten()
+        {
+            function.fallback = function.fallback.map(|value| match value {
+                LengthPercentage::Px(value) => LengthPercentage::Px(value * factor),
+                other => other,
+            });
+        }
     }
 }
 
@@ -395,6 +525,10 @@ impl Background {
         &self.layers
     }
 
+    pub fn layers_mut(&mut self) -> &mut [BackgroundLayer] {
+        &mut self.layers
+    }
+
     pub fn is_empty(&self) -> bool {
         self.layers.is_empty()
     }
@@ -413,6 +547,15 @@ pub enum TextAlign {
     Center,
     Right,
     Justify,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum TextTransform {
+    #[default]
+    None,
+    Uppercase,
+    Lowercase,
+    Capitalize,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -980,6 +1123,7 @@ pub struct TextStyle {
     pub word_spacing: f32,
     pub max_lines: Option<u32>,
     pub overflow: TextOverflow,
+    pub transform: TextTransform,
 }
 
 impl Default for TextStyle {
@@ -1003,6 +1147,7 @@ impl Default for TextStyle {
             word_spacing: 0.0,
             max_lines: None,
             overflow: TextOverflow::Clip,
+            transform: TextTransform::None,
         }
     }
 }
@@ -1090,6 +1235,13 @@ impl TextStylePatch {
             && self.decoration_color.is_none()
             && self.letter_spacing.is_none()
             && self.word_spacing.is_none()
+    }
+
+    pub fn scale_zoom(&mut self, factor: f32) {
+        self.size = self.size.map(|value| value * factor);
+        self.line_height = self.line_height.map(|value| value * factor);
+        self.letter_spacing = self.letter_spacing.map(|value| value * factor);
+        self.word_spacing = self.word_spacing.map(|value| value * factor);
     }
 
     pub fn merge(&mut self, other: Self) {
@@ -1276,6 +1428,9 @@ pub struct Style {
     pub flex_shrink: f32,
     pub position: Position,
     pub inset: Insets,
+    pub anchors: LayoutAnchors,
+    pub anchor_names: Vec<String>,
+    pub position_anchor: Option<String>,
     pub z_index: Option<i32>,
     pub translate_x: f32,
     pub translate_y: f32,
@@ -1295,11 +1450,13 @@ pub struct Style {
     pub background: Background,
     pub border_gradient: Option<Gradient>,
     pub path: Option<PathData>,
-    pub clip_path: Option<PathData>,
+    pub clip_path: Option<ClipPath>,
     pub mask: Option<Gradient>,
     pub mask_mode: MaskMode,
     pub shadows: Vec<BoxShadow>,
     pub radius: Corners,
+    pub corner_shape: CornerShapes,
+    pub zoom: f32,
     pub border_color: BorderColors,
     pub border_style: BorderStyles,
     pub scrollbar_color: Color,
@@ -1348,9 +1505,22 @@ impl Style {
         }
     }
 
+    pub fn resolved_clip_path(&self, rect: Rect) -> Option<PathData> {
+        self.clip_path.as_ref().map(|clip| {
+            let reference = reference_box_rect(
+                rect,
+                clip.reference,
+                self.border_width,
+                self.padding,
+                self.margin,
+            );
+            clip.resolve(rect, reference)
+        })
+    }
+
     pub fn visual_rect(&self, rect: Rect) -> Rect {
         let shape = self.shape_rect(rect);
-        match &self.clip_path {
+        match self.resolved_clip_path(rect) {
             Some(path) => {
                 let bounds = path.bounds();
                 let clip = Rect::new(
@@ -1370,17 +1540,98 @@ impl Style {
             Some(path) => {
                 path.contains(Point::new(point.x - rect.origin.x, point.y - rect.origin.y))
             }
-            None => rect.rounded_contains(point, self.radius),
+            None => rect.rounded_contains_with(point, self.radius, self.corner_shape),
         }
     }
 
     pub fn contains_clip_path(&self, rect: Rect, point: Point) -> bool {
-        match &self.clip_path {
+        match self.resolved_clip_path(rect) {
             Some(path) => {
                 path.contains(Point::new(point.x - rect.origin.x, point.y - rect.origin.y))
             }
             None => true,
         }
+    }
+
+    pub fn scale_zoom(&mut self, factor: f32) {
+        if (factor - 1.0).abs() <= f32::EPSILON {
+            return;
+        }
+        let scale_dimension = |dimension: Dimension| match dimension {
+            Dimension::Length(length) => Dimension::Length(length * factor),
+            Dimension::FitContentPx(limit) => Dimension::FitContentPx(limit * factor),
+            other => other,
+        };
+        let scale_edges = |edges: Edges| {
+            Edges::new(
+                edges.top * factor,
+                edges.right * factor,
+                edges.bottom * factor,
+                edges.left * factor,
+            )
+        };
+        let scale_insets = |insets: Insets| Insets {
+            top: scale_dimension(insets.top),
+            right: scale_dimension(insets.right),
+            bottom: scale_dimension(insets.bottom),
+            left: scale_dimension(insets.left),
+        };
+        self.width = scale_dimension(self.width);
+        self.height = scale_dimension(self.height);
+        self.min_width = scale_dimension(self.min_width);
+        self.max_width = scale_dimension(self.max_width);
+        self.min_height = scale_dimension(self.min_height);
+        self.max_height = scale_dimension(self.max_height);
+        self.flex_basis = scale_dimension(self.flex_basis);
+        self.gap *= factor;
+        self.row_gap = self.row_gap.map(|value| value * factor);
+        self.column_gap = self.column_gap.map(|value| value * factor);
+        scale_tracks(&mut self.grid_template_columns, factor);
+        scale_tracks(&mut self.grid_template_rows, factor);
+        scale_tracks(&mut self.grid_auto_columns, factor);
+        scale_tracks(&mut self.grid_auto_rows, factor);
+        self.padding = scale_edges(self.padding);
+        self.margin = scale_edges(self.margin);
+        self.border_width = scale_edges(self.border_width);
+        self.inset = scale_insets(self.inset);
+        self.translate_x *= factor;
+        self.translate_y *= factor;
+        self.transform_origin_x = scale_dimension(self.transform_origin_x);
+        self.transform_origin_y = scale_dimension(self.transform_origin_y);
+        self.anchors.scaled(factor);
+        self.scroll_padding = scale_edges(self.scroll_padding);
+        self.scroll_margin = scale_edges(self.scroll_margin);
+        self.radius = Corners {
+            top_left: self.radius.top_left * factor,
+            top_right: self.radius.top_right * factor,
+            bottom_right: self.radius.bottom_right * factor,
+            bottom_left: self.radius.bottom_left * factor,
+        };
+        self.blur *= factor;
+        self.backdrop_blur *= factor;
+        self.focus_ring_width *= factor;
+        self.focus_ring_offset *= factor;
+        for shadow in &mut self.shadows {
+            shadow.x *= factor;
+            shadow.y *= factor;
+            shadow.blur *= factor;
+            shadow.spread *= factor;
+        }
+        for layer in self.background.layers_mut() {
+            if let BackgroundLayer::Image(image) = layer {
+                image.slice = scale_edges(image.slice);
+            }
+        }
+        if let Some(path) = &mut self.path {
+            *path = path.scaled(factor);
+        }
+        if let Some(clip_path) = &mut self.clip_path {
+            *clip_path = clip_path.scaled(factor);
+        }
+        self.text.size *= factor;
+        self.text.line_height = self.text.line_height.map(|value| value * factor);
+        self.text.letter_spacing *= factor;
+        self.text.word_spacing *= factor;
     }
 
     pub fn resolve_color_scheme(&mut self, scheme: ColorScheme) {
@@ -1478,6 +1729,9 @@ impl Default for Style {
             flex_shrink: 1.0,
             position: Position::Relative,
             inset: Insets::default(),
+            anchors: LayoutAnchors::default(),
+            anchor_names: Vec::new(),
+            position_anchor: None,
             z_index: None,
             translate_x: 0.0,
             translate_y: 0.0,
@@ -1502,6 +1756,8 @@ impl Default for Style {
             mask_mode: MaskMode::Alpha,
             shadows: Vec::new(),
             radius: Corners::ZERO,
+            corner_shape: CornerShapes::default(),
+            zoom: 1.0,
             border_color: BorderColors::all(Color::BLACK),
             border_style: BorderStyles::default(),
             scrollbar_color: Color::from_rgba8(128, 128, 128, 140),
@@ -1578,6 +1834,18 @@ pub struct StylePatch {
     pub inset_right: Option<Dimension>,
     pub inset_bottom: Option<Dimension>,
     pub inset_left: Option<Dimension>,
+    pub anchor_top: Option<AnchorLength>,
+    pub anchor_right: Option<AnchorLength>,
+    pub anchor_bottom: Option<AnchorLength>,
+    pub anchor_left: Option<AnchorLength>,
+    pub anchor_width: Option<AnchorSizeFunction>,
+    pub anchor_height: Option<AnchorSizeFunction>,
+    pub anchor_min_width: Option<AnchorSizeFunction>,
+    pub anchor_max_width: Option<AnchorSizeFunction>,
+    pub anchor_min_height: Option<AnchorSizeFunction>,
+    pub anchor_max_height: Option<AnchorSizeFunction>,
+    pub anchor_names: Option<Vec<String>>,
+    pub position_anchor: Option<Option<String>>,
     pub translate_x: Option<f32>,
     pub translate_y: Option<f32>,
     pub rotate: Option<f32>,
@@ -1596,11 +1864,13 @@ pub struct StylePatch {
     pub background: Option<Background>,
     pub border_gradient: Option<Option<Gradient>>,
     pub path: Option<Option<PathData>>,
-    pub clip_path: Option<Option<PathData>>,
+    pub clip_path: Option<Option<ClipPath>>,
     pub mask: Option<Option<Gradient>>,
     pub mask_mode: Option<MaskMode>,
     pub shadows: Option<Vec<BoxShadow>>,
     pub radius: Option<Corners>,
+    pub corner_shape: Option<CornerShapes>,
+    pub zoom: Option<f32>,
     pub opacity: Option<f32>,
     pub blur: Option<f32>,
     pub backdrop_blur: Option<f32>,
@@ -1636,6 +1906,7 @@ pub struct StylePatch {
     pub word_spacing: Option<f32>,
     pub max_lines: Option<Option<u32>>,
     pub text_overflow: Option<TextOverflow>,
+    pub text_transform: Option<TextTransform>,
 }
 
 impl StylePatch {
@@ -1732,21 +2003,27 @@ impl StylePatch {
         }
         if let Some(value) = self.width {
             style.width = value;
+            style.anchors.width = None;
         }
         if let Some(value) = self.height {
             style.height = value;
+            style.anchors.height = None;
         }
         if let Some(value) = self.min_width {
             style.min_width = value;
+            style.anchors.min_width = None;
         }
         if let Some(value) = self.max_width {
             style.max_width = value;
+            style.anchors.max_width = None;
         }
         if let Some(value) = self.min_height {
             style.min_height = value;
+            style.anchors.min_height = None;
         }
         if let Some(value) = self.max_height {
             style.max_height = value;
+            style.anchors.max_height = None;
         }
         if let Some(value) = self.padding {
             style.padding = value;
@@ -1780,15 +2057,55 @@ impl StylePatch {
         }
         if let Some(value) = self.inset_top {
             style.inset.top = value;
+            style.anchors.top = None;
         }
         if let Some(value) = self.inset_right {
             style.inset.right = value;
+            style.anchors.right = None;
         }
         if let Some(value) = self.inset_bottom {
             style.inset.bottom = value;
+            style.anchors.bottom = None;
         }
         if let Some(value) = self.inset_left {
             style.inset.left = value;
+            style.anchors.left = None;
+        }
+        if let Some(value) = &self.anchor_top {
+            style.anchors.top = Some(value.clone());
+        }
+        if let Some(value) = &self.anchor_right {
+            style.anchors.right = Some(value.clone());
+        }
+        if let Some(value) = &self.anchor_bottom {
+            style.anchors.bottom = Some(value.clone());
+        }
+        if let Some(value) = &self.anchor_left {
+            style.anchors.left = Some(value.clone());
+        }
+        if let Some(value) = &self.anchor_width {
+            style.anchors.width = Some(value.clone());
+        }
+        if let Some(value) = &self.anchor_height {
+            style.anchors.height = Some(value.clone());
+        }
+        if let Some(value) = &self.anchor_min_width {
+            style.anchors.min_width = Some(value.clone());
+        }
+        if let Some(value) = &self.anchor_max_width {
+            style.anchors.max_width = Some(value.clone());
+        }
+        if let Some(value) = &self.anchor_min_height {
+            style.anchors.min_height = Some(value.clone());
+        }
+        if let Some(value) = &self.anchor_max_height {
+            style.anchors.max_height = Some(value.clone());
+        }
+        if let Some(value) = &self.anchor_names {
+            style.anchor_names = value.clone();
+        }
+        if let Some(value) = &self.position_anchor {
+            style.position_anchor = value.clone();
         }
         if let Some(value) = self.translate_x {
             style.translate_x = value;
@@ -1858,6 +2175,12 @@ impl StylePatch {
         }
         if let Some(value) = self.radius {
             style.radius = value;
+        }
+        if let Some(value) = self.corner_shape {
+            style.corner_shape = value;
+        }
+        if let Some(value) = self.zoom {
+            style.zoom = value;
         }
         if let Some(value) = self.opacity {
             style.opacity = value;
@@ -1963,6 +2286,9 @@ impl StylePatch {
         }
         if let Some(value) = self.text_overflow {
             style.text.overflow = value;
+        }
+        if let Some(value) = self.text_transform {
+            style.text.transform = value;
         }
     }
 
@@ -2092,6 +2418,8 @@ pub const STYLE_PROPERTIES: &[&str] = &[
     "flex_shrink",
     "position",
     "z_index",
+    "anchor_name",
+    "position_anchor",
     "top",
     "right",
     "bottom",
@@ -2119,6 +2447,8 @@ pub const STYLE_PROPERTIES: &[&str] = &[
     "mask_mode",
     "box_shadow",
     "radius",
+    "corner_shape",
+    "zoom",
     "opacity",
     "blur",
     "backdrop_blur",
@@ -2154,6 +2484,7 @@ pub const STYLE_PROPERTIES: &[&str] = &[
     "word_spacing",
     "max_lines",
     "text_overflow",
+    "text_transform",
 ];
 
 pub const TEXT_STYLE_PROPERTIES: &[&str] = &[
@@ -2205,12 +2536,14 @@ pub struct VisualStylePatch {
     pub background: Option<Background>,
     pub border_gradient: Option<Option<Gradient>>,
     pub path: Option<Option<PathData>>,
-    pub clip_path: Option<Option<PathData>>,
+    pub clip_path: Option<Option<ClipPath>>,
     pub mask: Option<Option<Gradient>>,
     pub mask_mode: Option<MaskMode>,
     pub border_color: Option<BorderColors>,
     pub border_style: Option<BorderStyles>,
     pub radius: Option<Corners>,
+    pub corner_shape: Option<CornerShapes>,
+    pub zoom: Option<f32>,
     pub text_color: Option<Color>,
     pub opacity: Option<f32>,
     pub blur: Option<f32>,
@@ -2239,6 +2572,8 @@ impl VisualStylePatch {
             border_color: patch.border_color,
             border_style: patch.border_style,
             radius: patch.radius,
+            corner_shape: patch.corner_shape,
+            zoom: patch.zoom,
             text_color: patch.text_color,
             opacity: patch.opacity,
             blur: patch.blur,
@@ -2266,6 +2601,8 @@ impl VisualStylePatch {
             && self.border_color.is_none()
             && self.border_style.is_none()
             && self.radius.is_none()
+            && self.corner_shape.is_none()
+            && self.zoom.is_none()
             && self.text_color.is_none()
             && self.opacity.is_none()
             && self.blur.is_none()
@@ -2309,6 +2646,12 @@ impl VisualStylePatch {
         }
         if let Some(value) = self.radius {
             style.radius = value;
+        }
+        if let Some(value) = self.corner_shape {
+            style.corner_shape = value;
+        }
+        if let Some(value) = self.zoom {
+            style.zoom = value;
         }
         if let Some(value) = self.text_color {
             style.text_color = value;
@@ -2382,6 +2725,12 @@ impl VisualStylePatch {
         if let Some(value) = other.radius {
             self.radius = Some(value);
         }
+        if let Some(value) = other.corner_shape {
+            self.corner_shape = Some(value);
+        }
+        if let Some(value) = other.zoom {
+            self.zoom = Some(value);
+        }
         if let Some(value) = other.text_color {
             self.text_color = Some(value);
         }
@@ -2440,6 +2789,8 @@ impl VisualStylePatch {
             border_color: self.border_color.map(|_| style.border_color),
             border_style: self.border_style.map(|_| style.border_style),
             radius: self.radius.map(|_| style.radius),
+            corner_shape: self.corner_shape.map(|_| style.corner_shape),
+            zoom: self.zoom.map(|_| style.zoom),
             text_color: self.text_color.map(|_| style.text_color),
             opacity: self.opacity.map(|_| style.opacity),
             blur: self.blur.map(|_| style.blur),
@@ -2463,12 +2814,14 @@ pub struct VisualStyle {
     pub background: Background,
     pub border_gradient: Option<Gradient>,
     pub path: Option<PathData>,
-    pub clip_path: Option<PathData>,
+    pub clip_path: Option<ClipPath>,
     pub mask: Option<Gradient>,
     pub mask_mode: MaskMode,
     pub border_color: BorderColors,
     pub border_style: BorderStyles,
     pub radius: Corners,
+    pub corner_shape: CornerShapes,
+    pub zoom: f32,
     pub text_color: Color,
     pub opacity: f32,
     pub blur: f32,
@@ -2497,6 +2850,8 @@ impl VisualStyle {
             border_color: style.border_color,
             border_style: style.border_style,
             radius: style.radius,
+            corner_shape: style.corner_shape,
+            zoom: style.zoom,
             text_color: style.text.color,
             opacity: style.opacity,
             blur: style.blur,
@@ -2524,6 +2879,8 @@ impl VisualStyle {
         style.border_color = self.border_color;
         style.border_style = self.border_style;
         style.radius = self.radius;
+        style.corner_shape = self.corner_shape;
+        style.zoom = self.zoom;
         style.text.color = self.text_color;
         style.opacity = self.opacity;
         style.blur = self.blur;
@@ -2545,7 +2902,7 @@ impl VisualStyle {
             background: lerp_background(&self.background, &other.background, t),
             border_gradient: lerp_gradient_option(&self.border_gradient, &other.border_gradient, t),
             path: lerp_path(&self.path, &other.path, t),
-            clip_path: lerp_path(&self.clip_path, &other.clip_path, t),
+            clip_path: lerp_clip_path(&self.clip_path, &other.clip_path, t),
             mask: lerp_mask(&self.mask, &other.mask, t),
             mask_mode: if t.clamp(0.0, 1.0) < 0.5 {
                 self.mask_mode
@@ -2557,6 +2914,8 @@ impl VisualStyle {
                 .lerp(other.border_color, t.clamp(0.0, 1.0)),
             border_style: self.border_style.lerp(other.border_style, t),
             radius: lerp_corners(self.radius, other.radius, t),
+            corner_shape: self.corner_shape.lerp(other.corner_shape, t),
+            zoom: (self.zoom + (other.zoom - self.zoom) * t).max(f32::MIN_POSITIVE),
             text_color: self.text_color.lerp(other.text_color, t.clamp(0.0, 1.0)),
             opacity: self.opacity + (other.opacity - self.opacity) * t,
             blur: (self.blur + (other.blur - self.blur) * t).max(0.0),
@@ -2628,6 +2987,39 @@ fn lerp_path(from: &Option<PathData>, to: &Option<PathData>, t: f32) -> Option<P
             } else {
                 to.clone()
             }
+        }
+    }
+}
+
+fn lerp_clip_path(from: &Option<ClipPath>, to: &Option<ClipPath>, t: f32) -> Option<ClipPath> {
+    match (from, to) {
+        (Some(start), Some(end)) => Some(start.lerp(end, t)),
+        (None, None) => None,
+        _ => {
+            if t.clamp(0.0, 1.0) < 0.5 {
+                from.clone()
+            } else {
+                to.clone()
+            }
+        }
+    }
+}
+
+fn scale_breadth(breadth: &mut GridTrackBreadth, factor: f32) {
+    if let GridTrackBreadth::Length(length) = breadth {
+        *length *= factor;
+    }
+}
+
+fn scale_tracks(tracks: &mut Vec<GridTrack>, factor: f32) {
+    for track in tracks {
+        match track {
+            GridTrack::Breadth(breadth) => scale_breadth(breadth, factor),
+            GridTrack::MinMax(minimum, maximum) => {
+                scale_breadth(minimum, factor);
+                scale_breadth(maximum, factor);
+            }
+            GridTrack::Repeat { tracks, .. } => scale_tracks(tracks, factor),
         }
     }
 }

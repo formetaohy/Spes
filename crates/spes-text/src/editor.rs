@@ -1,43 +1,11 @@
-use crate::engine::{ShapeBrush, TextEngine, TextFormat, TextFormatPatch, convert_layout};
+use crate::engine::{
+    ShapeBrush, TextDisplayMap, TextEngine, TextFormat, TextFormatPatch, TextTransform,
+    convert_layout,
+};
 use parley::editing::{Cursor, Selection};
 use parley::{Affinity, Layout};
 use spes_geometry::{Rect, Size};
 use std::ops::Range;
-use unicode_segmentation::UnicodeSegmentation;
-
-const MASK_CHARACTER: &str = crate::MASK_CHARACTER;
-
-struct MaskMap {
-    display: String,
-    boundaries: Vec<usize>,
-}
-
-impl MaskMap {
-    fn new(content: &str) -> Self {
-        let mut boundaries: Vec<usize> = content
-            .grapheme_indices(true)
-            .map(|(offset, _)| offset)
-            .collect();
-        boundaries.push(content.len());
-        Self {
-            display: crate::mask_text(content),
-            boundaries,
-        }
-    }
-
-    fn to_display(&self, offset: usize) -> usize {
-        let cluster = self
-            .boundaries
-            .partition_point(|boundary| *boundary <= offset);
-        let cluster = cluster.saturating_sub(1).min(self.boundaries.len() - 1);
-        cluster * MASK_CHARACTER.len()
-    }
-
-    fn to_real(&self, display_offset: usize) -> usize {
-        let cluster = (display_offset / MASK_CHARACTER.len()).min(self.boundaries.len() - 1);
-        self.boundaries[cluster]
-    }
-}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum EditorMotion {
@@ -317,8 +285,8 @@ impl TextEditor {
         true
     }
 
-    fn mask_map(&self) -> Option<MaskMap> {
-        self.masked.then(|| MaskMap::new(&self.content))
+    fn display_map(&self) -> Option<TextDisplayMap> {
+        TextDisplayMap::new(&self.content, self.format.transform, self.masked)
     }
 
     pub fn has_selection(&self) -> bool {
@@ -631,7 +599,7 @@ impl TextEditor {
             return false;
         }
         self.ensure_layout(engine);
-        let map = self.mask_map();
+        let map = self.display_map();
         let focus_display = map
             .as_ref()
             .map_or(self.focus, |mask| mask.to_display(self.focus));
@@ -674,7 +642,7 @@ impl TextEditor {
             return false;
         }
         self.ensure_layout(engine);
-        let map = self.mask_map();
+        let map = self.display_map();
         let focus_display = map
             .as_ref()
             .map_or(self.focus, |mask| mask.to_display(self.focus));
@@ -716,7 +684,7 @@ impl TextEditor {
             return false;
         }
         self.ensure_layout(engine);
-        let map = self.mask_map();
+        let map = self.display_map();
         let focus_display = map
             .as_ref()
             .map_or(self.focus, |mask| mask.to_display(self.focus));
@@ -759,7 +727,7 @@ impl TextEditor {
             return false;
         }
         self.ensure_layout(engine);
-        let map = self.mask_map();
+        let map = self.display_map();
         let focus_display = map
             .as_ref()
             .map_or(self.focus, |mask| mask.to_display(self.focus));
@@ -791,7 +759,7 @@ impl TextEditor {
 
     pub fn move_cursor(&mut self, engine: &mut TextEngine, motion: EditorMotion, extend: bool) {
         self.ensure_layout(engine);
-        let map = self.mask_map();
+        let map = self.display_map();
         let display_len = map
             .as_ref()
             .map_or(self.content.len(), |mask| mask.display.len());
@@ -858,7 +826,7 @@ impl TextEditor {
     pub fn click(&mut self, engine: &mut TextEngine, x: f32, y: f32, width: f32) {
         self.set_width(width);
         self.ensure_layout(engine);
-        let map = self.mask_map();
+        let map = self.display_map();
         let cursor = {
             let layout = self.layout.as_ref().expect("the editor layout exists");
             Cursor::from_point(layout, x, y)
@@ -883,7 +851,7 @@ impl TextEditor {
     pub fn offset_at(&mut self, engine: &mut TextEngine, x: f32, y: f32, width: f32) -> usize {
         self.set_width(width);
         self.ensure_layout(engine);
-        let map = self.mask_map();
+        let map = self.display_map();
         let index = {
             let layout = self.layout.as_ref().expect("the editor layout exists");
             Cursor::from_point(layout, x, y).index()
@@ -900,7 +868,7 @@ impl TextEditor {
     ) -> Option<(Rect, Rect)> {
         let _ = self.layout(engine, expected, format, Some(width));
         let range = self.selection_range()?;
-        let map = self.mask_map();
+        let map = self.display_map();
         let start = map
             .as_ref()
             .map_or(range.start, |mask| mask.to_display(range.start));
@@ -919,7 +887,7 @@ impl TextEditor {
     pub fn drag(&mut self, engine: &mut TextEngine, x: f32, y: f32, width: f32) {
         self.set_width(width);
         self.ensure_layout(engine);
-        let map = self.mask_map();
+        let map = self.display_map();
         let cursor = {
             let layout = self.layout.as_ref().expect("the editor layout exists");
             Cursor::from_point(layout, x, y)
@@ -938,7 +906,7 @@ impl TextEditor {
     pub fn select_word_at(&mut self, engine: &mut TextEngine, x: f32, y: f32, width: f32) {
         self.set_width(width);
         self.ensure_layout(engine);
-        let map = self.mask_map();
+        let map = self.display_map();
         let (anchor, focus) = {
             let layout = self.layout.as_ref().expect("the editor layout exists");
             let selection = Selection::word_from_point(layout, x, y);
@@ -960,7 +928,7 @@ impl TextEditor {
     pub fn select_line_at(&mut self, engine: &mut TextEngine, x: f32, y: f32, width: f32) {
         self.set_width(width);
         self.ensure_layout(engine);
-        let map = self.mask_map();
+        let map = self.display_map();
         let (anchor, focus) = {
             let layout = self.layout.as_ref().expect("the editor layout exists");
             let selection = Selection::hard_line_from_point(layout, x, y);
@@ -1127,7 +1095,7 @@ impl TextEditor {
             self.layout_dirty = true;
         }
         self.ensure_layout(engine);
-        let map = self.mask_map();
+        let map = self.display_map();
         let layout = self.layout.as_ref().expect("the editor layout exists");
         let shaped = convert_layout(layout);
         let anchor_display = map
@@ -1203,6 +1171,9 @@ impl TextEditor {
         if start >= end {
             return Vec::new();
         }
+        let map = self.display_map();
+        let start = map.as_ref().map_or(start, |map| map.to_display(start));
+        let end = map.as_ref().map_or(end, |map| map.to_display(end));
         let selection = Selection::new(
             Cursor::from_byte_index(layout, start, Affinity::Downstream),
             Cursor::from_byte_index(layout, end, Affinity::Downstream),
@@ -1224,10 +1195,43 @@ impl TextEditor {
         }
         self.layout_dirty = false;
         let max_width = if self.single_line { None } else { self.width };
-        if self.masked {
-            let mask = MaskMap::new(&self.content);
-            let layout = engine.build_layout(&[(&mask.display, &self.format)], max_width);
-            self.layout = Some(layout);
+        if let Some(map) = TextDisplayMap::new(&self.content, self.format.transform, self.masked) {
+            if self.masked {
+                let mut format = self.format.clone();
+                format.transform = TextTransform::None;
+                let layout = engine.build_layout(&[(&map.display, &format)], max_width);
+                self.layout = Some(layout);
+                return;
+            }
+            let spans: Vec<(String, TextFormat)> = if self.content.is_empty() {
+                let mut format = self.format.clone();
+                format.transform = TextTransform::None;
+                vec![(String::new(), format)]
+            } else {
+                self.runs
+                    .iter()
+                    .filter_map(|run| {
+                        let start = map.to_display(run.start);
+                        let end = if run.end >= self.content.len() {
+                            map.display.len()
+                        } else {
+                            map.to_display(run.end)
+                        };
+                        if end <= start {
+                            return None;
+                        }
+                        let mut format = self.format.clone();
+                        run.patch.apply(&mut format);
+                        format.transform = TextTransform::None;
+                        Some((map.display[start..end].to_string(), format))
+                    })
+                    .collect()
+            };
+            let borrowed: Vec<(&str, &TextFormat)> = spans
+                .iter()
+                .map(|(text, format)| (text.as_str(), format))
+                .collect();
+            self.layout = Some(engine.build_layout(&borrowed, max_width));
             return;
         }
         let spans: Vec<(String, TextFormat)> = if self.content.is_empty() {

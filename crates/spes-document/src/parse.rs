@@ -13,17 +13,18 @@ use crate::node::{
 use crate::popover::{PopoverPlacement, PopoverSpec};
 use crate::query::ContainerQuery;
 use crate::style::{
-    Align, AlignContent, AlignSelf, Background, BackgroundLayer, BlendMode, BorderColors,
-    BorderStyle, BorderStyles, BoxShadow, BoxSizing, Clear, CursorStyle, Dimension, Direction,
-    Display, Easing, FieldSizing, FilterMatrix, FlexWrap, Float, FontFeature, FontStretch,
-    FontStyle, FontVariation, Gradient, GradientDirection, GradientKind, GradientStop,
-    GridAutoFlow, GridAxisPlacement, GridPlacement, GridRepeat, GridTemplateArea,
-    GridTemplateAreas, GridTrack, GridTrackBreadth, ImageBackground, ImageFit, Justify, LiveRegion,
-    MaskMode, Overflow, OverscrollBehavior, Position, Role, STYLE_PROPERTIES, ScrollSnapAlign,
-    ScrollSnapAxis, ScrollSnapStrictness, ScrollSnapType, SnapAlign, Spring, StateStyles,
-    StepPosition, Style, StyleBinding, StyleLayer, StylePatch, TextAlign, TextDecoration,
-    TextDirection, TextOverflow, TextStylePatch, TextWrap, Transition, UnderlineStyle,
-    ViewTransitionSpec, VisualStylePatch, is_style_property, is_text_style_property,
+    Align, AlignContent, AlignSelf, AnchorFunction, AnchorLength, AnchorSide, AnchorSize,
+    AnchorSizeFunction, Background, BackgroundLayer, BlendMode, BorderColors, BorderStyle,
+    BorderStyles, BoxShadow, BoxSizing, Clear, CursorStyle, Dimension, Direction, Display, Easing,
+    FieldSizing, FilterMatrix, FlexWrap, Float, FontFeature, FontStretch, FontStyle, FontVariation,
+    Gradient, GradientDirection, GradientKind, GradientStop, GridAutoFlow, GridAxisPlacement,
+    GridPlacement, GridRepeat, GridTemplateArea, GridTemplateAreas, GridTrack, GridTrackBreadth,
+    ImageBackground, ImageFit, Justify, LiveRegion, MaskMode, Overflow, OverscrollBehavior,
+    Position, Role, STYLE_PROPERTIES, ScrollSnapAlign, ScrollSnapAxis, ScrollSnapStrictness,
+    ScrollSnapType, SnapAlign, Spring, StateStyles, StepPosition, Style, StyleBinding, StyleLayer,
+    StylePatch, TextAlign, TextDecoration, TextDirection, TextOverflow, TextStylePatch,
+    TextTransform, TextWrap, Transition, UnderlineStyle, ViewTransitionSpec, VisualStylePatch,
+    is_style_property, is_text_style_property,
 };
 use crate::theme::{ColorScheme, ThemeSet};
 use crate::timer::TimerSpec;
@@ -31,7 +32,9 @@ use crate::validation::Validation;
 use crate::window::{WindowAction, WindowSpec};
 use spes_color::Color;
 use spes_data::{Computed, Expression, Path, Scope, ScopeBinding, Store, Template, Value};
-use spes_geometry::{Corners, Edges, PathData};
+use spes_geometry::{
+    ClipPath, CornerShape, CornerShapes, Corners, Edges, LengthPercentage, PathData,
+};
 use spes_input::KeyChord;
 use spes_locale::{Catalog, Locale};
 use std::collections::{BTreeMap, HashMap};
@@ -1394,7 +1397,7 @@ fn parse_optional_node_reference(table: &Table, key: &str) -> Option<String> {
 fn parse_node(table: &Table, scope: Option<&Scope>, name: Option<String>) -> Node {
     for key in table.keys() {
         assert!(
-            NODE_KEYS.contains(&key.as_str()),
+            NODE_KEYS.contains(&key.as_str()) || is_style_property(key),
             "unknown node property {key:?}"
         );
     }
@@ -2419,12 +2422,48 @@ pub(crate) fn apply_style_property(patch: &mut StylePatch, key: &str, value: &Va
         "grid_column" => patch.grid_column = Some(parse_grid_axis(value)),
         "grid_row" => patch.grid_row = Some(parse_grid_axis(value)),
         "grid_area" => patch.grid_area = Some(parse_grid_area(value)),
-        "width" => patch.width = Some(parse_dimension(value)),
-        "height" => patch.height = Some(parse_dimension(value)),
-        "min_width" => patch.min_width = Some(parse_dimension(value)),
-        "max_width" => patch.max_width = Some(parse_dimension(value)),
-        "min_height" => patch.min_height = Some(parse_dimension(value)),
-        "max_height" => patch.max_height = Some(parse_dimension(value)),
+        "width" => {
+            if anchor_text(value) {
+                patch.anchor_width = Some(parse_anchor_size_function(value));
+            } else {
+                patch.width = Some(parse_dimension(value));
+            }
+        }
+        "height" => {
+            if anchor_text(value) {
+                patch.anchor_height = Some(parse_anchor_size_function(value));
+            } else {
+                patch.height = Some(parse_dimension(value));
+            }
+        }
+        "min_width" => {
+            if anchor_text(value) {
+                patch.anchor_min_width = Some(parse_anchor_size_function(value));
+            } else {
+                patch.min_width = Some(parse_dimension(value));
+            }
+        }
+        "max_width" => {
+            if anchor_text(value) {
+                patch.anchor_max_width = Some(parse_anchor_size_function(value));
+            } else {
+                patch.max_width = Some(parse_dimension(value));
+            }
+        }
+        "min_height" => {
+            if anchor_text(value) {
+                patch.anchor_min_height = Some(parse_anchor_size_function(value));
+            } else {
+                patch.min_height = Some(parse_dimension(value));
+            }
+        }
+        "max_height" => {
+            if anchor_text(value) {
+                patch.anchor_max_height = Some(parse_anchor_size_function(value));
+            } else {
+                patch.max_height = Some(parse_dimension(value));
+            }
+        }
         "padding" => patch.padding = Some(parse_edges(value)),
         "margin" => patch.margin = Some(parse_edges(value)),
         "border_width" => patch.border_width = Some(parse_edges(value)),
@@ -2451,10 +2490,36 @@ pub(crate) fn apply_style_property(patch: &mut StylePatch, key: &str, value: &Va
                     .unwrap_or_else(|_| panic!("z_index {number} fits in 32 bits")),
             );
         }
-        "top" => patch.inset_top = Some(parse_dimension(value)),
-        "right" => patch.inset_right = Some(parse_dimension(value)),
-        "bottom" => patch.inset_bottom = Some(parse_dimension(value)),
-        "left" => patch.inset_left = Some(parse_dimension(value)),
+        "anchor_name" => patch.anchor_names = Some(parse_anchor_names(value)),
+        "position_anchor" => patch.position_anchor = Some(parse_position_anchor(value)),
+        "top" => {
+            if anchor_text(value) {
+                patch.anchor_top = Some(parse_anchor_length(value));
+            } else {
+                patch.inset_top = Some(parse_dimension(value));
+            }
+        }
+        "right" => {
+            if anchor_text(value) {
+                patch.anchor_right = Some(parse_anchor_length(value));
+            } else {
+                patch.inset_right = Some(parse_dimension(value));
+            }
+        }
+        "bottom" => {
+            if anchor_text(value) {
+                patch.anchor_bottom = Some(parse_anchor_length(value));
+            } else {
+                patch.inset_bottom = Some(parse_dimension(value));
+            }
+        }
+        "left" => {
+            if anchor_text(value) {
+                patch.anchor_left = Some(parse_anchor_length(value));
+            } else {
+                patch.inset_left = Some(parse_dimension(value));
+            }
+        }
         "translate_x" => {
             let number = parse_number(value);
             assert!(number.is_finite(), "translate_x is finite");
@@ -2541,7 +2606,7 @@ pub(crate) fn apply_style_property(patch: &mut StylePatch, key: &str, value: &Va
             patch.border_gradient = Some(parse_optional_gradient(value, "border_gradient"));
         }
         "path" => patch.path = Some(parse_path(value)),
-        "clip_path" => patch.clip_path = Some(parse_path(value)),
+        "clip_path" => patch.clip_path = Some(parse_clip_path(value)),
         "mask" => patch.mask = Some(parse_mask(value)),
         "mask_mode" => {
             patch.mask_mode = Some(match parse_name_value(value) {
@@ -2552,6 +2617,8 @@ pub(crate) fn apply_style_property(patch: &mut StylePatch, key: &str, value: &Va
         }
         "box_shadow" => patch.shadows = Some(parse_box_shadows(value)),
         "radius" => patch.radius = Some(parse_corners(value)),
+        "corner_shape" => patch.corner_shape = Some(parse_corner_shapes(value)),
+        "zoom" => patch.zoom = Some(parse_zoom(value)),
         "opacity" => {
             let opacity = parse_number(value);
             assert!(
@@ -2673,6 +2740,15 @@ pub(crate) fn apply_style_property(patch: &mut StylePatch, key: &str, value: &Va
                 "clip" => TextOverflow::Clip,
                 "ellipsis" => TextOverflow::Ellipsis,
                 other => panic!("unknown text_overflow {other:?}"),
+            })
+        }
+        "text_transform" => {
+            patch.text_transform = Some(match parse_name_value(value) {
+                "none" => TextTransform::None,
+                "uppercase" => TextTransform::Uppercase,
+                "lowercase" => TextTransform::Lowercase,
+                "capitalize" => TextTransform::Capitalize,
+                other => panic!("unknown text_transform {other:?}"),
             })
         }
         "text_direction" => {
@@ -3299,6 +3375,8 @@ fn parse_animation(name: &str, table: &Table, stack: &mut Vec<String>) -> Animat
                             | "border_color"
                             | "border_style"
                             | "radius"
+                            | "corner_shape"
+                            | "zoom"
                             | "color"
                             | "opacity"
                             | "blur"
@@ -3482,6 +3560,151 @@ fn parse_path(value: &Value) -> Option<PathData> {
         return None;
     }
     Some(PathData::parse(text))
+}
+
+fn parse_clip_path(value: &Value) -> Option<ClipPath> {
+    match value {
+        Value::Null => None,
+        Value::Text(text) => {
+            let trimmed = text.trim();
+            if trimmed.is_empty() || trimmed == "none" {
+                None
+            } else {
+                Some(ClipPath::parse(trimmed))
+            }
+        }
+        other => panic!("clip_path is a basic shape function, path data or none, found {other:?}"),
+    }
+}
+
+fn parse_corner_shapes(value: &Value) -> CornerShapes {
+    let parse_value = |value: &Value| match value {
+        Value::Text(text) => CornerShape::parse(text),
+        other => panic!("a corner shape is a keyword or superellipse(), found {other:?}"),
+    };
+    let from_tokens = |tokens: Vec<CornerShape>| -> CornerShapes {
+        match tokens.as_slice() {
+            [all] => CornerShapes::all(*all),
+            [first, second] => CornerShapes {
+                top_left: *first,
+                top_right: *second,
+                bottom_right: *first,
+                bottom_left: *second,
+            },
+            [first, second, third] => CornerShapes {
+                top_left: *first,
+                top_right: *second,
+                bottom_right: *third,
+                bottom_left: *second,
+            },
+            [top_left, top_right, bottom_right, bottom_left] => CornerShapes {
+                top_left: *top_left,
+                top_right: *top_right,
+                bottom_right: *bottom_right,
+                bottom_left: *bottom_left,
+            },
+            other => panic!(
+                "corner_shape declares one to four values, found {}",
+                other.len()
+            ),
+        }
+    };
+    match value {
+        Value::Text(text) => {
+            let tokens = split_shape_tokens(text)
+                .into_iter()
+                .map(CornerShape::parse)
+                .collect();
+            from_tokens(tokens)
+        }
+        Value::List(items) => {
+            let tokens: Vec<CornerShape> = items.iter().map(parse_value).collect();
+            from_tokens(tokens)
+        }
+        Value::Table(table) => {
+            for key in table.keys() {
+                assert!(
+                    matches!(
+                        key.as_str(),
+                        "top_left" | "top_right" | "bottom_right" | "bottom_left"
+                    ),
+                    "unknown corner_shape property {key:?}"
+                );
+            }
+            let corner = |key: &str| table.get(key).map_or(CornerShape::ROUND, parse_value);
+            CornerShapes {
+                top_left: corner("top_left"),
+                top_right: corner("top_right"),
+                bottom_right: corner("bottom_right"),
+                bottom_left: corner("bottom_left"),
+            }
+        }
+        other => panic!("corner_shape is a value list, table or string, found {other:?}"),
+    }
+}
+
+fn split_shape_tokens(text: &str) -> Vec<&str> {
+    let mut tokens = Vec::new();
+    let mut depth = 0usize;
+    let mut start = None;
+    for (index, character) in text.char_indices() {
+        match character {
+            '(' => {
+                depth += 1;
+                start.get_or_insert(index);
+            }
+            ')' => {
+                depth = depth
+                    .checked_sub(1)
+                    .expect("corner_shape parentheses balance");
+                start.get_or_insert(index);
+            }
+            c if c.is_whitespace() && depth == 0 => {
+                if let Some(begin) = start.take() {
+                    tokens.push(text[begin..index].trim());
+                }
+            }
+            _ => {
+                start.get_or_insert(index);
+            }
+        }
+    }
+    assert_eq!(depth, 0, "corner_shape parentheses balance: {text:?}");
+    if let Some(begin) = start {
+        tokens.push(text[begin..].trim());
+    }
+    tokens
+        .into_iter()
+        .filter(|token| !token.is_empty())
+        .collect()
+}
+
+fn parse_zoom(value: &Value) -> f32 {
+    let zoom = match value {
+        Value::Int(number) => *number as f32,
+        Value::Float(number) => *number as f32,
+        Value::Text(text) => {
+            let trimmed = text.trim();
+            if trimmed == "normal" {
+                1.0
+            } else if let Some(number) = trimmed.strip_suffix('%') {
+                number
+                    .parse::<f32>()
+                    .unwrap_or_else(|_| panic!("invalid zoom percentage {trimmed:?}"))
+                    / 100.0
+            } else {
+                trimmed
+                    .parse::<f32>()
+                    .unwrap_or_else(|_| panic!("invalid zoom factor {trimmed:?}"))
+            }
+        }
+        other => panic!("zoom is a number, percentage or normal, found {other:?}"),
+    };
+    assert!(
+        zoom.is_finite() && zoom >= 0.0,
+        "a zoom factor is non-negative and finite"
+    );
+    if zoom == 0.0 { 1.0 } else { zoom }
 }
 
 fn parse_filter_matrix(value: &Value) -> FilterMatrix {
@@ -3779,6 +4002,204 @@ fn parse_transition(table: &Table) -> (Transition, bool) {
         }
     };
     (transition, allow_discrete)
+}
+
+fn anchor_text(value: &Value) -> bool {
+    let Value::Text(text) = value else {
+        return false;
+    };
+    let trimmed = text.trim();
+    trimmed.starts_with("anchor(")
+        || trimmed.starts_with("anchor-size(")
+        || trimmed.starts_with("anchor_size(")
+}
+
+fn parse_anchor_names(value: &Value) -> Vec<String> {
+    match value {
+        Value::Null => Vec::new(),
+        Value::Text(text) => {
+            let tokens: Vec<&str> = text
+                .split(|character: char| character.is_whitespace() || character == ',')
+                .filter(|token| !token.is_empty())
+                .collect();
+            if tokens.is_empty() || tokens == ["none"] {
+                return Vec::new();
+            }
+            tokens.into_iter().map(parse_anchor_name).collect()
+        }
+        Value::List(items) => items
+            .iter()
+            .map(|item| parse_anchor_name(item.as_text().trim()))
+            .collect(),
+        other => panic!("anchor_name is a dashed identifier, list or none, found {other:?}"),
+    }
+}
+
+fn parse_position_anchor(value: &Value) -> Option<String> {
+    match value {
+        Value::Null => None,
+        Value::Text(text) => {
+            let trimmed = text.trim();
+            if matches!(trimmed, "none" | "normal" | "auto") {
+                None
+            } else {
+                Some(parse_anchor_name(trimmed))
+            }
+        }
+        other => panic!("position_anchor is an anchor name, normal or none, found {other:?}"),
+    }
+}
+
+fn parse_anchor_name(token: &str) -> String {
+    assert!(
+        token.starts_with("--")
+            && token.len() > 2
+            && token[2..].chars().all(|character| {
+                character.is_ascii_alphanumeric() || matches!(character, '-' | '_')
+            }),
+        "an anchor name is a dashed identifier, found {token:?}"
+    );
+    token.to_string()
+}
+
+fn parse_anchor_length(value: &Value) -> AnchorLength {
+    let text = value.as_text().trim();
+    if text.starts_with("anchor-size(") || text.starts_with("anchor_size(") {
+        AnchorLength::Size(parse_anchor_size_function(value))
+    } else if text.starts_with("anchor(") {
+        AnchorLength::Anchor(parse_anchor_function(text))
+    } else {
+        panic!("an inset anchor value is anchor() or anchor-size(), found {text:?}");
+    }
+}
+
+fn function_arguments<'a>(text: &'a str, prefixes: &[&str]) -> &'a str {
+    let prefix = prefixes
+        .iter()
+        .find(|prefix| text.starts_with(**prefix))
+        .unwrap_or_else(|| panic!("anchor function expected, found {text:?}"));
+    text[prefix.len()..]
+        .strip_suffix(')')
+        .unwrap_or_else(|| panic!("anchor function closes its parenthesis: {text:?}"))
+}
+
+fn parse_anchor_fallback(text: &str) -> Option<LengthPercentage> {
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        None
+    } else {
+        Some(LengthPercentage::parse(trimmed).expect("an anchor fallback is a length"))
+    }
+}
+
+fn parse_anchor_function(text: &str) -> AnchorFunction {
+    let inner = function_arguments(text, &["anchor("]);
+    let (main, fallback) = match inner.split_once(',') {
+        Some((main, fallback)) => (main.trim(), parse_anchor_fallback(fallback)),
+        None => (inner.trim(), None),
+    };
+    let tokens: Vec<&str> = main.split_whitespace().collect();
+    assert!(
+        !tokens.is_empty() && tokens.len() <= 2,
+        "anchor() declares an optional anchor name and a side: {text:?}"
+    );
+    let mut anchor = None;
+    let mut side = None;
+    for token in tokens {
+        if token.starts_with("--") {
+            assert!(
+                anchor.is_none(),
+                "anchor() declares one anchor name: {text:?}"
+            );
+            anchor = Some(parse_anchor_name(token));
+        } else {
+            assert!(side.is_none(), "anchor() declares one side: {text:?}");
+            side = Some(parse_anchor_side(token));
+        }
+    }
+    AnchorFunction {
+        anchor,
+        side: side.unwrap_or(AnchorSide::Center),
+        fallback,
+    }
+}
+
+fn parse_anchor_side(token: &str) -> AnchorSide {
+    match token {
+        "top" | "y-start" => AnchorSide::Top,
+        "right" | "x-end" => AnchorSide::Right,
+        "bottom" | "y-end" => AnchorSide::Bottom,
+        "left" | "x-start" => AnchorSide::Left,
+        "center" => AnchorSide::Center,
+        "start" => AnchorSide::Start,
+        "end" => AnchorSide::End,
+        other => {
+            let number = other
+                .strip_suffix('%')
+                .unwrap_or_else(|| panic!("unknown anchor side {other:?}"));
+            let percent: f32 = number
+                .parse()
+                .unwrap_or_else(|_| panic!("invalid anchor side percentage {other:?}"));
+            assert!(
+                percent.is_finite() && (0.0..=100.0).contains(&percent),
+                "an anchor side percentage lies between zero and one hundred"
+            );
+            AnchorSide::Percent(percent)
+        }
+    }
+}
+
+fn parse_anchor_size_function(value: &Value) -> AnchorSizeFunction {
+    let text = value.as_text().trim();
+    assert!(
+        text.starts_with("anchor-size(") || text.starts_with("anchor_size("),
+        "a sizing anchor value is anchor-size(), found {text:?}"
+    );
+    let inner = function_arguments(text, &["anchor-size(", "anchor_size("]);
+    let (main, fallback) = match inner.split_once(',') {
+        Some((main, fallback)) => (main.trim(), parse_anchor_fallback(fallback)),
+        None => (inner.trim(), None),
+    };
+    let tokens: Vec<&str> = main.split_whitespace().collect();
+    assert!(
+        tokens.len() <= 2,
+        "anchor-size() declares an optional anchor name and size: {text:?}"
+    );
+    let mut anchor = None;
+    let mut size = None;
+    for token in tokens {
+        match token {
+            "width" | "inline" => {
+                assert!(size.is_none(), "anchor-size() declares one size: {text:?}");
+                size = Some(AnchorSize::Width);
+            }
+            "height" | "block" => {
+                assert!(size.is_none(), "anchor-size() declares one size: {text:?}");
+                size = Some(AnchorSize::Height);
+            }
+            "self-inline" | "self_inline" => {
+                assert!(size.is_none(), "anchor-size() declares one size: {text:?}");
+                size = Some(AnchorSize::SelfInline);
+            }
+            "self-block" | "self_block" => {
+                assert!(size.is_none(), "anchor-size() declares one size: {text:?}");
+                size = Some(AnchorSize::SelfBlock);
+            }
+            other if other.starts_with("--") => {
+                assert!(
+                    anchor.is_none(),
+                    "anchor-size() declares one anchor name: {text:?}"
+                );
+                anchor = Some(parse_anchor_name(other));
+            }
+            other => panic!("unknown anchor-size dimension {other:?}"),
+        }
+    }
+    AnchorSizeFunction {
+        anchor,
+        size,
+        fallback,
+    }
 }
 
 fn parse_name(value: &Toml) -> &str {

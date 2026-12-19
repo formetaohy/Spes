@@ -1704,9 +1704,17 @@ impl Document {
     }
 
     pub fn resolve(&self, store: &spes_data::Store) -> HashMap<NodeId, crate::node::ResolvedNode> {
-        self.preorder()
-            .into_iter()
-            .map(|id| (id, self.node(id).resolve(store)))
-            .collect()
+        let mut resolved: HashMap<NodeId, crate::node::ResolvedNode> = HashMap::new();
+        for id in self.preorder() {
+            let mut node = self.node(id).resolve(store);
+            if let Some(parent) = self.node(id).parent()
+                && let Some(parent_resolved) = resolved.get(&parent)
+            {
+                let parent_zoom = parent_resolved.effective_zoom;
+                node.apply_zoom_factor(parent_zoom);
+            }
+            resolved.insert(id, node);
+        }
+        resolved
     }
 }

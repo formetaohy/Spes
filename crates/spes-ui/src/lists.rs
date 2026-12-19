@@ -1086,7 +1086,7 @@ impl Ui {
                 return false;
             };
             let local = self.layout.transform(list).inverse().apply(point);
-            rect.rounded_contains(local, resolved.style.radius)
+            rect.rounded_contains_with(local, resolved.style.radius, resolved.style.corner_shape)
                 && !self.clipped_by_ancestor(list, point)
                 && self.in_pointer_scope(list)
         };

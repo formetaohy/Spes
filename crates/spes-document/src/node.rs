@@ -107,6 +107,7 @@ pub struct ResolvedNode {
     pub time: Option<ResolvedTime>,
     pub datetime: Option<ResolvedDateTime>,
     pub style: Style,
+    pub effective_zoom: f32,
 }
 
 impl ResolvedNode {
@@ -115,6 +116,20 @@ impl ResolvedNode {
         for span in &mut self.spans {
             span.style.resolve_color_scheme(scheme);
         }
+    }
+
+    pub fn apply_zoom_factor(&mut self, factor: f32) {
+        if !factor.is_finite() || factor <= 0.0 {
+            panic!("an effective zoom factor is positive and finite");
+        }
+        if (factor - 1.0).abs() <= f32::EPSILON {
+            return;
+        }
+        self.style.scale_zoom(factor);
+        for span in &mut self.spans {
+            span.style.scale_zoom(factor);
+        }
+        self.effective_zoom *= factor;
     }
 }
 
@@ -2046,7 +2061,8 @@ impl Node {
                 style.z_index = Some(POPOVER_Z_INDEX);
             }
         }
-        ResolvedNode {
+        let zoom = style.zoom;
+        let mut resolved = ResolvedNode {
             text,
             spans,
             document,
@@ -2080,7 +2096,10 @@ impl Node {
             time,
             datetime,
             style,
-        }
+            effective_zoom: 1.0,
+        };
+        resolved.apply_zoom_factor(zoom);
+        resolved
     }
 
     fn resolve_date(&self, store: &Store, scope: Option<&Scope>) -> ResolvedDate {

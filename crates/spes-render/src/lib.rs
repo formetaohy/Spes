@@ -99,6 +99,7 @@ struct CompositeUniforms {
     filter_flags: u32,
     backdrop_shape: [f32; 4],
     backdrop_radii: [f32; 4],
+    backdrop_corner_shape: [f32; 4],
     target_origin: [f32; 2],
     target_size: [f32; 2],
     layer_origin: [f32; 2],
@@ -2300,6 +2301,9 @@ impl Renderer {
             backdrop_radii: spec
                 .backdrop
                 .map_or([0.0; 4], |backdrop| backdrop.radii.as_array()),
+            backdrop_corner_shape: spec
+                .backdrop
+                .map_or([1.0; 4], |backdrop| backdrop.corner_shape),
             target_origin: spec.target_area.origin_f(),
             target_size: spec.target_area.size_f(),
             layer_origin: spec.layer_area.origin_f(),
@@ -4868,6 +4872,111 @@ mod tests {
             assert!(
                 outside[0] < 20,
                 "masked layer outside on {backend:?}: {outside:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn renders_corner_shapes_and_css_clip_shapes() {
+        let source = r##"
+            [ui]
+            width = 280
+            height = 200
+            background = "#000000"
+
+            [[ui.children]]
+            name = "squircle"
+            position = "absolute"
+            left = 10
+            top = 10
+            width = 80
+            height = 80
+            radius = 30
+            corner_shape = "squircle"
+            background = "#00ff00"
+
+            [[ui.children]]
+            name = "bevel"
+            position = "absolute"
+            left = 100
+            top = 10
+            width = 80
+            height = 80
+            radius = 30
+            corner_shape = "bevel"
+            background = "#ff0000"
+
+            [[ui.children]]
+            name = "circle"
+            position = "absolute"
+            left = 10
+            top = 110
+            width = 80
+            height = 80
+            background = "#0000ff"
+            clip_path = "circle(40% at 50% 50%)"
+
+            [[ui.children]]
+            name = "evenodd"
+            position = "absolute"
+            left = 100
+            top = 110
+            width = 80
+            height = 80
+            background = "#ffff00"
+            clip_path = 'path(evenodd, "M 0 0 H 80 V 80 H 0 Z M 20 20 H 60 V 60 H 20 Z")'
+
+            [[ui.children]]
+            name = "polygon"
+            position = "absolute"
+            left = 200
+            top = 110
+            width = 60
+            height = 80
+            background = "#ff00ff"
+            clip_path = "shape(from 0 0, hline to 100%, vline to 50%, hline to 0, close)"
+            "##;
+        for backend in Backend::ALL {
+            let Some(gpu) = open_backend(backend) else {
+                continue;
+            };
+            let mut ui = Ui::from_toml(source, Size::new(280.0, 200.0));
+            let pixels = render_ui(&mut ui, &gpu, 280, 200);
+            let squircle_corner = pixel(&pixels, 280, 15, 15);
+            assert!(
+                squircle_corner[1] > 200,
+                "squircle corner on {backend:?}: {squircle_corner:?}"
+            );
+            let bevel_corner = pixel(&pixels, 280, 112, 22);
+            assert!(
+                bevel_corner[0] < 30 && bevel_corner[1] < 30,
+                "bevel cut on {backend:?}: {bevel_corner:?}"
+            );
+            let bevel_inside = pixel(&pixels, 280, 125, 35);
+            assert!(
+                bevel_inside[0] > 200 && bevel_inside[1] < 50,
+                "bevel fill on {backend:?}: {bevel_inside:?}"
+            );
+            let circle_center = pixel(&pixels, 280, 50, 150);
+            let circle_corner = pixel(&pixels, 280, 12, 112);
+            assert!(
+                circle_center[2] > 200 && circle_corner[2] < 30,
+                "circle clip on {backend:?}: {circle_center:?} {circle_corner:?}"
+            );
+            let ring = pixel(&pixels, 280, 110, 150);
+            let hole = pixel(&pixels, 280, 140, 150);
+            assert!(
+                ring[0] > 200 && ring[1] > 200 && hole[0] < 30 && hole[1] < 30,
+                "even-odd clip on {backend:?}: {ring:?} {hole:?}"
+            );
+            let polygon_inside = pixel(&pixels, 280, 230, 130);
+            let polygon_outside = pixel(&pixels, 280, 230, 170);
+            assert!(
+                polygon_inside[0] > 200
+                    && polygon_inside[2] > 200
+                    && polygon_outside[0] < 30
+                    && polygon_outside[2] < 30,
+                "shape clip on {backend:?}: {polygon_inside:?} {polygon_outside:?}"
             );
         }
     }

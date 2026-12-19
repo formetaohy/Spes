@@ -567,6 +567,8 @@ mod tests {
             border_color: crate::style::BorderColors::all(spes_color::Color::BLACK),
             border_style: crate::style::BorderStyles::default(),
             radius: spes_geometry::Corners::ZERO,
+            corner_shape: spes_geometry::CornerShapes::default(),
+            zoom: 1.0,
             text_color: spes_color::Color::WHITE,
             opacity: 1.0,
             blur: 0.0,

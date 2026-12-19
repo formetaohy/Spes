@@ -8,19 +8,52 @@ pub enum PathStroke {
     Dotted,
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum FillRule {
+    #[default]
+    NonZero,
+    EvenOdd,
+}
+
+impl FillRule {
+    pub fn parse(text: &str) -> Self {
+        match text.trim() {
+            "nonzero" => Self::NonZero,
+            "evenodd" => Self::EvenOdd,
+            other => panic!("unknown fill rule {other:?}"),
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct PathData {
     path: BezPath,
+    fill_rule: FillRule,
 }
 
 impl PathData {
     pub fn parse(svg: &str) -> Self {
-        let path = BezPath::from_svg(svg)
-            .unwrap_or_else(|error| panic!("the SVG path {svg:?} parses: {error}"));
-        Self::from_path(path)
+        Self::parse_with_fill_rule(svg, FillRule::NonZero)
     }
 
-    fn from_path(path: BezPath) -> Self {
+    pub fn parse_with_fill_rule(svg: &str, fill_rule: FillRule) -> Self {
+        let path = BezPath::from_svg(svg)
+            .unwrap_or_else(|error| panic!("the SVG path {svg:?} parses: {error}"));
+        Self::from_path(path, fill_rule)
+    }
+
+    pub(crate) fn from_elements(
+        elements: impl IntoIterator<Item = PathEl>,
+        fill_rule: FillRule,
+    ) -> Self {
+        let mut path = BezPath::new();
+        for element in elements {
+            path.push(element);
+        }
+        Self::from_path(path, fill_rule)
+    }
+
+    pub(crate) fn from_path(path: BezPath, fill_rule: FillRule) -> Self {
         let path = normalize(path);
         assert!(
             !path.elements().is_empty(),
@@ -30,7 +63,16 @@ impl PathData {
             path.elements().iter().all(PathEl::is_finite),
             "a vector path has finite coordinates"
         );
-        Self { path }
+        Self { path, fill_rule }
+    }
+
+    pub fn fill_rule(&self) -> FillRule {
+        self.fill_rule
+    }
+
+    pub fn with_fill_rule(mut self, fill_rule: FillRule) -> Self {
+        self.fill_rule = fill_rule;
+        self
     }
 
     pub fn bounds(&self) -> Rect {
@@ -44,8 +86,51 @@ impl PathData {
     }
 
     pub fn contains(&self, point: Point) -> bool {
-        self.path
-            .contains(kurbo::Point::new(f64::from(point.x), f64::from(point.y)))
+        let point = kurbo::Point::new(f64::from(point.x), f64::from(point.y));
+        let winding = self.path.winding(point);
+        match self.fill_rule {
+            FillRule::NonZero => winding != 0,
+            FillRule::EvenOdd => winding % 2 != 0,
+        }
+    }
+
+    pub fn translated(&self, dx: f32, dy: f32) -> Self {
+        assert!(
+            dx.is_finite() && dy.is_finite(),
+            "a path translation is finite"
+        );
+        let translate = |point: kurbo::Point| {
+            kurbo::Point::new(point.x + f64::from(dx), point.y + f64::from(dy))
+        };
+        let elements = self.path.elements().iter().map(|element| match *element {
+            PathEl::MoveTo(point) => PathEl::MoveTo(translate(point)),
+            PathEl::LineTo(point) => PathEl::LineTo(translate(point)),
+            PathEl::QuadTo(control, point) => PathEl::QuadTo(translate(control), translate(point)),
+            PathEl::CurveTo(first, second, point) => {
+                PathEl::CurveTo(translate(first), translate(second), translate(point))
+            }
+            PathEl::ClosePath => PathEl::ClosePath,
+        });
+        Self::from_elements(elements, self.fill_rule)
+    }
+
+    pub fn scaled(&self, factor: f32) -> Self {
+        assert!(
+            factor.is_finite() && factor > 0.0,
+            "a path scale factor is positive and finite"
+        );
+        let factor = f64::from(factor);
+        let scale = |point: kurbo::Point| kurbo::Point::new(point.x * factor, point.y * factor);
+        let elements = self.path.elements().iter().map(|element| match *element {
+            PathEl::MoveTo(point) => PathEl::MoveTo(scale(point)),
+            PathEl::LineTo(point) => PathEl::LineTo(scale(point)),
+            PathEl::QuadTo(control, point) => PathEl::QuadTo(scale(control), scale(point)),
+            PathEl::CurveTo(first, second, point) => {
+                PathEl::CurveTo(scale(first), scale(second), scale(point))
+            }
+            PathEl::ClosePath => PathEl::ClosePath,
+        });
+        Self::from_elements(elements, self.fill_rule)
     }
 
     pub fn edges(&self, tolerance: f32) -> Vec<[f32; 4]> {
@@ -121,7 +206,7 @@ impl PathData {
             }
         }
         let outline = stroke(self.path.iter(), &pen, &StrokeOpts::default(), 0.05);
-        Self::from_path(outline)
+        Self::from_path(outline, FillRule::NonZero)
     }
 
     pub fn lerp(&self, other: &Self, t: f32) -> Self {
@@ -130,6 +215,11 @@ impl PathData {
         let right = other.path.elements();
         let compatible =
             left.len() == right.len() && left.iter().zip(right).all(|(a, b)| same_kind(a, b));
+        let fill_rule = if t < 0.5 {
+            self.fill_rule
+        } else {
+            other.fill_rule
+        };
         if !compatible {
             return if t < 0.5 { self.clone() } else { other.clone() };
         }
@@ -157,7 +247,10 @@ impl PathData {
                 _ => unreachable!("compatible paths share every element kind"),
             }
         }
-        Self { path: output }
+        Self {
+            path: output,
+            fill_rule,
+        }
     }
 }
 
@@ -180,7 +273,7 @@ fn normalize(path: BezPath) -> BezPath {
                 current = Some(point);
             }
             PathEl::QuadTo(control, point) => {
-                let from = current.expect("a quadratic segment follows a moveto");
+                let from = current.expect("a quadratic curve follows a moveto");
                 let c1 = lerp_point(from, control, 2.0 / 3.0);
                 let c2 = lerp_point(point, control, 2.0 / 3.0);
                 output.curve_to(c1, c2, point);
@@ -246,5 +339,18 @@ mod tests {
         assert!(stroked.contains(Point::new(10.0, 1.0)));
         assert!(stroked.contains(Point::new(1.0, 10.0)));
         assert!(!stroked.contains(Point::new(1.0, 1.0)));
+    }
+
+    #[test]
+    fn even_odd_fill_rule_ignores_inner_contours() {
+        let path = PathData::parse_with_fill_rule(
+            "M 0 0 L 20 0 L 20 20 L 0 20 Z M 5 5 L 15 5 L 15 15 L 5 15 Z",
+            FillRule::EvenOdd,
+        );
+        assert!(path.contains(Point::new(2.0, 2.0)));
+        assert!(!path.contains(Point::new(10.0, 10.0)));
+        let scaled = path.scaled(2.0);
+        assert!(scaled.contains(Point::new(4.0, 4.0)));
+        assert!(!scaled.contains(Point::new(20.0, 20.0)));
     }
 }

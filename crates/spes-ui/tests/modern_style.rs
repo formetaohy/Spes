@@ -739,3 +739,160 @@ fn scroll_state_queries_react_to_sticky_scrollable_and_snapped_states() {
     assert_eq!(color(&ui, header), Color::parse("#ff0000"));
     assert_eq!(color(&ui, content), Color::parse("#0000ff"));
 }
+
+#[test]
+fn anchor_functions_zoom_corner_shapes_and_clip_shapes_apply() {
+    let source = r##"
+        [ui]
+        name = "root"
+        width = "100%"
+        height = "100%"
+
+        [[ui.children]]
+        name = "trigger"
+        position = "absolute"
+        left = 100
+        top = 50
+        width = 80
+        height = 30
+        anchor_name = "--trigger"
+
+        [[ui.children]]
+        name = "menu"
+        position = "absolute"
+        position_anchor = "--trigger"
+        top = "anchor(bottom)"
+        left = "anchor(left)"
+        width = "anchor-size(--trigger width)"
+        height = 40
+
+        [[ui.children]]
+        name = "fallback"
+        position = "absolute"
+        top = "anchor(--missing bottom, 12px)"
+        left = "anchor(--missing left, 10%)"
+        width = 30
+        height = 20
+
+        [[ui.children]]
+        name = "zoomed"
+        width = 100
+        height = 50
+        zoom = 2
+        padding = 5
+        direction = "column"
+
+        [[ui.children.children]]
+        name = "zchild"
+        width = 40
+        height = 20
+
+        [[ui.children]]
+        name = "clipped"
+        position = "absolute"
+        left = 200
+        top = 150
+        width = 100
+        height = 100
+        pointer = true
+        clip_path = "circle(50% at 50% 50%)"
+        radius = 30
+        corner_shape = "bevel"
+    "##;
+    let mut ui = Ui::from_toml(source, Size::new(400.0, 300.0));
+    let find = |ui: &Ui, name: &str| ui.document().find(name).unwrap();
+    let menu = find(&ui, "menu");
+    let rect = *ui.rect(menu).unwrap();
+    assert!((rect.origin.x - 100.0).abs() < 0.01, "{rect:?}");
+    assert!((rect.origin.y - 80.0).abs() < 0.01, "{rect:?}");
+    assert!((rect.size.width - 80.0).abs() < 0.01, "{rect:?}");
+    assert!((rect.size.height - 40.0).abs() < 0.01, "{rect:?}");
+    let fallback = find(&ui, "fallback");
+    let rect = *ui.rect(fallback).unwrap();
+    assert!((rect.origin.x - 40.0).abs() < 0.01, "{rect:?}");
+    assert!((rect.origin.y - 12.0).abs() < 0.01, "{rect:?}");
+    let zoomed = find(&ui, "zoomed");
+    let rect = *ui.rect(zoomed).unwrap();
+    assert!((rect.size.width - 200.0).abs() < 0.01, "{rect:?}");
+    assert!((rect.size.height - 100.0).abs() < 0.01, "{rect:?}");
+    let zchild = find(&ui, "zchild");
+    let rect = *ui.rect(zchild).unwrap();
+    assert!((rect.size.width - 80.0).abs() < 0.01, "{rect:?}");
+    assert!((rect.size.height - 40.0).abs() < 0.01, "{rect:?}");
+    let clipped = find(&ui, "clipped");
+    let resolved = ui.resolved(clipped).unwrap();
+    let rect = *ui.rect(clipped).unwrap();
+    assert!(
+        resolved
+            .style
+            .contains_clip_path(rect, Point::new(250.0, 200.0))
+    );
+    assert!(
+        !resolved
+            .style
+            .contains_clip_path(rect, Point::new(205.0, 155.0))
+    );
+    assert!(
+        !resolved
+            .style
+            .contains_shape(rect, Point::new(205.0, 155.0))
+    );
+    assert!(
+        resolved
+            .style
+            .contains_shape(rect, Point::new(250.0, 200.0))
+    );
+    assert_eq!(ui.hit_test(Point::new(250.0, 200.0)), Some(clipped));
+}
+
+#[test]
+fn zoom_transitions_scale_layout_and_descendants() {
+    let source = r##"
+        [data]
+        factor = 1.0
+
+        [ui]
+        name = "root"
+        width = "100%"
+        height = "100%"
+
+        [[ui.children]]
+        name = "zoomed"
+        width = 100
+        height = 50
+        zoom = "{factor}"
+        direction = "column"
+        transition = { duration_ms = 100 }
+
+        [[ui.children.children]]
+        name = "child"
+        width = 40
+        height = 20
+    "##;
+    let mut ui = Ui::from_toml(source, Size::new(400.0, 300.0));
+    let zoomed = ui.document().find("zoomed").unwrap();
+    let child = ui.document().find("child").unwrap();
+    assert!((ui.rect(zoomed).unwrap().size.width - 100.0).abs() < 0.01);
+    ui.store_mut()
+        .set(&Path::parse("factor"), Value::Float(2.0));
+    ui.update();
+    assert!(ui.is_animating());
+    assert!((ui.rect(zoomed).unwrap().size.width - 100.0).abs() < 0.01);
+    assert!(ui.advance(0.05));
+    let width = ui.rect(zoomed).unwrap().size.width;
+    assert!(width > 110.0 && width < 190.0, "mid zoom width {width}");
+    let child_width = ui.rect(child).unwrap().size.width;
+    assert!(
+        (child_width - width * 0.4).abs() < 0.01,
+        "child follows zoom: {child_width} vs {width}"
+    );
+    ui.advance(0.2);
+    assert!((ui.rect(zoomed).unwrap().size.width - 200.0).abs() < 0.01);
+    assert!((ui.rect(child).unwrap().size.width - 80.0).abs() < 0.01);
+    ui.set_reduce_motion(true);
+    ui.store_mut()
+        .set(&Path::parse("factor"), Value::Float(1.0));
+    ui.update();
+    assert!((ui.rect(zoomed).unwrap().size.width - 100.0).abs() < 0.01);
+    assert!((ui.rect(child).unwrap().size.width - 40.0).abs() < 0.01);
+}
