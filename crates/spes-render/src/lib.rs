@@ -2758,6 +2758,7 @@ mod tests {
             rich_editors: &mut std::collections::HashMap::new(),
             focused: None,
             focus_visible: false,
+            spell: &HashMap::new(),
             text: &mut engine,
             atlas,
             images: &mut images,

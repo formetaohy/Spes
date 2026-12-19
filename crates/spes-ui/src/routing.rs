@@ -1,8 +1,9 @@
 use super::{Ui, UiEvent, UiResources, sanitize_single_line};
 use crate::input::{Key, KeyInput, KeyState, Modifiers, NamedKey};
-use spes_data::{Path, Scope, ScopeBinding, Value};
+use crate::rich::RichCommand;
+use spes_data::{Path, Scope, ScopeBinding, TextAlign, Value};
 use spes_document::{ActionOp, Command, Display, NodeEvent, NodeId};
-use spes_text::{EditorMotion, RichTextEditor};
+use spes_text::{EditorMotion, RichBlockKind, RichTextEditor};
 use std::collections::BTreeMap;
 
 enum EditableOutcome {
@@ -68,6 +69,7 @@ impl Ui {
                     }
                 }
                 Command::Submit => self.submit_form_with(resources, target),
+                command => self.apply_editing_command_with(resources, command),
             };
             self.events.push(UiEvent::Action {
                 name: name.to_string(),
@@ -113,6 +115,141 @@ impl Ui {
         self.update_with(resources);
         self.store.commit_transaction();
         changed
+    }
+
+    fn apply_editing_command_with(
+        &mut self,
+        resources: &mut UiResources,
+        command: Command,
+    ) -> bool {
+        let Some(id) = self.command_target_node() else {
+            return false;
+        };
+        match command {
+            Command::Bold => self.toggle_selection_style(resources, id, 'b'),
+            Command::Italic => self.toggle_selection_style(resources, id, 'i'),
+            Command::Underline => self.toggle_selection_style(resources, id, 'u'),
+            Command::Strikethrough => self.toggle_selection_style(resources, id, 's'),
+            Command::ClearFormatting => {
+                if self.is_rich_node(id) {
+                    return self.rich_command_with(resources, id, RichCommand::ClearFormatting);
+                }
+                if self.document.node(id).role().is_password() {
+                    return false;
+                }
+                let Some(editor) = self.editors.get_mut(&id) else {
+                    return false;
+                };
+                if !editor.clear_formatting() {
+                    return false;
+                }
+                self.finish_edit_session();
+                self.commit_editor_isolated(resources, id);
+                true
+            }
+            Command::Paragraph => self.rich_command_with(
+                resources,
+                id,
+                RichCommand::SetBlock(RichBlockKind::Paragraph),
+            ),
+            Command::Heading(level) => self.rich_command_with(
+                resources,
+                id,
+                RichCommand::SetBlock(RichBlockKind::Heading(level)),
+            ),
+            Command::BulletList => self.rich_command_with(
+                resources,
+                id,
+                RichCommand::SetBlock(RichBlockKind::List { ordered: false }),
+            ),
+            Command::NumberedList => self.rich_command_with(
+                resources,
+                id,
+                RichCommand::SetBlock(RichBlockKind::List { ordered: true }),
+            ),
+            Command::Quote => {
+                self.rich_command_with(resources, id, RichCommand::SetBlock(RichBlockKind::Quote))
+            }
+            Command::CodeBlock => {
+                self.rich_command_with(resources, id, RichCommand::SetBlock(RichBlockKind::Code))
+            }
+            Command::AlignLeft => self.rich_command_with(
+                resources,
+                id,
+                RichCommand::SetAlignment(Some(TextAlign::Left)),
+            ),
+            Command::AlignCenter => self.rich_command_with(
+                resources,
+                id,
+                RichCommand::SetAlignment(Some(TextAlign::Center)),
+            ),
+            Command::AlignRight => self.rich_command_with(
+                resources,
+                id,
+                RichCommand::SetAlignment(Some(TextAlign::Right)),
+            ),
+            Command::AlignJustify => self.rich_command_with(
+                resources,
+                id,
+                RichCommand::SetAlignment(Some(TextAlign::Justify)),
+            ),
+            Command::AlignDefault => {
+                self.rich_command_with(resources, id, RichCommand::SetAlignment(None))
+            }
+            Command::IndentList => self.rich_command_with(resources, id, RichCommand::IndentList),
+            Command::OutdentList => self.rich_command_with(resources, id, RichCommand::OutdentList),
+            Command::InsertTable { rows, columns } => {
+                self.rich_command_with(resources, id, RichCommand::InsertTable { rows, columns })
+            }
+            Command::TableRowAbove => {
+                self.rich_command_with(resources, id, RichCommand::InsertTableRowAbove)
+            }
+            Command::TableRowBelow => {
+                self.rich_command_with(resources, id, RichCommand::InsertTableRowBelow)
+            }
+            Command::TableColumnBefore => {
+                self.rich_command_with(resources, id, RichCommand::InsertTableColumnBefore)
+            }
+            Command::TableColumnAfter => {
+                self.rich_command_with(resources, id, RichCommand::InsertTableColumnAfter)
+            }
+            Command::TableRemoveRow => {
+                self.rich_command_with(resources, id, RichCommand::RemoveTableRow)
+            }
+            Command::TableRemoveColumn => {
+                self.rich_command_with(resources, id, RichCommand::RemoveTableColumn)
+            }
+            Command::TableToggleHeader => {
+                self.rich_command_with(resources, id, RichCommand::ToggleTableHeaderRow)
+            }
+            Command::TableColumnAlignLeft => self.rich_command_with(
+                resources,
+                id,
+                RichCommand::SetTableColumnAlignment(Some(TextAlign::Left)),
+            ),
+            Command::TableColumnAlignCenter => self.rich_command_with(
+                resources,
+                id,
+                RichCommand::SetTableColumnAlignment(Some(TextAlign::Center)),
+            ),
+            Command::TableColumnAlignRight => self.rich_command_with(
+                resources,
+                id,
+                RichCommand::SetTableColumnAlignment(Some(TextAlign::Right)),
+            ),
+            Command::TableColumnAlignDefault => {
+                self.rich_command_with(resources, id, RichCommand::SetTableColumnAlignment(None))
+            }
+            Command::Undo
+            | Command::Redo
+            | Command::SelectAll
+            | Command::Copy
+            | Command::Cut
+            | Command::Paste
+            | Command::Submit => {
+                unreachable!("editing commands exclude document commands")
+            }
+        }
     }
 
     fn emit_machine(&mut self, machine: &str, event: &str) -> bool {

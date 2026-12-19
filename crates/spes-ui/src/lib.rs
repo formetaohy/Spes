@@ -17,6 +17,7 @@ mod scroll;
 mod select;
 mod selection;
 mod semantics;
+mod spell;
 mod tables;
 mod temporal;
 mod text_selection;
@@ -34,6 +35,7 @@ pub use semantics::{
     ReorderDirection, ReorderOptions, RichNavigation, SemanticAction, SemanticId, Semantics,
     SemanticsNode, SemanticsTextRun, SemanticsTextSelection,
 };
+pub use spell::SpellRequest;
 pub use spes_document::PopupKind;
 pub use spes_input::KeyChord;
 
@@ -108,6 +110,7 @@ pub struct Ui {
     touch_gesture: Option<TouchGesture>,
     key_pressed: Option<NodeId>,
     focused: Option<NodeId>,
+    last_editable: Option<NodeId>,
     focus_visible: bool,
     focus_ring_dirty: bool,
     roving_focus: HashMap<NodeId, NodeId>,
@@ -161,6 +164,11 @@ pub struct Ui {
     reported_focus: Option<NodeId>,
     reported_hover: Option<NodeId>,
     reported_scrolls: HashMap<NodeId, Point>,
+    spell_entries: HashMap<NodeId, spell::SpellEntry>,
+    spell_issues: HashMap<NodeId, Vec<spes_text::SpellingIssue>>,
+    spell_requests: Vec<SpellRequest>,
+    spell_revision: u64,
+    spell_dirty: bool,
 }
 
 impl Ui {
@@ -227,6 +235,7 @@ impl Ui {
             touch_gesture: None,
             key_pressed: None,
             focused: None,
+            last_editable: None,
             focus_visible: false,
             focus_ring_dirty: false,
             roving_focus: HashMap::new(),
@@ -280,6 +289,11 @@ impl Ui {
             reported_focus: None,
             reported_hover: None,
             reported_scrolls: HashMap::new(),
+            spell_entries: HashMap::new(),
+            spell_issues: HashMap::new(),
+            spell_requests: Vec::new(),
+            spell_revision: 0,
+            spell_dirty: false,
         };
         ui.initialize_lists();
         let handle = Arc::clone(&ui.resources);
@@ -430,6 +444,7 @@ impl Ui {
         self.initialize_pointer();
         self.key_pressed = None;
         self.focused = None;
+        self.last_editable = None;
         self.focus_visible = false;
         self.focus_ring_dirty = false;
         self.roving_focus.clear();
@@ -471,10 +486,14 @@ impl Ui {
         self.reported_focus = None;
         self.reported_hover = None;
         self.reported_scrolls.clear();
+        self.spell_entries.clear();
+        self.spell_issues.clear();
+        self.spell_requests.clear();
         self.reconcile_layout(resources, false, false);
         self.sync_popover_focus(resources);
         self.sync_modal_focus(resources);
         self.sync_autofocus(resources);
+        self.sync_spelling_state();
         self.scene_painter.invalidate_all();
         self.paint_scene(resources);
         self.document.take_changes();
@@ -752,6 +771,9 @@ impl Ui {
         if self.last_click.is_some_and(|record| record.node == id) {
             self.last_click = None;
         }
+        if self.last_editable == Some(id) {
+            self.last_editable = None;
+        }
         self.editable_nodes.remove(&id);
         self.scroll_nodes.remove(&id);
         self.list_nodes.remove(&id);
@@ -763,6 +785,8 @@ impl Ui {
         self.layout.clear_local_override(id);
         self.editors.remove(&id);
         self.rich_editors.remove(&id);
+        self.spell_entries.remove(&id);
+        self.spell_issues.remove(&id);
         self.scrolls.remove(&id);
         self.tables.remove(&id);
         self.table_states.remove(&id);
@@ -890,6 +914,11 @@ impl Ui {
     }
 
     fn update_with(&mut self, resources: &mut UiResources) {
+        if let Some(focused) = self.focused
+            && self.is_editable(focused)
+        {
+            self.last_editable = Some(focused);
+        }
         resources.poll_images();
         self.sync_client_menu_bar();
         self.sync_menu_overlay_with(resources);
@@ -908,8 +937,11 @@ impl Ui {
         }
         let font_changed = self.sync_fonts(resources);
         let mut layout_changed = viewport_changed || font_changed;
-        let mut scene_changed =
-            viewport_changed || scale_changed || font_changed || self.sync_shared(resources);
+        let mut scene_changed = viewport_changed
+            || scale_changed
+            || font_changed
+            || self.sync_shared(resources)
+            || std::mem::take(&mut self.spell_dirty);
         for change in changes {
             match change {
                 DocumentChange::Added { parent, id } => {
@@ -982,6 +1014,7 @@ impl Ui {
             }
         }
         scene_changed |= std::mem::take(&mut self.focus_ring_dirty);
+        scene_changed |= self.sync_spelling_state();
         let reconciled = self.reconcile_layout(resources, layout_changed, scene_changed);
         let popover_focus_changed = self.sync_popover_focus(resources);
         let modal_focus_changed = self.sync_modal_focus(resources);
@@ -1695,6 +1728,7 @@ impl Ui {
             scale,
             viewport,
             diagnostic_markers,
+            spell_issues,
             ..
         } = self;
         let UiResources {
@@ -1712,6 +1746,7 @@ impl Ui {
             rich_editors,
             focused: *focused,
             focus_visible: *focus_visible,
+            spell: spell_issues,
             text,
             atlas,
             images,
@@ -2934,6 +2969,11 @@ impl Ui {
             self.cancel_preedit_for(old);
             self.finish_edit_session();
             self.focused = focus;
+            if let Some(focus) = focus
+                && self.is_editable(focus)
+            {
+                self.last_editable = Some(focus);
+            }
             if let Some(focus) = focus {
                 self.remember_roving_focus(focus);
             }
@@ -3575,9 +3615,30 @@ impl Ui {
                 }),
                 ..spes_document::TextStylePatch::default()
             },
+            's' => spes_document::TextStylePatch {
+                decoration: Some(spes_document::TextDecoration {
+                    underline: match index.decoration.underline {
+                        spes_text::UnderlineStyle::None => spes_document::UnderlineStyle::None,
+                        spes_text::UnderlineStyle::Single => spes_document::UnderlineStyle::Single,
+                        spes_text::UnderlineStyle::Double => spes_document::UnderlineStyle::Double,
+                    },
+                    strikethrough: !index.decoration.strikethrough,
+                    overline: index.decoration.overline,
+                }),
+                ..spes_document::TextStylePatch::default()
+            },
             _ => return false,
         };
         self.apply_editor_patch(resources, id, &patch)
+    }
+
+    pub(crate) fn command_target_node(&self) -> Option<NodeId> {
+        self.focused
+            .filter(|id| self.is_editable_enabled(*id))
+            .or_else(|| {
+                self.last_editable
+                    .filter(|id| self.is_editable_enabled(*id))
+            })
     }
 
     pub fn take_events(&mut self) -> Vec<UiEvent> {

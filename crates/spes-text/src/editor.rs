@@ -478,6 +478,51 @@ impl TextEditor {
         true
     }
 
+    pub fn clear_formatting(&mut self) -> bool {
+        let Some(range) = self.selection_range() else {
+            return false;
+        };
+        let mut next = Vec::new();
+        for run in &self.runs {
+            if run.end <= range.start || run.start >= range.end {
+                next.push(run.clone());
+                continue;
+            }
+            if run.start < range.start {
+                next.push(StyledRange {
+                    start: run.start,
+                    end: range.start,
+                    patch: run.patch.clone(),
+                });
+            }
+            let start = run.start.max(range.start);
+            let end = run.end.min(range.end);
+            if start < end {
+                next.push(StyledRange {
+                    start,
+                    end,
+                    patch: TextFormatPatch::default(),
+                });
+            }
+            if run.end > range.end {
+                next.push(StyledRange {
+                    start: range.end,
+                    end: run.end,
+                    patch: run.patch.clone(),
+                });
+            }
+        }
+        let next = normalize_runs(next, self.content.len());
+        if next == self.runs {
+            return false;
+        }
+        self.record();
+        self.runs = next;
+        self.layout_dirty = true;
+        self.touch();
+        true
+    }
+
     pub fn insert(&mut self, text: &str) -> bool {
         if text.is_empty() {
             return false;
@@ -1125,6 +1170,38 @@ impl TextEditor {
         }
     }
 
+    pub fn spelling_rects(
+        &mut self,
+        engine: &mut TextEngine,
+        expected: &str,
+        format: &TextFormat,
+        width: f32,
+        start: usize,
+        end: usize,
+    ) -> Vec<Rect> {
+        if self.masked || self.content != expected || start >= end || end > self.content.len() {
+            return Vec::new();
+        }
+        self.set_format(engine, format);
+        self.set_width(width);
+        self.ensure_layout(engine);
+        let layout = self.layout.as_ref().expect("the editor layout exists");
+        let start = clamp_boundary(&self.content, start);
+        let end = clamp_boundary(&self.content, end);
+        if start >= end {
+            return Vec::new();
+        }
+        let selection = Selection::new(
+            Cursor::from_byte_index(layout, start, Affinity::Downstream),
+            Cursor::from_byte_index(layout, end, Affinity::Downstream),
+        );
+        let mut rects = Vec::new();
+        selection.geometry_with(layout, |bbox, _| {
+            rects.push(rect_from_bbox(bbox));
+        });
+        rects
+    }
+
     fn ensure_layout(&mut self, engine: &mut TextEngine) {
         if self.layout_font_revision != engine.font_revision() {
             self.layout_font_revision = engine.font_revision();
@@ -1278,6 +1355,14 @@ fn normalize_runs(mut runs: Vec<StyledRange>, len: usize) -> Vec<StyledRange> {
     }
     assert_eq!(cursor, len, "style runs cover the whole text");
     out
+}
+
+fn clamp_boundary(text: &str, mut offset: usize) -> usize {
+    offset = offset.min(text.len());
+    while offset > 0 && !text.is_char_boundary(offset) {
+        offset -= 1;
+    }
+    offset
 }
 
 fn rect_from_bbox(bbox: parley::BoundingBox) -> Rect {

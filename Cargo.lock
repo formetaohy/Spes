@@ -3766,6 +3766,7 @@ dependencies = [
  "unicode-segmentation",
  "url",
  "wgpu",
+ "windows",
  "windows-sys 0.52.0",
  "winit",
  "wl-clipboard-rs",

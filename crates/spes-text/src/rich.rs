@@ -885,6 +885,64 @@ pub fn rich_semantic_text(document: &RichDocument) -> String {
     out
 }
 
+pub fn rich_spelling_text(document: &RichDocument) -> String {
+    let mut leaves = Vec::new();
+    collect_leaves(&document.blocks, &ContainerPath::Root, &mut leaves);
+    let mut out = String::new();
+    for (index, address) in leaves.iter().enumerate() {
+        if index > 0 {
+            out.push('\n');
+        }
+        let text = leaf_text(document, address);
+        if address.kind == LeafKind::CodeBlock {
+            out.push_str(&" ".repeat(text.len()));
+        } else {
+            out.push_str(&text);
+        }
+    }
+    out
+}
+
+pub fn rich_spelling_range_rects(
+    engine: &mut TextEngine,
+    layout: &RichDocumentLayout,
+    start: usize,
+    end: usize,
+) -> Vec<Rect> {
+    let mut rects = Vec::new();
+    let mut cursor = 0usize;
+    for leaf in &layout.leaves {
+        let leaf_start = cursor;
+        let leaf_end = leaf_start + leaf.text.len();
+        cursor = leaf_end + 1;
+        let range_start = start.max(leaf_start);
+        let range_end = end.min(leaf_end);
+        if range_start >= range_end {
+            continue;
+        }
+        let local_start = clamp_byte(&leaf.text, range_start - leaf_start);
+        let local_end = clamp_byte(&leaf.text, range_end - leaf_start);
+        if local_start >= local_end {
+            continue;
+        }
+        let parley_layout = build_leaf_parley(engine, leaf);
+        let selection = Selection::new(
+            Cursor::from_byte_index(&parley_layout, local_start, Affinity::Downstream),
+            Cursor::from_byte_index(&parley_layout, local_end, Affinity::Downstream),
+        );
+        selection.geometry_with(&parley_layout, |bbox, _| {
+            let rect = rect_from_bbox(bbox);
+            rects.push(Rect::new(
+                leaf.origin.x + rect.origin.x,
+                leaf.origin.y + rect.origin.y,
+                rect.size.width,
+                rect.size.height,
+            ));
+        });
+    }
+    rects
+}
+
 pub fn layout_rich_document(
     engine: &mut TextEngine,
     document: &RichDocument,

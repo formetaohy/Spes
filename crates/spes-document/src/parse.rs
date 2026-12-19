@@ -1140,6 +1140,7 @@ const NODE_KEYS: &[&str] = &[
     "required",
     "read_only",
     "live",
+    "spellcheck",
     "animation",
     "states",
     "variants",
@@ -1537,6 +1538,16 @@ fn parse_node(table: &Table, scope: Option<&Scope>, name: Option<String>) -> Nod
             other => panic!("unknown live region {other:?}"),
         },
     };
+    let spellcheck = table
+        .get("spellcheck")
+        .map(|value| value.as_bool().expect("spellcheck is a bool"))
+        .unwrap_or(false);
+    if spellcheck {
+        assert!(
+            role.is_some_and(|role| role.is_text_input() && !role.is_password()),
+            "spellcheck targets an editable text input other than a password input"
+        );
+    }
     let animation = table
         .get("animation")
         .map(|value| value.as_str().expect("animation is a name").to_string());
@@ -1609,6 +1620,7 @@ fn parse_node(table: &Table, scope: Option<&Scope>, name: Option<String>) -> Nod
         .with_required(required)
         .with_read_only_binding(read_only)
         .with_live(live)
+        .with_spellcheck(spellcheck)
         .with_animation(animation)
         .with_reorderable(reorderable)
         .with_window_action(window_action)
@@ -1871,12 +1883,12 @@ fn parse_node_style(table: &Table) -> StyleLayer {
             | "on_leave" | "on_scroll" | "on_submit" | "on_pointer_down" | "on_pointer_move"
             | "on_pointer_up" | "on_pointer_cancel" | "on_pinch" | "on_rotate" | "on_pan"
             | "on_double_tap" | "on_key_down" | "on_key_up" | "multiselectable" | "sort"
-            | "required" | "read_only" | "live" | "animation" | "states" | "variants"
-            | "transition" | "children" | "for_each" | "item_extent" | "columns" | "item_key"
-            | "table" | "table_header" | "table_row" | "table_cell" | "table_filter" | "tree"
-            | "on_click" | "on_drop" | "on_reorder" | "reorderable" | "window_action"
-            | "drop_target" | "modal" | "drag_source" | "popover" | "keys" | "menu"
-            | "context_menu" => {}
+            | "required" | "read_only" | "live" | "spellcheck" | "animation" | "states"
+            | "variants" | "transition" | "children" | "for_each" | "item_extent" | "columns"
+            | "item_key" | "table" | "table_header" | "table_row" | "table_cell"
+            | "table_filter" | "tree" | "on_click" | "on_drop" | "on_reorder" | "reorderable"
+            | "window_action" | "drop_target" | "modal" | "drag_source" | "popover" | "keys"
+            | "menu" | "context_menu" => {}
             _ => parse_style_entry(&mut layer, key, value, is_style_property),
         }
     }

@@ -14,6 +14,7 @@ pub enum RichCommand {
     SetBlock(RichBlockKind),
     SetAlignment(Option<TextAlign>),
     SetLink(Option<String>),
+    ClearFormatting,
     IndentList,
     OutdentList,
     InsertTable { rows: usize, columns: usize },
@@ -316,6 +317,21 @@ impl Ui {
                     ..TextStylePatch::default()
                 }
             }
+            's' => {
+                let (underlined, strikethrough, overline) = style_decoration(&style);
+                TextStylePatch {
+                    decoration: Some(TextDecoration {
+                        underline: if underlined {
+                            UnderlineStyle::Single
+                        } else {
+                            UnderlineStyle::None
+                        },
+                        strikethrough: !strikethrough,
+                        overline,
+                    }),
+                    ..TextStylePatch::default()
+                }
+            }
             _ => return false,
         };
         self.rich_apply_patch(resources, id, &patch)
@@ -324,39 +340,73 @@ impl Ui {
     pub fn rich_command(&mut self, node: NodeId, command: RichCommand) -> bool {
         self.with_resources(|ui, resources| {
             ui.update_with(resources);
-            if !ui.document.contains(node)
-                || !ui.is_editable_enabled(node)
-                || !ui.is_rich_node(node)
-            {
-                return false;
-            }
-            match command {
-                RichCommand::Undo => return ui.undo_with(resources),
-                RichCommand::Redo => return ui.redo_with(resources),
-                _ => {}
-            }
-            ui.rich_apply_call(resources, node, |editor| match command {
-                RichCommand::SetBlock(kind) => editor.set_block_kind(kind),
-                RichCommand::SetAlignment(align) => editor.set_alignment(align),
-                RichCommand::SetLink(link) => editor.set_link(link.as_deref()),
-                RichCommand::IndentList => editor.indent_list_item(),
-                RichCommand::OutdentList => editor.outdent_list_item(),
-                RichCommand::InsertTable { rows, columns } => editor.insert_table(rows, columns),
-                RichCommand::InsertTableRowAbove => editor.insert_table_row_above(),
-                RichCommand::InsertTableRowBelow => editor.insert_table_row_below(),
-                RichCommand::InsertTableColumnBefore => editor.insert_table_column_before(),
-                RichCommand::InsertTableColumnAfter => editor.insert_table_column_after(),
-                RichCommand::RemoveTableRow => editor.remove_table_row(),
-                RichCommand::RemoveTableColumn => editor.remove_table_column(),
-                RichCommand::ToggleTableHeaderRow => editor.toggle_table_header_row(),
-                RichCommand::SetTableColumnAlignment(align) => {
-                    editor.set_table_column_alignment(align)
+            ui.rich_command_with(resources, node, command)
+        })
+    }
+
+    pub(crate) fn rich_command_with(
+        &mut self,
+        resources: &mut UiResources,
+        node: NodeId,
+        command: RichCommand,
+    ) -> bool {
+        if !self.document.contains(node)
+            || !self.is_editable_enabled(node)
+            || !self.is_rich_node(node)
+        {
+            return false;
+        }
+        match command {
+            RichCommand::Undo => return self.undo_with(resources),
+            RichCommand::Redo => return self.redo_with(resources),
+            _ => {}
+        }
+        self.rich_apply_call(resources, node, |editor| match command {
+            RichCommand::SetBlock(kind) => editor.set_block_kind(kind),
+            RichCommand::SetAlignment(align) => editor.set_alignment(align),
+            RichCommand::SetLink(link) => editor.set_link(link.as_deref()),
+            RichCommand::ClearFormatting => {
+                const KEYS: &[&str] = &[
+                    "color",
+                    "background_color",
+                    "font_family",
+                    "font_size",
+                    "line_height",
+                    "font_weight",
+                    "font_style",
+                    "font_stretch",
+                    "font_features",
+                    "font_variations",
+                    "letter_spacing",
+                    "word_spacing",
+                    "text_decoration",
+                    "text_decoration_color",
+                    "underline",
+                    "strikethrough",
+                    "overline",
+                    "link",
+                ];
+                let mut changed = false;
+                for key in KEYS {
+                    changed |= editor.remove_style_key(key);
                 }
-                RichCommand::Undo | RichCommand::Redo => {
-                    unreachable!("undo and redo route through unified history")
-                }
-                RichCommand::SelectAll => editor.select_all(),
-            })
+                changed
+            }
+            RichCommand::IndentList => editor.indent_list_item(),
+            RichCommand::OutdentList => editor.outdent_list_item(),
+            RichCommand::InsertTable { rows, columns } => editor.insert_table(rows, columns),
+            RichCommand::InsertTableRowAbove => editor.insert_table_row_above(),
+            RichCommand::InsertTableRowBelow => editor.insert_table_row_below(),
+            RichCommand::InsertTableColumnBefore => editor.insert_table_column_before(),
+            RichCommand::InsertTableColumnAfter => editor.insert_table_column_after(),
+            RichCommand::RemoveTableRow => editor.remove_table_row(),
+            RichCommand::RemoveTableColumn => editor.remove_table_column(),
+            RichCommand::ToggleTableHeaderRow => editor.toggle_table_header_row(),
+            RichCommand::SetTableColumnAlignment(align) => editor.set_table_column_alignment(align),
+            RichCommand::Undo | RichCommand::Redo => {
+                unreachable!("undo and redo route through unified history")
+            }
+            RichCommand::SelectAll => editor.select_all(),
         })
     }
 
@@ -1738,5 +1788,208 @@ mod tests {
             });
         ui.key(word_backspace);
         assert_eq!(rich_data(&ui).plain_text(), "Hello brave");
+    }
+
+    #[test]
+    fn declarative_editing_commands_format_focused_rich_text_and_tables() {
+        let source = r##"
+            [data.note]
+            blocks = [
+                { kind = "paragraph", runs = [{ text = "Hello" }] },
+                { kind = "paragraph", runs = [{ text = "world" }] },
+            ]
+
+            [ui]
+            width = 360
+            height = 420
+            direction = "column"
+
+            [[ui.children]]
+            name = "editor"
+            role = "multiline_text_input"
+            text = "{note}"
+            width = 320
+            height = 180
+
+            [[ui.children]]
+            name = "center"
+            role = "button"
+            text = "Center"
+            on_click = "align_center"
+            focusable = true
+            width = 120
+            height = 28
+
+            [[ui.children]]
+            name = "clear"
+            role = "button"
+            text = "Clear"
+            on_click = "clear_formatting"
+            focusable = true
+            width = 120
+            height = 28
+        "##;
+        let mut ui = Ui::from_toml(source, Size::new(360.0, 420.0));
+        let editor = ui.document().find("editor").unwrap();
+        let center = ui.document().find("center").unwrap();
+        ui.set_focus(Some(editor));
+        assert!(ui.select_all());
+        assert!(ui.invoke_action("italic", None));
+        let document = rich_data(&ui);
+        for block in &document.blocks {
+            let RichBlock::Paragraph(paragraph) = block else {
+                panic!("the formatted block is a paragraph");
+            };
+            assert!(
+                paragraph
+                    .runs
+                    .iter()
+                    .all(|run| run.style.contains_key("font_style"))
+            );
+        }
+        ui.set_focus(Some(center));
+        assert_eq!(ui.focused(), Some(center));
+        assert!(ui.invoke_action("align_center", None));
+        let document = rich_data(&ui);
+        for block in &document.blocks {
+            let RichBlock::Paragraph(paragraph) = block else {
+                panic!("the aligned block is a paragraph");
+            };
+            assert_eq!(paragraph.align, Some(spes_data::TextAlign::Center));
+        }
+        ui.set_focus(Some(editor));
+        assert!(ui.select_all());
+        assert!(ui.invoke_action("strikethrough", None));
+        let document = rich_data(&ui);
+        assert!(document.blocks.iter().all(|block| match block {
+            RichBlock::Paragraph(paragraph) => paragraph.runs.iter().all(|run| {
+                run.style
+                    .get("text_decoration")
+                    .and_then(|value| value.as_text().contains("strikethrough").then_some(()))
+                    .is_some()
+            }),
+            _ => false,
+        }));
+        assert!(ui.invoke_action("clear_formatting", None));
+        let document = rich_data(&ui);
+        assert!(document.blocks.iter().all(|block| match block {
+            RichBlock::Paragraph(paragraph) => {
+                paragraph.runs.iter().all(|run| run.style.is_empty())
+            }
+            _ => false,
+        }));
+        let events = ui.take_events();
+        assert!(events.iter().any(|event| matches!(
+            event,
+            UiEvent::Action { name, .. } if name == "clear_formatting"
+        )));
+
+        let block_source = r##"
+            [data.note]
+            blocks = [
+                { kind = "paragraph", runs = [{ text = "Title" }] },
+            ]
+
+            [ui]
+            width = 320
+            height = 220
+
+            [[ui.children]]
+            name = "editor"
+            role = "multiline_text_input"
+            text = "{note}"
+            width = 280
+            height = 100
+        "##;
+        let mut ui = Ui::from_toml(block_source, Size::new(320.0, 220.0));
+        let editor = ui.document().find("editor").unwrap();
+        ui.set_focus(Some(editor));
+        assert!(ui.select_all());
+        assert!(ui.invoke_action("heading_2", None));
+        assert!(matches!(
+            rich_data(&ui).blocks[0],
+            RichBlock::Heading { level: 2, .. }
+        ));
+        assert!(ui.invoke_action("align_right", None));
+        let RichBlock::Heading { paragraph, .. } = &rich_data(&ui).blocks[0] else {
+            panic!("the heading stays a heading");
+        };
+        assert_eq!(paragraph.align, Some(spes_data::TextAlign::Right));
+        assert!(ui.invoke_action("bullet_list", None));
+        assert!(matches!(rich_data(&ui).blocks[0], RichBlock::List(_)));
+        assert!(ui.invoke_action("numbered_list", None));
+        let RichBlock::List(list) = &rich_data(&ui).blocks[0] else {
+            panic!("the numbered block is a list");
+        };
+        assert!(list.ordered);
+
+        let table_source = r##"
+            [data.note]
+            blocks = [{ kind = "paragraph", runs = [{ text = "" }] }]
+
+            [ui]
+            width = 320
+            height = 220
+
+            [[ui.children]]
+            name = "editor"
+            role = "multiline_text_input"
+            text = "{note}"
+            width = 280
+            height = 100
+        "##;
+        let mut ui = Ui::from_toml(table_source, Size::new(320.0, 220.0));
+        let editor = ui.document().find("editor").unwrap();
+        ui.set_focus(Some(editor));
+        assert!(ui.invoke_action("insert_table_2x2", None));
+        let document = rich_data(&ui);
+        let RichBlock::Table(table) = &document.blocks[0] else {
+            panic!("the inserted block is a table");
+        };
+        assert_eq!(table.rows.len(), 2);
+        assert!(table.rows.iter().all(|row| row.cells.len() == 2));
+    }
+
+    #[test]
+    fn declarative_editing_commands_style_and_clear_plain_text() {
+        let source = r##"
+            [data]
+            note = "Hello world"
+
+            [ui]
+            width = 280
+            height = 120
+
+            [[ui.children]]
+            name = "field"
+            role = "text_input"
+            text = "{note}"
+            focusable = true
+            width = 220
+            height = 36
+        "##;
+        let mut ui = Ui::from_toml(source, Size::new(280.0, 120.0));
+        let field = ui.document().find("field").unwrap();
+        ui.set_focus(Some(field));
+        assert!(ui.select_all());
+        assert!(ui.invoke_action("bold", None));
+        assert!(ui.invoke_action("strikethrough", None));
+        let stored = ui.store().expect(&Path::parse("note"));
+        let rich = stored.as_rich_text();
+        assert_eq!(rich.text(), "Hello world");
+        assert!(
+            rich.spans().iter().all(|span| {
+                span.style.get("font_weight") == Some(&Value::Int(700))
+                    && span
+                        .style
+                        .get("text_decoration")
+                        .is_some_and(|value| value.as_text().contains("strikethrough"))
+            }),
+            "{rich:?}"
+        );
+        assert!(ui.invoke_action("clear_formatting", None));
+        let stored = ui.store().expect(&Path::parse("note"));
+        assert_eq!(stored.as_text(), "Hello world");
+        assert!(stored.as_rich_text().spans().is_empty());
     }
 }

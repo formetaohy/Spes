@@ -9,8 +9,8 @@ use spes_geometry::{Corners, Edges, Point, Rect, Size, Transform};
 use spes_image::{AtlasImage, ImageAtlas, ImageIntrinsic, ImageStore};
 use spes_layout::{LayoutEngine, text_format, text_format_with_patch};
 use spes_text::{
-    GlyphAtlas, GlyphKey, RichTextEditor, ShapedGlyph, ShapedText, TextEditor, TextEngine,
-    TextFormat, layout_rich_document,
+    GlyphAtlas, GlyphKey, RichTextEditor, ShapedGlyph, ShapedText, SpellingIssue, TextEditor,
+    TextEngine, TextFormat, layout_rich_document,
 };
 use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
@@ -332,6 +332,7 @@ pub struct PaintInput<'a> {
     pub rich_editors: &'a mut HashMap<NodeId, RichTextEditor>,
     pub focused: Option<NodeId>,
     pub focus_visible: bool,
+    pub spell: &'a HashMap<NodeId, Vec<SpellingIssue>>,
     pub text: &'a mut TextEngine,
     pub atlas: &'a mut GlyphAtlas,
     pub images: &'a mut ImageStore,
@@ -469,6 +470,7 @@ impl ScenePainter {
             rich_editors,
             focused,
             focus_visible,
+            spell,
             text,
             atlas,
             images,
@@ -493,6 +495,7 @@ impl ScenePainter {
             rich_editors,
             focused,
             focus_visible,
+            spell,
             text,
             atlas,
             images,
@@ -538,6 +541,7 @@ struct Assembler<'a> {
     rich_editors: &'a mut HashMap<NodeId, RichTextEditor>,
     focused: Option<NodeId>,
     focus_visible: bool,
+    spell: &'a HashMap<NodeId, Vec<SpellingIssue>>,
     text: &'a mut TextEngine,
     atlas: &'a mut GlyphAtlas,
     images: &'a mut ImageStore,
@@ -573,6 +577,50 @@ fn mark_fixed_ancestors(
 }
 
 impl Assembler<'_> {
+    fn spelling_rects_for(&mut self, id: NodeId, resolved: &ResolvedNode, rect: Rect) -> Vec<Rect> {
+        let Some(issues) = self.spell.get(&id) else {
+            return Vec::new();
+        };
+        if issues.is_empty() {
+            return Vec::new();
+        }
+        let content = content_rect(rect, &resolved.style);
+        if content.is_empty() {
+            return Vec::new();
+        }
+        let width = content.size.width;
+        let format = text_format(&resolved.style.text);
+        let mut rects = Vec::new();
+        if let Some(document) = &resolved.document {
+            let display = self
+                .rich_editors
+                .get(&id)
+                .map_or(document, RichTextEditor::document);
+            let layout = layout_rich_document(self.text, display, &format, width);
+            for issue in issues {
+                rects.extend(spes_text::rich_spelling_range_rects(
+                    self.text,
+                    &layout,
+                    issue.start(),
+                    issue.end(),
+                ));
+            }
+        } else if let Some(editor) = self.editors.get_mut(&id) {
+            let expected = resolved.text.as_deref().unwrap_or("");
+            for issue in issues {
+                rects.extend(editor.spelling_rects(
+                    self.text,
+                    expected,
+                    &format,
+                    width,
+                    issue.start(),
+                    issue.end(),
+                ));
+            }
+        }
+        rects
+    }
+
     fn paint(mut self) -> Scene {
         self.atlas.begin_frame();
         self.image_atlas.begin_frame();
@@ -751,6 +799,7 @@ impl Assembler<'_> {
         };
         let scroll_offset = self.layout.scroll_offset(id);
         let scroll_range = self.layout.scroll_range(id);
+        let spell_rects = self.spelling_rects_for(id, resolved_node, rect);
         let dirty = self.dirty.remove(&id);
         let cached = if dirty {
             None
@@ -796,6 +845,7 @@ impl Assembler<'_> {
                     scale: self.scale,
                     editor,
                     rich_editor,
+                    spell_rects,
                     text: self.text,
                     atlas: self.atlas,
                     images: self.images,
@@ -1016,6 +1066,7 @@ struct FragmentBuildInput<'a> {
     scale: f32,
     editor: Option<&'a mut TextEditor>,
     rich_editor: Option<&'a mut RichTextEditor>,
+    spell_rects: Vec<Rect>,
     text: &'a mut TextEngine,
     atlas: &'a mut GlyphAtlas,
     images: &'a mut ImageStore,
@@ -1035,6 +1086,7 @@ fn build_fragment(input: FragmentBuildInput<'_>) -> NodeFragment {
         scale,
         editor,
         rich_editor,
+        spell_rects,
         text,
         atlas,
         images,
@@ -1256,6 +1308,12 @@ fn build_fragment(input: FragmentBuildInput<'_>) -> NodeFragment {
                     Corners::ZERO,
                 );
             }
+            if !spell_rects.is_empty() {
+                brush.proofing_underlines(
+                    &spell_rects,
+                    Point::new(content_rect.origin.x, content_rect.origin.y - scroll),
+                );
+            }
             if let Some(caret) = caret {
                 brush.solid_rect(
                     Rect::new(
@@ -1283,6 +1341,7 @@ fn build_fragment(input: FragmentBuildInput<'_>) -> NodeFragment {
                 style,
                 content_rect,
                 placeholder: resolved.placeholder.as_deref(),
+                spell_rects: &spell_rects,
             });
         } else if let Some(content) = resolved.text.as_deref() {
             let role = document.node(node_id).role();
@@ -1331,6 +1390,9 @@ fn build_fragment(input: FragmentBuildInput<'_>) -> NodeFragment {
                 style,
                 content_rect,
             });
+            if !spell_rects.is_empty() {
+                brush.proofing_underlines(&spell_rects, content_rect.origin);
+            }
         }
     }
     if style.overflow == Overflow::Scroll && !rect.is_empty() {
@@ -1756,6 +1818,7 @@ struct EditorDraw<'a> {
     style: &'a Style,
     content_rect: Rect,
     placeholder: Option<&'a str>,
+    spell_rects: &'a [Rect],
 }
 
 impl Brush<'_> {
@@ -1817,6 +1880,24 @@ impl Brush<'_> {
         for decoration in &shaped.decorations {
             let color = decoration.color.unwrap_or(draw.color);
             self.decoration(decoration, color, draw.content_rect.origin);
+        }
+    }
+
+    fn proofing_underlines(&mut self, rects: &[Rect], origin: Point) {
+        let color = Color::from_rgba8(224, 64, 64, 255);
+        for rect in rects {
+            let start = origin.x + rect.origin.x;
+            let end = start + rect.size.width;
+            let bottom = origin.y + rect.bottom() - 2.0;
+            let mut x = start;
+            let mut phase = false;
+            while x < end {
+                let width = (end - x).min(2.0);
+                let y = if phase { bottom - 1.0 } else { bottom };
+                self.solid_rect(Rect::new(x, y, width, 1.0), color, Corners::ZERO);
+                x += 3.0;
+                phase = !phase;
+            }
         }
     }
 
@@ -1904,6 +1985,9 @@ impl Brush<'_> {
                 draw.color,
                 Corners::ZERO,
             );
+        }
+        if !draw.spell_rects.is_empty() {
+            self.proofing_underlines(draw.spell_rects, origin);
         }
         if let Some(caret) = layout.caret {
             self.solid_rect(
@@ -2218,6 +2302,7 @@ mod tests {
             rich_editors: &mut HashMap::new(),
             focused: None,
             focus_visible: false,
+            spell: &HashMap::new(),
             text: &mut text_engine,
             atlas: &mut atlas,
             images: &mut images,
@@ -2277,6 +2362,7 @@ mod tests {
             rich_editors: &mut HashMap::new(),
             focused: None,
             focus_visible: false,
+            spell: &HashMap::new(),
             text: &mut text,
             atlas: &mut atlas,
             images: &mut images,
@@ -2516,6 +2602,7 @@ mod tests {
             rich_editors: &mut HashMap::new(),
             focused: None,
             focus_visible: false,
+            spell: &HashMap::new(),
             text: &mut text,
             atlas: &mut atlas,
             images: &mut images,
@@ -2650,6 +2737,7 @@ mod tests {
                 rich_editors: &mut HashMap::new(),
                 focused: None,
                 focus_visible: false,
+                spell: &HashMap::new(),
                 text: &mut self.text,
                 atlas: &mut self.atlas,
                 images: &mut self.images,
@@ -2676,6 +2764,7 @@ mod tests {
             rich_editors: &mut HashMap::new(),
             focused: None,
             focus_visible: false,
+            spell: &HashMap::new(),
             text: &mut TextEngine::new(),
             atlas: &mut GlyphAtlas::new(256),
             images: &mut images,
@@ -2957,6 +3046,7 @@ mod tests {
             rich_editors: &mut HashMap::new(),
             focused: None,
             focus_visible: false,
+            spell: &HashMap::new(),
             text: &mut text,
             atlas: &mut atlas,
             images: &mut images,

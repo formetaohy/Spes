@@ -816,6 +816,7 @@ pub struct Node {
     required: bool,
     read_only: Binding,
     live: LiveRegion,
+    spellcheck: bool,
     validation: Option<Validation>,
     focusable: bool,
     tab_index: Option<i32>,
@@ -872,6 +873,7 @@ impl Node {
             required: false,
             read_only: Binding::Literal(Value::Bool(false)),
             live: LiveRegion::Off,
+            spellcheck: false,
             validation: None,
             focusable: false,
             tab_index: None,
@@ -1030,6 +1032,15 @@ impl Node {
     pub fn with_live(mut self, live: LiveRegion) -> Self {
         self.live = live;
         self
+    }
+
+    pub fn with_spellcheck(mut self, spellcheck: bool) -> Self {
+        self.spellcheck = spellcheck;
+        self
+    }
+
+    pub fn spellcheck(&self) -> bool {
+        self.spellcheck
     }
 
     pub fn with_visible(mut self, visible: Binding) -> Self {

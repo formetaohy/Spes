@@ -10,10 +10,53 @@ pub enum Command {
     Cut,
     Paste,
     Submit,
+    Bold,
+    Italic,
+    Underline,
+    Strikethrough,
+    ClearFormatting,
+    Paragraph,
+    Heading(u8),
+    BulletList,
+    NumberedList,
+    Quote,
+    CodeBlock,
+    AlignLeft,
+    AlignCenter,
+    AlignRight,
+    AlignJustify,
+    AlignDefault,
+    IndentList,
+    OutdentList,
+    InsertTable { rows: usize, columns: usize },
+    TableRowAbove,
+    TableRowBelow,
+    TableColumnBefore,
+    TableColumnAfter,
+    TableRemoveRow,
+    TableRemoveColumn,
+    TableToggleHeader,
+    TableColumnAlignLeft,
+    TableColumnAlignCenter,
+    TableColumnAlignRight,
+    TableColumnAlignDefault,
 }
 
 impl Command {
     pub fn parse(name: &str) -> Option<Self> {
+        if let Some(level) = name.strip_prefix("heading_") {
+            let level = level.parse::<u8>().ok()?;
+            return (1..=6).contains(&level).then_some(Self::Heading(level));
+        }
+        if let Some(dimensions) = name.strip_prefix("insert_table_") {
+            let (rows, columns) = dimensions.split_once('x')?;
+            let rows = rows.parse::<usize>().ok()?;
+            let columns = columns.parse::<usize>().ok()?;
+            if rows == 0 || columns == 0 {
+                return None;
+            }
+            return Some(Self::InsertTable { rows, columns });
+        }
         match name {
             "undo" => Some(Self::Undo),
             "redo" => Some(Self::Redo),
@@ -22,6 +65,34 @@ impl Command {
             "cut" => Some(Self::Cut),
             "paste" => Some(Self::Paste),
             "submit" => Some(Self::Submit),
+            "bold" => Some(Self::Bold),
+            "italic" => Some(Self::Italic),
+            "underline" => Some(Self::Underline),
+            "strikethrough" => Some(Self::Strikethrough),
+            "clear_formatting" => Some(Self::ClearFormatting),
+            "paragraph" => Some(Self::Paragraph),
+            "bullet_list" => Some(Self::BulletList),
+            "numbered_list" => Some(Self::NumberedList),
+            "quote" => Some(Self::Quote),
+            "code_block" => Some(Self::CodeBlock),
+            "align_left" => Some(Self::AlignLeft),
+            "align_center" => Some(Self::AlignCenter),
+            "align_right" => Some(Self::AlignRight),
+            "align_justify" => Some(Self::AlignJustify),
+            "align_default" => Some(Self::AlignDefault),
+            "indent_list" => Some(Self::IndentList),
+            "outdent_list" => Some(Self::OutdentList),
+            "table_row_above" => Some(Self::TableRowAbove),
+            "table_row_below" => Some(Self::TableRowBelow),
+            "table_column_before" => Some(Self::TableColumnBefore),
+            "table_column_after" => Some(Self::TableColumnAfter),
+            "table_remove_row" => Some(Self::TableRemoveRow),
+            "table_remove_column" => Some(Self::TableRemoveColumn),
+            "table_toggle_header" => Some(Self::TableToggleHeader),
+            "table_column_align_left" => Some(Self::TableColumnAlignLeft),
+            "table_column_align_center" => Some(Self::TableColumnAlignCenter),
+            "table_column_align_right" => Some(Self::TableColumnAlignRight),
+            "table_column_align_default" => Some(Self::TableColumnAlignDefault),
             _ => None,
         }
     }
@@ -35,7 +106,64 @@ impl Command {
             Self::Cut => "cut",
             Self::Paste => "paste",
             Self::Submit => "submit",
+            Self::Bold => "bold",
+            Self::Italic => "italic",
+            Self::Underline => "underline",
+            Self::Strikethrough => "strikethrough",
+            Self::ClearFormatting => "clear_formatting",
+            Self::Paragraph => "paragraph",
+            Self::Heading(_) => "heading",
+            Self::BulletList => "bullet_list",
+            Self::NumberedList => "numbered_list",
+            Self::Quote => "quote",
+            Self::CodeBlock => "code_block",
+            Self::AlignLeft => "align_left",
+            Self::AlignCenter => "align_center",
+            Self::AlignRight => "align_right",
+            Self::AlignJustify => "align_justify",
+            Self::AlignDefault => "align_default",
+            Self::IndentList => "indent_list",
+            Self::OutdentList => "outdent_list",
+            Self::InsertTable { .. } => "insert_table",
+            Self::TableRowAbove => "table_row_above",
+            Self::TableRowBelow => "table_row_below",
+            Self::TableColumnBefore => "table_column_before",
+            Self::TableColumnAfter => "table_column_after",
+            Self::TableRemoveRow => "table_remove_row",
+            Self::TableRemoveColumn => "table_remove_column",
+            Self::TableToggleHeader => "table_toggle_header",
+            Self::TableColumnAlignLeft => "table_column_align_left",
+            Self::TableColumnAlignCenter => "table_column_align_center",
+            Self::TableColumnAlignRight => "table_column_align_right",
+            Self::TableColumnAlignDefault => "table_column_align_default",
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Command;
+
+    #[test]
+    fn editing_commands_parse_names_and_parameters() {
+        assert_eq!(Command::parse("bold"), Some(Command::Bold));
+        assert_eq!(Command::parse("heading_3"), Some(Command::Heading(3)));
+        assert_eq!(Command::parse("heading_0"), None);
+        assert_eq!(Command::parse("heading_7"), None);
+        assert_eq!(
+            Command::parse("insert_table_3x2"),
+            Some(Command::InsertTable {
+                rows: 3,
+                columns: 2
+            })
+        );
+        assert_eq!(Command::parse("insert_table_0x2"), None);
+        assert_eq!(Command::parse("insert_table_3"), None);
+        assert_eq!(
+            Command::parse("table_column_align_center"),
+            Some(Command::TableColumnAlignCenter)
+        );
+        assert!(Command::parse("missing").is_none());
     }
 }
 

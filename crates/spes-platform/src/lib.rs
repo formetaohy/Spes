@@ -9,6 +9,7 @@ mod input;
 mod motion;
 pub mod schedule;
 mod shell;
+mod spelling;
 pub mod state;
 mod system;
 
@@ -273,6 +274,12 @@ pub enum RuntimeEvent {
     Tray(tray_icon::TrayIconEvent),
     SetTray(TrayOptions),
     Drag(DragEvent),
+    SpellChecked {
+        view: ViewId,
+        node: NodeId,
+        revision: u64,
+        issues: Vec<spes_text::SpellingIssue>,
+    },
     Wake,
     #[cfg(feature = "automation")]
     RequestWindowClose(ViewId),
@@ -441,6 +448,7 @@ struct Runtime<A: Application> {
     diagnostics: RenderDiagnosticsConfig,
     pending_paste: Option<(ViewId, ClipboardRequestId)>,
     shell: shell::Shell,
+    spell_worker: Option<spelling::SpellWorker>,
     active_view: Option<ViewId>,
 }
 
@@ -478,6 +486,7 @@ pub fn run(application: impl Application, windows: Vec<WindowOptions>) {
         diagnostics: RenderDiagnosticsConfig::off(),
         pending_paste: None,
         shell: shell::Shell::new(),
+        spell_worker: None,
         active_view: None,
     };
     event_loop
@@ -1176,6 +1185,7 @@ impl<A: Application> Runtime<A> {
             }
             self.application.ui(id).update();
         }
+        self.dispatch_spelling(id);
         self.sync_ime(id);
         if let Some(entry) = self.views.get(&id) {
             entry.window.request_redraw();
@@ -1211,6 +1221,20 @@ impl<A: Application> Runtime<A> {
                 None
             }
             other => Some(other),
+        }
+    }
+
+    fn dispatch_spelling(&mut self, id: ViewId) {
+        let requests = self.application.ui(id).take_spell_requests();
+        if requests.is_empty() {
+            return;
+        }
+        let proxy = self.proxy.clone();
+        let worker = self
+            .spell_worker
+            .get_or_insert_with(|| spelling::SpellWorker::spawn(proxy));
+        for request in requests {
+            worker.submit(id, request);
         }
     }
 
@@ -1354,6 +1378,7 @@ impl<A: Application> Runtime<A> {
         let Some(physical) = self.views.get(&id).map(|entry| entry.window.inner_size()) else {
             return FrameOutcome::Skipped;
         };
+        self.dispatch_spelling(id);
         if physical.width == 0 || physical.height == 0 {
             return FrameOutcome::Skipped;
         }
@@ -2036,6 +2061,20 @@ impl<A: Application> ApplicationHandler<RuntimeEvent> for Runtime<A> {
                 self.sync_shell();
             }
             RuntimeEvent::Drag(event) => self.handle_drag_event(event),
+            RuntimeEvent::SpellChecked {
+                view,
+                node,
+                revision,
+                issues,
+            } => {
+                if self
+                    .application
+                    .ui(view)
+                    .apply_spell_issues(node, revision, issues)
+                {
+                    self.emit(view, None);
+                }
+            }
             #[cfg(feature = "automation")]
             RuntimeEvent::RequestWindowClose(view) => self.request_close(event_loop, view),
             #[cfg(feature = "automation")]
