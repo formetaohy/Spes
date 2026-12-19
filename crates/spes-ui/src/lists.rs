@@ -2,7 +2,7 @@ use super::{ChangeOutcome, Ui, UiResources};
 use spes_data::{Path, Scope, resolve_path, resolve_value};
 use spes_document::{Direction, NodeId};
 use spes_geometry::{Edges, Point, Rect};
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 const DEFAULT_ITEM_EXTENT: f32 = 32.0;
 const RECYCLE_LIMIT: usize = 16;
@@ -15,31 +15,180 @@ struct ListAnchor {
 }
 
 impl ListAnchor {
-    fn offset(
-        &self,
-        keys: &[Option<String>],
-        sizes: &[Option<f32>],
-        extent: Option<f32>,
-        columns: Option<usize>,
-    ) -> f32 {
+    fn offset(&self, view: &ListView, extent: Option<f32>, columns: Option<usize>) -> f32 {
+        if view.keys.is_empty() {
+            return 0.0;
+        }
         let index = self
             .key
             .as_ref()
             .and_then(|key| {
-                keys.iter()
+                view.keys
+                    .iter()
                     .position(|slot| slot.as_deref() == Some(key.as_str()))
             })
-            .unwrap_or_else(|| self.index.min(keys.len().saturating_sub(1)));
-        if keys.is_empty() {
-            return 0.0;
-        }
+            .unwrap_or_else(|| self.index.min(view.keys.len() - 1));
         if let (Some(columns), Some(extent)) = (columns, extent) {
             return (index / columns) as f32 * extent + self.intra;
         }
-        let prefix: f32 = (0..index)
-            .map(|slot| item_size(sizes, slot, extent, estimate_size(sizes, extent)))
-            .sum();
-        prefix + self.intra
+        view.index.prefix(index, extent) + self.intra
+    }
+}
+
+#[derive(Clone, Default)]
+struct LayoutIndex {
+    count: usize,
+    size_sum: f64,
+    measured: usize,
+    size_tree: Vec<f64>,
+    count_tree: Vec<u32>,
+}
+
+impl LayoutIndex {
+    fn new(sizes: &[Option<f32>]) -> Self {
+        let count = sizes.len();
+        let mut size_tree = vec![0.0; count + 1];
+        let mut count_tree = vec![0u32; count + 1];
+        let mut size_sum = 0.0;
+        let mut measured = 0usize;
+        for (index, slot) in sizes.iter().enumerate() {
+            if let Some(value) = *slot {
+                size_tree[index + 1] = f64::from(value);
+                count_tree[index + 1] = 1;
+                size_sum += f64::from(value);
+                measured += 1;
+            }
+        }
+        for index in 1..=count {
+            let parent = index + index.isolate_lowest_one();
+            if parent <= count {
+                size_tree[parent] += size_tree[index];
+                count_tree[parent] += count_tree[index];
+            }
+        }
+        Self {
+            count,
+            size_sum,
+            measured,
+            size_tree,
+            count_tree,
+        }
+    }
+
+    fn update(&mut self, index: usize, previous: Option<f32>, current: Option<f32>) {
+        assert!(
+            index < self.count,
+            "a measured list index belongs to the list"
+        );
+        let old = previous.map_or(0.0, f64::from);
+        let new = current.map_or(0.0, f64::from);
+        let delta = new - old;
+        self.size_sum += delta;
+        let count_delta = match (previous.is_some(), current.is_some()) {
+            (false, true) => {
+                self.measured += 1;
+                1i64
+            }
+            (true, false) => {
+                self.measured -= 1;
+                -1i64
+            }
+            _ => 0,
+        };
+        let mut position = index + 1;
+        while position <= self.count {
+            self.size_tree[position] += delta;
+            if count_delta > 0 {
+                self.count_tree[position] += 1;
+            } else if count_delta < 0 {
+                self.count_tree[position] -= 1;
+            }
+            position += position.isolate_lowest_one();
+        }
+    }
+
+    fn estimate(&self, extent: Option<f32>) -> f32 {
+        if let Some(extent) = extent {
+            return extent;
+        }
+        if self.measured == 0 {
+            DEFAULT_ITEM_EXTENT
+        } else {
+            (self.size_sum / self.measured as f64) as f32
+        }
+    }
+
+    fn prefix64(&self, end: usize, extent: Option<f32>) -> f64 {
+        let end = end.min(self.count);
+        if let Some(extent) = extent {
+            return end as f64 * f64::from(extent);
+        }
+        let estimate = f64::from(self.estimate(None));
+        let mut size = 0.0;
+        let mut measured = 0u32;
+        let mut position = end;
+        while position > 0 {
+            size += self.size_tree[position];
+            measured += self.count_tree[position];
+            position -= position.isolate_lowest_one();
+        }
+        size + estimate * (end as u32 - measured) as f64
+    }
+
+    fn prefix(&self, end: usize, extent: Option<f32>) -> f32 {
+        self.prefix64(end, extent) as f32
+    }
+
+    fn total(&self, extent: Option<f32>) -> f32 {
+        self.prefix(self.count, extent)
+    }
+
+    fn containing(&self, offset: f32, extent: Option<f32>) -> usize {
+        if self.count == 0 || offset <= 0.0 {
+            return 0;
+        }
+        if let Some(extent) = extent {
+            let index = (f64::from(offset) / f64::from(extent)).floor() as usize;
+            return index.min(self.count);
+        }
+        if f64::from(offset) >= self.prefix64(self.count, None) {
+            return self.count;
+        }
+        let mut low = 0usize;
+        let mut high = self.count;
+        while low < high {
+            let middle = low + (high - low) / 2;
+            if self.prefix64(middle + 1, None) > f64::from(offset) {
+                high = middle;
+            } else {
+                low = middle + 1;
+            }
+        }
+        low
+    }
+
+    fn boundary(&self, offset: f32, extent: Option<f32>) -> usize {
+        if self.count == 0 || offset <= 0.0 {
+            return 0;
+        }
+        if let Some(extent) = extent {
+            let rows = (f64::from(offset) / f64::from(extent)).ceil();
+            return (rows as usize).min(self.count);
+        }
+        if f64::from(offset) >= self.prefix64(self.count, None) {
+            return self.count;
+        }
+        let mut low = 0usize;
+        let mut high = self.count;
+        while low < high {
+            let middle = low + (high - low) / 2;
+            if self.prefix64(middle, None) >= f64::from(offset) {
+                high = middle;
+            } else {
+                low = middle + 1;
+            }
+        }
+        low
     }
 }
 
@@ -81,25 +230,22 @@ impl ListGeometry {
         }
     }
 
-    fn total_extent(self, sizes: &[Option<f32>]) -> f32 {
+    fn total_extent(self, view: &ListView) -> f32 {
         if let Some((columns, extent)) = self.grid() {
             return self.count.div_ceil(columns) as f32 * extent;
         }
-        let estimate = estimate_size(sizes, self.extent);
-        (0..self.count)
-            .map(|index| item_size(sizes, index, self.extent, estimate))
-            .sum()
+        view.index.total(self.extent)
     }
 
-    fn clamp_offset(self, offset: f32, sizes: &[Option<f32>]) -> f32 {
-        let total = self.total_extent(sizes);
+    fn clamp_offset(self, offset: f32, view: &ListView) -> f32 {
+        let total = self.total_extent(view);
         offset.clamp(
             0.0,
             (total + self.padding_start() - self.viewport_main()).max(0.0),
         )
     }
 
-    fn visible_range(self, offset: Point, sizes: &[Option<f32>]) -> (usize, usize, f32, f32, f32) {
+    fn visible_range(self, offset: Point, view: &ListView) -> (usize, usize, f32, f32, f32) {
         if self.count == 0 {
             return (0, 0, 0.0, 0.0, 0.0);
         }
@@ -123,37 +269,24 @@ impl ListGeometry {
             let trailing = (rows - last_row) as f32 * extent;
             return (first, last, leading, trailing, total);
         }
-        let estimate = estimate_size(sizes, self.extent);
-        let mut first = self.count;
-        let mut last = self.count;
-        let mut prefix_first = 0.0;
-        let mut prefix_last = 0.0;
-        let mut position = 0.0;
-        for index in 0..self.count {
-            let size = item_size(sizes, index, self.extent, estimate);
-            if first == self.count && position + size > start {
-                first = index;
-                prefix_first = position;
-            }
-            position += size;
-            if first != self.count && last == self.count && position >= end {
-                last = index + 1;
-                prefix_last = position;
-            }
+        let total = view.index.total(self.extent);
+        let first = if start >= total {
+            self.count
+        } else {
+            view.index.containing(start, self.extent)
+        };
+        let last = if first >= self.count || end >= total {
+            self.count
+        } else if end <= 0.0 {
+            0
+        } else {
+            view.index.boundary(end, self.extent).max(first)
         }
-        let total = position;
-        if last == self.count {
-            prefix_last = total;
-        }
-        if first == self.count {
-            first = self.count;
-            prefix_first = total;
-            last = self.count;
-            prefix_last = total;
-        }
-        last = last.max(first).min(self.count);
+        .min(self.count);
+        let leading = view.index.prefix(first, self.extent);
+        let prefix_last = view.index.prefix(last, self.extent);
         let trailing = (total - prefix_last).max(0.0);
-        (first, last, prefix_first, trailing, total)
+        (first, last, leading, trailing, total)
     }
 }
 
@@ -163,8 +296,16 @@ pub(crate) struct ListView {
     columns: Option<usize>,
     keys: Vec<Option<String>>,
     sizes: Vec<Option<f32>>,
-    key_sizes: std::collections::HashMap<String, f32>,
+    key_sizes: HashMap<String, f32>,
     recycled: Vec<NodeId>,
+    index: LayoutIndex,
+}
+
+#[derive(Clone, Copy)]
+enum ListAlignment {
+    Start,
+    End,
+    Nearest,
 }
 
 impl ListView {
@@ -175,13 +316,87 @@ impl ListView {
             columns: None,
             keys: Vec::new(),
             sizes: Vec::new(),
-            key_sizes: std::collections::HashMap::new(),
+            key_sizes: HashMap::new(),
             recycled: Vec::new(),
+            index: LayoutIndex::default(),
         }
     }
 
     pub(crate) fn take_recycled(&mut self) -> Vec<NodeId> {
         std::mem::take(&mut self.recycled)
+    }
+
+    fn reset_sizes(&mut self, keys: Vec<Option<String>>, keep_key_sizes: bool) {
+        self.keys = keys;
+        let sizes: Vec<Option<f32>> = self
+            .keys
+            .iter()
+            .map(|key| {
+                key.as_ref().and_then(|key| {
+                    keep_key_sizes
+                        .then(|| self.key_sizes.get(key).copied())
+                        .flatten()
+                })
+            })
+            .collect();
+        self.sizes = sizes;
+        self.index = LayoutIndex::new(&self.sizes);
+    }
+
+    fn mark_measured(&mut self, index: usize, extent: f32) {
+        let Some(slot) = self.sizes.get_mut(index) else {
+            return;
+        };
+        let previous = *slot;
+        *slot = Some(extent);
+        self.index.update(index, previous, Some(extent));
+        if let Some(Some(key)) = self.keys.get(index) {
+            self.key_sizes.insert(key.clone(), extent);
+        }
+    }
+
+    fn item_extent(&self, index: usize, extent: Option<f32>) -> f32 {
+        if let Some(extent) = extent {
+            return extent;
+        }
+        self.sizes
+            .get(index)
+            .copied()
+            .flatten()
+            .unwrap_or_else(|| self.index.estimate(None))
+    }
+
+    fn anchor_at(
+        &self,
+        extent: Option<f32>,
+        columns: Option<usize>,
+        offset: f32,
+    ) -> Option<ListAnchor> {
+        if self.keys.is_empty() {
+            return None;
+        }
+        if let (Some(columns), Some(extent)) = (columns, extent) {
+            let rows = self.keys.len().div_ceil(columns);
+            let offset = offset.max(0.0);
+            let row = ((offset / extent).floor() as usize).min(rows - 1);
+            let index = row * columns;
+            return Some(ListAnchor {
+                key: self.keys.get(index).cloned().flatten(),
+                index,
+                intra: offset - row as f32 * extent,
+            });
+        }
+        let offset = offset.max(0.0);
+        let mut index = self.index.containing(offset, extent);
+        if index >= self.keys.len() {
+            index = self.keys.len() - 1;
+        }
+        let position = self.index.prefix(index, extent);
+        Some(ListAnchor {
+            key: self.keys[index].clone(),
+            index,
+            intra: offset - position,
+        })
     }
 }
 
@@ -264,15 +479,6 @@ impl Ui {
                 .scrolls
                 .get(&list_id)
                 .map_or(Point::ZERO, |state| state.offset);
-            let keys = self.item_keys(&source, count, key_field.as_deref());
-            let keys_changed = keys != view.keys;
-            let old_anchor = anchor_at(
-                &view.keys,
-                &view.sizes,
-                extent,
-                columns,
-                main_offset(old_offset, view.direction),
-            );
             let Some(rect) = self.layout.rect(list_id).copied() else {
                 self.lists.insert(list_id, view);
                 self.dirty_lists.remove(&list_id);
@@ -293,6 +499,11 @@ impl Ui {
                 extent,
                 count,
             };
+            let old_anchor =
+                view.anchor_at(extent, columns, main_offset(old_offset, view.direction));
+            let keys = self.item_keys(&source, count, key_field.as_deref());
+            let old_keys = std::mem::replace(&mut view.keys, keys);
+            let keys_changed = view.keys != old_keys;
             let mode_changed = view.direction != Some(direction) || view.columns != columns;
             if mode_changed {
                 let existing: Vec<(usize, NodeId)> = view
@@ -312,33 +523,24 @@ impl Ui {
                 view.columns = columns;
                 view.key_sizes.clear();
                 view.sizes = vec![None; count];
+                view.index = LayoutIndex::new(&view.sizes);
             }
             if keys_changed {
-                view.keys = keys;
-                view.sizes = view
-                    .keys
-                    .iter()
-                    .map(|key| {
-                        key.as_ref()
-                            .and_then(|key| view.key_sizes.get(key).copied())
-                    })
-                    .collect();
-            } else if view.sizes.len() != count {
-                view.sizes.resize(count, None);
+                let keys = std::mem::take(&mut view.keys);
+                view.reset_sizes(keys, !mode_changed);
             }
             let mut offset = old_offset;
             if (keys_changed || mode_changed)
                 && let Some(anchor) = old_anchor
             {
-                let target = anchor.offset(&view.keys, &view.sizes, extent, columns);
-                let target = geometry.clamp_offset(target, &view.sizes);
+                let target = anchor.offset(&view, extent, columns);
+                let target = geometry.clamp_offset(target, &view);
                 set_main_offset(&mut offset, direction, target);
                 if self.apply_scroll_offset(list_id, offset) {
                     scene_changed = true;
                 }
             }
-            let (first, last, leading, trailing, total) =
-                geometry.visible_range(offset, &view.sizes);
+            let (first, last, leading, trailing, total) = geometry.visible_range(offset, &view);
             if self
                 .document
                 .set_list_layout(list_id, total, leading, trailing)
@@ -347,20 +549,44 @@ impl Ui {
                 layout_changed |= outcome.layout_changed;
                 scene_changed |= outcome.scene_changed;
             }
-            let stale: Vec<usize> = view
-                .slots
-                .keys()
-                .copied()
-                .filter(|index| *index < first || *index >= last)
-                .collect();
-            let mut freed = Vec::new();
-            for index in stale {
-                if let Some(root) = view.slots.remove(&index) {
-                    freed.push(root);
+            let old_slots = std::mem::take(&mut view.slots);
+            let mut slots: BTreeMap<usize, NodeId> = BTreeMap::new();
+            let mut freed: Vec<NodeId>;
+            if keys_changed && key_field.is_some() {
+                let mut old_by_key: HashMap<String, NodeId> = old_slots
+                    .iter()
+                    .filter_map(|(index, root)| {
+                        old_keys
+                            .get(*index)
+                            .cloned()
+                            .flatten()
+                            .map(|key| (key, *root))
+                    })
+                    .collect();
+                for index in first..last {
+                    if let Some(Some(key)) = view.keys.get(index)
+                        && let Some(root) = old_by_key.remove(key)
+                    {
+                        slots.insert(index, root);
+                    }
+                }
+                let assigned: HashSet<NodeId> = slots.values().copied().collect();
+                freed = old_slots
+                    .into_values()
+                    .filter(|root| !assigned.contains(root))
+                    .collect();
+            } else {
+                freed = Vec::new();
+                for (index, root) in old_slots {
+                    if index >= first && index < last {
+                        slots.insert(index, root);
+                    } else {
+                        freed.push(root);
+                    }
                 }
             }
             for index in first..last {
-                if view.slots.contains_key(&index) {
+                if slots.contains_key(&index) {
                     continue;
                 }
                 let root = if let Some(root) = freed.pop() {
@@ -405,8 +631,9 @@ impl Ui {
                     scene_changed = true;
                     root
                 };
-                view.slots.insert(index, root);
+                slots.insert(index, root);
             }
+            view.slots = slots;
             for root in freed {
                 if view.recycled.len() < RECYCLE_LIMIT {
                     self.teardown_nested_lists(root);
@@ -484,13 +711,8 @@ impl Ui {
             .scrolls
             .get(&list_id)
             .map_or(Point::ZERO, |state| state.offset);
-        let anchor = anchor_at(
-            &view.keys,
-            &view.sizes,
-            None,
-            None,
-            main_offset(old_offset, Some(direction)),
-        );
+        let anchor = view.anchor_at(None, None, main_offset(old_offset, Some(direction)));
+        let mut measured_slots = Vec::new();
         for (index, root) in &view.slots {
             if self.layout.node_dirty(*root) {
                 continue;
@@ -507,26 +729,24 @@ impl Ui {
             }
             let previous = view.sizes.get(*index).copied().flatten();
             if previous.is_none_or(|value| (value - measured).abs() > 0.01) {
-                if let Some(slot) = view.sizes.get_mut(*index) {
-                    *slot = Some(measured);
-                }
-                if let Some(Some(key)) = view.keys.get(*index) {
-                    view.key_sizes.insert(key.clone(), measured);
-                }
-                changed = true;
+                measured_slots.push((*index, measured));
             }
+        }
+        for (index, measured) in measured_slots {
+            view.mark_measured(index, measured);
+            changed = true;
         }
         if !changed {
             return false;
         }
         let mut offset = old_offset;
         if let Some(anchor) = anchor {
-            let target = anchor.offset(&view.keys, &view.sizes, None, None);
-            let target = geometry.clamp_offset(target, &view.sizes);
+            let target = anchor.offset(view, None, None);
+            let target = geometry.clamp_offset(target, view);
             set_main_offset(&mut offset, direction, target);
         }
         let mut scene_changed = self.apply_scroll_offset(list_id, offset);
-        let (_, _, leading, trailing, total) = geometry.visible_range(offset, &view.sizes);
+        let (_, _, leading, trailing, total) = geometry.visible_range(offset, view);
         if self
             .document
             .set_list_layout(list_id, total, leading, trailing)
@@ -535,6 +755,113 @@ impl Ui {
             scene_changed |= outcome.scene_changed;
         }
         scene_changed
+    }
+
+    pub fn scroll_to_item(&mut self, list: NodeId, index: usize) -> bool {
+        self.with_resources(|ui, resources| {
+            ui.scroll_to_list_item_with(resources, list, index, ListAlignment::Start)
+        })
+    }
+
+    pub fn ensure_item_visible(&mut self, list: NodeId, index: usize) -> bool {
+        self.with_resources(|ui, resources| {
+            ui.scroll_to_list_item_with(resources, list, index, ListAlignment::Nearest)
+        })
+    }
+
+    fn scroll_to_list_item_with(
+        &mut self,
+        resources: &mut UiResources,
+        list: NodeId,
+        index: usize,
+        alignment: ListAlignment,
+    ) -> bool {
+        self.update_with(resources);
+        assert!(
+            self.document.contains(list) && self.document.node(list).list_source().is_some(),
+            "the scroll target {list:?} is a list container"
+        );
+        let source = self
+            .document
+            .node(list)
+            .list_source()
+            .expect("the node is a list")
+            .clone();
+        let scope = self.document.node(list).scope().cloned();
+        let source = resolve_path(&source, scope.as_ref());
+        let count = self.store.expect(&source).as_list().len();
+        assert!(
+            index < count,
+            "the scroll target index {index} lies within the list length {count}"
+        );
+        let extent = self.document.node(list).list_extent();
+        let columns = self.document.node(list).list_columns();
+        let Some(rect) = self.layout.rect(list).copied() else {
+            return false;
+        };
+        let Some(resolved) = self.resolved.get(&list) else {
+            return false;
+        };
+        let Some(view) = self.lists.get(&list) else {
+            return false;
+        };
+        let geometry = ListGeometry {
+            direction: resolved.style.direction,
+            columns,
+            rect,
+            border: resolved.style.border_width,
+            padding: resolved.style.padding,
+            extent,
+            count,
+        };
+        let (item_start, item_size) = if let Some((columns, extent)) = columns.zip(extent) {
+            ((index / columns) as f32 * extent, extent)
+        } else {
+            (
+                view.index.prefix(index, extent),
+                view.item_extent(index, extent),
+            )
+        };
+        let viewport = geometry.viewport_main();
+        let padding = geometry.padding_start();
+        let current_offset = self
+            .scrolls
+            .get(&list)
+            .map_or(Point::ZERO, |state| state.offset);
+        let current_start =
+            (main_offset(current_offset, Some(geometry.direction)) - padding).max(0.0);
+        let align = match alignment {
+            ListAlignment::Nearest => {
+                if item_start >= current_start && item_start + item_size <= current_start + viewport
+                {
+                    return false;
+                }
+                if item_start < current_start {
+                    ListAlignment::Start
+                } else {
+                    ListAlignment::End
+                }
+            }
+            other => other,
+        };
+        let raw = match align {
+            ListAlignment::Start => item_start,
+            ListAlignment::End => item_start + item_size - viewport,
+            ListAlignment::Nearest => unreachable!("nearest alignment resolves to start or end"),
+        };
+        let target_main = geometry.clamp_offset(padding + raw, view);
+        let mut target = current_offset;
+        set_main_offset(&mut target, geometry.direction, target_main);
+        let Some(state) = self.scrolls.get_mut(&list) else {
+            return false;
+        };
+        if !state.scroll_to(target) {
+            return false;
+        }
+        let target = state.offset;
+        self.layout.set_scroll_offset(list, target);
+        self.settle_scroll(resources);
+        true
     }
 
     fn apply_scroll_offset(&mut self, list_id: NodeId, offset: Point) -> bool {
@@ -656,67 +983,4 @@ fn set_main_offset(offset: &mut Point, direction: Direction, value: f32) {
         Direction::Column => offset.y = value,
         Direction::Row => offset.x = value,
     }
-}
-
-fn estimate_size(sizes: &[Option<f32>], extent: Option<f32>) -> f32 {
-    if let Some(extent) = extent {
-        return extent;
-    }
-    let mut sum = 0.0;
-    let mut count = 0;
-    for size in sizes.iter().flatten() {
-        sum += size;
-        count += 1;
-    }
-    if count == 0 {
-        DEFAULT_ITEM_EXTENT
-    } else {
-        sum / count as f32
-    }
-}
-
-fn item_size(sizes: &[Option<f32>], index: usize, extent: Option<f32>, estimate: f32) -> f32 {
-    if let Some(extent) = extent {
-        extent
-    } else {
-        sizes.get(index).copied().flatten().unwrap_or(estimate)
-    }
-}
-
-fn anchor_at(
-    keys: &[Option<String>],
-    sizes: &[Option<f32>],
-    extent: Option<f32>,
-    columns: Option<usize>,
-    offset: f32,
-) -> Option<ListAnchor> {
-    if keys.is_empty() {
-        return None;
-    }
-    if let (Some(columns), Some(extent)) = (columns, extent) {
-        let rows = keys.len().div_ceil(columns);
-        let offset = offset.max(0.0);
-        let row = ((offset / extent).floor() as usize).min(rows - 1);
-        let index = row * columns;
-        return Some(ListAnchor {
-            key: keys.get(index).cloned().flatten(),
-            index,
-            intra: offset - row as f32 * extent,
-        });
-    }
-    let estimate = estimate_size(sizes, extent);
-    let offset = offset.max(0.0);
-    let mut position = 0.0;
-    for index in 0..keys.len() {
-        let size = item_size(sizes, index, extent, estimate);
-        if position + size > offset || index + 1 == keys.len() {
-            return Some(ListAnchor {
-                key: keys[index].clone(),
-                index,
-                intra: offset - position,
-            });
-        }
-        position += size;
-    }
-    None
 }

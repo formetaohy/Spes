@@ -383,6 +383,48 @@ fn build_node(node: &SemanticsNode, scale: f32) -> (Node, Vec<(AccessNodeId, Nod
     if let Some(owner) = node.popup_for {
         accessibility.set_popup_for(semantic_access_node_id(owner));
     }
+    if !node.labelled_by.is_empty() {
+        accessibility.set_labelled_by(
+            node.labelled_by
+                .iter()
+                .copied()
+                .map(semantic_access_node_id)
+                .collect::<Vec<AccessNodeId>>(),
+        );
+    }
+    if !node.described_by.is_empty() {
+        accessibility.set_described_by(
+            node.described_by
+                .iter()
+                .copied()
+                .map(semantic_access_node_id)
+                .collect::<Vec<AccessNodeId>>(),
+        );
+    }
+    if !node.controls.is_empty() {
+        accessibility.set_controls(
+            node.controls
+                .iter()
+                .copied()
+                .map(semantic_access_node_id)
+                .collect::<Vec<AccessNodeId>>(),
+        );
+    }
+    if !node.owns.is_empty() {
+        accessibility.set_owns(
+            node.owns
+                .iter()
+                .copied()
+                .map(semantic_access_node_id)
+                .collect::<Vec<AccessNodeId>>(),
+        );
+    }
+    if let Some(target) = node.active_descendant {
+        accessibility.set_active_descendant(semantic_access_node_id(target));
+    }
+    if let Some(target) = node.error_message {
+        accessibility.set_error_message(semantic_access_node_id(target));
+    }
     if let Some(access_key) = &node.access_key {
         accessibility.set_access_key(access_key.clone());
     }
@@ -2288,5 +2330,82 @@ mod tests {
                 .as_float(),
             77.0
         );
+    }
+
+    #[test]
+    fn accessibility_relations_map_to_accesskit_targets() {
+        let ui = Ui::from_toml(
+            r##"
+            [data]
+            draft = ""
+            level = 2.0
+
+            [ui]
+            width = 320
+            height = 240
+            direction = "column"
+
+            [[ui.children]]
+            name = "title"
+            role = "label"
+            text = "Email"
+
+            [[ui.children]]
+            name = "hint"
+            role = "paragraph"
+            text = "We never share it"
+
+            [[ui.children]]
+            name = "error"
+            role = "alert"
+            text = "Invalid email"
+
+            [[ui.children]]
+            name = "field"
+            role = "text_input"
+            text = "{draft}"
+            focusable = true
+            labelled_by = "title"
+            described_by = ["hint", "error"]
+            error_message = "error"
+            controls = "error"
+            owns = ["hint"]
+            width = 160
+            height = 24
+
+            [[ui.children]]
+            name = "combo"
+            role = "combo_box"
+            value = "{level}"
+            min = 0
+            max = 10
+            step = 1
+            active_descendant = "option"
+            width = 120
+            height = 24
+
+            [[ui.children]]
+            name = "option"
+            role = "list_item"
+            text = "Option"
+            "##,
+            Size::new(320.0, 240.0),
+        );
+        let title = ui.document().find("title").unwrap();
+        let hint = ui.document().find("hint").unwrap();
+        let error = ui.document().find("error").unwrap();
+        let field = ui.document().find("field").unwrap();
+        let combo = ui.document().find("combo").unwrap();
+        let option = ui.document().find("option").unwrap();
+        let (update, _) = full_update(&ui);
+        let field_node = find(&update, field);
+        let access = |id: NodeId| semantic_access_node_id(id.into());
+        assert_eq!(field_node.labelled_by(), &[access(title)]);
+        assert_eq!(field_node.described_by(), &[access(hint), access(error)]);
+        assert_eq!(field_node.error_message(), Some(access(error)));
+        assert_eq!(field_node.controls(), &[access(error)]);
+        assert_eq!(field_node.owns(), &[access(hint)]);
+        let combo_node = find(&update, combo);
+        assert_eq!(combo_node.active_descendant(), Some(access(option)));
     }
 }

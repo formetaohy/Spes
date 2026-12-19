@@ -94,6 +94,12 @@ pub enum UiEvent {
     PopoverDismissed {
         node: NodeId,
     },
+    Undo {
+        label: String,
+    },
+    Redo {
+        label: String,
+    },
 }
 
 impl UiEvent {

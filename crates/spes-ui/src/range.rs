@@ -69,11 +69,14 @@ impl Ui {
             Value::Int(_) if next.fract() == 0.0 => Value::Int(next as i64),
             _ => Value::Float(next),
         };
+        self.store.begin_transaction("Adjust value");
         if !self.store.set_exact(&path, stored) {
+            self.store.commit_transaction();
             return None;
         }
         self.update_with(resources);
         self.invoke_change_action_with(resources, id);
+        self.store.commit_transaction();
         Some(UiEvent::ValueChanged {
             node: id,
             value: next,

@@ -34,6 +34,7 @@ impl Ui {
             self.document.node(id).scope().cloned()
         });
         let mut changed = false;
+        self.store.begin_transaction(name.to_string());
         for operation in &operations {
             if let ActionOp::Emit { machine, event } = operation {
                 changed |= self.emit_machine(machine, event);
@@ -46,6 +47,7 @@ impl Ui {
             target,
         });
         self.update_with(resources);
+        self.store.commit_transaction();
         changed
     }
 
@@ -215,6 +217,28 @@ impl Ui {
                 self.invoke_action_with(resources, &action, self.focused);
             }
             return None;
+        }
+        if input.state == KeyState::Pressed
+            && !input.repeat
+            && input.modifiers.command()
+            && !input.modifiers.alt
+            && let Key::Character(text) = &input.key
+            && text.chars().count() == 1
+        {
+            let shortcut = text
+                .chars()
+                .next()
+                .expect("the character exists")
+                .to_ascii_lowercase();
+            let handled = match shortcut {
+                'z' if input.modifiers.shift => self.redo_with(resources),
+                'z' => self.undo_with(resources),
+                'y' => self.redo_with(resources),
+                _ => false,
+            };
+            if handled {
+                return None;
+            }
         }
         if let Some(event) = self.range_key_with(resources, &input) {
             return event;

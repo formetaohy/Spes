@@ -6,7 +6,7 @@ use crate::animation::{
 use crate::document::Document;
 use crate::machine::Machine;
 use crate::menu::parse_menu;
-use crate::node::{Binding, Node, NodeId, NodeKind, NodeTemplate, TextSpan};
+use crate::node::{Binding, Node, NodeId, NodeKind, NodeRelations, NodeTemplate, TextSpan};
 use crate::popover::{PopoverPlacement, PopoverSpec};
 use crate::query::SizeQuery;
 use crate::style::{
@@ -614,6 +614,12 @@ const NODE_KEYS: &[&str] = &[
     "description",
     "placeholder",
     "tooltip",
+    "labelled_by",
+    "described_by",
+    "controls",
+    "owns",
+    "active_descendant",
+    "error_message",
     "checked",
     "selected",
     "expanded",
@@ -735,6 +741,39 @@ const NODE_KEYS: &[&str] = &[
     "context_menu",
 ];
 
+fn parse_node_references(table: &Table, key: &str) -> Vec<String> {
+    match table.get(key) {
+        None => Vec::new(),
+        Some(Toml::String(name)) => {
+            assert!(!name.is_empty(), "{key} names a non-empty document node");
+            vec![name.clone()]
+        }
+        Some(Toml::Array(items)) => {
+            assert!(!items.is_empty(), "{key} lists at least one document node");
+            items
+                .iter()
+                .map(|item| {
+                    let name = item
+                        .as_str()
+                        .unwrap_or_else(|| panic!("{key} entries are node names, found {item:?}"));
+                    assert!(!name.is_empty(), "{key} names a non-empty document node");
+                    name.to_string()
+                })
+                .collect()
+        }
+        Some(other) => panic!("{key} is a node name or a list of node names, found {other:?}"),
+    }
+}
+
+fn parse_optional_node_reference(table: &Table, key: &str) -> Option<String> {
+    let references = parse_node_references(table, key);
+    assert!(
+        references.len() <= 1,
+        "{key} names at most one document node"
+    );
+    references.into_iter().next()
+}
+
 fn parse_node(table: &Table, scope: Option<&Scope>, name: Option<String>) -> Node {
     for key in table.keys() {
         assert!(
@@ -822,6 +861,14 @@ fn parse_node(table: &Table, scope: Option<&Scope>, name: Option<String>) -> Nod
     let tooltip = table
         .get("tooltip")
         .map(|value| Template::parse(value.as_str().expect("tooltip is a string template")));
+    let relations = NodeRelations {
+        labelled_by: parse_node_references(table, "labelled_by"),
+        described_by: parse_node_references(table, "described_by"),
+        controls: parse_node_references(table, "controls"),
+        owns: parse_node_references(table, "owns"),
+        active_descendant: parse_optional_node_reference(table, "active_descendant"),
+        error_message: parse_optional_node_reference(table, "error_message"),
+    };
     let checked = table.get("checked").map(Binding::parse_toml);
     let selected = table.get("selected").map(Binding::parse_toml);
     let expanded = table.get("expanded").map(Binding::parse_toml);
@@ -924,6 +971,7 @@ fn parse_node(table: &Table, scope: Option<&Scope>, name: Option<String>) -> Nod
         .with_description(description)
         .with_placeholder(placeholder)
         .with_tooltip(tooltip)
+        .with_relations(relations)
         .with_checked(checked)
         .with_selected(selected)
         .with_expanded(expanded)
@@ -1113,12 +1161,13 @@ fn parse_node_style(table: &Table) -> StyleLayer {
         match key.as_str() {
             "name" | "kind" | "text" | "spans" | "visible" | "disabled" | "validate"
             | "focusable" | "role" | "label" | "description" | "placeholder" | "tooltip"
-            | "checked" | "selected" | "expanded" | "value" | "min" | "max" | "step" | "jump"
-            | "on_change" | "multiselectable" | "sort" | "required" | "read_only" | "live"
-            | "animation" | "states" | "variants" | "transition" | "children" | "for_each"
-            | "item_extent" | "columns" | "item_key" | "on_click" | "on_drop" | "window_action"
-            | "drop_target" | "modal" | "drag_source" | "popover" | "keys" | "menu"
-            | "context_menu" => {}
+            | "labelled_by" | "described_by" | "controls" | "owns" | "active_descendant"
+            | "error_message" | "checked" | "selected" | "expanded" | "value" | "min" | "max"
+            | "step" | "jump" | "on_change" | "multiselectable" | "sort" | "required"
+            | "read_only" | "live" | "animation" | "states" | "variants" | "transition"
+            | "children" | "for_each" | "item_extent" | "columns" | "item_key" | "on_click"
+            | "on_drop" | "window_action" | "drop_target" | "modal" | "drag_source" | "popover"
+            | "keys" | "menu" | "context_menu" => {}
             _ => parse_style_entry(&mut layer, key, value, is_style_property),
         }
     }

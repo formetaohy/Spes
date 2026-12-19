@@ -308,7 +308,35 @@ impl Document {
         for animation in self.animations.values() {
             check_animation(self, animation);
         }
+        fn check_relations(document: &Document, node: &Node) {
+            for (property, names) in [
+                ("labelled_by", node.labelled_by()),
+                ("described_by", node.described_by()),
+                ("controls", node.controls()),
+                ("owns", node.owns()),
+            ] {
+                for name in names {
+                    assert!(
+                        document.find(name).is_some(),
+                        "the {property} reference {name:?} names a document node"
+                    );
+                }
+            }
+            if let Some(name) = node.active_descendant() {
+                assert!(
+                    document.find(name).is_some(),
+                    "the active_descendant reference {name:?} names a document node"
+                );
+            }
+            if let Some(name) = node.error_message() {
+                assert!(
+                    document.find(name).is_some(),
+                    "the error_message reference {name:?} names a document node"
+                );
+            }
+        }
         fn check_node(document: &Document, node: &Node) {
+            check_relations(document, node);
             if let Some(name) = node.on_click() {
                 assert!(
                     document.has_action(name),
@@ -351,6 +379,7 @@ impl Document {
         }
         fn check_template(document: &Document, template: &NodeTemplate) {
             check_variants(document, &template.node, None);
+            check_relations(document, &template.node);
             if let Some(name) = template.node.on_click() {
                 assert!(
                     document.has_action(name),

@@ -115,6 +115,12 @@ pub struct SemanticsNode {
     pub description: Option<String>,
     pub placeholder: Option<String>,
     pub tooltip: Option<String>,
+    pub labelled_by: Vec<SemanticId>,
+    pub described_by: Vec<SemanticId>,
+    pub controls: Vec<SemanticId>,
+    pub owns: Vec<SemanticId>,
+    pub active_descendant: Option<SemanticId>,
+    pub error_message: Option<SemanticId>,
     pub text_selection: Option<SemanticsTextSelection>,
     pub text_direction: TextDirection,
     pub text_runs: Vec<SemanticsTextRun>,
@@ -276,10 +282,52 @@ pub fn build(input: SemanticsInput<'_>, text: &mut TextEngine) -> Semantics {
         .visit(document.root(), None, true)
         .expect("the root is always part of the semantics tree");
     annotate(&mut builder.nodes);
+    resolve_relations(&mut builder.nodes, document);
     Semantics {
         root,
         focus: focused.map(SemanticId::Node),
         nodes: builder.nodes,
+    }
+}
+
+fn resolve_relations(nodes: &mut [SemanticsNode], document: &Document) {
+    let present: HashMap<NodeId, SemanticId> = nodes
+        .iter()
+        .filter_map(|node| node.id.node().map(|id| (id, node.id)))
+        .collect();
+    for node in nodes.iter_mut() {
+        let Some(id) = node.id.node() else {
+            continue;
+        };
+        let source = document.node(id);
+        let resolve = |name: &str| -> Option<SemanticId> {
+            let target = document.find(name).unwrap_or_else(|| {
+                panic!("the accessibility reference {name:?} names a document node")
+            });
+            present.get(&target).copied()
+        };
+        node.labelled_by = source
+            .labelled_by()
+            .iter()
+            .filter_map(|name| resolve(name))
+            .collect();
+        node.described_by = source
+            .described_by()
+            .iter()
+            .filter_map(|name| resolve(name))
+            .collect();
+        node.controls = source
+            .controls()
+            .iter()
+            .filter_map(|name| resolve(name))
+            .collect();
+        node.owns = source
+            .owns()
+            .iter()
+            .filter_map(|name| resolve(name))
+            .collect();
+        node.active_descendant = source.active_descendant().and_then(resolve);
+        node.error_message = source.error_message().and_then(resolve);
     }
 }
 
@@ -796,6 +844,12 @@ impl Builder<'_> {
                     description,
                     placeholder: None,
                     tooltip: value.tooltip.clone(),
+                    labelled_by: Vec::new(),
+                    described_by: Vec::new(),
+                    controls: Vec::new(),
+                    owns: Vec::new(),
+                    active_descendant: None,
+                    error_message: None,
                     text_selection: None,
                     text_direction: value.style.text.direction,
                     text_runs: Vec::new(),
@@ -886,6 +940,12 @@ impl Builder<'_> {
             description: value.description.clone(),
             placeholder: value.placeholder.clone(),
             tooltip: value.tooltip.clone(),
+            labelled_by: Vec::new(),
+            described_by: Vec::new(),
+            controls: Vec::new(),
+            owns: Vec::new(),
+            active_descendant: None,
+            error_message: None,
             text_selection,
             text_direction: value.style.text.direction,
             text_runs,

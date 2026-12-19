@@ -68,6 +68,7 @@ struct ClickRecord {
 pub struct Ui {
     document: Document,
     store: Store,
+    history_pointers: HashSet<PointerId>,
     resolved: HashMap<NodeId, ResolvedNode>,
     query_states: HashMap<NodeId, Vec<String>>,
     dependencies: DependencyIndex,
@@ -152,6 +153,7 @@ impl Ui {
         let mut ui = Self {
             document,
             store: Store::new(data),
+            history_pointers: HashSet::new(),
             resolved: HashMap::new(),
             query_states: HashMap::new(),
             dependencies: DependencyIndex::default(),
@@ -2627,23 +2629,84 @@ impl Ui {
 
     fn undo_with(&mut self, resources: &mut UiResources) -> bool {
         self.update_with(resources);
-        let Some(id) = self.focused.filter(|id| self.is_editable_enabled(*id)) else {
+        if let Some(id) = self.focused.filter(|id| self.is_editable_enabled(*id)) {
+            if self.is_rich_node(id) {
+                let can_undo = self
+                    .rich_editors
+                    .get(&id)
+                    .is_some_and(RichTextEditor::can_undo);
+                if can_undo && self.rich_undo_with(resources, id) {
+                    return true;
+                }
+            } else {
+                let cancelled = self.cancel_preedit_for(Some(id));
+                let changed = self
+                    .editors
+                    .get_mut(&id)
+                    .is_some_and(|editor| editor.undo());
+                if changed {
+                    self.commit_editor(resources, id);
+                    return true;
+                }
+                if cancelled {
+                    self.refresh_editor_scene(resources);
+                    return false;
+                }
+            }
+        }
+        self.history_undo_with(resources)
+    }
+
+    fn history_undo_with(&mut self, resources: &mut UiResources) -> bool {
+        let Some(label) = self.store.undo() else {
             return false;
         };
-        if self.is_rich_node(id) {
-            return self.rich_undo_with(resources, id);
+        self.events.push(UiEvent::Undo { label });
+        self.update_with(resources);
+        true
+    }
+
+    fn history_redo_with(&mut self, resources: &mut UiResources) -> bool {
+        let Some(label) = self.store.redo() else {
+            return false;
+        };
+        self.events.push(UiEvent::Redo { label });
+        self.update_with(resources);
+        true
+    }
+
+    pub fn can_undo(&self) -> bool {
+        if let Some(id) = self.focused.filter(|id| self.is_editable_enabled(*id)) {
+            if self.is_rich_node(id) {
+                if self
+                    .rich_editors
+                    .get(&id)
+                    .is_some_and(RichTextEditor::can_undo)
+                {
+                    return true;
+                }
+            } else if self.editors.get(&id).is_some_and(TextEditor::can_undo) {
+                return true;
+            }
         }
-        let cancelled = self.cancel_preedit_for(Some(id));
-        let changed = self
-            .editors
-            .get_mut(&id)
-            .is_some_and(|editor| editor.undo());
-        if changed {
-            self.commit_editor(resources, id);
-        } else if cancelled {
-            self.refresh_editor_scene(resources);
+        self.store.can_undo()
+    }
+
+    pub fn can_redo(&self) -> bool {
+        if let Some(id) = self.focused.filter(|id| self.is_editable_enabled(*id)) {
+            if self.is_rich_node(id) {
+                if self
+                    .rich_editors
+                    .get(&id)
+                    .is_some_and(RichTextEditor::can_redo)
+                {
+                    return true;
+                }
+            } else if self.editors.get(&id).is_some_and(TextEditor::can_redo) {
+                return true;
+            }
         }
-        changed
+        self.store.can_redo()
     }
 
     pub fn redo(&mut self) -> bool {
@@ -2652,23 +2715,32 @@ impl Ui {
 
     fn redo_with(&mut self, resources: &mut UiResources) -> bool {
         self.update_with(resources);
-        let Some(id) = self.focused.filter(|id| self.is_editable_enabled(*id)) else {
-            return false;
-        };
-        if self.is_rich_node(id) {
-            return self.rich_redo_with(resources, id);
+        if let Some(id) = self.focused.filter(|id| self.is_editable_enabled(*id)) {
+            if self.is_rich_node(id) {
+                let can_redo = self
+                    .rich_editors
+                    .get(&id)
+                    .is_some_and(RichTextEditor::can_redo);
+                if can_redo && self.rich_redo_with(resources, id) {
+                    return true;
+                }
+            } else {
+                let cancelled = self.cancel_preedit_for(Some(id));
+                let changed = self
+                    .editors
+                    .get_mut(&id)
+                    .is_some_and(|editor| editor.redo());
+                if changed {
+                    self.commit_editor(resources, id);
+                    return true;
+                }
+                if cancelled {
+                    self.refresh_editor_scene(resources);
+                    return false;
+                }
+            }
         }
-        let cancelled = self.cancel_preedit_for(Some(id));
-        let changed = self
-            .editors
-            .get_mut(&id)
-            .is_some_and(|editor| editor.redo());
-        if changed {
-            self.commit_editor(resources, id);
-        } else if cancelled {
-            self.refresh_editor_scene(resources);
-        }
-        changed
+        self.history_redo_with(resources)
     }
 
     pub fn paste_text(&mut self, text: &str) -> bool {
@@ -9941,5 +10013,222 @@ mod tests {
                 .as_list()
                 .is_empty()
         );
+    }
+
+    #[test]
+    fn action_history_groups_interactions_and_keyboard_shortcuts_rewind() {
+        let mut ui = Ui::from_toml(
+            r##"
+            [data]
+            count = 0
+            flag = false
+
+            [actions.increment]
+            add = { path = "count", by = 1 }
+
+            [ui]
+            width = 200
+            height = 100
+            direction = "column"
+
+            [[ui.children]]
+            name = "button"
+            pointer = true
+            on_click = "increment"
+            width = 100
+            height = 20
+
+            [[ui.children]]
+            name = "check"
+            role = "checkbox"
+            checked = "{flag}"
+            on_change = "increment"
+            pointer = true
+            width = 100
+            height = 20
+            "##,
+            Size::new(200.0, 100.0),
+        );
+        let button = ui.document().find("button").unwrap();
+        let check = ui.document().find("check").unwrap();
+        let count = |ui: &Ui| ui.store().expect(&Path::parse("count")).as_int();
+        let flag = |ui: &Ui| ui.store().expect(&Path::parse("flag")).as_bool();
+        assert!(!ui.can_undo());
+        assert!(ui.invoke_action("increment", Some(button)));
+        assert!(ui.invoke_action("increment", Some(button)));
+        assert_eq!(count(&ui), 2);
+        assert!(ui.can_undo());
+        assert!(ui.undo());
+        assert_eq!(count(&ui), 1);
+        assert!(ui.can_redo());
+        let undo_key = KeyInput::new(Key::Character("z".into()), KeyState::Pressed).with_modifiers(
+            Modifiers {
+                control: true,
+                ..Modifiers::default()
+            },
+        );
+        let redo_key = KeyInput::new(Key::Character("y".into()), KeyState::Pressed).with_modifiers(
+            Modifiers {
+                control: true,
+                ..Modifiers::default()
+            },
+        );
+        assert_eq!(ui.key(undo_key.clone()), None);
+        assert_eq!(count(&ui), 0);
+        assert_eq!(ui.key(redo_key), None);
+        assert_eq!(count(&ui), 1);
+        assert_eq!(
+            ui.key(
+                KeyInput::new(Key::Character("z".into()), KeyState::Pressed).with_modifiers(
+                    Modifiers {
+                        control: true,
+                        shift: true,
+                        ..Modifiers::default()
+                    }
+                )
+            ),
+            None
+        );
+        assert_eq!(count(&ui), 2);
+        let check_rect = *ui.rect(check).unwrap();
+        let center = Point::new(
+            check_rect.origin.x + check_rect.size.width * 0.5,
+            check_rect.origin.y + check_rect.size.height * 0.5,
+        );
+        ui.pointer_down(center);
+        assert_eq!(ui.pointer_up(center), Some(UiEvent::Click(check)));
+        assert!(flag(&ui));
+        assert_eq!(count(&ui), 3);
+        assert!(ui.undo());
+        assert!(!flag(&ui));
+        assert_eq!(count(&ui), 2);
+        let events = ui.take_events();
+        assert!(events.iter().any(|event| matches!(
+            event,
+            UiEvent::Undo { label } if label == "Toggle"
+        )));
+        assert!(ui.redo());
+        assert!(flag(&ui));
+        assert_eq!(count(&ui), 3);
+    }
+
+    #[test]
+    fn slider_drag_records_one_history_step() {
+        let mut ui = Ui::from_toml(
+            r##"
+            [data]
+            level = 0.0
+
+            [ui]
+            width = 120
+            height = 30
+
+            [[ui.children]]
+            name = "slider"
+            role = "slider"
+            value = "{level}"
+            min = 0
+            max = 100
+            step = 1
+            pointer = true
+            width = 100
+            height = 20
+            "##,
+            Size::new(120.0, 30.0),
+        );
+        let start = Point::new(50.0, 10.0);
+        let end = Point::new(80.0, 10.0);
+        ui.pointer_event(PointerEvent::mouse(PointerPhase::Started, start));
+        ui.pointer_event(PointerEvent::mouse(
+            PointerPhase::Moved,
+            Point::new(65.0, 10.0),
+        ));
+        ui.pointer_event(PointerEvent::mouse(PointerPhase::Moved, end));
+        ui.pointer_event(PointerEvent::mouse(PointerPhase::Ended, end));
+        let level = |ui: &Ui| ui.store().expect(&Path::parse("level")).as_float();
+        assert!((level(&ui) - 80.0).abs() < 1.0);
+        assert!(ui.can_undo());
+        assert!(ui.undo());
+        assert_eq!(level(&ui), 0.0);
+        assert!(!ui.can_undo());
+        assert!(ui.redo());
+        assert!((level(&ui) - 80.0).abs() < 1.0);
+    }
+
+    #[test]
+    fn keyed_lists_preserve_item_identity_and_scroll_by_index() {
+        let items: Vec<String> = (0..500)
+            .map(|index| format!("{{ id = {index}, title = \"Item {index}\" }}"))
+            .collect();
+        let source = format!(
+            r##"
+            [data]
+            items = [{}]
+
+            [ui]
+            width = 200
+            height = 100
+
+            [[ui.children]]
+            name = "list"
+            direction = "column"
+            width = 200
+            height = 100
+            overflow = "scroll"
+            for_each = "items"
+            item_extent = 20
+            item_key = "id"
+
+            [[ui.children.children]]
+            pointer = true
+            width = "100%"
+            height = 20
+
+            [[ui.children.children.children]]
+            text = "{{item.title}} #{{index}}"
+            "##,
+            items.join(", ")
+        );
+        let mut ui = Ui::from_toml(&source, Size::new(200.0, 100.0));
+        let list = ui.document().find("list").unwrap();
+        let content = ui.document().list_content(list).unwrap();
+        let text_of = |ui: &Ui, root: NodeId| {
+            ui.document()
+                .subtree(root)
+                .into_iter()
+                .find_map(|id| ui.resolved(id).and_then(|resolved| resolved.text.clone()))
+                .unwrap()
+        };
+        let initial = ui.document().node(content).children().to_vec();
+        assert_eq!(initial.len(), 5);
+        assert_eq!(text_of(&ui, initial[2]), "Item 2 #2");
+        let mut list_values = ui.store().expect(&Path::parse("items")).as_list().to_vec();
+        let moved = list_values.remove(2);
+        list_values.insert(1, moved);
+        ui.store_mut()
+            .set(&Path::parse("items"), Value::List(list_values));
+        ui.update();
+        let reordered = ui.document().node(content).children().to_vec();
+        assert_eq!(reordered[0], initial[0]);
+        assert_eq!(reordered[1], initial[2]);
+        assert_eq!(reordered[2], initial[1]);
+        assert_eq!(text_of(&ui, reordered[1]), "Item 2 #1");
+        assert_eq!(text_of(&ui, reordered[2]), "Item 1 #2");
+        assert_eq!(ui.document().preorder().len(), 13);
+        assert!(ui.scroll_to_item(list, 300));
+        assert_eq!(ui.scroll_offset(list).unwrap().y, 6000.0);
+        let slots = ui.document().node(content).children().to_vec();
+        assert_eq!(slots.len(), 5);
+        assert_eq!(text_of(&ui, slots[0]), "Item 300 #300");
+        assert_eq!(text_of(&ui, slots[4]), "Item 304 #304");
+        assert!(!ui.ensure_item_visible(list, 303));
+        assert!(ui.ensure_item_visible(list, 498));
+        assert_eq!(ui.scroll_offset(list).unwrap().y, 9880.0);
+        let slots = ui.document().node(content).children().to_vec();
+        assert_eq!(text_of(&ui, *slots.last().unwrap()), "Item 498 #498");
+        assert!(ui.scroll_to_item(list, 499));
+        assert_eq!(ui.scroll_offset(list).unwrap().y, 9900.0);
+        let slots = ui.document().node(content).children().to_vec();
+        assert_eq!(text_of(&ui, *slots.last().unwrap()), "Item 499 #499");
     }
 }

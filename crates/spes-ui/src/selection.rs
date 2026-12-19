@@ -93,6 +93,7 @@ impl Ui {
         let Some(Binding::Path(_)) = self.document.node(id).checked_binding().cloned() else {
             return false;
         };
+        self.store.begin_transaction("Toggle");
         let mut changed = false;
         let checked = if role == Role::Radio {
             for member in self.radio_group_members(id) {
@@ -121,12 +122,14 @@ impl Ui {
             next
         };
         if !changed {
+            self.store.commit_transaction();
             return false;
         }
         self.update_with(resources);
         self.events
             .push(UiEvent::CheckedChanged { node: id, checked });
         self.invoke_change_action_with(resources, id);
+        self.store.commit_transaction();
         true
     }
 
@@ -164,6 +167,7 @@ impl Ui {
             return None;
         }
         self.document.node(id).selected_binding()?;
+        self.store.begin_transaction("Select");
         let current = self
             .resolved
             .get(&id)
@@ -194,9 +198,11 @@ impl Ui {
             changed |= self.set_selected_binding(id, true);
         }
         if !changed {
+            self.store.commit_transaction();
             return None;
         }
         self.update_with(resources);
+        self.store.commit_transaction();
         Some((id, next))
     }
 
@@ -218,10 +224,13 @@ impl Ui {
         {
             return None;
         }
+        self.store.begin_transaction("Expand");
         if !self.set_expanded_binding_value(id, expanded) {
+            self.store.commit_transaction();
             return None;
         }
         self.update_with(resources);
+        self.store.commit_transaction();
         Some(UiEvent::ExpandChanged { node: id, expanded })
     }
 

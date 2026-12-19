@@ -79,9 +79,29 @@ pub(crate) struct PointerOutcome {
 
 impl Ui {
     pub(super) fn initialize_pointer(&mut self) {
+        self.finish_all_pointer_history();
         self.pointers.clear();
         self.captures.clear();
         self.touch_gesture = None;
+    }
+
+    fn begin_pointer_history(&mut self, pointer: PointerId) {
+        if self.history_pointers.insert(pointer) {
+            self.store.begin_transaction("Adjust value");
+        }
+    }
+
+    fn finish_pointer_history(&mut self, pointer: PointerId) {
+        if self.history_pointers.remove(&pointer) {
+            self.store.commit_transaction();
+        }
+    }
+
+    fn finish_all_pointer_history(&mut self) {
+        let pointers: Vec<PointerId> = self.history_pointers.drain().collect();
+        for _ in pointers {
+            self.store.commit_transaction();
+        }
     }
 
     fn pointer_kind(pointer: PointerId) -> PointerKind {
@@ -107,7 +127,16 @@ impl Ui {
                 state.touch_scroll = None;
             }
         }
+        let finished: Vec<PointerId> = self
+            .captures
+            .iter()
+            .filter(|(_, target)| **target == id)
+            .map(|(pointer, _)| *pointer)
+            .collect();
         self.captures.retain(|_, target| *target != id);
+        for pointer in finished {
+            self.finish_pointer_history(pointer);
+        }
         if let Some(gesture) = &mut self.touch_gesture
             && gesture.target == Some(id)
         {
@@ -131,6 +160,7 @@ impl Ui {
         }
         self.pointers.clear();
         self.captures.clear();
+        self.finish_all_pointer_history();
         self.touch_gesture = None;
     }
 
@@ -185,6 +215,7 @@ impl Ui {
 
     pub fn release_pointer_capture(&mut self, pointer: PointerId) {
         self.captures.remove(&pointer);
+        self.finish_pointer_history(pointer);
     }
 
     pub fn pointer_event(&mut self, event: PointerEvent) -> Vec<UiEvent> {
@@ -519,6 +550,7 @@ impl Ui {
             && self.is_slider_writable(hit)
         {
             self.set_pointer_capture(event.pointer, hit);
+            self.begin_pointer_history(event.pointer);
             if let Some(value_event) = self.pointer_range_value_with(resources, hit, event.position)
             {
                 events.push(value_event);
@@ -703,6 +735,9 @@ impl Ui {
             self.hit_test_current(event.position)
         };
         let captured = self.captures.remove(&event.pointer);
+        if captured.is_some() {
+            self.finish_pointer_history(event.pointer);
+        }
         let has_capture = captured.is_some();
         let effective = if let Some(captured) = captured {
             Some(captured)

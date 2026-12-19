@@ -159,6 +159,16 @@ impl RangeSpec {
     }
 }
 
+#[derive(Clone, Debug, Default, PartialEq)]
+pub(crate) struct NodeRelations {
+    pub labelled_by: Vec<String>,
+    pub described_by: Vec<String>,
+    pub controls: Vec<String>,
+    pub owns: Vec<String>,
+    pub active_descendant: Option<String>,
+    pub error_message: Option<String>,
+}
+
 #[derive(Clone, Debug)]
 pub struct Node {
     name: Option<String>,
@@ -170,6 +180,7 @@ pub struct Node {
     description: Option<Template>,
     placeholder: Option<Template>,
     tooltip: Option<Template>,
+    relations: NodeRelations,
     visible: Binding,
     disabled: Binding,
     checked: Option<Binding>,
@@ -221,6 +232,7 @@ impl Node {
             description: None,
             placeholder: None,
             tooltip: None,
+            relations: NodeRelations::default(),
             visible: Binding::Literal(Value::Bool(true)),
             disabled: Binding::Literal(Value::Bool(false)),
             checked: None,
@@ -312,6 +324,35 @@ impl Node {
     pub fn with_tooltip(mut self, tooltip: Option<Template>) -> Self {
         self.tooltip = tooltip;
         self
+    }
+
+    pub(crate) fn with_relations(mut self, relations: NodeRelations) -> Self {
+        self.relations = relations;
+        self
+    }
+
+    pub fn labelled_by(&self) -> &[String] {
+        &self.relations.labelled_by
+    }
+
+    pub fn described_by(&self) -> &[String] {
+        &self.relations.described_by
+    }
+
+    pub fn controls(&self) -> &[String] {
+        &self.relations.controls
+    }
+
+    pub fn owns(&self) -> &[String] {
+        &self.relations.owns
+    }
+
+    pub fn active_descendant(&self) -> Option<&str> {
+        self.relations.active_descendant.as_deref()
+    }
+
+    pub fn error_message(&self) -> Option<&str> {
+        self.relations.error_message.as_deref()
     }
 
     pub fn with_checked(mut self, checked: Option<Binding>) -> Self {
