@@ -252,6 +252,8 @@ impl Ui {
         };
         if self.menu_overlay.is_some() {
             self.handle_menu_pointer(resources, event, outcome)
+        } else if self.select_overlay.is_some() {
+            self.handle_select_pointer(resources, event, outcome)
         } else {
             self.handle_menu_trigger(resources, outcome)
         }
@@ -396,7 +398,7 @@ impl Ui {
             .into_iter()
             .rev()
         {
-            if self.menu_overlay.is_some() && !self.overlay_contains(id) {
+            if self.overlay_root().is_some() && !self.overlay_contains(id) {
                 continue;
             }
             let Some(resolved) = self.resolved.get(&id) else {
@@ -530,7 +532,13 @@ impl Ui {
                 };
             }
         }
-        let next_focus = hit.and_then(|id| self.focus_target(id));
+        let next_focus = if self.select_overlay.is_some()
+            && hit.is_none_or(|id| self.select_overlay_contains(id))
+        {
+            self.focused
+        } else {
+            hit.and_then(|id| self.focus_target(id))
+        };
         let old_focused = self.focused;
         if self
             .table_edit
@@ -1174,8 +1182,94 @@ impl Ui {
             let Some(id) = ui.scroll_target(point) else {
                 return false;
             };
+            if input.source == ScrollSource::Wheel {
+                let chain = ui.scroll_chain(id);
+                return ui.scroll_wheel_chain(resources, &chain, input.delta);
+            }
             ui.apply_scroll(resources, id, input)
         })
+    }
+
+    fn scroll_chain(&self, id: NodeId) -> Vec<NodeId> {
+        let mut chain = Vec::new();
+        let mut current = Some(id);
+        while let Some(node) = current {
+            if !self.in_pointer_scope(node) {
+                break;
+            }
+            if self.scrolls.contains_key(&node)
+                && self
+                    .resolved
+                    .get(&node)
+                    .is_some_and(|resolved| resolved.style.overflow == Overflow::Scroll)
+            {
+                chain.push(node);
+            }
+            current = self.document.node(node).parent();
+        }
+        chain
+    }
+
+    fn scroll_wheel_chain(
+        &mut self,
+        resources: &mut UiResources,
+        chain: &[NodeId],
+        delta: Point,
+    ) -> bool {
+        let mut remaining = delta;
+        let mut changed = false;
+        let mut offsets: Vec<(NodeId, Point)> = Vec::new();
+        for (index, id) in chain.iter().copied().enumerate() {
+            if remaining == Point::ZERO {
+                break;
+            }
+            let behavior = self
+                .resolved
+                .get(&id)
+                .map_or(spes_document::OverscrollBehavior::Auto, |resolved| {
+                    resolved.style.overscroll_behavior
+                });
+            let Some(state) = self.scrolls.get_mut(&id) else {
+                continue;
+            };
+            let before = state.offset;
+            if behavior == spes_document::OverscrollBehavior::None {
+                state.scroll_clamped(remaining);
+                if self.reduce_motion {
+                    state.finish();
+                }
+                if state.offset != before {
+                    offsets.push((id, state.offset));
+                    changed = true;
+                }
+                break;
+            }
+            let applied = state.scroll_clamped(remaining);
+            let leftover = Point::new(remaining.x - applied.x, remaining.y - applied.y);
+            let absorbs =
+                behavior == spes_document::OverscrollBehavior::Contain || index + 1 == chain.len();
+            if leftover != Point::ZERO && absorbs {
+                state.scroll_by(leftover);
+            }
+            if self.reduce_motion {
+                state.finish();
+            }
+            if state.offset != before {
+                offsets.push((id, state.offset));
+                changed = true;
+            }
+            remaining = if absorbs { Point::ZERO } else { leftover };
+            if remaining == Point::ZERO {
+                break;
+            }
+        }
+        for (id, offset) in offsets {
+            self.layout.set_scroll_offset(id, offset);
+        }
+        if changed {
+            self.settle_scroll(resources);
+        }
+        changed
     }
 
     pub(super) fn apply_scroll(
@@ -1203,5 +1297,82 @@ impl Ui {
             self.settle_scroll(resources);
         }
         changed || active
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::Ui;
+    use spes_geometry::{Point, Size};
+
+    fn nested_scroll(behavior: &str) -> Ui {
+        let source = format!(
+            r##"
+            [ui]
+            width = 200
+            height = 200
+            direction = "column"
+
+            [[ui.children]]
+            name = "outer"
+            width = 200
+            height = 200
+            overflow = "scroll"
+            pointer = true
+            direction = "column"
+
+            [[ui.children.children]]
+            name = "inner"
+            width = 200
+            height = 60
+            overflow = "scroll"
+            overscroll_behavior = "{behavior}"
+            flex_shrink = 0
+            pointer = true
+            direction = "column"
+
+            [[ui.children.children.children]]
+            name = "inner_content"
+            width = 200
+            height = 240
+            flex_shrink = 0
+            pointer = true
+
+            [[ui.children.children]]
+            name = "tail"
+            width = 200
+            height = 300
+            flex_shrink = 0
+            pointer = true
+            "##
+        );
+        Ui::from_toml(&source, Size::new(200.0, 200.0))
+    }
+
+    #[test]
+    fn nested_wheel_scroll_chains_to_ancestor_unless_contained_or_disabled() {
+        let mut auto = nested_scroll("auto");
+        let outer = auto.document().find("outer").unwrap();
+        let inner = auto.document().find("inner").unwrap();
+        assert!(auto.scroll_at(Point::new(50.0, 20.0), Point::new(0.0, 100.0)));
+        assert_eq!(auto.scroll_offset(inner).unwrap().y, 100.0);
+        assert_eq!(auto.scroll_offset(outer).unwrap().y, 0.0);
+        assert!(auto.scroll_at(Point::new(50.0, 20.0), Point::new(0.0, 150.0)));
+        assert_eq!(auto.scroll_offset(inner).unwrap().y, 180.0);
+        assert_eq!(auto.scroll_offset(outer).unwrap().y, 70.0);
+
+        let mut contain = nested_scroll("contain");
+        let outer = contain.document().find("outer").unwrap();
+        let inner = contain.document().find("inner").unwrap();
+        assert!(contain.scroll_at(Point::new(50.0, 20.0), Point::new(0.0, 250.0)));
+        assert_eq!(contain.scroll_offset(outer).unwrap().y, 0.0);
+        assert!(contain.scroll_offset(inner).unwrap().y > 180.0);
+
+        let mut none = nested_scroll("none");
+        let outer = none.document().find("outer").unwrap();
+        let inner = none.document().find("inner").unwrap();
+        assert!(none.scroll_at(Point::new(50.0, 20.0), Point::new(0.0, 250.0)));
+        assert_eq!(none.scroll_offset(outer).unwrap().y, 0.0);
+        assert_eq!(none.scroll_offset(inner).unwrap().y, 180.0);
     }
 }

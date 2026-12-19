@@ -94,7 +94,101 @@ pub struct ResolvedNode {
     pub level: Option<u32>,
     pub position_in_set: Option<u32>,
     pub size_of_set: Option<u32>,
+    pub select: Option<ResolvedSelect>,
     pub style: Style,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct SelectOption {
+    label: String,
+    value: Value,
+    disabled: bool,
+}
+
+impl SelectOption {
+    pub fn label(&self) -> &str {
+        &self.label
+    }
+
+    pub fn value(&self) -> &Value {
+        &self.value
+    }
+
+    pub fn disabled(&self) -> bool {
+        self.disabled
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct ResolvedSelect {
+    options: Vec<SelectOption>,
+    value: Value,
+    selected: Vec<usize>,
+    display: String,
+}
+
+impl ResolvedSelect {
+    pub fn options(&self) -> &[SelectOption] {
+        &self.options
+    }
+
+    pub fn value(&self) -> &Value {
+        &self.value
+    }
+
+    pub fn selected(&self) -> &[usize] {
+        &self.selected
+    }
+
+    pub fn is_selected(&self, index: usize) -> bool {
+        self.selected.contains(&index)
+    }
+
+    pub fn display(&self) -> &str {
+        &self.display
+    }
+}
+
+fn parse_select_option(value: &Value) -> SelectOption {
+    match value {
+        Value::Text(_) | Value::Int(_) | Value::Float(_) | Value::Bool(_) => SelectOption {
+            label: value.display_text(),
+            value: value.clone(),
+            disabled: false,
+        },
+        Value::Table(table) => {
+            for key in table.keys() {
+                assert!(
+                    matches!(key.as_str(), "label" | "value" | "disabled"),
+                    "unknown select option property {key:?}"
+                );
+            }
+            let raw_value = table
+                .get("value")
+                .unwrap_or_else(|| panic!("a select option table declares a value: {table:?}"));
+            assert!(
+                matches!(
+                    raw_value,
+                    Value::Text(_) | Value::Int(_) | Value::Float(_) | Value::Bool(_)
+                ),
+                "a select option value is a scalar, found {raw_value:?}"
+            );
+            let label = match table.get("label") {
+                Some(Value::Text(text)) => text.clone(),
+                Some(Value::Int(number)) => number.to_string(),
+                Some(Value::Float(number)) => number.to_string(),
+                Some(other) => panic!("a select option label is text or a number, found {other:?}"),
+                None => raw_value.display_text(),
+            };
+            let disabled = table.get("disabled").map(Value::as_bool).unwrap_or(false);
+            SelectOption {
+                label,
+                value: raw_value.clone(),
+                disabled,
+            }
+        }
+        other => panic!("a select option is a scalar or a table, found {other:?}"),
+    }
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -535,6 +629,7 @@ pub struct Node {
     keyboard_shortcut: Option<String>,
     range: RangeSpec,
     on_change: Option<String>,
+    select: Option<Binding>,
 }
 
 impl Node {
@@ -590,6 +685,7 @@ impl Node {
             keyboard_shortcut: None,
             range: RangeSpec::default(),
             on_change: None,
+            select: None,
         }
     }
 
@@ -731,12 +827,6 @@ impl Node {
     }
 
     pub fn with_validation(mut self, validation: Option<Validation>) -> Self {
-        if validation.is_some() {
-            assert!(
-                self.kind == NodeKind::Text,
-                "only a text node carries a validation rule"
-            );
-        }
         self.validation = validation;
         self
     }
@@ -978,6 +1068,21 @@ impl Node {
 
     pub(crate) fn with_on_change(mut self, on_change: Option<String>) -> Self {
         self.on_change = on_change;
+        self
+    }
+
+    pub(crate) fn with_select(mut self, select: Option<Binding>) -> Self {
+        if let Some(binding) = &select {
+            assert!(
+                self.role == Some(Role::Select),
+                "select options require the select role"
+            );
+            assert!(
+                matches!(binding, Binding::Path(_) | Binding::Literal(Value::List(_))),
+                "select options bind a data path or a literal option list"
+            );
+        }
+        self.select = select;
         self
     }
 
@@ -1225,6 +1330,10 @@ impl Node {
         self.range.value.as_ref()
     }
 
+    pub fn select_options(&self) -> Option<&Binding> {
+        self.select.as_ref()
+    }
+
     pub fn on_change(&self) -> Option<&str> {
         self.on_change.as_deref()
     }
@@ -1376,7 +1485,7 @@ impl Node {
                 style,
             });
         }
-        let text = (!self.text.is_empty()).then_some(text);
+        let mut text = (!self.text.is_empty()).then_some(text);
         let role = self.role();
         assert!(
             !role.is_password() || document.is_none(),
@@ -1405,6 +1514,19 @@ impl Node {
             Some(binding) => Some(binding.resolve_scoped(store, scope).as_bool()),
             None => role.is_toggle().then_some(false),
         };
+        let select = self
+            .select
+            .as_ref()
+            .map(|options| self.resolve_select(options, store, scope));
+        if let Some(resolved) = &select {
+            let shown = if resolved.display().is_empty() {
+                placeholder.clone().unwrap_or_default()
+            } else {
+                resolved.display().to_string()
+            };
+            text = Some(shown);
+            spans.clear();
+        }
         let selected = self
             .selected
             .as_ref()
@@ -1419,10 +1541,22 @@ impl Node {
                 .unwrap_or_else(|| panic!("sort direction {text:?} names a sorted state"))
         });
         let read_only = self.read_only.resolve_scoped(store, scope).as_bool();
-        let validation_error = self.validate(text.as_deref().unwrap_or(""));
+        let validation_error = if let Some(resolved) = &select {
+            self.validate(resolved.display())
+        } else if role.is_toggle() {
+            self.validate_checked(checked.unwrap_or(false))
+        } else {
+            self.validate(text.as_deref().unwrap_or(""))
+        };
         flags.disabled = disabled;
         flags.invalid = validation_error.is_some();
         let mut style = self.resolve_style_with(store, scope, flags, active_variants);
+        if role.is_select()
+            || (role.is_text_input() && role != Role::MultilineTextInput && document.is_none())
+        {
+            style.text.wrap = crate::style::TextWrap::None;
+            style.overflow = crate::style::Overflow::Hidden;
+        }
         if self.popover.is_some() {
             style.position = Position::Fixed;
             if style.z_index.is_none() {
@@ -1457,8 +1591,73 @@ impl Node {
             level: None,
             position_in_set: None,
             size_of_set: None,
+            select,
             style,
         }
+    }
+
+    fn resolve_select(
+        &self,
+        options: &Binding,
+        store: &Store,
+        scope: Option<&Scope>,
+    ) -> ResolvedSelect {
+        let resolved = options.resolve_scoped(store, scope);
+        let Value::List(items) = resolved.as_ref() else {
+            panic!("select options resolve to a list, found {resolved:?}");
+        };
+        let options: Vec<SelectOption> = items.iter().map(parse_select_option).collect();
+        for (index, option) in options.iter().enumerate() {
+            for other in &options[index + 1..] {
+                assert!(
+                    other.value != option.value,
+                    "select option values are unique, found {:?} twice",
+                    option.value
+                );
+            }
+        }
+        let value = match &self.range.value {
+            Some(binding) => binding.resolve_scoped(store, scope).into_owned(),
+            None => Value::Null,
+        };
+        let mut selected = Vec::new();
+        if self.multiselectable {
+            let values: &[Value] = match &value {
+                Value::Null => &[],
+                Value::List(values) => values.as_slice(),
+                other => panic!("a multiselectable select binds a list value, found {other:?}"),
+            };
+            for item in values {
+                let index = options
+                    .iter()
+                    .position(|option| option.value == *item)
+                    .unwrap_or_else(|| panic!("select value {item:?} names a listed option"));
+                selected.push(index);
+            }
+            selected.sort_unstable();
+            selected.dedup();
+        } else if !matches!(value, Value::Null)
+            && let Some(index) = options.iter().position(|option| option.value == value)
+        {
+            selected.push(index);
+        }
+        let display = selected
+            .iter()
+            .map(|index| options[*index].label.as_str())
+            .collect::<Vec<_>>()
+            .join(", ");
+        ResolvedSelect {
+            options,
+            value,
+            selected,
+            display,
+        }
+    }
+
+    fn validate_checked(&self, checked: bool) -> Option<String> {
+        self.validation
+            .as_ref()
+            .and_then(|validation| validation.validate_checked(checked))
     }
 
     fn resolve_numeric(&self, role: Role, store: &Store, scope: Option<&Scope>) -> NumericValue {
@@ -1498,6 +1697,9 @@ impl Node {
         }
         for binding in self.range.bindings() {
             paths.extend(binding.dependencies_scoped(scope));
+        }
+        if let Some(select) = &self.select {
+            paths.extend(select.dependencies_scoped(scope));
         }
         if let Some(sort) = &self.sort {
             paths.extend(sort.dependencies_scoped(scope));

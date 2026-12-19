@@ -157,7 +157,14 @@ impl Ui {
         id: NodeId,
         modifiers: Modifiers,
     ) -> UiEvent {
+        if self.select_overlay_contains(id) {
+            return UiEvent::Click(id);
+        }
         let role = self.document.node(id).role();
+        if role.is_select() {
+            self.open_select_with(resources, id);
+            return UiEvent::Click(id);
+        }
         if role.is_header() {
             if let Some(event) = self.table_header_sort_with(resources, id) {
                 return event;
@@ -229,6 +236,11 @@ impl Ui {
         if self.menu_overlay.is_some() {
             return self.menu_key_with(resources, input);
         }
+        if self.select_overlay.is_some()
+            && let Some(event) = self.select_overlay_key_with(resources, &input)
+        {
+            return event;
+        }
         if input.state == KeyState::Pressed && self.menu_bar_mnemonic_with(resources, &input) {
             return None;
         }
@@ -244,6 +256,9 @@ impl Ui {
                 }
                 KeyState::Released => return None,
             }
+        }
+        if let Some(event) = self.select_key_with(resources, &input) {
+            return event;
         }
         if input.state == KeyState::Released {
             let active = self.key_pressed.take()?;

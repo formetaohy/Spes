@@ -88,11 +88,28 @@ impl Ui {
             .or_else(|| self.rich_editors.get(&id).map(|editor| editor.scroll_y()))
     }
 
+    pub fn editor_horizontal_scroll(&self, id: NodeId) -> Option<f32> {
+        if !self.document.contains(id) {
+            return None;
+        }
+        self.editors
+            .get(&id)
+            .map(|editor| editor.scroll_x())
+            .or_else(|| self.rich_editors.get(&id).map(|_| 0.0))
+    }
+
     pub(crate) fn editor_scroll_y(&self, id: NodeId) -> f32 {
         self.editors
             .get(&id)
             .map(|editor| editor.scroll_y())
             .or_else(|| self.rich_editors.get(&id).map(|editor| editor.scroll_y()))
+            .unwrap_or(0.0)
+    }
+
+    pub(crate) fn editor_scroll_x(&self, id: NodeId) -> f32 {
+        self.editors
+            .get(&id)
+            .map(spes_text::TextEditor::scroll_x)
             .unwrap_or(0.0)
     }
 
@@ -136,19 +153,19 @@ impl Ui {
             .get(&id)
             .and_then(|node| node.text.clone())
             .unwrap_or_default();
-        let (content_height, caret) = if let Some(editor) = self.rich_editors.get_mut(&id) {
+        let (content_size, caret) = if let Some(editor) = self.rich_editors.get_mut(&id) {
             let layout = super::rich::rich_layout(resources, editor.document(), &style, width);
             let caret = editor.caret_rect(&mut resources.text, &layout);
-            (layout.size.height, caret)
+            (layout.size, caret)
         } else {
             let Some(editor) = self.editors.get_mut(&id) else {
                 return false;
             };
             let format = text_format(&style.text);
             let layout = editor.layout(&mut resources.text, &expected, &format, Some(width));
-            (layout.size.height, layout.caret)
+            (layout.size, layout.caret)
         };
-        let max_scroll = (content_height - viewport_height).max(0.0);
+        let max_scroll = (content_size.height - viewport_height).max(0.0);
         self.editor_scroll_limits.insert(id, max_scroll);
         let current = self.editor_scroll_y(id);
         let mut scroll = current.min(max_scroll);
@@ -165,15 +182,42 @@ impl Ui {
             }
             scroll = scroll.clamp(0.0, max_scroll);
         }
-        if scroll == current {
-            return false;
+        let max_scroll_x = if !self.is_multiline_node(id) {
+            (content_size.width - width).max(0.0)
+        } else {
+            0.0
+        };
+        let current_x = self.editor_scroll_x(id);
+        let mut scroll_x = current_x.min(max_scroll_x);
+        if reveal_caret
+            && max_scroll_x > 0.0
+            && let Some(caret) = caret
+        {
+            let caret_left = caret.origin.x;
+            let caret_right = caret.right();
+            if caret_left < scroll_x {
+                scroll_x = caret_left;
+            } else if caret_right > scroll_x + width {
+                scroll_x = caret_right - width;
+            }
+            scroll_x = scroll_x.clamp(0.0, max_scroll_x);
         }
-        if let Some(editor) = self.editors.get_mut(&id) {
-            editor.set_scroll_y(scroll);
-        } else if let Some(editor) = self.rich_editors.get_mut(&id) {
-            editor.set_scroll_y(scroll);
+        let mut changed = false;
+        if scroll != current {
+            if let Some(editor) = self.editors.get_mut(&id) {
+                editor.set_scroll_y(scroll);
+            } else if let Some(editor) = self.rich_editors.get_mut(&id) {
+                editor.set_scroll_y(scroll);
+            }
+            changed = true;
         }
-        true
+        if scroll_x != current_x
+            && let Some(editor) = self.editors.get_mut(&id)
+        {
+            editor.set_scroll_x(scroll_x);
+            changed = true;
+        }
+        changed
     }
 
     pub(crate) fn sync_focused_editor_scroll(
@@ -197,8 +241,9 @@ impl Ui {
     ) -> Option<(Point, f32)> {
         let (origin, width, height) = self.text_input_viewport(id)?;
         let scroll = self.editor_scroll_y(id);
+        let scroll_x = self.editor_scroll_x(id);
         let y = (local.y - origin.y).clamp(0.0, height) + scroll;
-        Some((Point::new(local.x - origin.x, y), width))
+        Some((Point::new(local.x - origin.x + scroll_x, y), width))
     }
 
     pub(crate) fn scroll_editor_with(
@@ -293,6 +338,7 @@ impl Ui {
         let (origin, width, _) = self.text_input_viewport(id)?;
         let style = self.resolved.get(&id)?.style.clone();
         let scroll = self.editor_scroll_y(id);
+        let scroll_x = self.editor_scroll_x(id);
         let (start, end) = if self.is_rich_node(id) {
             let layout = {
                 let editor = self.rich_editors.get(&id)?;
@@ -310,7 +356,7 @@ impl Ui {
             let editor = self.editors.get_mut(&id)?;
             editor.selection_bounds(&mut resources.text, &expected, &format, width)?
         };
-        let offset = Point::new(origin.x, origin.y - scroll);
+        let offset = Point::new(origin.x - scroll_x, origin.y - scroll);
         let start = Rect::new(
             offset.x + start.origin.x,
             offset.y + start.origin.y,
@@ -777,7 +823,10 @@ impl Ui {
 
 #[cfg(test)]
 mod tests {
-    use crate::{Key, KeyInput, KeyState, PointerEvent, PointerPhase, SemanticAction, Ui, UiEvent};
+    use crate::{
+        Key, KeyInput, KeyState, NamedKey, PointerEvent, PointerPhase, SemanticAction, SemanticId,
+        Ui, UiEvent,
+    };
     use spes_document::NodeId;
     use spes_geometry::{Point, Size};
 
@@ -1128,5 +1177,88 @@ color = "#ffffff"
                 .iter()
                 .any(|event| matches!(event, UiEvent::PasteRequested))
         );
+    }
+
+    #[test]
+    fn single_line_input_scrolls_horizontally_to_keep_caret_visible() {
+        let source = r##"
+            [data]
+            text = "abcdefghijklmnopqrstuvwxyz0123456789 again and again and again"
+
+            [ui]
+            width = 200
+            height = 100
+
+            [[ui.children]]
+            name = "field"
+            role = "text_input"
+            text = "{text}"
+            focusable = true
+            font_size = 16
+            width = 80
+            height = 30
+            position = "absolute"
+            left = 10
+            top = 10
+        "##;
+        let mut ui = Ui::from_toml(source, Size::new(200.0, 100.0));
+        let field = ui.document().find("field").unwrap();
+        ui.set_focus(Some(field));
+        ui.key(KeyInput::new(Key::Named(NamedKey::End), KeyState::Pressed));
+        let scroll = ui.editor_horizontal_scroll(field).unwrap();
+        assert!(scroll > 0.0, "horizontal scroll {scroll}");
+        let rect = *ui.rect(field).unwrap();
+        let caret = ui.ime_cursor_area().unwrap();
+        assert!(
+            caret.origin.x >= rect.origin.x && caret.right() <= rect.right() + 1.0,
+            "caret {caret:?} inside input {rect:?}"
+        );
+        ui.key(KeyInput::new(Key::Named(NamedKey::Home), KeyState::Pressed));
+        assert_eq!(ui.editor_horizontal_scroll(field).unwrap(), 0.0);
+    }
+
+    #[test]
+    fn placeholder_renders_for_empty_inputs_and_masked_fields() {
+        let with_placeholder = r##"
+            [data]
+            text = ""
+
+            [ui]
+            width = 160
+            height = 60
+            background = "#000000"
+
+            [[ui.children]]
+            name = "field"
+            role = "password_input"
+            text = "{text}"
+            placeholder = "Password"
+            focusable = true
+            font_size = 16
+            width = 120
+            height = 30
+            position = "absolute"
+            left = 10
+            top = 10
+        "##;
+        let empty = with_placeholder.replace("placeholder = \"Password\"", "");
+        let ui = Ui::from_toml(with_placeholder, Size::new(160.0, 60.0));
+        let blank = Ui::from_toml(&empty, Size::new(160.0, 60.0));
+        assert!(
+            ui.scene().instances().len() > blank.scene().instances().len(),
+            "placeholder glyphs are painted"
+        );
+        let field = ui.document().find("field").unwrap();
+        assert_eq!(
+            ui.resolved(field).unwrap().placeholder.as_deref(),
+            Some("Password")
+        );
+        let semantic = ui
+            .semantics()
+            .nodes
+            .into_iter()
+            .find(|node| node.id == SemanticId::Node(field))
+            .unwrap();
+        assert_eq!(semantic.value.as_deref(), Some(""));
     }
 }

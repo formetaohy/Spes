@@ -29,8 +29,8 @@ pub use menu::{
     menu_label_segments, menu_mnemonic,
 };
 pub use node::{
-    Binding, Node, NodeId, NodeKind, ResolvedNode, ResolvedSpan, SemanticMode, TableColumn,
-    TableSpec, TextSpan, TreeSpec,
+    Binding, Node, NodeId, NodeKind, ResolvedNode, ResolvedSelect, ResolvedSpan, SelectOption,
+    SemanticMode, TableColumn, TableSpec, TextSpan, TreeSpec,
 };
 pub use parse::{
     DocumentFile, parse_document, text_style_patch_from_properties, text_style_patch_to_properties,
@@ -47,8 +47,8 @@ pub use style::{
     BoxShadow, CursorStyle, Dimension, Direction, Display, Easing, FilterMatrix, FlexWrap,
     FontFeature, FontStretch, FontStyle, FontVariation, Gradient, GradientDirection, GradientKind,
     GradientStop, GridAutoFlow, GridAxisPlacement, GridPlacement, GridTrack, GridTrackBreadth,
-    ImageBackground, ImageFit, Insets, Justify, LiveRegion, Overflow, Position, Role,
-    ScrollSnapAlign, ScrollSnapAxis, ScrollSnapStrictness, ScrollSnapType, SnapAlign,
+    ImageBackground, ImageFit, Insets, Justify, LiveRegion, Overflow, OverscrollBehavior, Position,
+    Role, ScrollSnapAlign, ScrollSnapAxis, ScrollSnapStrictness, ScrollSnapType, SnapAlign,
     SortDirection, Spring, StateFlags, StateStyles, Style, StyleBinding, StyleLayer, StylePatch,
     TextAlign, TextDecoration, TextDirection, TextOverflow, TextStyle, TextStylePatch, TextWrap,
     Transition, UnderlineStyle, VisualStyle, VisualStylePatch,

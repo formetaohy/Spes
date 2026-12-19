@@ -11,6 +11,7 @@ mod resources;
 mod rich;
 mod routing;
 mod scroll;
+mod select;
 mod selection;
 mod semantics;
 mod tables;
@@ -130,6 +131,7 @@ pub struct Ui {
     drag_target: Option<NodeId>,
     diagnostic_markers: bool,
     menu_overlay: Option<menu::MenuOverlay>,
+    select_overlay: Option<select::SelectOverlay>,
     client_menu_bar_enabled: bool,
     menu_bar: Option<menu::ClientMenuBar>,
     menu_scroll_restore: Vec<(NodeId, Point)>,
@@ -230,6 +232,7 @@ impl Ui {
             drag_target: None,
             diagnostic_markers: false,
             menu_overlay: None,
+            select_overlay: None,
             client_menu_bar_enabled: false,
             menu_bar: None,
             menu_scroll_restore: Vec::new(),
@@ -412,6 +415,7 @@ impl Ui {
         self.events.clear();
         self.ime_preedit = None;
         self.menu_overlay = None;
+        self.select_overlay = None;
         self.menu_bar = None;
         self.menu_scroll_restore.clear();
         self.popover_focus.clear();
@@ -811,6 +815,11 @@ impl Ui {
                         .refresh_transforms(&self.document, &self.resolved);
                     scene_changed = true;
                 }
+                if self.sync_select_layout() {
+                    self.layout
+                        .refresh_transforms(&self.document, &self.resolved);
+                    scene_changed = true;
+                }
                 return scene_changed;
             }
         }
@@ -825,6 +834,7 @@ impl Ui {
         resources.poll_images();
         self.sync_client_menu_bar();
         self.sync_menu_overlay_with(resources);
+        self.sync_select_overlay_with();
         self.sync_tooltip_with(resources);
         let changes = self.document.take_changes();
         let dirty_paths = self.store.take_dirty();
@@ -951,6 +961,7 @@ impl Ui {
             }) else {
                 continue;
             };
+            let single_line = self.document.node(id).role() != Role::MultilineTextInput;
             match self.editors.entry(id) {
                 std::collections::hash_map::Entry::Vacant(entry) => {
                     let mut editor = if rich.is_empty() {
@@ -959,6 +970,7 @@ impl Ui {
                         TextEditor::new_rich(&mut resources.text, &rich, &format, None)
                     };
                     editor.set_masked(masked);
+                    editor.set_single_line(single_line);
                     entry.insert(editor);
                 }
                 std::collections::hash_map::Entry::Occupied(_) => {
@@ -990,6 +1002,7 @@ impl Ui {
                 scroll_updated = true;
             }
         }
+        scroll_updated |= self.apply_select_pending_scroll();
         scroll_updated
     }
 
@@ -1003,6 +1016,7 @@ impl Ui {
         external: bool,
     ) {
         let masked = self.document.node(id).role().is_password();
+        let single_line = self.document.node(id).role() != Role::MultilineTextInput;
         let Some(editor) = self.editors.get_mut(&id) else {
             let mut editor = if rich.is_empty() {
                 TextEditor::new(&mut resources.text, text, format, None)
@@ -1010,10 +1024,12 @@ impl Ui {
                 TextEditor::new_rich(&mut resources.text, rich, format, None)
             };
             editor.set_masked(masked);
+            editor.set_single_line(single_line);
             self.editors.insert(id, editor);
             return;
         };
         editor.set_masked(masked);
+        editor.set_single_line(single_line);
         if external {
             if editor.cancel_preedit() {
                 self.ime_preedit = None;
@@ -2008,16 +2024,13 @@ impl Ui {
     }
 
     fn in_pointer_scope(&self, id: NodeId) -> bool {
-        self.modal_scope().is_none_or(|modal| {
-            self.is_within(modal, id) || (self.menu_overlay.is_some() && self.overlay_contains(id))
-        })
+        self.modal_scope()
+            .is_none_or(|modal| self.is_within(modal, id) || self.overlay_contains(id))
     }
 
     fn is_modal_background(&self, id: NodeId) -> bool {
         self.modal_scope().is_some_and(|modal| {
-            !self.is_within(modal, id)
-                && !self.is_within(id, modal)
-                && !(self.menu_overlay.is_some() && self.overlay_contains(id))
+            !self.is_within(modal, id) && !self.is_within(id, modal) && !self.overlay_contains(id)
         })
     }
 
@@ -2035,6 +2048,8 @@ impl Ui {
             || role.is_selectable()
             || role.is_toggle()
             || role.is_header()
+            || role.is_select()
+            || role == spes_document::Role::Option
             || (role == spes_document::Role::TreeItem && resolved.expanded.is_some())
     }
 
@@ -2052,6 +2067,7 @@ impl Ui {
             if !resolved.style.pointer
                 && !self.is_editable(id)
                 && !self.document.node(id).role().is_toggle()
+                && !self.document.node(id).role().is_select()
             {
                 continue;
             }
@@ -2330,6 +2346,9 @@ impl Ui {
                 }
             }
             ui.touch_selection_hold = None;
+            if ui.select_overlay.is_some() {
+                ui.close_select_with(resources);
+            }
         });
     }
 
@@ -3232,6 +3251,9 @@ impl Ui {
             if !self.in_pointer_scope(id) {
                 continue;
             }
+            if self.overlay_root().is_some() && !self.overlay_contains(id) {
+                continue;
+            }
             let Some(resolved) = self.resolved.get(&id) else {
                 continue;
             };
@@ -3656,11 +3678,13 @@ impl Ui {
                     )
                 };
                 let scroll = ui.editors.get(&id)?.scroll_y();
+                let scroll_x = ui.editors.get(&id)?.scroll_x();
                 let mut caret = ui
                     .editors
                     .get_mut(&id)?
                     .layout(&mut resources.text, &expected, &format, Some(width))
                     .caret?;
+                caret.origin.x -= scroll_x;
                 caret.origin.y -= scroll;
                 caret
             };
@@ -3690,6 +3714,14 @@ impl Ui {
                 editors: &self.editors,
                 rich_editors: &self.rich_editors,
                 overlay: self.overlay_root(),
+                select: self
+                    .select_overlay
+                    .as_ref()
+                    .map(|overlay| semantics::SelectSemantics {
+                        select: overlay.select,
+                        panel: overlay.panel,
+                        active: overlay.active_option(),
+                    }),
             },
             &mut resources.text,
         )
@@ -3794,8 +3826,12 @@ impl Ui {
         }
         match action {
             SemanticAction::Click => {
-                if !ui.is_actionable_node(id) {
+                if !ui.is_actionable_node(id) && !ui.select_overlay_contains(id) {
                     return None;
+                }
+                if ui.select_overlay_contains(id) {
+                    ui.select_option_click_with(resources, id);
+                    return Some(UiEvent::Click(id));
                 }
                 if ui.menu_click_with(resources, id) {
                     return Some(UiEvent::Click(id));
@@ -3806,12 +3842,24 @@ impl Ui {
                 Some(ui.trigger_click_with(resources, id, crate::input::Modifiers::default()))
             }
             SemanticAction::Expand => {
+                if role.is_select() {
+                    return ui
+                        .open_select_with(resources, id)
+                        .then_some(UiEvent::Click(id));
+                }
                 if ui.menu_expand_with(resources, id) {
                     return Some(UiEvent::Click(id));
                 }
                 ui.expand_item_with(resources, id, true)
             }
             SemanticAction::Collapse => {
+                if role.is_select() {
+                    let open = ui.select_overlay.is_some();
+                    if open {
+                        ui.close_select_with(resources);
+                    }
+                    return open.then_some(UiEvent::Click(id));
+                }
                 if ui.menu_collapse_with(resources, id) {
                     return Some(UiEvent::Click(id));
                 }

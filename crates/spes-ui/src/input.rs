@@ -86,6 +86,10 @@ pub enum UiEvent {
         node: NodeId,
         direction: SortDirection,
     },
+    SelectChanged {
+        node: NodeId,
+        value: spes_data::Value,
+    },
     ExpandChanged {
         node: NodeId,
         expanded: bool,

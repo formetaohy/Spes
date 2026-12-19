@@ -71,6 +71,21 @@ impl Validation {
         self.required
     }
 
+    pub fn text_rules(&self) -> bool {
+        self.min_length.is_some() || self.max_length.is_some() || self.regex.is_some()
+    }
+
+    pub fn validate_checked(&self, checked: bool) -> Option<String> {
+        if self.required && !checked {
+            return Some(
+                self.message
+                    .clone()
+                    .unwrap_or_else(|| "selection is required".to_string()),
+            );
+        }
+        None
+    }
+
     pub fn validate(&self, text: &str) -> Option<String> {
         let fail = |detail: &str| Some(self.message.clone().unwrap_or_else(|| detail.to_string()));
         if self.required && text.is_empty() {

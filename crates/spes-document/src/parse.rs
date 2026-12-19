@@ -17,11 +17,11 @@ use crate::style::{
     BoxShadow, CursorStyle, Dimension, Direction, Display, Easing, FilterMatrix, FlexWrap,
     FontFeature, FontStretch, FontStyle, FontVariation, Gradient, GradientDirection, GradientKind,
     GradientStop, GridAutoFlow, GridAxisPlacement, GridPlacement, GridTrack, GridTrackBreadth,
-    ImageBackground, ImageFit, Justify, LiveRegion, Overflow, Position, Role, STYLE_PROPERTIES,
-    ScrollSnapAlign, ScrollSnapAxis, ScrollSnapStrictness, ScrollSnapType, SnapAlign, Spring,
-    StateStyles, Style, StyleBinding, StyleLayer, StylePatch, TextAlign, TextDecoration,
-    TextDirection, TextOverflow, TextStylePatch, TextWrap, Transition, UnderlineStyle,
-    VisualStylePatch, is_style_property, is_text_style_property,
+    ImageBackground, ImageFit, Justify, LiveRegion, Overflow, OverscrollBehavior, Position, Role,
+    STYLE_PROPERTIES, ScrollSnapAlign, ScrollSnapAxis, ScrollSnapStrictness, ScrollSnapType,
+    SnapAlign, Spring, StateStyles, Style, StyleBinding, StyleLayer, StylePatch, TextAlign,
+    TextDecoration, TextDirection, TextOverflow, TextStylePatch, TextWrap, Transition,
+    UnderlineStyle, VisualStylePatch, is_style_property, is_text_style_property,
 };
 use crate::theme::{ColorScheme, ThemeSet};
 use crate::validation::Validation;
@@ -1050,6 +1050,7 @@ const NODE_KEYS: &[&str] = &[
     "selected",
     "expanded",
     "value",
+    "options",
     "min",
     "max",
     "step",
@@ -1120,6 +1121,7 @@ const NODE_KEYS: &[&str] = &[
     "scroll_snap_align",
     "scroll_padding",
     "scroll_margin",
+    "overscroll_behavior",
     "background",
     "box_shadow",
     "radius",
@@ -1216,15 +1218,34 @@ fn parse_node(table: &Table, scope: Option<&Scope>, name: Option<String>) -> Nod
             "unknown node property {key:?}"
         );
     }
-    let kind = match table.get("kind") {
-        Some(value) => match value.as_str().expect("kind is a string") {
-            "container" | "box" => NodeKind::Container,
-            "text" => NodeKind::Text,
-            other => panic!("unknown node kind {other:?}"),
-        },
-        None if table.contains_key("text") || table.contains_key("spans") => NodeKind::Text,
-        None => NodeKind::Container,
+    let role = table.get("role").map(|value| parse_role(parse_name(value)));
+    let kind = if role == Some(Role::Select) {
+        assert!(
+            !table.contains_key("text") && !table.contains_key("spans"),
+            "a select node derives its text from its options"
+        );
+        NodeKind::Text
+    } else {
+        match table.get("kind") {
+            Some(value) => match value.as_str().expect("kind is a string") {
+                "container" | "box" => NodeKind::Container,
+                "text" => NodeKind::Text,
+                other => panic!("unknown node kind {other:?}"),
+            },
+            None if table.contains_key("text") || table.contains_key("spans") => NodeKind::Text,
+            None => NodeKind::Container,
+        }
     };
+    let select_options = table.get("options").map(|value| match value {
+        Toml::String(_) => Binding::parse_toml(value),
+        Toml::Array(_) => Binding::Literal(Value::from_toml(value.clone())),
+        other => panic!("select options is a data path or an array, found {other:?}"),
+    });
+    assert_eq!(
+        role == Some(Role::Select),
+        select_options.is_some(),
+        "the select role and options property require each other"
+    );
     let node = match kind {
         NodeKind::Container => {
             assert!(
@@ -1234,21 +1255,25 @@ fn parse_node(table: &Table, scope: Option<&Scope>, name: Option<String>) -> Nod
             Node::new_container(name)
         }
         NodeKind::Text => {
-            assert!(
-                !(table.contains_key("text") && table.contains_key("spans")),
-                "a text node declares text or spans, not both"
-            );
-            if let Some(value) = table.get("spans") {
-                let spans = parse_spans(value);
-                let first = spans[0].text.clone();
-                Node::new_text(name, first).with_spans(spans)
+            if role == Some(Role::Select) {
+                Node::new_text(name, Template::literal(""))
             } else {
-                let text = table
-                    .get("text")
-                    .expect("a text node carries text or spans")
-                    .as_str()
-                    .expect("text is a string");
-                Node::new_text(name, Template::parse(text))
+                assert!(
+                    !(table.contains_key("text") && table.contains_key("spans")),
+                    "a text node declares text or spans, not both"
+                );
+                if let Some(value) = table.get("spans") {
+                    let spans = parse_spans(value);
+                    let first = spans[0].text.clone();
+                    Node::new_text(name, first).with_spans(spans)
+                } else {
+                    let text = table
+                        .get("text")
+                        .expect("a text node carries text or spans")
+                        .as_str()
+                        .expect("text is a string");
+                    Node::new_text(name, Template::parse(text))
+                }
             }
         }
     };
@@ -1263,11 +1288,25 @@ fn parse_node(table: &Table, scope: Option<&Scope>, name: Option<String>) -> Nod
     let validation = table
         .get("validate")
         .map(|value| Validation::parse(&Value::from_toml(value.clone())));
+    if let Some(rule) = &validation {
+        let allowed = kind == NodeKind::Text
+            || role
+                .is_some_and(|role| role.is_text_input() || role.is_select() || role.is_toggle());
+        assert!(
+            allowed,
+            "a validation rule targets a text input, select or toggle node"
+        );
+        if role.is_some_and(Role::is_toggle) {
+            assert!(
+                !rule.text_rules(),
+                "a toggle validation only declares required"
+            );
+        }
+    }
     let focusable = table
         .get("focusable")
         .map(|value| value.as_bool().expect("focusable is a bool"))
         .unwrap_or(false);
-    let role = table.get("role").map(|value| parse_role(parse_name(value)));
     let label = table
         .get("label")
         .map(|value| Template::parse(value.as_str().expect("label is a string template")));
@@ -1412,6 +1451,7 @@ fn parse_node(table: &Table, scope: Option<&Scope>, name: Option<String>) -> Nod
         .with_validation(validation)
         .with_focusable(focusable)
         .with_role(role)
+        .with_select(select_options)
         .with_label(label)
         .with_description(description)
         .with_placeholder(placeholder)
@@ -1609,11 +1649,11 @@ fn parse_node_style(table: &Table) -> StyleLayer {
             "name" | "kind" | "text" | "spans" | "visible" | "disabled" | "validate"
             | "focusable" | "role" | "label" | "description" | "placeholder" | "tooltip"
             | "labelled_by" | "described_by" | "controls" | "owns" | "active_descendant"
-            | "error_message" | "checked" | "selected" | "expanded" | "value" | "min" | "max"
-            | "step" | "jump" | "on_change" | "multiselectable" | "sort" | "required"
-            | "read_only" | "live" | "animation" | "states" | "variants" | "transition"
-            | "children" | "for_each" | "item_extent" | "columns" | "item_key" | "table"
-            | "table_header" | "table_row" | "table_cell" | "table_filter" | "tree"
+            | "error_message" | "checked" | "selected" | "expanded" | "value" | "options"
+            | "min" | "max" | "step" | "jump" | "on_change" | "multiselectable" | "sort"
+            | "required" | "read_only" | "live" | "animation" | "states" | "variants"
+            | "transition" | "children" | "for_each" | "item_extent" | "columns" | "item_key"
+            | "table" | "table_header" | "table_row" | "table_cell" | "table_filter" | "tree"
             | "on_click" | "on_drop" | "on_reorder" | "reorderable" | "window_action"
             | "drop_target" | "modal" | "drag_source" | "popover" | "keys" | "menu"
             | "context_menu" => {}
@@ -2048,6 +2088,14 @@ pub(crate) fn apply_style_property(patch: &mut StylePatch, key: &str, value: &Va
             patch.scroll_padding = Some(parse_scroll_edges(value, "scroll_padding"))
         }
         "scroll_margin" => patch.scroll_margin = Some(parse_scroll_edges(value, "scroll_margin")),
+        "overscroll_behavior" => {
+            patch.overscroll_behavior = Some(match parse_name_value(value) {
+                "auto" => OverscrollBehavior::Auto,
+                "contain" => OverscrollBehavior::Contain,
+                "none" => OverscrollBehavior::None,
+                other => panic!("unknown overscroll_behavior {other:?}"),
+            })
+        }
         "background" => patch.background = Some(parse_background(value)),
         "box_shadow" => patch.shadows = Some(parse_box_shadows(value)),
         "radius" => patch.radius = Some(parse_corners(value)),
@@ -2411,6 +2459,9 @@ fn parse_role(name: &str) -> Role {
         "tree" => Role::Tree,
         "tree_item" => Role::TreeItem,
         "combo_box" => Role::ComboBox,
+        "select" => Role::Select,
+        "list_box" => Role::ListBox,
+        "option" => Role::Option,
         "log" => Role::Log,
         "timer" => Role::Timer,
         other => panic!("unknown role {other:?}"),

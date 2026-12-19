@@ -126,6 +126,14 @@ pub enum Overflow {
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum OverscrollBehavior {
+    #[default]
+    Auto,
+    Contain,
+    None,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum ScrollSnapAxis {
     #[default]
     None,
@@ -398,11 +406,18 @@ pub enum Role {
     Tree,
     TreeItem,
     ComboBox,
+    Select,
+    ListBox,
+    Option,
     Log,
     Timer,
 }
 
 impl Role {
+    pub fn is_select(self) -> bool {
+        self == Self::Select
+    }
+
     pub fn is_text_input(self) -> bool {
         matches!(
             self,
@@ -999,6 +1014,7 @@ pub struct Style {
     pub scroll_snap_align: ScrollSnapAlign,
     pub scroll_padding: Edges,
     pub scroll_margin: Edges,
+    pub overscroll_behavior: OverscrollBehavior,
     pub background: Background,
     pub shadows: Vec<BoxShadow>,
     pub radius: Corners,
@@ -1083,6 +1099,7 @@ impl Default for Style {
             scroll_snap_align: ScrollSnapAlign::default(),
             scroll_padding: Edges::ZERO,
             scroll_margin: Edges::ZERO,
+            overscroll_behavior: OverscrollBehavior::Auto,
             background: Background::None,
             shadows: Vec::new(),
             radius: Corners::ZERO,
@@ -1162,6 +1179,7 @@ pub struct StylePatch {
     pub scroll_snap_align: Option<ScrollSnapAlign>,
     pub scroll_padding: Option<Edges>,
     pub scroll_margin: Option<Edges>,
+    pub overscroll_behavior: Option<OverscrollBehavior>,
     pub background: Option<Background>,
     pub shadows: Option<Vec<BoxShadow>>,
     pub radius: Option<Corners>,
@@ -1362,6 +1380,9 @@ impl StylePatch {
         }
         if let Some(value) = self.scroll_margin {
             style.scroll_margin = value;
+        }
+        if let Some(value) = self.overscroll_behavior {
+            style.overscroll_behavior = value;
         }
         if let Some(value) = &self.background {
             style.background = value.clone();
@@ -1576,6 +1597,7 @@ pub const STYLE_PROPERTIES: &[&str] = &[
     "scroll_snap_align",
     "scroll_padding",
     "scroll_margin",
+    "overscroll_behavior",
     "background",
     "box_shadow",
     "radius",

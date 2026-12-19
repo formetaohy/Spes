@@ -215,6 +215,13 @@ pub struct Semantics {
     pub nodes: Vec<SemanticsNode>,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SelectSemantics {
+    pub select: NodeId,
+    pub panel: NodeId,
+    pub active: Option<NodeId>,
+}
+
 struct Builder<'a> {
     document: &'a Document,
     store: &'a Store,
@@ -228,6 +235,7 @@ struct Builder<'a> {
     focused: Option<NodeId>,
     modal: Option<NodeId>,
     overlay: Option<NodeId>,
+    select: Option<SelectSemantics>,
     popup_kinds: HashMap<NodeId, PopupKind>,
     nodes: Vec<SemanticsNode>,
 }
@@ -242,6 +250,7 @@ pub struct SemanticsInput<'a> {
     pub editors: &'a HashMap<NodeId, TextEditor>,
     pub rich_editors: &'a HashMap<NodeId, RichTextEditor>,
     pub overlay: Option<NodeId>,
+    pub select: Option<SelectSemantics>,
 }
 
 fn visible_in_tree(
@@ -294,6 +303,7 @@ pub fn build(input: SemanticsInput<'_>, text: &mut TextEngine) -> Semantics {
         editors,
         rich_editors,
         overlay,
+        select,
     } = input;
     let modal = active_modal(document, resolved);
     let rank = spes_document::paint_order(document, resolved)
@@ -322,6 +332,7 @@ pub fn build(input: SemanticsInput<'_>, text: &mut TextEngine) -> Semantics {
         focused,
         modal,
         overlay,
+        select,
         popup_kinds,
         nodes: Vec::new(),
     };
@@ -330,10 +341,33 @@ pub fn build(input: SemanticsInput<'_>, text: &mut TextEngine) -> Semantics {
         .expect("the root is always part of the semantics tree");
     annotate(&mut builder.nodes);
     resolve_relations(&mut builder.nodes, document);
+    apply_select_semantics(&mut builder.nodes, select);
     Semantics {
         root,
         focus: focused.map(SemanticId::Node),
         nodes: builder.nodes,
+    }
+}
+
+fn apply_select_semantics(nodes: &mut [SemanticsNode], select: Option<SelectSemantics>) {
+    let Some(select) = select else {
+        return;
+    };
+    let panel = SemanticId::Node(select.panel);
+    let active = select.active.map(SemanticId::Node);
+    let present: HashSet<SemanticId> = nodes.iter().map(|node| node.id).collect();
+    for node in nodes.iter_mut() {
+        if node.id != SemanticId::Node(select.select) {
+            continue;
+        }
+        if present.contains(&panel) && !node.controls.contains(&panel) {
+            node.controls.push(panel);
+        }
+        if let Some(active) = active
+            && present.contains(&active)
+        {
+            node.active_descendant = Some(active);
+        }
     }
 }
 
@@ -848,7 +882,12 @@ impl Builder<'_> {
         let editable = role.is_text_input();
         let value_bearing = matches!(
             role,
-            Role::Slider | Role::SpinButton | Role::Progress | Role::Meter | Role::ComboBox
+            Role::Slider
+                | Role::SpinButton
+                | Role::Progress
+                | Role::Meter
+                | Role::ComboBox
+                | Role::Select
         );
         let numeric = value.numeric;
         let value_writable = numeric.is_some()
@@ -909,7 +948,15 @@ impl Builder<'_> {
                 plain_content.clone()
             })
         } else if value_bearing {
-            value.text.clone()
+            if role.is_select() {
+                value
+                    .select
+                    .as_ref()
+                    .map(|select| select.display().to_string())
+                    .filter(|text| !text.is_empty())
+            } else {
+                value.text.clone()
+            }
         } else {
             None
         };
@@ -952,6 +999,8 @@ impl Builder<'_> {
                 || role.is_selectable()
                 || role.is_toggle()
                 || role.is_header()
+                || role.is_select()
+                || role == Role::Option
                 || (role == Role::TreeItem && value.expanded.is_some()));
         let rich_node = rich_document.is_some();
         let node_focusable = node.focusable() || editable;
@@ -1163,7 +1212,11 @@ impl Builder<'_> {
             read_only: value.read_only,
             checked: value.checked,
             selected: value.selected,
-            expanded: value.expanded,
+            expanded: if role.is_select() {
+                Some(self.select.is_some_and(|select| select.select == id))
+            } else {
+                value.expanded
+            },
             numeric,
             value_writable,
             orientation,
@@ -1178,11 +1231,13 @@ impl Builder<'_> {
             column_count,
             sort_direction: value.sort_direction,
             reorder: self.reorder_options(id),
-            has_popup: self
-                .popup_kinds
-                .get(&id)
-                .copied()
-                .or_else(|| node.has_popup().then_some(PopupKind::Menu)),
+            has_popup: self.popup_kinds.get(&id).copied().or_else(|| {
+                if role.is_select() {
+                    Some(PopupKind::Listbox)
+                } else {
+                    node.has_popup().then_some(PopupKind::Menu)
+                }
+            }),
             popup_for: node
                 .popup_for()
                 .or_else(|| {

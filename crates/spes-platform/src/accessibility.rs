@@ -159,6 +159,9 @@ fn role(role: Role) -> AccessRole {
         Role::Tree => AccessRole::Tree,
         Role::TreeItem => AccessRole::TreeItem,
         Role::ComboBox => AccessRole::ComboBox,
+        Role::Select => AccessRole::ComboBox,
+        Role::ListBox => AccessRole::ListBox,
+        Role::Option => AccessRole::ListBoxOption,
         Role::Log => AccessRole::Log,
         Role::Timer => AccessRole::Timer,
     }
@@ -2805,6 +2808,89 @@ mod tests {
                 .nodes
                 .iter()
                 .any(|node| node.id.node() == Some(child))
+        );
+    }
+
+    #[test]
+    fn select_exposes_combobox_listbox_options_and_dispatches_actions() {
+        let mut ui = Ui::from_toml(
+            r##"
+            [data]
+            fruits = [
+                { label = "Apple", value = "apple" },
+                { label = "Banana", value = "banana" }
+            ]
+            choice = "apple"
+
+            [ui]
+            width = 320
+            height = 240
+
+            [[ui.children]]
+            name = "fruit"
+            role = "select"
+            label = "Fruit"
+            options = "{fruits}"
+            value = "{choice}"
+            focusable = true
+            width = 180
+            height = 32
+            "##,
+            Size::new(320.0, 240.0),
+        );
+        let select = ui.document().find("fruit").unwrap();
+        let (update, _) = full_update(&ui);
+        let select_node = find(&update, select);
+        assert_eq!(select_node.role(), AccessRole::ComboBox);
+        assert_eq!(select_node.has_popup(), Some(HasPopup::Listbox));
+        assert_eq!(select_node.is_expanded(), Some(false));
+        assert_eq!(select_node.value(), Some("Apple"));
+        assert!(select_node.supports_action(Action::Expand));
+        let expand = action(Action::Expand, None).unwrap();
+        assert!(ui.semantic_action(select, expand).is_some());
+        let semantics = ui.semantics();
+        let (update, _) = update_tree(None, &semantics, 1.0, true);
+        let select_node = find(&update, select);
+        assert_eq!(select_node.is_expanded(), Some(true));
+        assert!(select_node.supports_action(Action::Collapse));
+        let panel = semantics
+            .nodes
+            .iter()
+            .find(|node| node.role == Role::ListBox)
+            .unwrap();
+        assert_eq!(select_node.popup_for(), None);
+        assert_eq!(
+            find(&update, panel.id).popup_for(),
+            Some(semantic_access_node_id(select.into()))
+        );
+        let active = select_node.active_descendant().unwrap();
+        let option_node = &update.nodes.iter().find(|(id, _)| *id == active).unwrap().1;
+        assert_eq!(option_node.role(), AccessRole::ListBoxOption);
+        assert_eq!(option_node.label(), Some("Apple"));
+        assert_eq!(option_node.is_selected(), Some(true));
+        let banana = semantics
+            .nodes
+            .iter()
+            .find(|node| node.role == Role::Option && node.label.as_deref() == Some("Banana"))
+            .unwrap();
+        let banana_access = find(&update, banana.id);
+        assert_eq!(banana_access.role(), AccessRole::ListBoxOption);
+        assert_eq!(banana_access.is_selected(), Some(false));
+        assert!(banana_access.supports_action(Action::Click));
+        assert!(
+            ui.semantic_action(banana.id, SemanticAction::Click)
+                .is_some()
+        );
+        let semantics = ui.semantics();
+        let (update, _) = update_tree(None, &semantics, 1.0, true);
+        let select_node = find(&update, select);
+        assert_eq!(select_node.value(), Some("Banana"));
+        assert_eq!(select_node.is_expanded(), Some(false));
+        assert_eq!(
+            ui.store()
+                .expect(&spes_data::Path::parse("choice"))
+                .as_text(),
+            "banana"
         );
     }
 }

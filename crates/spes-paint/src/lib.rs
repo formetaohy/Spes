@@ -1141,6 +1141,12 @@ fn build_fragment(input: FragmentBuildInput<'_>) -> NodeFragment {
             let scroll = rich_editor.as_deref().map_or(0.0, RichTextEditor::scroll_y);
             let layout =
                 layout_rich_document(builder.text, display, &base, content_rect.size.width);
+            let placeholder = resolved.placeholder.as_deref().unwrap_or("");
+            let show_placeholder = display.plain_text().is_empty()
+                && !placeholder.is_empty()
+                && rich_editor
+                    .as_deref()
+                    .is_none_or(|editor| !editor.has_preedit());
             let (selection_rects, preedit_rects, caret, revision) =
                 if let Some(editor) = rich_editor {
                     let selection = editor.selection_rects(builder.text, &layout);
@@ -1158,6 +1164,19 @@ fn build_fragment(input: FragmentBuildInput<'_>) -> NodeFragment {
                 glyph_keys: &mut builder.glyph_keys,
                 scale: builder.scale,
             };
+            if show_placeholder {
+                brush.text(TextDraw {
+                    color: resolved
+                        .style
+                        .text
+                        .color
+                        .with_alpha(resolved.style.text.color.a * 0.5),
+                    content: placeholder,
+                    spans: &[],
+                    style,
+                    content_rect,
+                });
+            }
             for entry in &layout.rects {
                 let rect = Rect::new(
                     content_rect.origin.x + entry.rect.origin.x,
@@ -1241,10 +1260,36 @@ fn build_fragment(input: FragmentBuildInput<'_>) -> NodeFragment {
                 expected: resolved.text.as_deref().unwrap_or(""),
                 style,
                 content_rect,
+                placeholder: resolved.placeholder.as_deref(),
             });
         } else if let Some(content) = resolved.text.as_deref() {
+            let role = document.node(node_id).role();
+            let select_placeholder = role.is_select()
+                && resolved
+                    .select
+                    .as_ref()
+                    .is_some_and(|select| select.display().is_empty());
+            let placeholder = resolved.placeholder.as_deref().unwrap_or("");
+            let show_placeholder = select_placeholder
+                || (content.is_empty() && role.is_text_input() && !placeholder.is_empty());
+            let content = if show_placeholder {
+                placeholder
+            } else {
+                content
+            };
+            let color = if show_placeholder {
+                resolved
+                    .style
+                    .text
+                    .color
+                    .with_alpha(resolved.style.text.color.a * 0.5)
+            } else {
+                resolved.style.text.color
+            };
             let masked;
-            let (content, spans) = if document.node(node_id).role().is_password() {
+            let (content, spans) = if show_placeholder {
+                (content, &[][..])
+            } else if role.is_password() {
                 masked = spes_text::mask_text(content);
                 (masked.as_str(), &[][..])
             } else {
@@ -1258,7 +1303,7 @@ fn build_fragment(input: FragmentBuildInput<'_>) -> NodeFragment {
                 scale: builder.scale,
             };
             brush.text(TextDraw {
-                color: resolved.style.text.color,
+                color,
                 content,
                 spans,
                 style,
@@ -1676,6 +1721,7 @@ struct EditorDraw<'a> {
     expected: &'a str,
     style: &'a Style,
     content_rect: Rect,
+    placeholder: Option<&'a str>,
 }
 
 impl Brush<'_> {
@@ -1761,6 +1807,7 @@ impl Brush<'_> {
         }
         let format = text_format(&draw.style.text);
         let scroll = draw.editor.scroll_y();
+        let scroll_x = draw.editor.scroll_x();
         let layout = draw.editor.layout(
             self.text,
             draw.expected,
@@ -1770,13 +1817,33 @@ impl Brush<'_> {
         let revision = draw.editor.revision();
         let selection_color = draw.color.with_alpha(draw.color.a * 0.25);
         let origin = Point::new(
-            draw.content_rect.origin.x,
+            draw.content_rect.origin.x - scroll_x,
             draw.content_rect.origin.y - scroll,
         );
+        if draw.editor.content().is_empty()
+            && !draw.editor.has_preedit()
+            && let Some(placeholder) = draw.placeholder
+            && !placeholder.is_empty()
+        {
+            let shaped = self.text.shape_limited(
+                placeholder,
+                &format,
+                Some(draw.content_rect.size.width),
+                draw.style.text.max_lines,
+                text_overflow(draw.style.text.overflow),
+            );
+            let color = draw.color.with_alpha(draw.color.a * 0.5);
+            for glyph in &shaped.glyphs {
+                self.glyph(glyph, color, draw.content_rect.origin);
+            }
+            for decoration in &shaped.decorations {
+                self.decoration(decoration, color, draw.content_rect.origin);
+            }
+        }
         for highlight in &layout.selection {
             self.solid_rect(
                 Rect::new(
-                    draw.content_rect.origin.x + highlight.origin.x,
+                    draw.content_rect.origin.x + highlight.origin.x - scroll_x,
                     draw.content_rect.origin.y + highlight.origin.y - scroll,
                     highlight.size.width,
                     highlight.size.height,
@@ -1795,7 +1862,7 @@ impl Brush<'_> {
         for underline in &layout.preedit {
             self.solid_rect(
                 Rect::new(
-                    draw.content_rect.origin.x + underline.origin.x,
+                    draw.content_rect.origin.x + underline.origin.x - scroll_x,
                     draw.content_rect.origin.y + underline.bottom() - 1.0 - scroll,
                     underline.size.width,
                     1.5,
@@ -1807,7 +1874,7 @@ impl Brush<'_> {
         if let Some(caret) = layout.caret {
             self.solid_rect(
                 Rect::new(
-                    draw.content_rect.origin.x + caret.origin.x,
+                    draw.content_rect.origin.x + caret.origin.x - scroll_x,
                     draw.content_rect.origin.y + caret.origin.y - scroll,
                     1.0,
                     caret.size.height,

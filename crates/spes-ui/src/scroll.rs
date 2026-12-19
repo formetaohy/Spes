@@ -232,6 +232,17 @@ fn clamp_axis(offset: f32, limit: f32) -> f32 {
     }
 }
 
+impl ScrollState {
+    pub fn scroll_clamped(&mut self, delta: Point) -> Point {
+        let before = self.offset;
+        let target_x = clamp_axis(self.offset.x + delta.x, self.limit.width);
+        let target_y = clamp_axis(self.offset.y + delta.y, self.limit.height);
+        let applied = Point::new(target_x - before.x, target_y - before.y);
+        self.scroll_by(applied);
+        applied
+    }
+}
+
 fn overscroll(current: f32, delta: f32, limit: f32) -> f32 {
     if limit <= 0.0 {
         return 0.0;

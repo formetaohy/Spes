@@ -96,6 +96,8 @@ pub struct TextEditor {
     focus_affinity: Affinity,
     preedit: Option<Range<usize>>,
     masked: bool,
+    single_line: bool,
+    scroll_x: f32,
     scroll_y: f32,
     revision: u64,
     undo: Vec<EditorSnapshot>,
@@ -126,6 +128,8 @@ impl TextEditor {
             focus_affinity: Affinity::Downstream,
             preedit: None,
             masked: false,
+            single_line: false,
+            scroll_x: 0.0,
             scroll_y: 0.0,
             revision: 1,
             undo: Vec::new(),
@@ -154,6 +158,8 @@ impl TextEditor {
             focus_affinity: Affinity::Downstream,
             preedit: None,
             masked: false,
+            single_line: false,
+            scroll_x: 0.0,
             scroll_y: 0.0,
             revision: 1,
             undo: Vec::new(),
@@ -266,6 +272,38 @@ impl TextEditor {
             return false;
         }
         self.scroll_y = scroll_y;
+        self.touch();
+        true
+    }
+
+    pub fn scroll_x(&self) -> f32 {
+        self.scroll_x
+    }
+
+    pub fn set_scroll_x(&mut self, scroll_x: f32) -> bool {
+        assert!(
+            scroll_x.is_finite() && scroll_x >= 0.0,
+            "the editor horizontal scroll offset is finite and non-negative"
+        );
+        if self.scroll_x == scroll_x {
+            return false;
+        }
+        self.scroll_x = scroll_x;
+        self.touch();
+        true
+    }
+
+    pub fn single_line(&self) -> bool {
+        self.single_line
+    }
+
+    pub fn set_single_line(&mut self, single_line: bool) -> bool {
+        if self.single_line == single_line {
+            return false;
+        }
+        self.single_line = single_line;
+        self.layout_dirty = true;
+        self.touch();
         true
     }
 
@@ -1096,9 +1134,10 @@ impl TextEditor {
             return;
         }
         self.layout_dirty = false;
+        let max_width = if self.single_line { None } else { self.width };
         if self.masked {
             let mask = MaskMap::new(&self.content);
-            let layout = engine.build_layout(&[(&mask.display, &self.format)], self.width);
+            let layout = engine.build_layout(&[(&mask.display, &self.format)], max_width);
             self.layout = Some(layout);
             return;
         }
@@ -1118,7 +1157,7 @@ impl TextEditor {
             .iter()
             .map(|(text, format)| (text.as_str(), format))
             .collect();
-        self.layout = Some(engine.build_layout(&borrowed, self.width));
+        self.layout = Some(engine.build_layout(&borrowed, max_width));
     }
 
     fn set_width(&mut self, width: f32) {
