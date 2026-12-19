@@ -464,6 +464,8 @@ mod tests {
             background: Background::None,
             path: None,
             clip_path: None,
+            mask: None,
+            mask_mode: crate::style::MaskMode::Alpha,
             border_color: crate::style::BorderColors::all(spes_color::Color::BLACK),
             border_style: crate::style::BorderStyles::default(),
             radius: spes_geometry::Corners::ZERO,

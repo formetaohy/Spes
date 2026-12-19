@@ -20,6 +20,28 @@ struct Uniforms {
     backdrop_inverse_translate: vec4<f32>,
     layer_filter: array<vec4<f32>, 3>,
     backdrop_filter: array<vec4<f32>, 3>,
+    mask_params: vec4<u32>,
+    mask_inverse: vec4<f32>,
+    mask_inverse_translate: vec4<f32>,
+    mask_rect: vec4<f32>,
+};
+
+struct GradientInfo {
+    first_stop: u32,
+    stop_count: u32,
+    kind: u32,
+    angle: f32,
+    center: vec2<f32>,
+    radius: f32,
+    pad: u32,
+};
+
+struct GradientStopData {
+    position: f32,
+    pad0: f32,
+    pad1: f32,
+    pad2: f32,
+    color: vec4<f32>,
 };
 
 struct ClipData {
@@ -45,6 +67,8 @@ struct PathEdge {
 @group(0) @binding(4) var<storage, read> clips: array<ClipData>;
 @group(0) @binding(5) var tex_sampler: sampler;
 @group(0) @binding(6) var<storage, read> path_edges: array<PathEdge>;
+@group(0) @binding(7) var<storage, read> gradients: array<GradientInfo>;
+@group(0) @binding(8) var<storage, read> gradient_stops: array<GradientStopData>;
 
 struct VertexOut {
     @builtin(position) position: vec4<f32>,
@@ -393,6 +417,65 @@ fn apply_filter(
     return vec4<f32>(linear * color.a, color.a);
 }
 
+fn gradient_color(index: u32, local: vec2<f32>, shape: vec4<f32>) -> vec4<f32> {
+    let info = gradients[index];
+    let center = shape.xy + shape.zw * info.center;
+    var t = 0.0;
+    if (info.kind == 1u) {
+        let extent = max(min(shape.z, shape.w) * info.radius, 0.0001);
+        t = clamp(length(local - center) / extent, 0.0, 1.0);
+    } else if (info.kind == 2u) {
+        let delta = local - center;
+        let turn = atan2(delta.x, -delta.y) / 6.283185307179586;
+        let start = info.angle / 6.283185307179586;
+        t = fract(turn - start);
+    } else {
+        let direction = vec2<f32>(sin(info.angle), -cos(info.angle));
+        let span = abs(direction.x) * shape.z + abs(direction.y) * shape.w;
+        t = clamp(dot(local - center, direction) / max(span, 0.0001) + 0.5, 0.0, 1.0);
+    }
+    let first = gradient_stops[info.first_stop];
+    if (info.stop_count <= 1u) {
+        return first.color;
+    }
+    var previous = first;
+    var step = 1u;
+    loop {
+        if (step >= info.stop_count) {
+            break;
+        }
+        let current = gradient_stops[info.first_stop + step];
+        if (t <= current.position) {
+            let delta = current.position - previous.position;
+            if (delta <= 0.000001) {
+                return current.color;
+            }
+            let local_t = clamp((t - previous.position) / delta, 0.0, 1.0);
+            return mix(previous.color, current.color, local_t);
+        }
+        previous = current;
+        step = step + 1u;
+    }
+    return previous.color;
+}
+
+fn mask_coverage(logical: vec2<f32>) -> f32 {
+    let index = params.mask_params.x;
+    if (index == 0u) {
+        return 1.0;
+    }
+    let local = apply_inverse(
+        params.mask_inverse,
+        params.mask_inverse_translate,
+        logical,
+    );
+    let sample = gradient_color(index - 1u, local, params.mask_rect);
+    if (params.mask_params.y == 1u) {
+        return sample.a * clamp(lum(sample.rgb), 0.0, 1.0);
+    }
+    return sample.a;
+}
+
 @fragment
 fn fs_main(input: VertexOut) -> @location(0) vec4<f32> {
     let global_physical = params.target_origin + input.uv * params.target_size;
@@ -446,6 +529,7 @@ fn fs_main(input: VertexOut) -> @location(0) vec4<f32> {
             params.layer_filter[2],
         );
     }
-    let source = layer * params.opacity * clip_cov;
+    let mask = mask_coverage(logical);
+    let source = layer * params.opacity * clip_cov * mask;
     return composite(base, source, params.blend_mode);
 }

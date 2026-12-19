@@ -7,11 +7,15 @@ use spes_data::{Template, Value};
 use spes_document::{
     Align, Background, Binding, BoxShadow, Dimension, Direction, Display, ImageBackground,
     ImageFit, Insets, Justify, Node, NodeId, Overflow, Position, ResolvedMenu, ResolvedMenuEntry,
-    ResolvedSubmenu, Role, StateStyles, Style, StyleLayer, StylePatch, TextDecoration, TextStyle,
-    TextWrap, UnderlineStyle, menu_first_char, menu_label_plain, menu_label_segments,
-    menu_mnemonic,
+    ResolvedMenuItem, ResolvedSubmenu, Role, StateStyles, Style, StyleLayer, StylePatch,
+    TextDecoration, TextStyle, TextWrap, UnderlineStyle, menu_first_char, menu_label_plain,
+    menu_label_segments, menu_mnemonic,
 };
 use spes_geometry::{Corners, Edges, Point, Rect, Size};
+use spes_locale::{
+    MESSAGE_EDIT_COPY, MESSAGE_EDIT_CUT, MESSAGE_EDIT_PASTE, MESSAGE_EDIT_REDO,
+    MESSAGE_EDIT_SELECT_ALL, MESSAGE_EDIT_UNDO,
+};
 
 const PANEL_WIDTH: f32 = 240.0;
 const PANEL_PADDING: f32 = 6.0;
@@ -23,6 +27,7 @@ const ICON_SIZE: f32 = 16.0;
 const BAR_HEIGHT: f32 = 28.0;
 const OVERLAY_Z_INDEX: i32 = 100_000;
 const MENU_BAR_Z_INDEX: i32 = 90_000;
+const BUILTIN_EDIT_SOURCE: &str = "\0spes-edit";
 
 struct MenuRow {
     node: NodeId,
@@ -897,6 +902,14 @@ impl Ui {
         let Some(overlay) = self.menu_overlay.as_ref() else {
             return;
         };
+        if overlay.source == BUILTIN_EDIT_SOURCE {
+            let stale_theme = overlay.color_scheme != self.color_scheme
+                || overlay.high_contrast != self.high_contrast;
+            if stale_theme {
+                self.close_menu_with(resources);
+            }
+            return;
+        }
         let Some(resolved) = self.menu_state(&overlay.source) else {
             self.close_menu_with(resources);
             return;
@@ -986,16 +999,132 @@ impl Ui {
                 return false;
             };
             let mut current = Some(hit);
+            let mut editable = None;
             while let Some(id) = current {
                 let node = ui.document.node(id);
                 if let Some(name) = node.context_menu() {
                     let name = name.to_string();
                     return ui.open_menu_owned_with(resources, &name, point, Some(id));
                 }
+                if editable.is_none() && node.role().is_text_input() && ui.is_editable_enabled(id) {
+                    editable = Some(id);
+                }
                 current = node.parent();
             }
-            false
+            let Some(id) = editable else {
+                return false;
+            };
+            if ui.focused != Some(id) {
+                ui.set_focus_with(resources, Some(id));
+            }
+            if !ui.editor_has_selection(id) {
+                ui.editor_click(resources, id, point, 1);
+            }
+            ui.open_editing_menu_with(resources, id, point)
         })
+    }
+
+    fn editing_command_shortcut(key: &str) -> KeyChord {
+        let modifier = if cfg!(target_os = "macos") {
+            "super"
+        } else {
+            "ctrl"
+        };
+        KeyChord::parse(&format!("{modifier}+{key}"))
+    }
+
+    fn editing_menu(&self, id: NodeId) -> ResolvedMenu {
+        let role = self.document.node(id).role();
+        let password = role.is_password();
+        let has_selection = self.editor_has_selection(id);
+        let localizer = self.store.localizer();
+        let item = |message: &str, action: &str, enabled: bool, shortcut: Option<KeyChord>| {
+            ResolvedMenuEntry::Item(ResolvedMenuItem {
+                label: localizer.message(message),
+                icon: None,
+                action: action.to_string(),
+                shortcut,
+                enabled,
+                checked: None,
+            })
+        };
+        ResolvedMenu {
+            items: vec![
+                item(
+                    MESSAGE_EDIT_UNDO,
+                    "undo",
+                    self.can_undo(),
+                    Some(Self::editing_command_shortcut("z")),
+                ),
+                item(
+                    MESSAGE_EDIT_REDO,
+                    "redo",
+                    self.can_redo(),
+                    Some(Self::editing_command_shortcut("y")),
+                ),
+                ResolvedMenuEntry::Separator,
+                item(
+                    MESSAGE_EDIT_CUT,
+                    "cut",
+                    !password && has_selection,
+                    Some(Self::editing_command_shortcut("x")),
+                ),
+                item(
+                    MESSAGE_EDIT_COPY,
+                    "copy",
+                    !password && has_selection,
+                    Some(Self::editing_command_shortcut("c")),
+                ),
+                item(
+                    MESSAGE_EDIT_PASTE,
+                    "paste",
+                    true,
+                    Some(Self::editing_command_shortcut("v")),
+                ),
+                item(
+                    MESSAGE_EDIT_SELECT_ALL,
+                    "select_all",
+                    true,
+                    Some(Self::editing_command_shortcut("a")),
+                ),
+            ],
+        }
+    }
+
+    fn open_editing_menu_with(
+        &mut self,
+        resources: &mut UiResources,
+        id: NodeId,
+        position: Point,
+    ) -> bool {
+        if !self.document.contains(id) || !self.is_editable_enabled(id) {
+            return false;
+        }
+        let resolved = self.editing_menu(id);
+        if self.menu_overlay.is_some() {
+            self.close_menu_with(resources);
+        }
+        let previous_focus = self.focused;
+        let spec = OverlaySpec {
+            source: BUILTIN_EDIT_SOURCE.to_string(),
+            resolved,
+            anchor: MenuAnchor::Fixed {
+                position,
+                owner: Some(id),
+            },
+            paths: vec![Vec::new()],
+            positions: Vec::new(),
+            scrolls: Vec::new(),
+            previous_focus,
+            focus_path: None,
+            hover_path: None,
+            pending: None,
+        };
+        if !self.install_overlay_with(spec) {
+            return false;
+        }
+        self.update_with(resources);
+        true
     }
 
     pub fn close_menu(&mut self) {
@@ -1502,16 +1631,38 @@ impl Ui {
         if !self.document.contains(id) {
             return false;
         }
-        let Some(name) = self.document.node(id).context_menu().map(str::to_string) else {
+        if let Some(name) = self.document.node(id).context_menu().map(str::to_string) {
+            let position = self
+                .layout
+                .visual_bounds(id)
+                .map_or(Point::new(MENU_MARGIN, BAR_HEIGHT + MENU_MARGIN), |rect| {
+                    Point::new(rect.origin.x, rect.bottom())
+                });
+            return self.open_menu_owned_with(resources, &name, position, Some(id));
+        }
+        let mut current = Some(id);
+        let mut editable = None;
+        while let Some(candidate) = current {
+            let node = self.document.node(candidate);
+            if node.role().is_text_input() && self.is_editable_enabled(candidate) {
+                editable = Some(candidate);
+                break;
+            }
+            current = node.parent();
+        }
+        let Some(editable) = editable else {
             return false;
         };
         let position = self
             .layout
-            .visual_bounds(id)
+            .visual_bounds(editable)
             .map_or(Point::new(MENU_MARGIN, BAR_HEIGHT + MENU_MARGIN), |rect| {
                 Point::new(rect.origin.x, rect.bottom())
             });
-        self.open_menu_owned_with(resources, &name, position, Some(id))
+        if self.focused != Some(editable) {
+            self.set_focus_with(resources, Some(editable));
+        }
+        self.open_editing_menu_with(resources, editable, position)
     }
 
     fn move_menu_focus(&mut self, resources: &mut UiResources, reverse: bool) {

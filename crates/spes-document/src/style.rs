@@ -212,6 +212,13 @@ pub struct Gradient {
     pub kind: GradientKind,
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum MaskMode {
+    #[default]
+    Alpha,
+    Luminance,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct BoxShadow {
     pub x: f32,
@@ -419,6 +426,10 @@ pub enum Role {
 impl Role {
     pub fn is_select(self) -> bool {
         self == Self::Select
+    }
+
+    pub fn is_link(self) -> bool {
+        self == Self::Link
     }
 
     pub fn is_date_input(self) -> bool {
@@ -1040,6 +1051,8 @@ pub struct Style {
     pub background: Background,
     pub path: Option<PathData>,
     pub clip_path: Option<PathData>,
+    pub mask: Option<Gradient>,
+    pub mask_mode: MaskMode,
     pub shadows: Vec<BoxShadow>,
     pub radius: Corners,
     pub border_color: BorderColors,
@@ -1179,6 +1192,8 @@ impl Default for Style {
             background: Background::None,
             path: None,
             clip_path: None,
+            mask: None,
+            mask_mode: MaskMode::Alpha,
             shadows: Vec::new(),
             radius: Corners::ZERO,
             border_color: BorderColors::all(Color::BLACK),
@@ -1263,6 +1278,8 @@ pub struct StylePatch {
     pub background: Option<Background>,
     pub path: Option<Option<PathData>>,
     pub clip_path: Option<Option<PathData>>,
+    pub mask: Option<Option<Gradient>>,
+    pub mask_mode: Option<MaskMode>,
     pub shadows: Option<Vec<BoxShadow>>,
     pub radius: Option<Corners>,
     pub opacity: Option<f32>,
@@ -1476,6 +1493,12 @@ impl StylePatch {
         }
         if let Some(value) = &self.clip_path {
             style.clip_path = value.clone();
+        }
+        if let Some(value) = &self.mask {
+            style.mask = value.clone();
+        }
+        if let Some(value) = self.mask_mode {
+            style.mask_mode = value;
         }
         if let Some(value) = &self.shadows {
             style.shadows = value.clone();
@@ -1719,6 +1742,8 @@ pub const STYLE_PROPERTIES: &[&str] = &[
     "background",
     "path",
     "clip_path",
+    "mask",
+    "mask_mode",
     "box_shadow",
     "radius",
     "opacity",
@@ -1801,6 +1826,8 @@ pub struct VisualStylePatch {
     pub background: Option<Background>,
     pub path: Option<Option<PathData>>,
     pub clip_path: Option<Option<PathData>>,
+    pub mask: Option<Option<Gradient>>,
+    pub mask_mode: Option<MaskMode>,
     pub border_color: Option<BorderColors>,
     pub border_style: Option<BorderStyles>,
     pub radius: Option<Corners>,
@@ -1826,6 +1853,8 @@ impl VisualStylePatch {
             background: patch.background.clone(),
             path: patch.path.clone(),
             clip_path: patch.clip_path.clone(),
+            mask: patch.mask.clone(),
+            mask_mode: patch.mask_mode,
             border_color: patch.border_color,
             border_style: patch.border_style,
             radius: patch.radius,
@@ -1850,6 +1879,8 @@ impl VisualStylePatch {
         self.background.is_none()
             && self.path.is_none()
             && self.clip_path.is_none()
+            && self.mask.is_none()
+            && self.mask_mode.is_none()
             && self.border_color.is_none()
             && self.border_style.is_none()
             && self.radius.is_none()
@@ -1878,6 +1909,12 @@ impl VisualStylePatch {
         }
         if let Some(value) = &self.clip_path {
             style.clip_path = value.clone();
+        }
+        if let Some(value) = &self.mask {
+            style.mask = value.clone();
+        }
+        if let Some(value) = self.mask_mode {
+            style.mask_mode = value;
         }
         if let Some(value) = self.border_color {
             style.border_color = value;
@@ -1942,6 +1979,12 @@ impl VisualStylePatch {
         if let Some(value) = &other.clip_path {
             self.clip_path = Some(value.clone());
         }
+        if let Some(value) = &other.mask {
+            self.mask = Some(value.clone());
+        }
+        if let Some(value) = other.mask_mode {
+            self.mask_mode = Some(value);
+        }
         if let Some(value) = other.border_color {
             self.border_color = Some(value);
         }
@@ -2000,6 +2043,8 @@ impl VisualStylePatch {
             background: self.background.as_ref().map(|_| style.background.clone()),
             path: self.path.as_ref().map(|_| style.path.clone()),
             clip_path: self.clip_path.as_ref().map(|_| style.clip_path.clone()),
+            mask: self.mask.as_ref().map(|_| style.mask.clone()),
+            mask_mode: self.mask_mode.map(|_| style.mask_mode),
             border_color: self.border_color.map(|_| style.border_color),
             border_style: self.border_style.map(|_| style.border_style),
             radius: self.radius.map(|_| style.radius),
@@ -2026,6 +2071,8 @@ pub struct VisualStyle {
     pub background: Background,
     pub path: Option<PathData>,
     pub clip_path: Option<PathData>,
+    pub mask: Option<Gradient>,
+    pub mask_mode: MaskMode,
     pub border_color: BorderColors,
     pub border_style: BorderStyles,
     pub radius: Corners,
@@ -2051,6 +2098,8 @@ impl VisualStyle {
             background: style.background.clone(),
             path: style.path.clone(),
             clip_path: style.clip_path.clone(),
+            mask: style.mask.clone(),
+            mask_mode: style.mask_mode,
             border_color: style.border_color,
             border_style: style.border_style,
             radius: style.radius,
@@ -2075,6 +2124,8 @@ impl VisualStyle {
         style.background = self.background.clone();
         style.path = self.path.clone();
         style.clip_path = self.clip_path.clone();
+        style.mask = self.mask.clone();
+        style.mask_mode = self.mask_mode;
         style.border_color = self.border_color;
         style.border_style = self.border_style;
         style.radius = self.radius;
@@ -2099,6 +2150,12 @@ impl VisualStyle {
             background: lerp_background(&self.background, &other.background, t),
             path: lerp_path(&self.path, &other.path, t),
             clip_path: lerp_path(&self.clip_path, &other.clip_path, t),
+            mask: lerp_mask(&self.mask, &other.mask, t),
+            mask_mode: if t.clamp(0.0, 1.0) < 0.5 {
+                self.mask_mode
+            } else {
+                other.mask_mode
+            },
             border_color: self
                 .border_color
                 .lerp(other.border_color, t.clamp(0.0, 1.0)),
@@ -2214,30 +2271,7 @@ fn lerp_background(a: &Background, b: &Background, t: f32) -> Background {
         ) => {
             let a = as_gradient(a);
             let b = as_gradient(b);
-            let mut positions: Vec<f32> = a
-                .stops
-                .iter()
-                .chain(b.stops.iter())
-                .map(|stop| stop.position)
-                .collect();
-            positions.sort_by(f32::total_cmp);
-            positions.dedup_by(|left, right| *left == *right);
-            let stops = positions
-                .into_iter()
-                .map(|position| GradientStop {
-                    position,
-                    color: sample_stops(a.stops.as_slice(), position)
-                        .lerp(sample_stops(b.stops.as_slice(), position), color_t),
-                })
-                .collect();
-            Background::Gradient(Gradient {
-                stops,
-                kind: if a.kind == b.kind || color_t < 0.5 {
-                    a.kind
-                } else {
-                    b.kind
-                },
-            })
+            Background::Gradient(lerp_gradient(&a, &b, color_t))
         }
         _ => {
             if color_t < 0.5 {
@@ -2246,6 +2280,53 @@ fn lerp_background(a: &Background, b: &Background, t: f32) -> Background {
                 b.clone()
             }
         }
+    }
+}
+
+fn lerp_mask(from: &Option<Gradient>, to: &Option<Gradient>, t: f32) -> Option<Gradient> {
+    let color_t = t.clamp(0.0, 1.0);
+    match (from, to) {
+        (None, None) => None,
+        (None, Some(gradient)) => Some(fade_gradient(gradient, color_t)),
+        (Some(gradient), None) => Some(fade_gradient(gradient, 1.0 - color_t)),
+        (Some(from), Some(to)) => Some(lerp_gradient(
+            &GradientView {
+                stops: from.stops.clone(),
+                kind: from.kind,
+            },
+            &GradientView {
+                stops: to.stops.clone(),
+                kind: to.kind,
+            },
+            color_t,
+        )),
+    }
+}
+
+fn lerp_gradient(a: &GradientView, b: &GradientView, color_t: f32) -> Gradient {
+    let mut positions: Vec<f32> = a
+        .stops
+        .iter()
+        .chain(b.stops.iter())
+        .map(|stop| stop.position)
+        .collect();
+    positions.sort_by(f32::total_cmp);
+    positions.dedup_by(|left, right| *left == *right);
+    let stops = positions
+        .into_iter()
+        .map(|position| GradientStop {
+            position,
+            color: sample_stops(a.stops.as_slice(), position)
+                .lerp(sample_stops(b.stops.as_slice(), position), color_t),
+        })
+        .collect();
+    Gradient {
+        stops,
+        kind: if a.kind == b.kind || color_t < 0.5 {
+            a.kind
+        } else {
+            b.kind
+        },
     }
 }
 

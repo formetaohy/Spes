@@ -17,10 +17,10 @@ use crate::style::{
     BoxShadow, CursorStyle, Dimension, Direction, Display, Easing, FilterMatrix, FlexWrap,
     FontFeature, FontStretch, FontStyle, FontVariation, Gradient, GradientDirection, GradientKind,
     GradientStop, GridAutoFlow, GridAxisPlacement, GridPlacement, GridTrack, GridTrackBreadth,
-    ImageBackground, ImageFit, Justify, LiveRegion, Overflow, OverscrollBehavior, Position, Role,
-    STYLE_PROPERTIES, ScrollSnapAlign, ScrollSnapAxis, ScrollSnapStrictness, ScrollSnapType,
-    SnapAlign, Spring, StateStyles, Style, StyleBinding, StyleLayer, StylePatch, TextAlign,
-    TextDecoration, TextDirection, TextOverflow, TextStylePatch, TextWrap, Transition,
+    ImageBackground, ImageFit, Justify, LiveRegion, MaskMode, Overflow, OverscrollBehavior,
+    Position, Role, STYLE_PROPERTIES, ScrollSnapAlign, ScrollSnapAxis, ScrollSnapStrictness,
+    ScrollSnapType, SnapAlign, Spring, StateStyles, Style, StyleBinding, StyleLayer, StylePatch,
+    TextAlign, TextDecoration, TextDirection, TextOverflow, TextStylePatch, TextWrap, Transition,
     UnderlineStyle, VisualStylePatch, is_style_property, is_text_style_property,
 };
 use crate::theme::{ColorScheme, ThemeSet};
@@ -1164,6 +1164,7 @@ const NODE_KEYS: &[&str] = &[
     "role",
     "label",
     "description",
+    "href",
     "placeholder",
     "tooltip",
     "labelled_by",
@@ -1270,6 +1271,8 @@ const NODE_KEYS: &[&str] = &[
     "background",
     "path",
     "clip_path",
+    "mask",
+    "mask_mode",
     "box_shadow",
     "radius",
     "opacity",
@@ -1516,6 +1519,16 @@ fn parse_node(table: &Table, scope: Option<&Scope>, name: Option<String>) -> Nod
     let placeholder = table
         .get("placeholder")
         .map(|value| Template::parse(value.as_str().expect("placeholder is a string template")));
+    let href = table
+        .get("href")
+        .map(|value| Template::parse(value.as_str().expect("href is a string template")));
+    if href.is_some() {
+        assert_eq!(
+            role,
+            Some(Role::Link),
+            "an href property requires the link role"
+        );
+    }
     let tooltip = table
         .get("tooltip")
         .map(|value| Template::parse(value.as_str().expect("tooltip is a string template")));
@@ -1676,6 +1689,7 @@ fn parse_node(table: &Table, scope: Option<&Scope>, name: Option<String>) -> Nod
         .with_select(select_options)
         .with_label(label)
         .with_description(description)
+        .with_href(href)
         .with_placeholder(placeholder)
         .with_tooltip(tooltip)
         .with_relations(relations)
@@ -1941,19 +1955,20 @@ fn parse_node_style(table: &Table) -> StyleLayer {
         match key.as_str() {
             "name" | "kind" | "text" | "spans" | "visible" | "disabled" | "validate"
             | "focusable" | "tab_index" | "autofocus" | "access_key" | "keyboard_shortcut"
-            | "role" | "label" | "description" | "placeholder" | "tooltip" | "labelled_by"
-            | "described_by" | "controls" | "owns" | "active_descendant" | "error_message"
-            | "checked" | "selected" | "expanded" | "value" | "week_start" | "options" | "min"
-            | "max" | "step" | "jump" | "on_change" | "on_focus" | "on_blur" | "on_hover"
-            | "on_leave" | "on_scroll" | "on_submit" | "on_pointer_down" | "on_pointer_move"
-            | "on_pointer_up" | "on_pointer_cancel" | "on_pinch" | "on_rotate" | "on_pan"
-            | "on_double_tap" | "on_key_down" | "on_key_up" | "on_animation_end"
-            | "multiselectable" | "sort" | "required" | "read_only" | "live" | "spellcheck"
-            | "animation" | "states" | "variants" | "transition" | "children" | "for_each"
-            | "item_extent" | "columns" | "item_key" | "table" | "table_header" | "table_row"
-            | "table_cell" | "table_filter" | "tree" | "on_click" | "on_drop" | "on_reorder"
-            | "reorderable" | "window_action" | "drop_target" | "modal" | "drag_source"
-            | "popover" | "keys" | "menu" | "context_menu" => {}
+            | "role" | "label" | "description" | "href" | "placeholder" | "tooltip"
+            | "labelled_by" | "described_by" | "controls" | "owns" | "active_descendant"
+            | "error_message" | "checked" | "selected" | "expanded" | "value" | "week_start"
+            | "options" | "min" | "max" | "step" | "jump" | "on_change" | "on_focus"
+            | "on_blur" | "on_hover" | "on_leave" | "on_scroll" | "on_submit"
+            | "on_pointer_down" | "on_pointer_move" | "on_pointer_up" | "on_pointer_cancel"
+            | "on_pinch" | "on_rotate" | "on_pan" | "on_double_tap" | "on_key_down"
+            | "on_key_up" | "on_animation_end" | "multiselectable" | "sort" | "required"
+            | "read_only" | "live" | "spellcheck" | "animation" | "states" | "variants"
+            | "transition" | "children" | "for_each" | "item_extent" | "columns" | "item_key"
+            | "table" | "table_header" | "table_row" | "table_cell" | "table_filter" | "tree"
+            | "on_click" | "on_drop" | "on_reorder" | "reorderable" | "window_action"
+            | "drop_target" | "modal" | "drag_source" | "popover" | "keys" | "menu"
+            | "context_menu" => {}
             _ => parse_style_entry(&mut layer, key, value, is_style_property),
         }
     }
@@ -2422,6 +2437,14 @@ pub(crate) fn apply_style_property(patch: &mut StylePatch, key: &str, value: &Va
         "background" => patch.background = Some(parse_background(value)),
         "path" => patch.path = Some(parse_path(value)),
         "clip_path" => patch.clip_path = Some(parse_path(value)),
+        "mask" => patch.mask = Some(parse_mask(value)),
+        "mask_mode" => {
+            patch.mask_mode = Some(match parse_name_value(value) {
+                "alpha" => MaskMode::Alpha,
+                "luminance" => MaskMode::Luminance,
+                other => panic!("unknown mask mode {other:?}"),
+            })
+        }
         "box_shadow" => patch.shadows = Some(parse_box_shadows(value)),
         "radius" => patch.radius = Some(parse_corners(value)),
         "opacity" => {
@@ -2984,6 +3007,8 @@ fn parse_animation(name: &str, table: &Table, stack: &mut Vec<String>) -> Animat
                         "background"
                             | "path"
                             | "clip_path"
+                            | "mask"
+                            | "mask_mode"
                             | "border_color"
                             | "border_style"
                             | "radius"
@@ -3787,7 +3812,19 @@ fn parse_image_background(table: &BTreeMap<String, Value>) -> Background {
     Background::Image(ImageBackground { source, fit, slice })
 }
 
+fn parse_mask(value: &Value) -> Option<Gradient> {
+    match value {
+        Value::Text(text) if text == "none" => None,
+        Value::Table(table) => Some(parse_gradient(table)),
+        other => panic!("expected a mask gradient or none, found {other:?}"),
+    }
+}
+
 fn parse_gradient_background(table: &BTreeMap<String, Value>) -> Background {
+    Background::Gradient(parse_gradient(table))
+}
+
+fn parse_gradient(table: &BTreeMap<String, Value>) -> Gradient {
     for key in table.keys() {
         assert!(
             matches!(
@@ -3926,7 +3963,7 @@ fn parse_gradient_background(table: &BTreeMap<String, Value>) -> Background {
             ]
         }
     };
-    Background::Gradient(Gradient { stops, kind })
+    Gradient { stops, kind }
 }
 
 fn parse_gradient_center(value: &Value) -> [f32; 2] {

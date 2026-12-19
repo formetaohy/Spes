@@ -15,7 +15,8 @@ use spes_geometry::{Rect, Size};
 use spes_gpu::GpuDevice;
 use spes_image::ImageAtlas;
 use spes_paint::{
-    Backdrop, ClipData, GradientInfo, GradientStopData, Instance, KIND_IMAGE, LayerItem, Scene,
+    Backdrop, ClipData, GradientInfo, GradientStopData, Instance, KIND_IMAGE, LayerItem, MaskLayer,
+    Scene,
 };
 use spes_text::GlyphAtlas;
 use std::collections::{HashMap, VecDeque};
@@ -45,7 +46,7 @@ const INITIAL_GRADIENTS: usize = 32;
 const INITIAL_STOPS: usize = 128;
 const INITIAL_BATCHES: usize = 32;
 const WORKGROUP_SIZE: u32 = 64;
-const UNIFORM_SLOT: usize = 256;
+const UNIFORM_SLOT: usize = 512;
 const INITIAL_COMPOSITE_SLOTS: usize = 16;
 const INITIAL_BLUR_SLOTS: usize = 64;
 const GPU_READBACK_SLOTS: usize = 3;
@@ -110,6 +111,10 @@ struct CompositeUniforms {
     backdrop_inverse_translate: [f32; 4],
     layer_filter: [[f32; 4]; 3],
     backdrop_filter: [[f32; 4]; 3],
+    mask_params: [u32; 4],
+    mask_inverse: [f32; 4],
+    mask_inverse_translate: [f32; 4],
+    mask_rect: [f32; 4],
 }
 
 const _: () = assert!(size_of::<CompositeUniforms>() <= UNIFORM_SLOT);
@@ -745,6 +750,16 @@ impl Renderer {
                 sampler_entry(5),
                 storage_entry(
                     6,
+                    BufferBindingType::Storage { read_only: true },
+                    ShaderStages::FRAGMENT,
+                ),
+                storage_entry(
+                    7,
+                    BufferBindingType::Storage { read_only: true },
+                    ShaderStages::FRAGMENT,
+                ),
+                storage_entry(
+                    8,
                     BufferBindingType::Storage { read_only: true },
                     ShaderStages::FRAGMENT,
                 ),
@@ -2084,6 +2099,7 @@ impl Renderer {
                                 filter,
                                 backdrop,
                                 backdrop_blurred: blurred_backdrop.is_some(),
+                                mask: layer.mask,
                                 target_area: accumulator_area,
                                 layer_area: source_area,
                                 backdrop_area: accumulator_area,
@@ -2253,6 +2269,23 @@ impl Renderer {
         if spec.backdrop_blurred {
             filter_flags |= 4;
         }
+        let (mask_params, mask_inverse, mask_inverse_translate, mask_rect) = match spec.mask {
+            Some(mask) => {
+                let inverse = mask.transform.inverse();
+                (
+                    [
+                        mask.gradient,
+                        u32::from(mask.mode == spes_document::MaskMode::Luminance),
+                        0,
+                        0,
+                    ],
+                    [inverse.m11, inverse.m12, inverse.m21, inverse.m22],
+                    [inverse.tx, inverse.ty, 0.0, 0.0],
+                    mask.rect.as_array(),
+                )
+            }
+            None => ([0, 0, 0, 0], [1.0, 0.0, 0.0, 1.0], [0.0; 4], [0.0; 4]),
+        };
         composite_data.push(CompositeUniforms {
             viewport: [spec.viewport.width, spec.viewport.height],
             scale: spec.scale,
@@ -2283,6 +2316,10 @@ impl Renderer {
                 .map_or(spes_document::FilterMatrix::IDENTITY.rows(), |backdrop| {
                     backdrop.filter.rows()
                 }),
+            mask_params,
+            mask_inverse,
+            mask_inverse_translate,
+            mask_rect,
         });
         let group = device.create_bind_group(&BindGroupDescriptor {
             label: Some("spes.composite.group"),
@@ -2322,6 +2359,14 @@ impl Renderer {
                 BindGroupEntry {
                     binding: 6,
                     resource: self.resources.buffers.paths.as_entire_binding(),
+                },
+                BindGroupEntry {
+                    binding: 7,
+                    resource: self.resources.buffers.gradients.as_entire_binding(),
+                },
+                BindGroupEntry {
+                    binding: 8,
+                    resource: self.resources.buffers.gradient_stops.as_entire_binding(),
                 },
             ],
         });
@@ -2548,6 +2593,7 @@ struct CompositeSpec<'a> {
     filter: spes_document::FilterMatrix,
     backdrop: Option<Backdrop>,
     backdrop_blurred: bool,
+    mask: Option<MaskLayer>,
     target_area: PixelRect,
     layer_area: PixelRect,
     backdrop_area: PixelRect,
@@ -4679,6 +4725,85 @@ mod tests {
             assert!(
                 outside[0] < 40 && outside[1] < 40 && outside[2] < 40,
                 "clip path exterior on {backend:?}: {outside:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn renders_gradient_masks_alpha_and_luminance() {
+        let source = r##"
+            [ui]
+            width = 160
+            height = 100
+            background = "#000000"
+
+            [[ui.children]]
+            name = "alpha"
+            position = "absolute"
+            left = 20
+            top = 10
+            width = 120
+            height = 30
+            background = "#ffffff"
+            mask = { direction = "horizontal", stops = [
+                { position = 0.0, color = "#ffffffff" },
+                { position = 1.0, color = "#ffffff00" },
+            ] }
+
+            [[ui.children]]
+            name = "luminance"
+            position = "absolute"
+            left = 20
+            top = 55
+            width = 120
+            height = 30
+            background = "#ffffff"
+            mask_mode = "luminance"
+            mask = { direction = "horizontal", stops = [
+                { position = 0.0, color = "#ffffffff" },
+                { position = 1.0, color = "#000000ff" },
+            ] }
+            "##;
+        for backend in Backend::ALL {
+            let Some(gpu) = open_backend(backend) else {
+                continue;
+            };
+            let mut ui = Ui::from_toml(source, Size::new(160.0, 100.0));
+            let pixels = render_ui(&mut ui, &gpu, 160, 100);
+            let alpha_left = pixel(&pixels, 160, 24, 25);
+            let alpha_mid = pixel(&pixels, 160, 80, 25);
+            let alpha_right = pixel(&pixels, 160, 137, 25);
+            assert!(
+                alpha_left[0] > 220,
+                "alpha mask left on {backend:?}: {alpha_left:?}"
+            );
+            assert!(
+                alpha_mid[0] > 60 && alpha_mid[0] < 230 && alpha_left[0] > alpha_mid[0] + 40,
+                "alpha mask fade on {backend:?}: {alpha_left:?} {alpha_mid:?}"
+            );
+            assert!(
+                alpha_left[0] > alpha_right[0] + 100,
+                "alpha mask transparent edge on {backend:?}: {alpha_left:?} {alpha_right:?}"
+            );
+            let lum_left = pixel(&pixels, 160, 24, 70);
+            let lum_mid = pixel(&pixels, 160, 80, 70);
+            let lum_right = pixel(&pixels, 160, 137, 70);
+            assert!(
+                lum_left[0] > 220,
+                "luminance mask left on {backend:?}: {lum_left:?}"
+            );
+            assert!(
+                lum_mid[0] > 60 && lum_mid[0] < 230 && lum_left[0] > lum_mid[0] + 40,
+                "luminance mask fade on {backend:?}: {lum_left:?} {lum_mid:?}"
+            );
+            assert!(
+                lum_right[0] < 70,
+                "luminance mask black stop on {backend:?}: {lum_right:?}"
+            );
+            let outside = pixel(&pixels, 160, 5, 25);
+            assert!(
+                outside[0] < 20,
+                "masked layer outside on {backend:?}: {outside:?}"
             );
         }
     }

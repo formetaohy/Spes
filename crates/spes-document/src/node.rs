@@ -79,6 +79,7 @@ pub struct ResolvedNode {
     pub document: Option<RichDocument>,
     pub label: Option<String>,
     pub description: Option<String>,
+    pub href: Option<String>,
     pub placeholder: Option<String>,
     pub tooltip: Option<String>,
     pub checked: Option<bool>,
@@ -816,6 +817,7 @@ pub struct Node {
     text: Vec<TextSpan>,
     label: Option<Template>,
     description: Option<Template>,
+    href: Option<Template>,
     placeholder: Option<Template>,
     tooltip: Option<Template>,
     relations: NodeRelations,
@@ -873,6 +875,7 @@ impl Node {
             text: Vec::new(),
             label: None,
             description: None,
+            href: None,
             placeholder: None,
             tooltip: None,
             relations: NodeRelations::default(),
@@ -961,6 +964,15 @@ impl Node {
     pub fn with_description(mut self, description: Option<Template>) -> Self {
         self.description = description;
         self
+    }
+
+    pub fn with_href(mut self, href: Option<Template>) -> Self {
+        self.href = href;
+        self
+    }
+
+    pub fn href(&self) -> Option<&Template> {
+        self.href.as_ref()
     }
 
     pub fn with_placeholder(mut self, placeholder: Option<Template>) -> Self {
@@ -1505,7 +1517,7 @@ impl Node {
     }
 
     pub fn focusable(&self) -> bool {
-        self.focusable
+        self.focusable || (self.role() == Role::Link && self.href.is_some())
     }
 
     pub fn tab_index(&self) -> Option<i32> {
@@ -1833,6 +1845,10 @@ impl Node {
             .description
             .as_ref()
             .map(|template| template.resolve_scoped(store, scope));
+        let href = self
+            .href
+            .as_ref()
+            .map(|template| template.resolve_scoped(store, scope));
         let placeholder = self
             .placeholder
             .as_ref()
@@ -1986,6 +2002,7 @@ impl Node {
             document,
             label,
             description,
+            href,
             placeholder,
             tooltip,
             checked,
@@ -2225,6 +2242,7 @@ impl Node {
         for template in [
             &self.label,
             &self.description,
+            &self.href,
             &self.placeholder,
             &self.tooltip,
         ]

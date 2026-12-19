@@ -27,6 +27,12 @@ pub const MESSAGE_VALIDATION_DATETIME_AFTER_MAX: &str = "spes-validation-datetim
 pub const MESSAGE_DATE_CHOOSE: &str = "spes-date-choose";
 pub const MESSAGE_DATE_PREVIOUS_MONTH: &str = "spes-date-previous-month";
 pub const MESSAGE_DATE_NEXT_MONTH: &str = "spes-date-next-month";
+pub const MESSAGE_EDIT_UNDO: &str = "spes-edit-undo";
+pub const MESSAGE_EDIT_REDO: &str = "spes-edit-redo";
+pub const MESSAGE_EDIT_CUT: &str = "spes-edit-cut";
+pub const MESSAGE_EDIT_COPY: &str = "spes-edit-copy";
+pub const MESSAGE_EDIT_PASTE: &str = "spes-edit-paste";
+pub const MESSAGE_EDIT_SELECT_ALL: &str = "spes-edit-select-all";
 
 const BUILTIN_MESSAGES: &str = "\
 spes-validation-selection-required = selection is required
@@ -43,6 +49,12 @@ spes-validation-datetime-after-max = datetime is after maximum
 spes-date-choose = Choose date
 spes-date-previous-month = Previous month
 spes-date-next-month = Next month
+spes-edit-undo = Undo
+spes-edit-redo = Redo
+spes-edit-cut = Cut
+spes-edit-copy = Copy
+spes-edit-paste = Paste
+spes-edit-select-all = Select all
 ";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

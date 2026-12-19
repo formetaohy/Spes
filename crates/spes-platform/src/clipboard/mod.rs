@@ -215,6 +215,7 @@ fn ensure_clipboard(clipboard: &mut Option<arboard::Clipboard>) -> &mut arboard:
     })
 }
 
+#[cfg(feature = "automation")]
 pub(crate) fn available() -> bool {
     #[cfg(target_os = "windows")]
     {

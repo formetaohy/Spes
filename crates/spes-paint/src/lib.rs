@@ -2,8 +2,8 @@ use bytemuck::{Pod, Zeroable};
 use spes_color::Color;
 use spes_document::{
     Background, BlendMode, BorderColors, BorderStyle, BorderStyles, BoxShadow, Display, Document,
-    FilterMatrix, Gradient, GradientDirection, GradientKind, ImageBackground, ImageFit, NodeId,
-    NodeKind, Overflow, Position, ResolvedNode, ResolvedSpan, Style, TextOverflow,
+    FilterMatrix, Gradient, GradientDirection, GradientKind, ImageBackground, ImageFit, MaskMode,
+    NodeId, NodeKind, Overflow, Position, ResolvedNode, ResolvedSpan, Style, TextOverflow,
 };
 use spes_geometry::{Corners, Edges, PathData, PathStroke, Point, Rect, Size, Transform};
 use spes_image::{AtlasImage, ImageAtlas, ImageIntrinsic, ImageStore};
@@ -84,6 +84,14 @@ pub struct Backdrop {
     pub bounds: Rect,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct MaskLayer {
+    pub gradient: u32,
+    pub mode: MaskMode,
+    pub rect: Rect,
+    pub transform: Transform,
+}
+
 #[derive(Clone, Debug)]
 pub struct SceneLayer {
     pub clip_index: u32,
@@ -93,6 +101,7 @@ pub struct SceneLayer {
     pub filter: FilterMatrix,
     pub blend: BlendMode,
     pub backdrop: Option<Backdrop>,
+    pub mask: Option<MaskLayer>,
     pub items: Vec<LayerItem>,
     pub content_bounds: Rect,
     pub bounds: Rect,
@@ -718,6 +727,7 @@ impl Assembler<'_> {
             filter: FilterMatrix::IDENTITY,
             blend: BlendMode::Normal,
             backdrop: None,
+            mask: None,
             items: Vec::new(),
             content_bounds: viewport,
             bounds: viewport,
@@ -950,6 +960,18 @@ impl Assembler<'_> {
         let layer_base = if fixed { 0 } else { parent_layer };
         let mut active_layer = layer_base;
         let mut layer_parent = None;
+        let mask_style = self
+            .resolved
+            .get(&id)
+            .map(|resolved| (resolved.style.mask.clone(), resolved.style.mask_mode));
+        let mask = mask_style.and_then(|(gradient, mode)| {
+            gradient.map(|gradient| MaskLayer {
+                gradient: push_gradient(&mut self.scene, &gradient),
+                mode,
+                rect,
+                transform,
+            })
+        });
         if fragment.layered {
             let layer_index = self.scene.layers.len() as u32;
             let props = fragment.layer;
@@ -970,6 +992,7 @@ impl Assembler<'_> {
                 filter: props.filter,
                 blend: props.blend,
                 backdrop,
+                mask,
                 items: Vec::new(),
                 content_bounds: Rect::ZERO,
                 bounds: Rect::ZERO,
@@ -1235,7 +1258,8 @@ fn build_fragment(input: FragmentBuildInput<'_>) -> NodeFragment {
         || backdrop_blur > 0.0
         || !filter.is_identity()
         || !backdrop_filter.is_identity()
-        || blend != BlendMode::Normal;
+        || blend != BlendMode::Normal
+        || style.mask.is_some();
     let clipped = matches!(style.overflow, Overflow::Hidden | Overflow::Scroll) || has_editor;
     let content = rect.inset(style.border_width);
     let viewport_rect = Rect::new(0.0, 0.0, viewport.width, viewport.height);

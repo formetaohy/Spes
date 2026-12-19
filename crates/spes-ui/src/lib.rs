@@ -2381,6 +2381,7 @@ impl Ui {
             || role.is_header()
             || role.is_select()
             || role.is_temporal_input()
+            || role.is_link() && resolved.href.is_some()
             || role == spes_document::Role::Option
             || (role == spes_document::Role::TreeItem && resolved.expanded.is_some())
     }
@@ -2402,6 +2403,7 @@ impl Ui {
                 && !role.is_toggle()
                 && !role.is_select()
                 && !role.is_temporal_input()
+                && !(role.is_link() && resolved.href.is_some())
             {
                 continue;
             }
@@ -2785,6 +2787,9 @@ impl Ui {
                 if ui.is_editable(candidate) {
                     return CursorStyle::Text;
                 }
+                if ui.document.node(candidate).role().is_link() && resolved.href.is_some() {
+                    return CursorStyle::Pointer;
+                }
                 current = ui.document.node(candidate).parent();
             }
             CursorStyle::Default
@@ -2811,6 +2816,26 @@ impl Ui {
         None
     }
 
+    fn editable_target_current(&self, point: Point) -> Option<NodeId> {
+        let hit = self.hit_node_any(point)?;
+        let mut current = Some(hit);
+        while let Some(candidate) = current {
+            let node = self.document.node(candidate);
+            let resolved = self
+                .resolved
+                .get(&candidate)
+                .unwrap_or_else(|| panic!("drop hit node {candidate:?} is resolved"));
+            if !resolved.visible || resolved.style.display == Display::None {
+                return None;
+            }
+            if node.role().is_text_input() && self.is_editable_enabled(candidate) {
+                return Some(candidate);
+            }
+            current = node.parent();
+        }
+        None
+    }
+
     pub fn drag_hover(
         &mut self,
         point: Point,
@@ -2819,8 +2844,20 @@ impl Ui {
     ) -> DropEffect {
         self.with_resources(|ui, resources| {
             ui.update_with(resources);
-            let target = ui.drop_target_current(point);
-            let effect = if data.validate().is_ok() && target.is_some() {
+            let drop_target = ui.drop_target_current(point);
+            let editable = if drop_target.is_none() {
+                ui.editable_target_current(point)
+            } else {
+                None
+            };
+            let accepted = data.validate().is_ok()
+                && (drop_target.is_some() || editable.is_some() && data.paste_text().is_ok());
+            let target = if accepted {
+                drop_target.or(editable)
+            } else {
+                None
+            };
+            let effect = if accepted {
                 allowed.preferred()
             } else {
                 DropEffect::NONE
@@ -2909,14 +2946,26 @@ impl Ui {
     ) -> DropEffect {
         self.with_resources(|ui, resources| {
             ui.update_with(resources);
-            let target = ui.drop_target_current(point);
-            let effect = if data.validate().is_ok() && target.is_some() {
+            let drop_target = ui.drop_target_current(point);
+            let editable = if drop_target.is_none() {
+                ui.editable_target_current(point)
+            } else {
+                None
+            };
+            let accepted = data.validate().is_ok()
+                && (drop_target.is_some() || editable.is_some() && data.paste_text().is_ok());
+            let target = if accepted {
+                drop_target.or(editable)
+            } else {
+                None
+            };
+            let effect = if accepted {
                 allowed.preferred()
             } else {
                 DropEffect::NONE
             };
             ui.drag_target = None;
-            let action = if !effect.is_none() {
+            let action = if !effect.is_none() && drop_target.is_some() {
                 let mut current = target;
                 let mut action = None;
                 while let Some(candidate) = current {
@@ -2930,16 +2979,42 @@ impl Ui {
             } else {
                 None
             };
+            if !effect.is_none()
+                && let Some(editable) = editable
+            {
+                ui.drop_into_editable_with(resources, editable, point, &data);
+            }
             ui.events.push(UiEvent::Drop {
                 target,
                 data,
                 effect,
             });
-            if let (Some(name), Some(target)) = (action, target) {
+            if let (Some(name), Some(target)) = (action, drop_target) {
                 ui.invoke_action_with(resources, &name, Some(target));
             }
             effect
         })
+    }
+
+    fn drop_into_editable_with(
+        &mut self,
+        resources: &mut UiResources,
+        id: NodeId,
+        point: Point,
+        data: &TransferData,
+    ) -> bool {
+        if !self.document.contains(id) || !self.is_editable_enabled(id) {
+            return false;
+        }
+        let Ok(plain) = data.paste_text() else {
+            return false;
+        };
+        if self.focused != Some(id) {
+            self.set_focus_with(resources, Some(id));
+        }
+        self.update_with(resources);
+        self.editor_click(resources, id, point, 1);
+        self.paste_transfer_into_with(resources, id, data, &plain)
     }
 
     fn focus_target(&self, id: NodeId) -> Option<NodeId> {
@@ -3343,59 +3418,69 @@ impl Ui {
             let Some(id) = ui.focused.filter(|id| ui.is_editable_enabled(*id)) else {
                 return Ok(false);
             };
-            if ui.is_rich_node(id) {
-                let changed = ui.rich_paste_transfer(resources, id, &plain, data);
-                return Ok(changed);
-            }
-            let multiline = ui.is_multiline_node(id);
-            let plain = if multiline {
-                plain
-            } else {
-                sanitize_single_line(&plain)
-            };
-            let role = ui.document.node(id).role();
-            let rich = if !role.is_password()
-                && (data.raw_html().is_some()
-                    || data.raw_rtf().is_some()
-                    || data.raw_markdown().is_some())
-            {
-                data.rich_text().map(|rich| {
-                    let rich = normalize_rich_text(&rich);
-                    if multiline {
-                        rich
-                    } else {
-                        sanitize_rich_text(&rich)
-                    }
-                })
-            } else {
-                None
-            };
-            let changed = if let Some(rich) = rich.filter(|rich| !rich.text().is_empty()) {
-                let Some(base) = ui.editors.get(&id).map(|editor| editor.format().clone()) else {
-                    return Ok(false);
-                };
-                let spans = rich_text_to_editor_spans(&rich, &base);
-                ui.ime_preedit = None;
-                ui.finish_edit_session();
-                ui.editors.get_mut(&id).is_some_and(|editor| {
-                    editor.cancel_preedit();
-                    editor.insert_rich(&spans)
-                })
-            } else {
-                ui.ime_preedit = None;
-                ui.finish_edit_session();
-                ui.editors.get_mut(&id).is_some_and(|editor| {
-                    editor.cancel_preedit();
-                    editor.insert(&plain)
-                })
-            };
-            if changed {
-                ui.commit_editor_isolated(resources, id);
-            } else {
-                ui.refresh_editor_scene(resources);
-            }
-            Ok(changed)
+            Ok(ui.paste_transfer_into_with(resources, id, data, &plain))
         })
+    }
+
+    fn paste_transfer_into_with(
+        &mut self,
+        resources: &mut UiResources,
+        id: NodeId,
+        data: &TransferData,
+        plain: &str,
+    ) -> bool {
+        if self.is_rich_node(id) {
+            let changed = self.rich_paste_transfer(resources, id, plain, data);
+            return changed;
+        }
+        let multiline = self.is_multiline_node(id);
+        let plain = if multiline {
+            plain.to_string()
+        } else {
+            sanitize_single_line(plain)
+        };
+        let role = self.document.node(id).role();
+        let rich = if !role.is_password()
+            && (data.raw_html().is_some()
+                || data.raw_rtf().is_some()
+                || data.raw_markdown().is_some())
+        {
+            data.rich_text().map(|rich| {
+                let rich = normalize_rich_text(&rich);
+                if multiline {
+                    rich
+                } else {
+                    sanitize_rich_text(&rich)
+                }
+            })
+        } else {
+            None
+        };
+        let changed = if let Some(rich) = rich.filter(|rich| !rich.text().is_empty()) {
+            let Some(base) = self.editors.get(&id).map(|editor| editor.format().clone()) else {
+                return false;
+            };
+            let spans = rich_text_to_editor_spans(&rich, &base);
+            self.ime_preedit = None;
+            self.finish_edit_session();
+            self.editors.get_mut(&id).is_some_and(|editor| {
+                editor.cancel_preedit();
+                editor.insert_rich(&spans)
+            })
+        } else {
+            self.ime_preedit = None;
+            self.finish_edit_session();
+            self.editors.get_mut(&id).is_some_and(|editor| {
+                editor.cancel_preedit();
+                editor.insert(&plain)
+            })
+        };
+        if changed {
+            self.commit_editor_isolated(resources, id);
+        } else {
+            self.refresh_editor_scene(resources);
+        }
+        changed
     }
 
     pub fn selection_transfer(&self) -> Option<TransferData> {

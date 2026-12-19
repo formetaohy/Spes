@@ -1066,6 +1066,7 @@ impl Builder<'_> {
                 || role.is_header()
                 || role.is_select()
                 || role.is_temporal_input()
+                || role.is_link() && value.href.is_some()
                 || role == Role::Option
                 || (role == Role::TreeItem && value.expanded.is_some()));
         let rich_node = rich_document.is_some();
@@ -1252,13 +1253,17 @@ impl Builder<'_> {
             value.row_count,
             value.column_count,
         );
+        let description = value
+            .description
+            .clone()
+            .or_else(|| (role == Role::Link).then(|| value.href.clone()).flatten());
         self.nodes.push(SemanticsNode {
             id: self_id,
             parent,
             role,
             label,
             value: node_value,
-            description: value.description.clone(),
+            description,
             placeholder: value.placeholder.clone(),
             tooltip: value.tooltip.clone(),
             labelled_by: Vec::new(),

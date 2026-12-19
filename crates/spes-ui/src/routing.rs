@@ -351,6 +351,15 @@ impl Ui {
             return UiEvent::Click(id);
         }
         let role = self.document.node(id).role();
+        if role.is_link()
+            && let Some(target) = self
+                .resolved
+                .get(&id)
+                .and_then(|resolved| resolved.href.clone())
+        {
+            self.invoke_click_action_with(resources, id);
+            return UiEvent::LinkActivated { node: id, target };
+        }
         if role.is_select() {
             self.open_select_with(resources, id);
             return UiEvent::Click(id);
