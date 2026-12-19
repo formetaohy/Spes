@@ -1035,7 +1035,7 @@ fn build_fragment(input: FragmentBuildInput<'_>) -> NodeFragment {
         || !filter.is_identity()
         || !backdrop_filter.is_identity()
         || blend != BlendMode::Normal;
-    let clipped = matches!(style.overflow, Overflow::Hidden | Overflow::Scroll);
+    let clipped = matches!(style.overflow, Overflow::Hidden | Overflow::Scroll) || has_editor;
     let content = rect.inset(style.border_width);
     let viewport_rect = Rect::new(0.0, 0.0, viewport.width, viewport.height);
     let mut clips = Vec::new();
@@ -1138,6 +1138,7 @@ fn build_fragment(input: FragmentBuildInput<'_>) -> NodeFragment {
             let display = rich_editor
                 .as_deref()
                 .map_or(document, RichTextEditor::document);
+            let scroll = rich_editor.as_deref().map_or(0.0, RichTextEditor::scroll_y);
             let layout =
                 layout_rich_document(builder.text, display, &base, content_rect.size.width);
             let (selection_rects, preedit_rects, caret, revision) =
@@ -1160,7 +1161,7 @@ fn build_fragment(input: FragmentBuildInput<'_>) -> NodeFragment {
             for entry in &layout.rects {
                 let rect = Rect::new(
                     content_rect.origin.x + entry.rect.origin.x,
-                    content_rect.origin.y + entry.rect.origin.y,
+                    content_rect.origin.y + entry.rect.origin.y - scroll,
                     entry.rect.size.width,
                     entry.rect.size.height,
                 );
@@ -1174,7 +1175,7 @@ fn build_fragment(input: FragmentBuildInput<'_>) -> NodeFragment {
                 brush.solid_rect(
                     Rect::new(
                         content_rect.origin.x + highlight.origin.x,
-                        content_rect.origin.y + highlight.origin.y,
+                        content_rect.origin.y + highlight.origin.y - scroll,
                         highlight.size.width,
                         highlight.size.height,
                     ),
@@ -1188,7 +1189,7 @@ fn build_fragment(input: FragmentBuildInput<'_>) -> NodeFragment {
                     color,
                     Point::new(
                         content_rect.origin.x + leaf.origin.x,
-                        content_rect.origin.y + leaf.origin.y,
+                        content_rect.origin.y + leaf.origin.y - scroll,
                     ),
                 );
             }
@@ -1198,7 +1199,7 @@ fn build_fragment(input: FragmentBuildInput<'_>) -> NodeFragment {
                     color,
                     Point::new(
                         content_rect.origin.x + text.origin.x,
-                        content_rect.origin.y + text.origin.y,
+                        content_rect.origin.y + text.origin.y - scroll,
                     ),
                 );
             }
@@ -1206,7 +1207,7 @@ fn build_fragment(input: FragmentBuildInput<'_>) -> NodeFragment {
                 brush.solid_rect(
                     Rect::new(
                         content_rect.origin.x + underline.origin.x,
-                        content_rect.origin.y + underline.bottom() - 1.0,
+                        content_rect.origin.y + underline.bottom() - 1.0 - scroll,
                         underline.size.width,
                         1.5,
                     ),
@@ -1218,7 +1219,7 @@ fn build_fragment(input: FragmentBuildInput<'_>) -> NodeFragment {
                 brush.solid_rect(
                     Rect::new(
                         content_rect.origin.x + caret.origin.x,
-                        content_rect.origin.y + caret.origin.y,
+                        content_rect.origin.y + caret.origin.y - scroll,
                         caret.size.width.max(1.0),
                         caret.size.height,
                     ),
@@ -1759,6 +1760,7 @@ impl Brush<'_> {
             return draw.editor.revision();
         }
         let format = text_format(&draw.style.text);
+        let scroll = draw.editor.scroll_y();
         let layout = draw.editor.layout(
             self.text,
             draw.expected,
@@ -1767,11 +1769,15 @@ impl Brush<'_> {
         );
         let revision = draw.editor.revision();
         let selection_color = draw.color.with_alpha(draw.color.a * 0.25);
+        let origin = Point::new(
+            draw.content_rect.origin.x,
+            draw.content_rect.origin.y - scroll,
+        );
         for highlight in &layout.selection {
             self.solid_rect(
                 Rect::new(
                     draw.content_rect.origin.x + highlight.origin.x,
-                    draw.content_rect.origin.y + highlight.origin.y,
+                    draw.content_rect.origin.y + highlight.origin.y - scroll,
                     highlight.size.width,
                     highlight.size.height,
                 ),
@@ -1780,17 +1786,17 @@ impl Brush<'_> {
             );
         }
         for glyph in &layout.glyphs {
-            self.glyph(glyph, draw.color, draw.content_rect.origin);
+            self.glyph(glyph, draw.color, origin);
         }
         for decoration in &layout.decorations {
             let color = decoration.color.unwrap_or(draw.color);
-            self.decoration(decoration, color, draw.content_rect.origin);
+            self.decoration(decoration, color, origin);
         }
         for underline in &layout.preedit {
             self.solid_rect(
                 Rect::new(
                     draw.content_rect.origin.x + underline.origin.x,
-                    draw.content_rect.origin.y + underline.bottom() - 1.0,
+                    draw.content_rect.origin.y + underline.bottom() - 1.0 - scroll,
                     underline.size.width,
                     1.5,
                 ),
@@ -1802,7 +1808,7 @@ impl Brush<'_> {
             self.solid_rect(
                 Rect::new(
                     draw.content_rect.origin.x + caret.origin.x,
-                    draw.content_rect.origin.y + caret.origin.y,
+                    draw.content_rect.origin.y + caret.origin.y - scroll,
                     1.0,
                     caret.size.height,
                 ),

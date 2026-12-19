@@ -32,6 +32,10 @@ const CUSTOM_ACTION_MOVE_UP: i32 = 11;
 const CUSTOM_ACTION_MOVE_DOWN: i32 = 12;
 const CUSTOM_ACTION_MOVE_LEFT: i32 = 13;
 const CUSTOM_ACTION_MOVE_RIGHT: i32 = 14;
+const CUSTOM_ACTION_SELECT_ALL: i32 = 15;
+const CUSTOM_ACTION_CLEAR_SELECTION: i32 = 16;
+const CUSTOM_ACTION_COPY_SELECTION: i32 = 17;
+const CUSTOM_ACTION_CUT_SELECTION: i32 = 18;
 
 #[derive(Clone, Debug)]
 struct RunTarget {
@@ -559,6 +563,31 @@ fn build_node(node: &SemanticsNode, scale: f32) -> (Node, Vec<(AccessNodeId, Nod
     }
     if node.editable {
         accessibility.add_action(Action::SetTextSelection);
+        if !node.disabled && !node.read_only {
+            accessibility.push_custom_action(CustomAction {
+                id: CUSTOM_ACTION_SELECT_ALL,
+                description: "Select all".to_string(),
+            });
+        }
+        if let Some(selection) = node.text_selection
+            && selection.anchor != selection.focus
+        {
+            accessibility.push_custom_action(CustomAction {
+                id: CUSTOM_ACTION_CLEAR_SELECTION,
+                description: "Clear selection".to_string(),
+            });
+            if node.role != spes_document::Role::PasswordInput && !node.disabled && !node.read_only
+            {
+                accessibility.push_custom_action(CustomAction {
+                    id: CUSTOM_ACTION_COPY_SELECTION,
+                    description: "Copy selection".to_string(),
+                });
+                accessibility.push_custom_action(CustomAction {
+                    id: CUSTOM_ACTION_CUT_SELECTION,
+                    description: "Cut selection".to_string(),
+                });
+            }
+        }
     }
     if node.editable && !node.disabled && !node.read_only {
         accessibility.add_action(Action::SetValue);
@@ -719,6 +748,18 @@ pub fn action(action: Action, data: Option<&ActionData>) -> Option<SemanticActio
             }
             Some(ActionData::CustomAction(CUSTOM_ACTION_MOVE_RIGHT)) => {
                 Some(SemanticAction::Reorder(ReorderDirection::Right))
+            }
+            Some(ActionData::CustomAction(CUSTOM_ACTION_SELECT_ALL)) => {
+                Some(SemanticAction::SelectAll)
+            }
+            Some(ActionData::CustomAction(CUSTOM_ACTION_CLEAR_SELECTION)) => {
+                Some(SemanticAction::ClearSelection)
+            }
+            Some(ActionData::CustomAction(CUSTOM_ACTION_COPY_SELECTION)) => {
+                Some(SemanticAction::CopySelection)
+            }
+            Some(ActionData::CustomAction(CUSTOM_ACTION_CUT_SELECTION)) => {
+                Some(SemanticAction::CutSelection)
             }
             _ => None,
         },
@@ -1090,6 +1131,48 @@ mod tests {
         assert!(accessibility.supports_action(Action::SetValue));
         assert!(accessibility.supports_action(Action::SetTextSelection));
         assert!(accessibility.supports_action(Action::ReplaceSelectedText));
+        for id in [
+            CUSTOM_ACTION_SELECT_ALL,
+            CUSTOM_ACTION_CLEAR_SELECTION,
+            CUSTOM_ACTION_COPY_SELECTION,
+            CUSTOM_ACTION_CUT_SELECTION,
+        ] {
+            assert!(
+                accessibility
+                    .custom_actions()
+                    .iter()
+                    .any(|custom| custom.id == id),
+                "the editable exposes selection custom action {id}"
+            );
+        }
+        assert_eq!(
+            action(
+                Action::CustomAction,
+                Some(&ActionData::CustomAction(CUSTOM_ACTION_SELECT_ALL))
+            ),
+            Some(SemanticAction::SelectAll)
+        );
+        assert_eq!(
+            action(
+                Action::CustomAction,
+                Some(&ActionData::CustomAction(CUSTOM_ACTION_CLEAR_SELECTION))
+            ),
+            Some(SemanticAction::ClearSelection)
+        );
+        assert_eq!(
+            action(
+                Action::CustomAction,
+                Some(&ActionData::CustomAction(CUSTOM_ACTION_COPY_SELECTION))
+            ),
+            Some(SemanticAction::CopySelection)
+        );
+        assert_eq!(
+            action(
+                Action::CustomAction,
+                Some(&ActionData::CustomAction(CUSTOM_ACTION_CUT_SELECTION))
+            ),
+            Some(SemanticAction::CutSelection)
+        );
         let selection = accessibility.text_selection().unwrap();
         assert_eq!(selection.anchor.node, text_run_node_id(field, 0));
         assert_eq!(selection.anchor.character_index, 0);

@@ -8,7 +8,7 @@ use spes_input::{
 use spes_paint::scrollbar_geometry;
 use std::collections::hash_map::Entry;
 
-const TOUCH_SLOP: f32 = 6.0;
+pub(crate) const TOUCH_SLOP: f32 = 6.0;
 
 fn difference(origin: Point, target: Point) -> Point {
     Point::new(target.x - origin.x, target.y - origin.y)
@@ -83,6 +83,9 @@ impl Ui {
         self.pointers.clear();
         self.captures.clear();
         self.touch_gesture = None;
+        self.selection_handles = None;
+        self.touch_selection = None;
+        self.touch_selection_hold = None;
     }
 
     fn begin_pointer_history(&mut self, pointer: PointerId) {
@@ -145,6 +148,10 @@ impl Ui {
     }
 
     pub(super) fn clear_pointer_state(&mut self, nodes: &mut Vec<Option<NodeId>>) {
+        let pointers: Vec<PointerId> = self.pointers.keys().copied().collect();
+        for pointer in pointers {
+            self.finish_selection_handle_pointer(pointer);
+        }
         for state in self.pointers.values_mut() {
             nodes.push(state.hovered.take());
             nodes.push(state.down.take());
@@ -461,6 +468,13 @@ impl Ui {
         let hit = self.hit_test_current(event.position);
         let mut events = Vec::new();
         let is_touch = event.kind == PointerKind::Touch;
+        if let Some(outcome) = self.selection_handle_started(&event, hit) {
+            return outcome;
+        }
+        if self.touch_selection.is_some() || self.selection_handles.is_some() {
+            self.clear_touch_selection(resources);
+        }
+        self.cancel_touch_selection_hold(event.pointer);
         if !is_touch && let Some(scrollbar) = self.scrollbar_hit(event.position) {
             return self.pointer_started_scrollbar(resources, event, scrollbar);
         }
@@ -546,6 +560,9 @@ impl Ui {
         {
             self.editor_click(resources, hit, event.position, click_count);
             editor_used = true;
+            if is_touch {
+                self.begin_touch_selection_hold(event.pointer, hit, event.position);
+            }
         }
         if !is_touch
             && let Some(hit) = hit
@@ -578,6 +595,10 @@ impl Ui {
         resources: &mut UiResources,
         event: PointerEvent,
     ) -> PointerOutcome {
+        if let Some(outcome) = self.selection_handle_moved(resources, &event) {
+            return outcome;
+        }
+        self.move_touch_selection_hold(event.pointer, event.position);
         if let Entry::Vacant(entry) = self.pointers.entry(event.pointer) {
             if event.kind == PointerKind::Touch {
                 return PointerOutcome {
@@ -750,6 +771,10 @@ impl Ui {
         events.push(UiEvent::Pointer { event, target });
         if let Some(pressed) = old_down.filter(|id| self.is_editable(*id)) {
             self.editor_drag(resources, pressed, event.position);
+            if event.kind == PointerKind::Touch {
+                self.touch_selection = Some(pressed);
+                self.sync_selection_handles(resources);
+            }
         }
         PointerOutcome { target, events }
     }
@@ -760,6 +785,10 @@ impl Ui {
         event: PointerEvent,
         cancelled: bool,
     ) -> PointerOutcome {
+        if let Some(outcome) = self.selection_handle_ended(&event) {
+            return outcome;
+        }
+        self.cancel_touch_selection_hold(event.pointer);
         let is_touch = event.kind == PointerKind::Touch;
         if self
             .reorder
@@ -905,11 +934,15 @@ impl Ui {
             self.apply_state_change(resources, &[old_hovered, old_down]);
             return PointerOutcome { target, events };
         }
+        if is_touch && let Some(editor) = old_down.filter(|id| self.is_editable(*id)) {
+            self.activate_touch_selection_on_end(resources, editor);
+        }
         let moved = magnitude(difference(touch_start, event.position));
         if (!is_touch || has_capture || moved <= TOUCH_SLOP)
             && let (Some(pressed), Some(touched)) = (old_down, effective)
             && pressed == touched
             && !self.is_slider_writable(pressed)
+            && self.touch_selection != Some(pressed)
         {
             events.push(self.trigger_click_with(resources, pressed, event.modifiers));
         }

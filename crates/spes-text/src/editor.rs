@@ -96,6 +96,7 @@ pub struct TextEditor {
     focus_affinity: Affinity,
     preedit: Option<Range<usize>>,
     masked: bool,
+    scroll_y: f32,
     revision: u64,
     undo: Vec<EditorSnapshot>,
     redo: Vec<EditorSnapshot>,
@@ -125,6 +126,7 @@ impl TextEditor {
             focus_affinity: Affinity::Downstream,
             preedit: None,
             masked: false,
+            scroll_y: 0.0,
             revision: 1,
             undo: Vec::new(),
             redo: Vec::new(),
@@ -152,6 +154,7 @@ impl TextEditor {
             focus_affinity: Affinity::Downstream,
             preedit: None,
             masked: false,
+            scroll_y: 0.0,
             revision: 1,
             undo: Vec::new(),
             redo: Vec::new(),
@@ -248,6 +251,22 @@ impl TextEditor {
 
     pub fn masked(&self) -> bool {
         self.masked
+    }
+
+    pub fn scroll_y(&self) -> f32 {
+        self.scroll_y
+    }
+
+    pub fn set_scroll_y(&mut self, scroll_y: f32) -> bool {
+        assert!(
+            scroll_y.is_finite() && scroll_y >= 0.0,
+            "the editor scroll offset is finite and non-negative"
+        );
+        if self.scroll_y == scroll_y {
+            return false;
+        }
+        self.scroll_y = scroll_y;
+        true
     }
 
     pub fn set_masked(&mut self, masked: bool) -> bool {
@@ -776,6 +795,42 @@ impl TextEditor {
             self.focus_affinity = affinity;
             self.touch();
         }
+    }
+
+    pub fn offset_at(&mut self, engine: &mut TextEngine, x: f32, y: f32, width: f32) -> usize {
+        self.set_width(width);
+        self.ensure_layout(engine);
+        let map = self.mask_map();
+        let index = {
+            let layout = self.layout.as_ref().expect("the editor layout exists");
+            Cursor::from_point(layout, x, y).index()
+        };
+        map.as_ref().map_or(index, |mask| mask.to_real(index))
+    }
+
+    pub fn selection_bounds(
+        &mut self,
+        engine: &mut TextEngine,
+        expected: &str,
+        format: &TextFormat,
+        width: f32,
+    ) -> Option<(Rect, Rect)> {
+        let _ = self.layout(engine, expected, format, Some(width));
+        let range = self.selection_range()?;
+        let map = self.mask_map();
+        let start = map
+            .as_ref()
+            .map_or(range.start, |mask| mask.to_display(range.start));
+        let end = map
+            .as_ref()
+            .map_or(range.end, |mask| mask.to_display(range.end));
+        let layout = self.layout.as_ref()?;
+        let start_cursor = Cursor::from_byte_index(layout, start, Affinity::Downstream);
+        let end_cursor = Cursor::from_byte_index(layout, end, Affinity::Downstream);
+        Some((
+            rect_from_bbox(start_cursor.geometry(layout, 1.0)),
+            rect_from_bbox(end_cursor.geometry(layout, 1.0)),
+        ))
     }
 
     pub fn drag(&mut self, engine: &mut TextEngine, x: f32, y: f32, width: f32) {

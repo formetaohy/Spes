@@ -20,7 +20,7 @@ pub use animation::{
     Animation, AnimationGroup, AnimationTimeline, Keyframe, KeyframeTrack, TimelineAxis,
     TimelineRange,
 };
-pub use document::{Document, DocumentChange};
+pub use document::{Document, DocumentChange, TableOverlay};
 pub use drag::DragSourceSpec;
 pub use machine::Machine;
 pub use menu::{
@@ -28,7 +28,10 @@ pub use menu::{
     ResolvedMenuItem, ResolvedSubmenu, SubmenuSpec, menu_first_char, menu_label_plain,
     menu_label_segments, menu_mnemonic,
 };
-pub use node::{Binding, Node, NodeId, NodeKind, ResolvedNode, ResolvedSpan, TextSpan};
+pub use node::{
+    Binding, Node, NodeId, NodeKind, ResolvedNode, ResolvedSpan, SemanticMode, TableColumn,
+    TableSpec, TextSpan,
+};
 pub use parse::{
     DocumentFile, parse_document, text_style_patch_from_properties, text_style_patch_to_properties,
 };

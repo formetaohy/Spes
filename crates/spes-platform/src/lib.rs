@@ -1097,7 +1097,9 @@ impl<A: Application> Runtime<A> {
     fn emit_many(&mut self, id: ViewId, events: Vec<UiEvent>) {
         let signature = self.resource_signature(id);
         for event in events {
-            self.application.event(id, event, &mut self.context);
+            if let Some(event) = self.consume_ui_request(id, event) {
+                self.application.event(id, event, &mut self.context);
+            }
         }
         self.application.ui(id).update();
         loop {
@@ -1106,7 +1108,9 @@ impl<A: Application> Runtime<A> {
                 break;
             }
             for event in pending {
-                self.application.event(id, event, &mut self.context);
+                if let Some(event) = self.consume_ui_request(id, event) {
+                    self.application.event(id, event, &mut self.context);
+                }
             }
             self.application.ui(id).update();
         }
@@ -1122,6 +1126,43 @@ impl<A: Application> Runtime<A> {
             self.sync_window_status(id);
         }
         self.sync_shell();
+    }
+
+    fn consume_ui_request(&mut self, id: ViewId, event: UiEvent) -> Option<UiEvent> {
+        match event {
+            UiEvent::CopyRequested(data) => {
+                self.context
+                    .clipboard()
+                    .write(data)
+                    .expect("the copied selection is valid clipboard content");
+                Some(UiEvent::Copy)
+            }
+            UiEvent::CutRequested(data) => {
+                self.context
+                    .clipboard()
+                    .write(data)
+                    .expect("the cut selection is valid clipboard content");
+                Some(UiEvent::Cut)
+            }
+            UiEvent::PasteRequested => {
+                self.request_paste(id);
+                None
+            }
+            other => Some(other),
+        }
+    }
+
+    fn request_paste(&mut self, id: ViewId) {
+        if !self.views.contains_key(&id) || !self.application.ui(id).is_editing() {
+            return;
+        }
+        let request = self.context.clipboard().read(
+            TransferFormats::TEXT
+                | TransferFormats::HTML
+                | TransferFormats::RTF
+                | TransferFormats::MARKDOWN,
+        );
+        self.pending_paste = Some((id, request));
     }
 
     fn resource_signature(&mut self, id: ViewId) -> (u64, u64, u64) {
@@ -1178,15 +1219,7 @@ impl<A: Application> Runtime<A> {
                     return;
                 }
                 "v" => {
-                    if self.application.ui(id).is_editing() {
-                        let request = self.context.clipboard().read(
-                            TransferFormats::TEXT
-                                | TransferFormats::HTML
-                                | TransferFormats::RTF
-                                | TransferFormats::MARKDOWN,
-                        );
-                        self.pending_paste = Some((id, request));
-                    }
+                    self.request_paste(id);
                     return;
                 }
                 _ => {}

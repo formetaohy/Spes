@@ -13,6 +13,8 @@ mod routing;
 mod scroll;
 mod selection;
 mod semantics;
+mod tables;
+mod text_selection;
 mod tooltip;
 
 pub use input::{
@@ -111,6 +113,10 @@ pub struct Ui {
     rich_editors: HashMap<NodeId, RichTextEditor>,
     scrolls: HashMap<NodeId, ScrollState>,
     lists: HashMap<NodeId, ListView>,
+    tables: HashMap<NodeId, tables::TableView>,
+    table_states: HashMap<NodeId, tables::TableState>,
+    table_nodes: HashMap<NodeId, tables::TableNodeKind>,
+    editor_scroll_limits: HashMap<NodeId, f32>,
     events: Vec<UiEvent>,
     ime_preedit: Option<(String, Option<(usize, usize)>)>,
     debug_overlay: Option<NodeId>,
@@ -125,6 +131,9 @@ pub struct Ui {
     tooltip_dismissed: Option<NodeId>,
     popover_focus: Vec<(NodeId, Option<NodeId>)>,
     reorder: Option<lists::ReorderDrag>,
+    selection_handles: Option<text_selection::SelectionHandles>,
+    touch_selection: Option<NodeId>,
+    touch_selection_hold: Option<text_selection::TouchSelectionHold>,
     last_click: Option<ClickRecord>,
 }
 
@@ -199,6 +208,10 @@ impl Ui {
             rich_editors: HashMap::new(),
             scrolls: HashMap::new(),
             lists: HashMap::new(),
+            tables: HashMap::new(),
+            table_states: HashMap::new(),
+            table_nodes: HashMap::new(),
+            editor_scroll_limits: HashMap::new(),
             events: Vec::new(),
             ime_preedit: None,
             debug_overlay: None,
@@ -213,6 +226,9 @@ impl Ui {
             tooltip_dismissed: None,
             popover_focus: Vec::new(),
             reorder: None,
+            selection_handles: None,
+            touch_selection: None,
+            touch_selection_hold: None,
             last_click: None,
         };
         ui.initialize_lists();
@@ -371,12 +387,19 @@ impl Ui {
         self.rich_editors.clear();
         self.scrolls.clear();
         self.lists.clear();
+        self.tables.clear();
+        self.table_states.clear();
+        self.table_nodes.clear();
+        self.editor_scroll_limits.clear();
         self.events.clear();
         self.ime_preedit = None;
         self.menu_overlay = None;
         self.menu_bar = None;
         self.menu_scroll_restore.clear();
         self.popover_focus.clear();
+        self.touch_selection = None;
+        self.touch_selection_hold = None;
+        self.selection_handles = None;
         self.reconcile_layout(resources, false, false);
         self.sync_popover_focus(resources);
         self.sync_modal_focus(resources);
@@ -669,6 +692,10 @@ impl Ui {
         self.editors.remove(&id);
         self.rich_editors.remove(&id);
         self.scrolls.remove(&id);
+        self.tables.remove(&id);
+        self.table_states.remove(&id);
+        self.table_nodes.remove(&id);
+        self.editor_scroll_limits.remove(&id);
         self.scene_painter.forget(id);
         if let Some(mut view) = self.lists.remove(&id) {
             for root in view.take_recycled() {
@@ -993,6 +1020,7 @@ impl Ui {
         }
         self.advance_menu_with(resources);
         self.step_reorder_hold_with(resources, delta.elapsed_ms);
+        self.advance_selection_with(resources, delta.elapsed_ms);
         let ids: Vec<NodeId> = self.animations.keys().copied().collect();
         let font_changed = self.sync_fonts(resources);
         let mut scene_changed = self.sync_shared(resources) || font_changed;
@@ -1146,6 +1174,7 @@ impl Ui {
             || self.reorder.as_ref().is_some_and(|state| {
                 (state.touch && !state.active) || state.auto_scroll != Point::ZERO
             })
+            || self.selection_auto_scrolling()
     }
 
     pub fn motion_time(&self) -> f32 {
@@ -1330,6 +1359,7 @@ impl Ui {
                     .insert(id, NodeAnimation::Keyframes(Box::new(animation)));
             }
         }
+        self.apply_table_node_meta(id, &mut resolved);
         if is_text_input {
             self.editable_nodes.insert(id);
             self.pending_editable.insert(id);
@@ -1370,6 +1400,7 @@ impl Ui {
                 node.list_source().is_some(),
             )
         };
+        self.apply_table_node_meta(id, &mut resolved);
         let target_visual = VisualStyle::of(&resolved.style);
         let current_visual = VisualStyle::of(&old.style);
         let animatable = match transition {
@@ -1498,6 +1529,7 @@ impl Ui {
     }
 
     fn paint_scene(&mut self, resources: &mut UiResources) {
+        self.sync_focused_editor_scroll(resources, false);
         let Self {
             document,
             resolved,
@@ -2062,17 +2094,16 @@ impl Ui {
             self.rich_editor_click(resources, id, point, click_count);
             return;
         }
-        let Some((origin, width)) = self.text_input_geometry(id) else {
-            return;
-        };
         let local = self.layout.transform(id).inverse().apply(point);
         self.cancel_preedit_for(Some(id));
+        let Some((hit, width)) = self.editor_viewport_clamped_y(id, local) else {
+            return;
+        };
         if let Some(editor) = self.editors.get_mut(&id) {
-            let (x, y) = (local.x - origin.x, local.y - origin.y);
             match click_count {
-                2 => editor.select_word_at(&mut resources.text, x, y, width),
-                3 => editor.select_line_at(&mut resources.text, x, y, width),
-                _ => editor.click(&mut resources.text, x, y, width),
+                2 => editor.select_word_at(&mut resources.text, hit.x, hit.y, width),
+                3 => editor.select_line_at(&mut resources.text, hit.x, hit.y, width),
+                _ => editor.click(&mut resources.text, hit.x, hit.y, width),
             }
         }
         self.refresh_editor_scene(resources);
@@ -2120,23 +2151,19 @@ impl Ui {
             self.rich_editor_drag(resources, id, point);
             return;
         }
-        let Some((origin, width)) = self.text_input_geometry(id) else {
-            return;
-        };
         let local = self.layout.transform(id).inverse().apply(point);
         self.cancel_preedit_for(Some(id));
+        let Some((hit, width)) = self.editor_viewport_clamped_y(id, local) else {
+            return;
+        };
         if let Some(editor) = self.editors.get_mut(&id) {
-            editor.drag(
-                &mut resources.text,
-                local.x - origin.x,
-                local.y - origin.y,
-                width,
-            );
+            editor.drag(&mut resources.text, hit.x, hit.y, width);
         }
         self.refresh_editor_scene(resources);
     }
 
     fn refresh_editor_scene(&mut self, resources: &mut UiResources) {
+        self.sync_focused_editor_scroll(resources, true);
         self.paint_scene(resources);
         self.generation += 1;
     }
@@ -2249,6 +2276,14 @@ impl Ui {
             ui.clear_pointer_state(&mut nodes);
             nodes.push(ui.key_pressed.take());
             ui.apply_state_change(resources, &nodes);
+            if ui.touch_selection.is_some() || ui.selection_handles.is_some() {
+                ui.touch_selection = None;
+                let removed = ui.remove_selection_handles();
+                if removed {
+                    ui.update_with(resources);
+                }
+            }
+            ui.touch_selection_hold = None;
         });
     }
 
@@ -2549,6 +2584,11 @@ impl Ui {
                 "only a visible enabled focusable node in the active focus scope receives focus"
             );
         }
+        if self.focused != focus
+            && (self.touch_selection.is_some() || self.selection_handles.is_some())
+        {
+            self.clear_touch_selection(resources);
+        }
         let next_visible = focus.is_some();
         if self.focused != focus || self.focus_visible != next_visible {
             let old = self.focused;
@@ -2691,21 +2731,23 @@ impl Ui {
     }
 
     pub fn cut_selection(&mut self) -> Option<String> {
-        self.with_resources(|ui, resources| {
-            ui.update_with(resources);
-            let id = ui.focused?;
-            if !ui.is_editable_enabled(id) || ui.document.node(id).role().is_password() {
-                return None;
-            }
-            if ui.is_rich_node(id) {
-                return ui.rich_cut_selection_with(resources, id);
-            }
-            ui.cancel_preedit_for(Some(id));
-            ui.finish_edit_session();
-            let text = ui.editors.get_mut(&id)?.cut_selection()?;
-            ui.commit_editor_isolated(resources, id);
-            Some(text)
-        })
+        self.with_resources(|ui, resources| ui.cut_selection_with(resources))
+    }
+
+    pub(crate) fn cut_selection_with(&mut self, resources: &mut UiResources) -> Option<String> {
+        self.update_with(resources);
+        let id = self.focused?;
+        if !self.is_editable_enabled(id) || self.document.node(id).role().is_password() {
+            return None;
+        }
+        if self.is_rich_node(id) {
+            return self.rich_cut_selection_with(resources, id);
+        }
+        self.cancel_preedit_for(Some(id));
+        self.finish_edit_session();
+        let text = self.editors.get_mut(&id)?.cut_selection()?;
+        self.commit_editor_isolated(resources, id);
+        Some(text)
     }
 
     fn edit_history_key(&mut self, id: NodeId) -> String {
@@ -2967,20 +3009,55 @@ impl Ui {
     }
 
     pub fn select_all(&mut self) -> bool {
-        self.with_resources(|ui, resources| {
-            let Some(id) = ui.focused.filter(|id| ui.is_editable_enabled(*id)) else {
-                return false;
-            };
-            if ui.is_rich_node(id) {
-                return ui.rich_select_all(resources, id);
+        self.with_resources(|ui, resources| ui.select_all_with(resources))
+    }
+
+    pub(crate) fn select_all_with(&mut self, resources: &mut UiResources) -> bool {
+        let Some(id) = self
+            .focused
+            .filter(|id| self.document.contains(*id) && self.is_editable_enabled(*id))
+        else {
+            return false;
+        };
+        if self.is_rich_node(id) {
+            return self.rich_select_all(resources, id);
+        }
+        self.cancel_preedit_for(Some(id));
+        if let Some(editor) = self.editors.get_mut(&id) {
+            editor.select_all();
+        }
+        self.refresh_editor_scene(resources);
+        true
+    }
+
+    pub(crate) fn clear_selection_with(&mut self, resources: &mut UiResources) -> bool {
+        let Some(id) = self
+            .focused
+            .filter(|id| self.document.contains(*id) && self.is_editable_enabled(*id))
+        else {
+            return false;
+        };
+        let changed = if self.is_rich_node(id) {
+            self.rich_editors
+                .get_mut(&id)
+                .is_some_and(spes_text::RichTextEditor::clear_selection)
+        } else {
+            let changed = self
+                .editors
+                .get_mut(&id)
+                .is_some_and(|editor| editor.has_selection());
+            if changed {
+                self.cancel_preedit_for(Some(id));
+                if let Some(editor) = self.editors.get_mut(&id) {
+                    editor.clear_selection(&mut resources.text);
+                }
             }
-            ui.cancel_preedit_for(Some(id));
-            if let Some(editor) = ui.editors.get_mut(&id) {
-                editor.select_all();
-            }
-            ui.refresh_editor_scene(resources);
-            true
-        })
+            changed
+        };
+        if changed {
+            self.refresh_editor_scene(resources);
+        }
+        changed
     }
 
     pub fn style_selection(&mut self, patch: spes_document::TextStylePatch) -> bool {
@@ -3481,9 +3558,13 @@ impl Ui {
                     let editor = ui.rich_editors.get(&id)?;
                     ui.rich_editor_layout(resources, id, editor)?
                 };
-                ui.rich_editors
+                let scroll = ui.rich_editors.get(&id)?.scroll_y();
+                let mut caret = ui
+                    .rich_editors
                     .get_mut(&id)?
-                    .caret_rect(&mut resources.text, &layout)?
+                    .caret_rect(&mut resources.text, &layout)?;
+                caret.origin.y -= scroll;
+                caret
             } else {
                 let (expected, format) = {
                     let resolved = ui.resolved.get(&id)?;
@@ -3492,10 +3573,14 @@ impl Ui {
                         text_format(&resolved.style.text),
                     )
                 };
-                ui.editors
+                let scroll = ui.editors.get(&id)?.scroll_y();
+                let mut caret = ui
+                    .editors
                     .get_mut(&id)?
                     .layout(&mut resources.text, &expected, &format, Some(width))
-                    .caret?
+                    .caret?;
+                caret.origin.y -= scroll;
+                caret
             };
             let local = Rect::new(
                 origin.x + caret.origin.x,
@@ -3650,13 +3735,24 @@ impl Ui {
                 }
                 ui.expand_item_with(resources, id, false)
             }
-            SemanticAction::Select => ui
-                .select_item_with(resources, id, false)
-                .map(|(node, selected)| UiEvent::SelectionChanged { node, selected }),
-            SemanticAction::ToggleSelected => ui
-                .select_item_with(resources, id, true)
-                .map(|(node, selected)| UiEvent::SelectionChanged { node, selected }),
+            SemanticAction::Select => {
+                if let Some(event) = ui.table_semantic_select_with(resources, id, false) {
+                    return Some(event);
+                }
+                ui.select_item_with(resources, id, false)
+                    .map(|(node, selected)| UiEvent::SelectionChanged { node, selected })
+            }
+            SemanticAction::ToggleSelected => {
+                if let Some(event) = ui.table_semantic_select_with(resources, id, true) {
+                    return Some(event);
+                }
+                ui.select_item_with(resources, id, true)
+                    .map(|(node, selected)| UiEvent::SelectionChanged { node, selected })
+            }
             SemanticAction::Sort => {
+                if let Some(event) = ui.table_header_sort_with(resources, id) {
+                    return Some(event);
+                }
                 if !role.is_header() {
                     return None;
                 }
@@ -3829,6 +3925,43 @@ impl Ui {
                     ui.rich_navigate(resources, id, navigation);
                 }
                 None
+            }
+            SemanticAction::SelectAll => {
+                if !ui.is_editable_enabled(id) {
+                    return None;
+                }
+                if ui.focused != Some(id) {
+                    ui.set_focus_with(resources, Some(id));
+                }
+                ui.select_all_with(resources);
+                None
+            }
+            SemanticAction::ClearSelection => {
+                if !ui.is_editable(id) || ui.focused != Some(id) {
+                    return None;
+                }
+                ui.clear_selection_with(resources);
+                None
+            }
+            SemanticAction::CopySelection => {
+                if !ui.is_editable(id) || role.is_password() {
+                    return None;
+                }
+                if ui.focused != Some(id) {
+                    ui.set_focus_with(resources, Some(id));
+                }
+                ui.selection_transfer().map(UiEvent::CopyRequested)
+            }
+            SemanticAction::CutSelection => {
+                if !ui.is_editable_enabled(id) || role.is_password() {
+                    return None;
+                }
+                if ui.focused != Some(id) {
+                    ui.set_focus_with(resources, Some(id));
+                }
+                let data = ui.selection_transfer()?;
+                ui.cut_selection_with(resources)?;
+                Some(UiEvent::CutRequested(data))
             }
         }
     }

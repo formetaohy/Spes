@@ -137,13 +137,11 @@ impl Ui {
         if self.cancel_preedit_for(Some(id)) {
             self.refresh_editor_scene(resources);
         }
-        let Some((origin, _)) = self.text_input_geometry(id) else {
-            return;
-        };
-        let Some(resolved) = self.resolved.get(&id) else {
-            return;
-        };
-        let Some(document) = resolved.document.clone() else {
+        let Some(document) = self
+            .resolved
+            .get(&id)
+            .and_then(|resolved| resolved.document.clone())
+        else {
             return;
         };
         self.rich_editors
@@ -156,6 +154,9 @@ impl Ui {
             return;
         };
         let local = self.layout.transform(id).inverse().apply(point);
+        let Some((hit, _)) = self.editor_viewport_clamped_y(id, local) else {
+            return;
+        };
         let previous = self
             .rich_editors
             .get(&id)
@@ -167,11 +168,10 @@ impl Ui {
                 .rich_editors
                 .get_mut(&id)
                 .expect("the rich editor exists");
-            let (x, y) = (local.x - origin.x, local.y - origin.y);
             match click_count {
-                2 => editor.select_word_at(&mut resources.text, &layout, x, y),
-                3 => editor.select_line_at(&mut resources.text, &layout, x, y),
-                _ => editor.click(&mut resources.text, &layout, x, y),
+                2 => editor.select_word_at(&mut resources.text, &layout, hit.x, hit.y),
+                3 => editor.select_line_at(&mut resources.text, &layout, hit.x, hit.y),
+                _ => editor.click(&mut resources.text, &layout, hit.x, hit.y),
             }
         };
         let document_changed = self
@@ -196,13 +196,13 @@ impl Ui {
         if self.cancel_preedit_for(Some(id)) {
             self.refresh_editor_scene(resources);
         }
-        let Some((origin, _)) = self.text_input_geometry(id) else {
-            return;
-        };
         if !self.rich_editors.contains_key(&id) {
             return;
         }
         let local = self.layout.transform(id).inverse().apply(point);
+        let Some((hit, _)) = self.editor_viewport_clamped_y(id, local) else {
+            return;
+        };
         let Some(layout) = (|| {
             let editor = self.rich_editors.get(&id)?;
             self.rich_editor_layout(resources, id, editor)
@@ -213,12 +213,7 @@ impl Ui {
             .rich_editors
             .get_mut(&id)
             .expect("the rich editor exists")
-            .drag(
-                &mut resources.text,
-                &layout,
-                local.x - origin.x,
-                local.y - origin.y,
-            );
+            .drag(&mut resources.text, &layout, hit.x, hit.y);
         if changed {
             self.refresh_editor_scene(resources);
         }

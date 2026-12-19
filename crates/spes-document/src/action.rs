@@ -5,6 +5,10 @@ use toml::Value as Toml;
 pub enum Command {
     Undo,
     Redo,
+    SelectAll,
+    Copy,
+    Cut,
+    Paste,
 }
 
 impl Command {
@@ -12,6 +16,10 @@ impl Command {
         match name {
             "undo" => Some(Self::Undo),
             "redo" => Some(Self::Redo),
+            "select_all" => Some(Self::SelectAll),
+            "copy" => Some(Self::Copy),
+            "cut" => Some(Self::Cut),
+            "paste" => Some(Self::Paste),
             _ => None,
         }
     }
@@ -20,6 +28,10 @@ impl Command {
         match self {
             Self::Undo => "undo",
             Self::Redo => "redo",
+            Self::SelectAll => "select_all",
+            Self::Copy => "copy",
+            Self::Cut => "cut",
+            Self::Paste => "paste",
         }
     }
 }

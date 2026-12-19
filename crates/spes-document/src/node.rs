@@ -28,6 +28,14 @@ impl NodeId {
     }
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum SemanticMode {
+    #[default]
+    Normal,
+    Transparent,
+    Hidden,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum NodeKind {
     Container,
@@ -79,6 +87,10 @@ pub struct ResolvedNode {
     pub modal: bool,
     pub validation_error: Option<String>,
     pub numeric: Option<NumericValue>,
+    pub row_index: Option<u32>,
+    pub column_index: Option<u32>,
+    pub row_count: Option<u32>,
+    pub column_count: Option<u32>,
     pub style: Style,
 }
 
@@ -133,13 +145,147 @@ pub(crate) struct NodeTemplate {
     pub(crate) children: Vec<NodeTemplate>,
 }
 
+#[derive(Clone, Debug, PartialEq)]
+pub struct TableColumn {
+    field: String,
+    title: String,
+    width: f32,
+    sortable: bool,
+}
+
+impl TableColumn {
+    pub(crate) fn new(field: String, title: String, width: f32, sortable: bool) -> Self {
+        assert!(!field.is_empty(), "a table column names a data field");
+        assert!(
+            width > 0.0 && width.is_finite(),
+            "a table column width is a positive finite number"
+        );
+        Self {
+            field,
+            title,
+            width,
+            sortable,
+        }
+    }
+
+    pub fn field(&self) -> &str {
+        &self.field
+    }
+
+    pub fn title(&self) -> &str {
+        &self.title
+    }
+
+    pub fn width(&self) -> f32 {
+        self.width
+    }
+
+    pub fn sortable(&self) -> bool {
+        self.sortable
+    }
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct TableTemplates {
+    header: NodeTemplate,
+    row: NodeTemplate,
+    cell: NodeTemplate,
+}
+
+impl TableTemplates {
+    pub(crate) fn new(header: NodeTemplate, row: NodeTemplate, cell: NodeTemplate) -> Self {
+        Self { header, row, cell }
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct TableSpec {
+    columns: Vec<TableColumn>,
+    header: Box<NodeTemplate>,
+    row: Box<NodeTemplate>,
+    cell: Box<NodeTemplate>,
+    header_height: f32,
+    row_extent: f32,
+    frozen_columns: usize,
+    selectable: bool,
+}
+
+impl TableSpec {
+    pub(crate) fn new(
+        columns: Vec<TableColumn>,
+        templates: TableTemplates,
+        header_height: f32,
+        row_extent: f32,
+        frozen_columns: usize,
+        selectable: bool,
+    ) -> Self {
+        let TableTemplates { header, row, cell } = templates;
+        assert!(!columns.is_empty(), "a table declares at least one column");
+        assert!(
+            header_height > 0.0 && header_height.is_finite(),
+            "a table header height is positive and finite"
+        );
+        assert!(
+            row_extent > 0.0 && row_extent.is_finite(),
+            "a table row extent is positive and finite"
+        );
+        assert!(
+            frozen_columns <= columns.len(),
+            "a table freezes at most all of its columns"
+        );
+        Self {
+            columns,
+            header: Box::new(header),
+            row: Box::new(row),
+            cell: Box::new(cell),
+            header_height,
+            row_extent,
+            frozen_columns,
+            selectable,
+        }
+    }
+
+    pub fn columns(&self) -> &[TableColumn] {
+        &self.columns
+    }
+
+    pub fn header_height(&self) -> f32 {
+        self.header_height
+    }
+
+    pub fn row_extent(&self) -> f32 {
+        self.row_extent
+    }
+
+    pub fn frozen_columns(&self) -> usize {
+        self.frozen_columns
+    }
+
+    pub fn selectable(&self) -> bool {
+        self.selectable
+    }
+
+    pub(crate) fn header_template(&self) -> &NodeTemplate {
+        &self.header
+    }
+
+    pub(crate) fn row_template(&self) -> &NodeTemplate {
+        &self.row
+    }
+
+    pub(crate) fn cell_template(&self) -> &NodeTemplate {
+        &self.cell
+    }
+}
+
 #[derive(Clone, Debug)]
 struct ListSpec {
     source: Path,
     extent: Option<f32>,
     columns: Option<usize>,
     key: Option<String>,
-    template: Box<NodeTemplate>,
+    template: Option<Box<NodeTemplate>>,
+    table: Option<Box<TableSpec>>,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -174,6 +320,7 @@ pub struct Node {
     name: Option<String>,
     parent: Option<NodeId>,
     children: Vec<NodeId>,
+    semantic_mode: SemanticMode,
     kind: NodeKind,
     text: Vec<TextSpan>,
     label: Option<Template>,
@@ -228,6 +375,7 @@ impl Node {
             name,
             parent: None,
             children: Vec::new(),
+            semantic_mode: SemanticMode::Normal,
             kind: NodeKind::Container,
             text: Vec::new(),
             label: None,
@@ -495,7 +643,44 @@ impl Node {
             extent,
             columns,
             key,
-            template: Box::new(template),
+            template: Some(Box::new(template)),
+            table: None,
+        });
+        self
+    }
+
+    pub(crate) fn with_table(
+        mut self,
+        source: Path,
+        row_extent: f32,
+        key: Option<String>,
+        table: TableSpec,
+    ) -> Self {
+        assert!(
+            self.kind == NodeKind::Container,
+            "only a container node can declare a table"
+        );
+        assert!(
+            row_extent > 0.0 && row_extent.is_finite(),
+            "a table row extent is a positive finite number"
+        );
+        if let Some(key) = &key {
+            assert!(!key.is_empty(), "a table item_key names a non-empty field");
+        }
+        if self.role.is_none() {
+            self.role = Some(Role::Table);
+        }
+        assert!(
+            self.role == Some(Role::Table),
+            "a table list carries the table role"
+        );
+        self.list = Some(ListSpec {
+            source,
+            extent: Some(row_extent),
+            columns: None,
+            key,
+            template: None,
+            table: Some(Box::new(table)),
         });
         self
     }
@@ -642,6 +827,15 @@ impl Node {
         &self.children
     }
 
+    pub fn with_semantic_mode(mut self, mode: SemanticMode) -> Self {
+        self.semantic_mode = mode;
+        self
+    }
+
+    pub fn semantic_mode(&self) -> SemanticMode {
+        self.semantic_mode
+    }
+
     pub fn kind(&self) -> NodeKind {
         self.kind
     }
@@ -734,7 +928,15 @@ impl Node {
     }
 
     pub(crate) fn list_template(&self) -> Option<&NodeTemplate> {
-        self.list.as_ref().map(|list| list.template.as_ref())
+        self.list.as_ref().and_then(|list| list.template.as_deref())
+    }
+
+    pub fn table(&self) -> Option<&TableSpec> {
+        self.list.as_ref().and_then(|list| list.table.as_deref())
+    }
+
+    pub(crate) fn list_table(&self) -> Option<&TableSpec> {
+        self.list.as_ref().and_then(|list| list.table.as_deref())
     }
 
     pub fn on_click(&self) -> Option<&str> {
@@ -1017,6 +1219,10 @@ impl Node {
             modal: self.modal,
             validation_error,
             numeric,
+            row_index: None,
+            column_index: None,
+            row_count: None,
+            column_count: None,
             style,
         }
     }
@@ -1130,6 +1336,14 @@ impl Node {
 
     pub(crate) fn set_disabled(&mut self, disabled: Binding) {
         self.disabled = disabled;
+    }
+
+    pub(crate) fn set_role(&mut self, role: Role) {
+        self.role = Some(role);
+    }
+
+    pub(crate) fn set_focusable(&mut self, focusable: bool) {
+        self.focusable = focusable;
     }
 
     pub(crate) fn set_expanded(&mut self, expanded: Option<Binding>) {

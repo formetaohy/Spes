@@ -3,7 +3,7 @@ use spes_color::Color;
 use spes_data::{Store, resolve_path};
 use spes_document::{
     Binding, Direction, Display, Document, LiveRegion, NodeId, NodeKind, NumericValue, Overflow,
-    PopupKind, ResolvedNode, Role, SortDirection, TextDirection,
+    PopupKind, ResolvedNode, Role, SemanticMode, SortDirection, TextDirection,
 };
 use spes_geometry::{Point, Rect, Size, Transform};
 use spes_layout::LayoutEngine;
@@ -121,6 +121,10 @@ pub enum SemanticAction {
     SetNumericValue(f64),
     SetTextSelection { anchor: usize, focus: usize },
     ReplaceSelectedText(String),
+    SelectAll,
+    ClearSelection,
+    CopySelection,
+    CutSelection,
     Select,
     ToggleSelected,
     Sort,
@@ -474,8 +478,15 @@ fn annotate(nodes: &mut [SemanticsNode]) {
             .filter(|child| nodes[*child].role == Role::Row)
             .collect();
         let mut column_count = 0u32;
-        for (row_index, row_position) in rows.iter().enumerate() {
-            row_updates.push((*row_position, row_index as u32));
+        for row_position in &rows {
+            let row_index = nodes[*row_position].row_index.unwrap_or_else(|| {
+                rows.iter()
+                    .position(|candidate| candidate == row_position)
+                    .expect("the row belongs to the table") as u32
+            });
+            if nodes[*row_position].row_index.is_none() {
+                row_updates.push((*row_position, row_index));
+            }
             let cells: Vec<usize> = nodes[*row_position]
                 .children
                 .iter()
@@ -488,22 +499,67 @@ fn annotate(nodes: &mut [SemanticsNode]) {
                 })
                 .collect();
             column_count = column_count.max(cells.len() as u32);
-            for (column_index, cell_position) in cells.into_iter().enumerate() {
-                cell_updates.push((cell_position, row_index as u32, column_index as u32));
+            for cell_position in cells {
+                if nodes[cell_position].row_index.is_none()
+                    || nodes[cell_position].column_index.is_none()
+                {
+                    let column_index = nodes[*row_position]
+                        .children
+                        .iter()
+                        .filter_map(|child| index.get(child).copied())
+                        .filter(|child| {
+                            matches!(
+                                nodes[*child].role,
+                                Role::Cell | Role::ColumnHeader | Role::RowHeader
+                            )
+                        })
+                        .position(|candidate| candidate == cell_position)
+                        .expect("the cell belongs to the row")
+                        as u32;
+                    cell_updates.push((cell_position, row_index, column_index));
+                }
             }
         }
-        table_updates.push((position, rows.len() as u32, column_count));
+        if nodes[position].row_count.is_none() || nodes[position].column_count.is_none() {
+            table_updates.push((position, rows.len() as u32, column_count));
+        }
     }
     for (position, row_index) in row_updates {
         nodes[position].row_index = Some(row_index);
     }
     for (position, row_index, column_index) in cell_updates {
-        nodes[position].row_index = Some(row_index);
-        nodes[position].column_index = Some(column_index);
+        if nodes[position].row_index.is_none() {
+            nodes[position].row_index = Some(row_index);
+        }
+        if nodes[position].column_index.is_none() {
+            nodes[position].column_index = Some(column_index);
+        }
     }
     for (position, row_count, column_count) in table_updates {
-        nodes[position].row_count = Some(row_count);
-        nodes[position].column_count = Some(column_count);
+        if nodes[position].row_count.is_none() {
+            nodes[position].row_count = Some(row_count);
+        }
+        if nodes[position].column_count.is_none() {
+            nodes[position].column_count = Some(column_count);
+        }
+    }
+    for position in 0..nodes.len() {
+        let role = nodes[position].role;
+        if !matches!(role, Role::Table | Role::Row) {
+            continue;
+        }
+        let mut children = nodes[position].children.clone();
+        children.sort_by_key(|child| {
+            let Some(position) = index.get(child).copied() else {
+                return u32::MAX;
+            };
+            if role == Role::Table {
+                nodes[position].row_index.unwrap_or(u32::MAX)
+            } else {
+                nodes[position].column_index.unwrap_or(u32::MAX)
+            }
+        });
+        nodes[position].children = children;
     }
 }
 
@@ -679,6 +735,46 @@ fn rich_text_runs(
 }
 
 impl Builder<'_> {
+    fn visit_into(
+        &mut self,
+        id: NodeId,
+        parent: Option<SemanticId>,
+        is_root: bool,
+        output: &mut Vec<SemanticId>,
+    ) {
+        let mode = self.document.node(id).semantic_mode();
+        if mode == SemanticMode::Hidden {
+            return;
+        }
+        if mode == SemanticMode::Transparent {
+            let value = self
+                .resolved
+                .get(&id)
+                .unwrap_or_else(|| panic!("semantic wrapper {id:?} is resolved"));
+            if !value.visible || value.style.display == Display::None {
+                return;
+            }
+            if self.modal.is_some_and(|modal| {
+                !is_within(self.document, modal, id)
+                    && !is_within(self.document, id, modal)
+                    && !self
+                        .overlay
+                        .is_some_and(|overlay| is_within(self.document, overlay, id))
+            }) && !is_root
+            {
+                return;
+            }
+            let children = self.document.node(id).children().to_vec();
+            for child in children {
+                self.visit_into(child, parent, false, output);
+            }
+            return;
+        }
+        if let Some(semantic) = self.visit(id, parent, is_root) {
+            output.push(semantic);
+        }
+    }
+
     fn reorder_options(&self, id: NodeId) -> Option<ReorderOptions> {
         let node = self.document.node(id);
         let parent = node.parent()?;
@@ -738,9 +834,7 @@ impl Builder<'_> {
         let collapsed = role == Role::TreeItem && value.expanded == Some(false);
         if !hidden && !collapsed {
             for child in node.children() {
-                if let Some(child_id) = self.visit(*child, Some(self_id), false) {
-                    children.push(child_id);
-                }
+                self.visit_into(*child, Some(self_id), false, &mut children);
             }
             children.sort_by_key(|id| match *id {
                 SemanticId::Node(node) => self.rank.get(&node).copied().unwrap_or(usize::MAX),
@@ -862,9 +956,13 @@ impl Builder<'_> {
             .layout
             .rect(id)
             .unwrap_or_else(|| panic!("rich semantic node {id:?} has a layout rect"));
+        let editor_scroll = editor
+            .map(TextEditor::scroll_y)
+            .or_else(|| rich_editor.map(RichTextEditor::scroll_y))
+            .unwrap_or(0.0);
         let origin = Point::new(
             rect.origin.x + value.style.border_width.left + value.style.padding.left,
-            rect.origin.y + value.style.border_width.top + value.style.padding.top,
+            rect.origin.y + value.style.border_width.top + value.style.padding.top - editor_scroll,
         );
         let width = (rect.size.width
             - value.style.border_width.horizontal()
@@ -1027,6 +1125,24 @@ impl Builder<'_> {
         } else {
             Vec::new()
         };
+        let (row_index, column_index, row_count, column_count) = if let Some(spec) = node.table() {
+            let source = node.list_source().unwrap();
+            let source = resolve_path(source, node.scope());
+            let rows = self.store.expect(&source).as_list().len() as u32;
+            (
+                value.row_index,
+                value.column_index,
+                Some(rows + 1),
+                Some(spec.columns().len() as u32),
+            )
+        } else {
+            (
+                value.row_index,
+                value.column_index,
+                value.row_count,
+                value.column_count,
+            )
+        };
         self.nodes.push(SemanticsNode {
             id: self_id,
             parent,
@@ -1064,10 +1180,10 @@ impl Builder<'_> {
             position_in_set: None,
             size_of_set: None,
             level: None,
-            row_index: None,
-            column_index: None,
-            row_count: None,
-            column_count: None,
+            row_index,
+            column_index,
+            row_count,
+            column_count,
             sort_direction: value.sort_direction,
             reorder: self.reorder_options(id),
             has_popup: self

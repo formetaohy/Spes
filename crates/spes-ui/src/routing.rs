@@ -26,6 +26,34 @@ impl Ui {
             let changed = match command {
                 Command::Undo => self.undo_with(resources),
                 Command::Redo => self.redo_with(resources),
+                Command::SelectAll => self.select_all_with(resources),
+                Command::Copy => {
+                    if let Some(data) = self.selection_transfer() {
+                        self.events.push(UiEvent::CopyRequested(data));
+                        true
+                    } else {
+                        false
+                    }
+                }
+                Command::Cut => {
+                    if let Some(data) = self.selection_transfer() {
+                        let cut = self.cut_selection_with(resources).is_some();
+                        if cut {
+                            self.events.push(UiEvent::CutRequested(data));
+                        }
+                        cut
+                    } else {
+                        false
+                    }
+                }
+                Command::Paste => {
+                    if self.focused.is_some_and(|id| self.is_editable_enabled(id)) {
+                        self.events.push(UiEvent::PasteRequested);
+                        true
+                    } else {
+                        false
+                    }
+                }
             };
             self.events.push(UiEvent::Action {
                 name: name.to_string(),
@@ -129,7 +157,14 @@ impl Ui {
     ) -> UiEvent {
         let role = self.document.node(id).role();
         if role.is_header() {
+            if let Some(event) = self.table_header_sort_with(resources, id) {
+                return event;
+            }
             return self.sort_event_with(resources, id);
+        }
+        if self.table_cell_select_with(resources, id, modifiers) {
+            self.invoke_click_action_with(resources, id);
+            return UiEvent::Click(id);
         }
         if role.is_toggle() {
             self.toggle_checked_with(resources, id);
@@ -263,6 +298,9 @@ impl Ui {
         if let Some(event) = self.range_key_with(resources, &input) {
             return event;
         }
+        if let Some(event) = self.table_cell_key_with(resources, &input) {
+            return event;
+        }
         if input.state == KeyState::Pressed && self.scroll_key_with(resources, &input) {
             return None;
         }
@@ -348,6 +386,11 @@ impl Ui {
         id: NodeId,
         input: &KeyInput,
     ) -> EditableOutcome {
+        if input.state == KeyState::Pressed
+            && (self.touch_selection.is_some() || self.selection_handles.is_some())
+        {
+            self.clear_touch_selection(resources);
+        }
         if self.is_rich_node(id) {
             return self.key_rich_editable(resources, id, input);
         }
@@ -568,6 +611,11 @@ impl Ui {
         id: NodeId,
         input: &KeyInput,
     ) -> EditableOutcome {
+        if input.state == KeyState::Pressed
+            && (self.touch_selection.is_some() || self.selection_handles.is_some())
+        {
+            self.clear_touch_selection(resources);
+        }
         match &input.key {
             Key::Named(NamedKey::Tab) => {
                 if input.modifiers.alt || input.modifiers.super_key || input.modifiers.control {

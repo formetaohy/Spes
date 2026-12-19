@@ -503,7 +503,9 @@ impl Ui {
             let extent = self.document.node(list_id).list_extent();
             let columns = self.document.node(list_id).list_columns();
             let count = self.store.expect(&source).as_list().len();
-            let total = if let Some((columns, extent)) = columns.zip(extent) {
+            let total = if let Some(table) = self.document.node(list_id).table().cloned() {
+                table.header_height() + count as f32 * table.row_extent()
+            } else if let Some((columns, extent)) = columns.zip(extent) {
                 count.div_ceil(columns) as f32 * extent
             } else if let Some(extent) = extent {
                 count as f32 * extent
@@ -529,6 +531,12 @@ impl Ui {
         let mut layout_changed = false;
         let mut scene_changed = false;
         for list_id in list_ids {
+            if self.document.node(list_id).table().is_some() {
+                let outcome = self.sync_table(resources, list_id);
+                layout_changed |= outcome.layout_changed;
+                scene_changed |= outcome.scene_changed;
+                continue;
+            }
             let Some(source) = self.document.node(list_id).list_source().cloned() else {
                 continue;
             };
@@ -1728,7 +1736,7 @@ impl Ui {
             .collect()
     }
 
-    fn teardown_nested_lists(&mut self, root: NodeId) {
+    pub(crate) fn teardown_nested_lists(&mut self, root: NodeId) {
         let ids = self.document.subtree(root);
         for id in ids {
             if self.document.contains(id)
@@ -1769,7 +1777,7 @@ impl Ui {
         }
     }
 
-    fn clear_subtree_state(&mut self, nodes: &[NodeId]) {
+    pub(crate) fn clear_subtree_state(&mut self, nodes: &[NodeId]) {
         let mut focus_cleared = false;
         for id in nodes {
             self.animations.remove(id);

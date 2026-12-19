@@ -21,6 +21,7 @@ enum Frame {
         index: usize,
     },
     Props {
+        token: Option<u64>,
         bindings: BTreeMap<String, ScopeBinding>,
     },
 }
@@ -67,8 +68,36 @@ impl Scope {
     pub fn props(parent: Option<Scope>, bindings: BTreeMap<String, ScopeBinding>) -> Self {
         Self {
             parent: parent.map(Arc::new),
-            frame: Frame::Props { bindings },
+            frame: Frame::Props {
+                token: None,
+                bindings,
+            },
         }
+    }
+
+    pub fn table_props(
+        parent: Option<Scope>,
+        token: u64,
+        bindings: BTreeMap<String, ScopeBinding>,
+    ) -> Self {
+        Self {
+            parent: parent.map(Arc::new),
+            frame: Frame::Props {
+                token: Some(token),
+                bindings,
+            },
+        }
+    }
+
+    pub fn rebind_table_props(
+        &self,
+        token: u64,
+        parent: Option<&Scope>,
+        bindings: &BTreeMap<String, ScopeBinding>,
+    ) -> Self {
+        let (scope, changed) = replace_table_props(self, token, parent, bindings);
+        assert!(changed, "the scope chain carries the table frame {token}");
+        scope
     }
 
     pub fn parent(&self) -> Option<&Scope> {
@@ -124,8 +153,45 @@ impl Scope {
                 }),
                 _ => None,
             },
-            Frame::Props { bindings } => bindings.get(head).map(Lookup::Prop),
+            Frame::Props { bindings, .. } => bindings.get(head).map(Lookup::Prop),
         }
+    }
+}
+
+fn replace_table_props(
+    scope: &Scope,
+    token: u64,
+    parent: Option<&Scope>,
+    bindings: &BTreeMap<String, ScopeBinding>,
+) -> (Scope, bool) {
+    let mut changed = false;
+    let mut next_parent = None;
+    if let Some(current) = &scope.parent {
+        let (replaced, nested_changed) = replace_table_props(current, token, parent, bindings);
+        changed = nested_changed;
+        next_parent = Some(Arc::new(replaced));
+    }
+    match &scope.frame {
+        Frame::Props {
+            token: Some(frame_token),
+            ..
+        } if *frame_token == token => (
+            Scope {
+                parent: parent.cloned().map(Arc::new),
+                frame: Frame::Props {
+                    token: Some(token),
+                    bindings: bindings.clone(),
+                },
+            },
+            true,
+        ),
+        _ => (
+            Scope {
+                parent: next_parent,
+                frame: scope.frame.clone(),
+            },
+            changed,
+        ),
     }
 }
 

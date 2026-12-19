@@ -2447,6 +2447,7 @@ pub struct RichTextEditor {
     document: RichDocument,
     anchor: RichDocumentPos,
     focus: RichDocumentPos,
+    scroll_y: f32,
     revision: u64,
     undo: Vec<RichSnapshot>,
     redo: Vec<RichSnapshot>,
@@ -2459,6 +2460,7 @@ impl RichTextEditor {
             document,
             anchor: RichDocumentPos { leaf: 0, byte: 0 },
             focus: RichDocumentPos { leaf: 0, byte: 0 },
+            scroll_y: 0.0,
             revision: 1,
             undo: Vec::new(),
             redo: Vec::new(),
@@ -2488,6 +2490,22 @@ impl RichTextEditor {
 
     pub fn has_preedit(&self) -> bool {
         self.preedit.is_some()
+    }
+
+    pub fn scroll_y(&self) -> f32 {
+        self.scroll_y
+    }
+
+    pub fn set_scroll_y(&mut self, scroll_y: f32) -> bool {
+        assert!(
+            scroll_y.is_finite() && scroll_y >= 0.0,
+            "the editor scroll offset is finite and non-negative"
+        );
+        if self.scroll_y == scroll_y {
+            return false;
+        }
+        self.scroll_y = scroll_y;
+        true
     }
 
     pub fn set_preedit(&mut self, text: &str) -> bool {
@@ -3366,6 +3384,38 @@ impl RichTextEditor {
                 byte: clamp_byte(&leaf.text, selection.focus().index()),
             },
         )
+    }
+
+    pub fn hit_position(
+        &mut self,
+        engine: &mut TextEngine,
+        layout: &RichDocumentLayout,
+        x: f32,
+        y: f32,
+    ) -> RichDocumentPos {
+        let leaves = self.leaves();
+        if leaves.is_empty() || layout.leaves.is_empty() {
+            return RichDocumentPos { leaf: 0, byte: 0 };
+        }
+        let leaf_index = hit_leaf_index(layout, x, y).min(leaves.len() - 1);
+        let leaf = &layout.leaves[leaf_index];
+        let byte = hit_leaf_byte(engine, leaf, x - leaf.origin.x, y - leaf.origin.y);
+        RichDocumentPos {
+            leaf: leaf_index,
+            byte,
+        }
+    }
+
+    pub fn selection_bounds(
+        &mut self,
+        engine: &mut TextEngine,
+        layout: &RichDocumentLayout,
+    ) -> Option<(Rect, Rect)> {
+        let (start, end) = self.selection_range()?;
+        let rects = self.range_rects(engine, layout, start, end);
+        let first = *rects.first()?;
+        let last = *rects.last()?;
+        Some((first, last))
     }
 
     pub fn drag(
