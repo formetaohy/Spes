@@ -439,4 +439,29 @@ mod tests {
         assert!(!rect.rounded_contains_with(Point::new(20.0, 20.0), radii, scoop));
         assert!(rect.rounded_contains_with(Point::new(99.0, 50.0), radii, scoop));
     }
+
+    #[test]
+    fn shape_parses_calc_lengths_and_relative_control_points() {
+        assert_eq!(
+            LengthPercentage::parse("calc(100% - 20px)")
+                .unwrap()
+                .resolve(200.0),
+            180.0
+        );
+        assert_eq!(
+            LengthPercentage::parse("calc((10px + 20px) * 2 / 4)")
+                .unwrap()
+                .resolve(200.0),
+            15.0
+        );
+        let clip = ClipPath::parse(
+            "border-box shape(from calc(10px + 10%) 0, curve by calc(80% - 10px) 0 with 50% -50% from start / 50% 0 from origin, close)",
+        );
+        let border = Rect::new(0.0, 0.0, 200.0, 100.0);
+        let path = clip.resolve(border, border);
+        let bounds = path.bounds();
+        assert!((bounds.origin.x - 30.0).abs() < 0.1, "{bounds:?}");
+        assert!((bounds.right() - 180.0).abs() < 0.1, "{bounds:?}");
+        assert!(bounds.origin.y < -1.0, "{bounds:?}");
+    }
 }

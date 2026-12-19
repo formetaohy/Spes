@@ -226,12 +226,8 @@ pub enum AnchorLength {
 
 impl AnchorLength {
     pub fn scaled(self, factor: f32) -> Self {
-        let scale_fallback = |fallback: Option<LengthPercentage>| {
-            fallback.map(|value| match value {
-                LengthPercentage::Px(value) => LengthPercentage::Px(value * factor),
-                other => other,
-            })
-        };
+        let scale_fallback =
+            |fallback: Option<LengthPercentage>| fallback.map(|value| value.scaled(factor));
         match self {
             Self::Anchor(function) => Self::Anchor(AnchorFunction {
                 fallback: scale_fallback(function.fallback),
@@ -251,6 +247,10 @@ pub struct LayoutAnchors {
     pub right: Option<AnchorLength>,
     pub bottom: Option<AnchorLength>,
     pub left: Option<AnchorLength>,
+    pub margin_top: Option<AnchorLength>,
+    pub margin_right: Option<AnchorLength>,
+    pub margin_bottom: Option<AnchorLength>,
+    pub margin_left: Option<AnchorLength>,
     pub width: Option<AnchorSizeFunction>,
     pub height: Option<AnchorSizeFunction>,
     pub min_width: Option<AnchorSizeFunction>,
@@ -265,6 +265,10 @@ impl LayoutAnchors {
             && self.right.is_none()
             && self.bottom.is_none()
             && self.left.is_none()
+            && self.margin_top.is_none()
+            && self.margin_right.is_none()
+            && self.margin_bottom.is_none()
+            && self.margin_left.is_none()
             && self.width.is_none()
             && self.height.is_none()
             && self.min_width.is_none()
@@ -279,6 +283,10 @@ impl LayoutAnchors {
             &mut self.right,
             &mut self.bottom,
             &mut self.left,
+            &mut self.margin_top,
+            &mut self.margin_right,
+            &mut self.margin_bottom,
+            &mut self.margin_left,
         ] {
             if let Some(value) = inset.take() {
                 *inset = Some(value.scaled(factor));
@@ -295,10 +303,7 @@ impl LayoutAnchors {
         .into_iter()
         .flatten()
         {
-            function.fallback = function.fallback.map(|value| match value {
-                LengthPercentage::Px(value) => LengthPercentage::Px(value * factor),
-                other => other,
-            });
+            function.fallback = function.fallback.map(|value| value.scaled(factor));
         }
     }
 }
@@ -549,13 +554,260 @@ pub enum TextAlign {
     Justify,
 }
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub enum TextTransform {
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub struct TextTransform {
+    flags: u8,
+}
+
+impl TextTransform {
+    pub const NONE: Self = Self { flags: 0 };
+    pub const UPPERCASE: Self = Self { flags: 1 };
+    pub const LOWERCASE: Self = Self { flags: 2 };
+    pub const CAPITALIZE: Self = Self { flags: 4 };
+    pub const FULL_WIDTH: Self = Self { flags: 8 };
+    pub const FULL_SIZE_KANA: Self = Self { flags: 16 };
+
+    pub fn from_tokens(tokens: &[&str]) -> Self {
+        assert!(
+            !tokens.is_empty(),
+            "text_transform declares at least one keyword"
+        );
+        if tokens == ["none"] {
+            return Self::NONE;
+        }
+        let mut transform = Self::NONE;
+        for token in tokens {
+            let flag = match *token {
+                "uppercase" => Self::UPPERCASE.flags,
+                "lowercase" => Self::LOWERCASE.flags,
+                "capitalize" => Self::CAPITALIZE.flags,
+                "full-width" | "full_width" => Self::FULL_WIDTH.flags,
+                "full-size-kana" | "full_size_kana" => Self::FULL_SIZE_KANA.flags,
+                other => panic!("unknown text_transform {other:?}"),
+            };
+            if matches!(flag, 1 | 2 | 4) {
+                assert!(
+                    transform.flags & 7 == 0,
+                    "text_transform declares at most one case mapping"
+                );
+            }
+            transform.flags |= flag;
+        }
+        transform
+    }
+
+    pub fn is_none(self) -> bool {
+        self.flags == 0
+    }
+
+    pub fn uppercase(self) -> bool {
+        self.flags & 1 != 0
+    }
+
+    pub fn lowercase(self) -> bool {
+        self.flags & 2 != 0
+    }
+
+    pub fn capitalize(self) -> bool {
+        self.flags & 4 != 0
+    }
+
+    pub fn full_width(self) -> bool {
+        self.flags & 8 != 0
+    }
+
+    pub fn full_size_kana(self) -> bool {
+        self.flags & 16 != 0
+    }
+}
+
+impl std::ops::BitOr for TextTransform {
+    type Output = Self;
+
+    fn bitor(self, rhs: Self) -> Self::Output {
+        Self {
+            flags: self.flags | rhs.flags,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum OverflowWrap {
     #[default]
-    None,
-    Uppercase,
-    Lowercase,
-    Capitalize,
+    Auto,
+    Normal,
+    Anywhere,
+    BreakWord,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum WordBreak {
+    #[default]
+    Auto,
+    Normal,
+    BreakAll,
+    KeepAll,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum LineBreak {
+    #[default]
+    Auto,
+    Loose,
+    Normal,
+    Strict,
+    Anywhere,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct TextIndent {
+    pub amount: LengthPercentage,
+    pub each_line: bool,
+    pub hanging: bool,
+}
+
+impl TextIndent {
+    pub const ZERO: Self = Self {
+        amount: LengthPercentage::Px(0.0),
+        each_line: false,
+        hanging: false,
+    };
+
+    pub fn scaled(self, factor: f32) -> Self {
+        Self {
+            amount: self.amount.scaled(factor),
+            ..self
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PositionAreaAxis {
+    pub start: u8,
+    pub end: u8,
+}
+
+impl PositionAreaAxis {
+    pub fn new(start: u8, end: u8) -> Self {
+        assert!(
+            start < end && end <= 3,
+            "a position area track range lies within the three-track grid"
+        );
+        Self { start, end }
+    }
+
+    pub fn mirrored(self) -> Self {
+        Self {
+            start: 3 - self.end,
+            end: 3 - self.start,
+        }
+    }
+
+    pub fn center(self) -> bool {
+        self.start == 1 && self.end == 2
+    }
+
+    pub fn span_all(self) -> bool {
+        self.start == 0 && self.end == 3
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PositionArea {
+    pub columns: PositionAreaAxis,
+    pub rows: PositionAreaAxis,
+}
+
+impl PositionArea {
+    pub fn new(columns: PositionAreaAxis, rows: PositionAreaAxis) -> Self {
+        Self { columns, rows }
+    }
+
+    pub fn transpose(self) -> Self {
+        Self {
+            columns: self.rows,
+            rows: self.columns,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TryTactic {
+    FlipBlock,
+    FlipInline,
+    FlipStart,
+    FlipX,
+    FlipY,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct PositionTryTactic {
+    pub operations: Vec<TryTactic>,
+}
+
+impl PositionTryTactic {
+    pub fn is_empty(&self) -> bool {
+        self.operations.is_empty()
+    }
+
+    pub fn apply(&self, mut area: PositionArea) -> PositionArea {
+        for operation in &self.operations {
+            match operation {
+                TryTactic::FlipBlock | TryTactic::FlipY => {
+                    area.rows = area.rows.mirrored();
+                }
+                TryTactic::FlipInline | TryTactic::FlipX => {
+                    area.columns = area.columns.mirrored();
+                }
+                TryTactic::FlipStart => {
+                    area = area.transpose();
+                }
+            }
+        }
+        area
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum PositionTryFallback {
+    Area(PositionArea),
+    Tactic(PositionTryTactic),
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum PositionTryOrder {
+    #[default]
+    Normal,
+    MostWidth,
+    MostHeight,
+    MostInlineSize,
+    MostBlockSize,
+}
+
+impl PositionTryOrder {
+    pub fn horizontal(self) -> bool {
+        matches!(self, Self::MostWidth | Self::MostInlineSize)
+    }
+
+    pub fn active(self) -> bool {
+        self != Self::Normal
+    }
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct AnchorScope {
+    pub all: bool,
+    pub names: Vec<String>,
+}
+
+impl AnchorScope {
+    pub fn is_none(&self) -> bool {
+        !self.all && self.names.is_empty()
+    }
+
+    pub fn matches(&self, name: &str) -> bool {
+        self.all || self.names.iter().any(|scoped| scoped == name)
+    }
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -1124,6 +1376,10 @@ pub struct TextStyle {
     pub max_lines: Option<u32>,
     pub overflow: TextOverflow,
     pub transform: TextTransform,
+    pub indent: TextIndent,
+    pub overflow_wrap: OverflowWrap,
+    pub word_break: WordBreak,
+    pub line_break: LineBreak,
 }
 
 impl Default for TextStyle {
@@ -1147,7 +1403,11 @@ impl Default for TextStyle {
             word_spacing: 0.0,
             max_lines: None,
             overflow: TextOverflow::Clip,
-            transform: TextTransform::None,
+            transform: TextTransform::NONE,
+            indent: TextIndent::ZERO,
+            overflow_wrap: OverflowWrap::Auto,
+            word_break: WordBreak::Auto,
+            line_break: LineBreak::Auto,
         }
     }
 }
@@ -1431,6 +1691,10 @@ pub struct Style {
     pub anchors: LayoutAnchors,
     pub anchor_names: Vec<String>,
     pub position_anchor: Option<String>,
+    pub position_area: Option<PositionArea>,
+    pub anchor_scope: AnchorScope,
+    pub position_try_fallbacks: Vec<PositionTryFallback>,
+    pub position_try_order: PositionTryOrder,
     pub z_index: Option<i32>,
     pub translate_x: f32,
     pub translate_y: f32,
@@ -1599,6 +1863,7 @@ impl Style {
         self.transform_origin_x = scale_dimension(self.transform_origin_x);
         self.transform_origin_y = scale_dimension(self.transform_origin_y);
         self.anchors.scaled(factor);
+        self.text.indent = self.text.indent.scaled(factor);
         self.scroll_padding = scale_edges(self.scroll_padding);
         self.scroll_margin = scale_edges(self.scroll_margin);
         self.radius = Corners {
@@ -1732,6 +1997,10 @@ impl Default for Style {
             anchors: LayoutAnchors::default(),
             anchor_names: Vec::new(),
             position_anchor: None,
+            position_area: None,
+            anchor_scope: AnchorScope::default(),
+            position_try_fallbacks: Vec::new(),
+            position_try_order: PositionTryOrder::Normal,
             z_index: None,
             translate_x: 0.0,
             translate_y: 0.0,
@@ -1838,6 +2107,10 @@ pub struct StylePatch {
     pub anchor_right: Option<AnchorLength>,
     pub anchor_bottom: Option<AnchorLength>,
     pub anchor_left: Option<AnchorLength>,
+    pub anchor_margin_top: Option<Option<AnchorLength>>,
+    pub anchor_margin_right: Option<Option<AnchorLength>>,
+    pub anchor_margin_bottom: Option<Option<AnchorLength>>,
+    pub anchor_margin_left: Option<Option<AnchorLength>>,
     pub anchor_width: Option<AnchorSizeFunction>,
     pub anchor_height: Option<AnchorSizeFunction>,
     pub anchor_min_width: Option<AnchorSizeFunction>,
@@ -1846,6 +2119,14 @@ pub struct StylePatch {
     pub anchor_max_height: Option<AnchorSizeFunction>,
     pub anchor_names: Option<Vec<String>>,
     pub position_anchor: Option<Option<String>>,
+    pub position_area: Option<Option<PositionArea>>,
+    pub anchor_scope: Option<AnchorScope>,
+    pub position_try_fallbacks: Option<Vec<PositionTryFallback>>,
+    pub position_try_order: Option<PositionTryOrder>,
+    pub text_indent: Option<TextIndent>,
+    pub overflow_wrap: Option<OverflowWrap>,
+    pub word_break: Option<WordBreak>,
+    pub line_break: Option<LineBreak>,
     pub translate_x: Option<f32>,
     pub translate_y: Option<f32>,
     pub rotate: Option<f32>,
@@ -2107,6 +2388,30 @@ impl StylePatch {
         if let Some(value) = &self.position_anchor {
             style.position_anchor = value.clone();
         }
+        if let Some(value) = &self.position_area {
+            style.position_area = *value;
+        }
+        if let Some(value) = &self.anchor_scope {
+            style.anchor_scope = value.clone();
+        }
+        if let Some(value) = &self.position_try_fallbacks {
+            style.position_try_fallbacks = value.clone();
+        }
+        if let Some(value) = self.position_try_order {
+            style.position_try_order = value;
+        }
+        if let Some(value) = &self.anchor_margin_top {
+            style.anchors.margin_top = value.clone();
+        }
+        if let Some(value) = &self.anchor_margin_right {
+            style.anchors.margin_right = value.clone();
+        }
+        if let Some(value) = &self.anchor_margin_bottom {
+            style.anchors.margin_bottom = value.clone();
+        }
+        if let Some(value) = &self.anchor_margin_left {
+            style.anchors.margin_left = value.clone();
+        }
         if let Some(value) = self.translate_x {
             style.translate_x = value;
         }
@@ -2290,6 +2595,18 @@ impl StylePatch {
         if let Some(value) = self.text_transform {
             style.text.transform = value;
         }
+        if let Some(value) = self.text_indent {
+            style.text.indent = value;
+        }
+        if let Some(value) = self.overflow_wrap {
+            style.text.overflow_wrap = value;
+        }
+        if let Some(value) = self.word_break {
+            style.text.word_break = value;
+        }
+        if let Some(value) = self.line_break {
+            style.text.line_break = value;
+        }
     }
 
     pub fn text_patch(&self) -> TextStylePatch {
@@ -2420,6 +2737,11 @@ pub const STYLE_PROPERTIES: &[&str] = &[
     "z_index",
     "anchor_name",
     "position_anchor",
+    "position_area",
+    "anchor_scope",
+    "position_try_fallbacks",
+    "position_try",
+    "position_try_order",
     "top",
     "right",
     "bottom",
@@ -2485,6 +2807,10 @@ pub const STYLE_PROPERTIES: &[&str] = &[
     "max_lines",
     "text_overflow",
     "text_transform",
+    "text_indent",
+    "overflow_wrap",
+    "word_break",
+    "line_break",
 ];
 
 pub const TEXT_STYLE_PROPERTIES: &[&str] = &[

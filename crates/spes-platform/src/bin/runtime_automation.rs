@@ -383,7 +383,31 @@ clip_path = "circle(50% at 50% 50%)"
 radius = 8
 corner_shape = "bevel"
 text = "probe"
-text_transform = "uppercase"
+text_transform = "uppercase full-width"
+text_indent = "4px"
+wrap = "word"
+overflow_wrap = "anywhere"
+word_break = "normal"
+line_break = "loose"
+
+[[ui.children]]
+name = "area_target"
+position = "absolute"
+position_anchor = "--probe"
+position_area = "top"
+margin = { bottom = 6 }
+width = 80
+height = 20
+
+[[ui.children]]
+name = "shape_math_probe"
+position = "absolute"
+left = 600
+top = 230
+width = 100
+height = 40
+pointer = true
+clip_path = "shape(from calc(10px + 10%) 0, curve by calc(80% - 10px) 0 with 50% -50% from start / 50% 0 from origin, close)"
 
 [[ui.children]]
 name = "field_probe"
@@ -2211,12 +2235,34 @@ impl Automation {
             slot.ui.scroll_to(scroll, Point::ZERO);
             let reset = header_color(&slot.ui) == Some(Color::from_hex("#ff0000"));
             let anchor = name_of(&slot.ui, "anchor_target");
+            let shape_math = name_of(&slot.ui, "shape_math_probe");
+            let shape_path = slot
+                .ui
+                .resolved(shape_math)
+                .and_then(|resolved| {
+                    let rect = *slot.ui.rect(shape_math)?;
+                    resolved.style.resolved_clip_path(rect)
+                })
+                .map(|path| path.bounds());
             let anchor_ok = rect(&slot.ui, "anchor_target")
                 == Some(spes_geometry::Rect::new(520.0, 254.0, 80.0, 20.0))
+                && rect(&slot.ui, "area_target")
+                    == Some(spes_geometry::Rect::new(520.0, 204.0, 80.0, 20.0))
                 && slot.ui.resolved(anchor).is_some_and(|resolved| {
-                    resolved.style.text.transform == spes_document::TextTransform::Uppercase
+                    resolved.style.text.transform.uppercase()
+                        && resolved.style.text.transform.full_width()
+                        && resolved.style.text.indent.amount.components() == (4.0, 0.0)
+                        && resolved.style.text.overflow_wrap
+                            == spes_document::OverflowWrap::Anywhere
+                        && resolved.style.text.word_break == spes_document::WordBreak::Normal
+                        && resolved.style.text.line_break == spes_document::LineBreak::Loose
                         && resolved.style.corner_shape.top_left.value() == 0.0
                         && resolved.style.clip_path.is_some()
+                })
+                && shape_path.is_some_and(|bounds| {
+                    (bounds.origin.x - 20.0).abs() < 0.1
+                        && (bounds.right() - 90.0).abs() < 0.1
+                        && bounds.origin.y < -1.0
                 });
             (
                 repeat_ok,

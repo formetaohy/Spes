@@ -1198,14 +1198,14 @@ impl TextEditor {
         if let Some(map) = TextDisplayMap::new(&self.content, self.format.transform, self.masked) {
             if self.masked {
                 let mut format = self.format.clone();
-                format.transform = TextTransform::None;
+                format.transform = TextTransform::NONE;
                 let layout = engine.build_layout(&[(&map.display, &format)], max_width);
                 self.layout = Some(layout);
                 return;
             }
             let spans: Vec<(String, TextFormat)> = if self.content.is_empty() {
                 let mut format = self.format.clone();
-                format.transform = TextTransform::None;
+                format.transform = TextTransform::NONE;
                 vec![(String::new(), format)]
             } else {
                 self.runs
@@ -1222,7 +1222,7 @@ impl TextEditor {
                         }
                         let mut format = self.format.clone();
                         run.patch.apply(&mut format);
-                        format.transform = TextTransform::None;
+                        format.transform = TextTransform::NONE;
                         Some((map.display[start..end].to_string(), format))
                     })
                     .collect()

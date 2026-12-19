@@ -8,11 +8,24 @@ const KAPPA: f32 = 0.552_284_8;
 pub enum LengthPercentage {
     Px(f32),
     Percent(f32),
+    Calc { px: f32, percent: f32 },
+}
+
+impl Default for LengthPercentage {
+    fn default() -> Self {
+        Self::Px(0.0)
+    }
 }
 
 impl LengthPercentage {
     pub fn parse(text: &str) -> Option<Self> {
         let trimmed = text.trim();
+        if trimmed.is_empty() {
+            return None;
+        }
+        if let Some(inner) = math_function(trimmed, "calc") {
+            return Some(eval_calc(inner));
+        }
         if let Some(number) = trimmed.strip_suffix('%') {
             let value: f32 = number
                 .parse()
@@ -32,24 +45,282 @@ impl LengthPercentage {
         match self {
             Self::Px(value) => value,
             Self::Percent(value) => extent * value / 100.0,
+            Self::Calc { px, percent } => px + extent * percent / 100.0,
         }
     }
 
     pub fn lerp(self, other: Self, t: f32) -> Self {
-        match (self, other) {
-            (Self::Px(a), Self::Px(b)) => Self::Px(a + (b - a) * t),
-            (Self::Percent(a), Self::Percent(b)) => Self::Percent(a + (b - a) * t),
-            _ if t < 0.5 => self,
-            _ => other,
-        }
+        let (px_a, percent_a) = self.components();
+        let (px_b, percent_b) = other.components();
+        Self::from_components(
+            px_a + (px_b - px_a) * t,
+            percent_a + (percent_b - percent_a) * t,
+        )
     }
 
     pub fn scaled(self, factor: f32) -> Self {
         match self {
             Self::Px(value) => Self::Px(value * factor),
             Self::Percent(value) => Self::Percent(value),
+            Self::Calc { px, percent } => Self::Calc {
+                px: px * factor,
+                percent,
+            },
         }
     }
+
+    pub fn components(self) -> (f32, f32) {
+        match self {
+            Self::Px(value) => (value, 0.0),
+            Self::Percent(value) => (0.0, value),
+            Self::Calc { px, percent } => (px, percent),
+        }
+    }
+
+    fn from_components(px: f32, percent: f32) -> Self {
+        assert!(
+            px.is_finite() && percent.is_finite(),
+            "a computed length is finite"
+        );
+        if percent == 0.0 {
+            Self::Px(px)
+        } else if px == 0.0 {
+            Self::Percent(percent)
+        } else {
+            Self::Calc { px, percent }
+        }
+    }
+}
+
+fn math_function<'a>(text: &'a str, name: &str) -> Option<&'a str> {
+    text.strip_prefix(name)
+        .and_then(|rest| rest.strip_prefix('('))
+        .and_then(|rest| rest.strip_suffix(')'))
+}
+
+fn eval_calc(inner: &str) -> LengthPercentage {
+    let tokens = math_tokens(inner);
+    let mut parser = MathParser {
+        tokens: &tokens,
+        index: 0,
+    };
+    let value = parser.parse_sum();
+    assert!(
+        parser.index == tokens.len(),
+        "calc() consumes its expression: {inner:?}"
+    );
+    value
+}
+
+#[derive(Clone, Debug, PartialEq)]
+enum MathToken {
+    Value(LengthPercentage),
+    Number(f32),
+    Plus,
+    Minus,
+    Multiply,
+    Divide,
+    Open,
+    Close,
+}
+
+fn math_tokens(source: &str) -> Vec<MathToken> {
+    let mut tokens = Vec::new();
+    let bytes = source.as_bytes();
+    let mut index = 0;
+    while index < bytes.len() {
+        let character = bytes[index] as char;
+        if character.is_whitespace() {
+            index += 1;
+            continue;
+        }
+        match character {
+            '+' => {
+                tokens.push(MathToken::Plus);
+                index += 1;
+            }
+            '-' => {
+                tokens.push(MathToken::Minus);
+                index += 1;
+            }
+            '*' => {
+                tokens.push(MathToken::Multiply);
+                index += 1;
+            }
+            '/' => {
+                tokens.push(MathToken::Divide);
+                index += 1;
+            }
+            '(' => {
+                tokens.push(MathToken::Open);
+                index += 1;
+            }
+            ')' => {
+                tokens.push(MathToken::Close);
+                index += 1;
+            }
+            _ => {
+                let start = index;
+                while index < bytes.len() {
+                    let current = bytes[index] as char;
+                    if current.is_ascii_digit() || matches!(current, '.' | 'e' | 'E') {
+                        index += 1;
+                        if matches!(current, 'e' | 'E')
+                            && index < bytes.len()
+                            && matches!(bytes[index] as char, '+' | '-')
+                        {
+                            index += 1;
+                        }
+                    } else if current.is_ascii_alphabetic() || current == '%' {
+                        index += 1;
+                    } else {
+                        break;
+                    }
+                }
+                assert!(index > start, "calc() token is non-empty: {source:?}");
+                let token = &source[start..index];
+                if token.ends_with('%') {
+                    tokens.push(MathToken::Value(
+                        LengthPercentage::parse(token)
+                            .expect("a calc percentage is a length-percentage"),
+                    ));
+                } else if let Some(number) = token.strip_suffix("px") {
+                    let value: f32 = number.parse().expect("a calc pixel number");
+                    assert!(value.is_finite(), "a calc pixel length is finite");
+                    tokens.push(MathToken::Value(LengthPercentage::Px(value)));
+                } else {
+                    let value: f32 = token.parse().unwrap_or_else(|_| {
+                        panic!("calc() token is not a number or length: {token:?}")
+                    });
+                    assert!(value.is_finite(), "a calc number is finite");
+                    tokens.push(MathToken::Number(value));
+                }
+            }
+        }
+    }
+    tokens
+}
+
+struct MathParser<'a> {
+    tokens: &'a [MathToken],
+    index: usize,
+}
+
+impl MathParser<'_> {
+    fn parse_sum(&mut self) -> LengthPercentage {
+        let mut value = self.parse_product();
+        loop {
+            match self.tokens.get(self.index) {
+                Some(MathToken::Plus) => {
+                    self.index += 1;
+                    value = add_lengths(value, self.parse_product(), 1.0);
+                }
+                Some(MathToken::Minus) => {
+                    self.index += 1;
+                    value = add_lengths(value, self.parse_product(), -1.0);
+                }
+                _ => return value,
+            }
+        }
+    }
+
+    fn parse_product(&mut self) -> LengthPercentage {
+        let mut value = self.parse_factor();
+        loop {
+            match self.tokens.get(self.index) {
+                Some(MathToken::Multiply) => {
+                    self.index += 1;
+                    let right = self.parse_factor();
+                    value = multiply_lengths(value, right);
+                }
+                Some(MathToken::Divide) => {
+                    self.index += 1;
+                    let divisor = self.parse_scalar();
+                    assert!(divisor != 0.0, "calc() divides by a non-zero value");
+                    value = scale_length(value, 1.0 / divisor);
+                }
+                _ => return value,
+            }
+        }
+    }
+
+    fn parse_factor(&mut self) -> LengthPercentage {
+        match self.tokens.get(self.index) {
+            Some(MathToken::Minus) => {
+                self.index += 1;
+                let value = self.parse_factor();
+                scale_length(value, -1.0)
+            }
+            Some(MathToken::Plus) => {
+                self.index += 1;
+                self.parse_factor()
+            }
+            Some(MathToken::Open) => {
+                self.index += 1;
+                let value = self.parse_sum();
+                assert!(
+                    matches!(self.tokens.get(self.index), Some(MathToken::Close)),
+                    "calc() closes its parentheses"
+                );
+                self.index += 1;
+                value
+            }
+            Some(MathToken::Value(value)) => {
+                self.index += 1;
+                *value
+            }
+            Some(MathToken::Number(number)) => {
+                self.index += 1;
+                LengthPercentage::Px(*number)
+            }
+            _ => panic!("calc() expects a value"),
+        }
+    }
+
+    fn parse_scalar(&mut self) -> f32 {
+        match self.tokens.get(self.index) {
+            Some(MathToken::Number(number)) => {
+                self.index += 1;
+                *number
+            }
+            Some(MathToken::Open) => {
+                self.index += 1;
+                let value = self.parse_sum();
+                assert!(
+                    matches!(self.tokens.get(self.index), Some(MathToken::Close)),
+                    "calc() closes its parentheses"
+                );
+                self.index += 1;
+                let (px, percent) = value.components();
+                assert!(percent == 0.0, "calc() divides by a unitless scalar");
+                px
+            }
+            _ => panic!("calc() division requires a unitless scalar"),
+        }
+    }
+}
+
+fn add_lengths(left: LengthPercentage, right: LengthPercentage, sign: f32) -> LengthPercentage {
+    let (px_a, percent_a) = left.components();
+    let (px_b, percent_b) = right.components();
+    LengthPercentage::from_components(px_a + sign * px_b, percent_a + sign * percent_b)
+}
+
+fn scale_length(value: LengthPercentage, factor: f32) -> LengthPercentage {
+    let (px, percent) = value.components();
+    LengthPercentage::from_components(px * factor, percent * factor)
+}
+
+fn multiply_lengths(left: LengthPercentage, right: LengthPercentage) -> LengthPercentage {
+    let (px_a, percent_a) = left.components();
+    let (px_b, percent_b) = right.components();
+    if percent_b == 0.0 && px_b != 0.0 {
+        return scale_length(left, px_b);
+    }
+    if percent_a == 0.0 && px_a != 0.0 {
+        return scale_length(right, px_a);
+    }
+    panic!("calc() multiplies at least one length by a unitless number");
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -248,6 +519,57 @@ impl LineAxisValue {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ControlOrigin {
+    Start,
+    End,
+    Origin,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct RelativeControlPoint {
+    pub point: ShapePosition,
+    pub origin: ControlOrigin,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum ShapeControlPoint {
+    Absolute(ShapePosition),
+    Relative(RelativeControlPoint),
+}
+
+impl ShapeControlPoint {
+    fn lerp(self, other: Self, t: f32) -> Option<Self> {
+        match (self, other) {
+            (Self::Absolute(a), Self::Absolute(b)) => Some(Self::Absolute(a.lerp(b, t))),
+            (
+                Self::Relative(RelativeControlPoint {
+                    point: a,
+                    origin: origin_a,
+                }),
+                Self::Relative(RelativeControlPoint {
+                    point: b,
+                    origin: origin_b,
+                }),
+            ) if origin_a == origin_b => Some(Self::Relative(RelativeControlPoint {
+                point: a.lerp(b, t),
+                origin: origin_a,
+            })),
+            _ => None,
+        }
+    }
+
+    fn scaled(self, factor: f32) -> Self {
+        match self {
+            Self::Absolute(point) => Self::Absolute(shape_position_scaled(point, factor)),
+            Self::Relative(relative) => Self::Relative(RelativeControlPoint {
+                point: shape_position_scaled(relative.point, factor),
+                origin: relative.origin,
+            }),
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub enum ShapeCommand {
     Move {
@@ -269,12 +591,12 @@ pub enum ShapeCommand {
     Curve {
         relative: bool,
         end: ShapePosition,
-        controls: Vec<ShapePosition>,
+        controls: Vec<ShapeControlPoint>,
     },
     Smooth {
         relative: bool,
         end: ShapePosition,
-        control: Option<ShapePosition>,
+        control: Option<ShapeControlPoint>,
     },
     Arc {
         relative: bool,
@@ -353,15 +675,18 @@ impl ShapeCommand {
                     end: eb,
                     controls: cb,
                 },
-            ) if a == b && ca.len() == cb.len() => Some(Self::Curve {
-                relative: *a,
-                end: ea.lerp(*eb, t),
-                controls: ca
+            ) if a == b && ca.len() == cb.len() => {
+                let controls: Option<Vec<ShapeControlPoint>> = ca
                     .iter()
                     .zip(cb)
                     .map(|(left, right)| left.lerp(*right, t))
-                    .collect(),
-            }),
+                    .collect();
+                Some(Self::Curve {
+                    relative: *a,
+                    end: ea.lerp(*eb, t),
+                    controls: controls?,
+                })
+            }
             (
                 Self::Smooth {
                     relative: a,
@@ -377,7 +702,7 @@ impl ShapeCommand {
                 relative: *a,
                 end: ea.lerp(*eb, t),
                 control: match (ca, cb) {
-                    (Some(left), Some(right)) => Some(left.lerp(*right, t)),
+                    (Some(left), Some(right)) => Some(left.lerp(*right, t)?),
                     _ => None,
                 },
             }),
@@ -436,10 +761,7 @@ impl ShapeCommand {
             } => Self::Curve {
                 relative: *relative,
                 end: shape_position_scaled(*end, factor),
-                controls: controls
-                    .iter()
-                    .map(|point| shape_position_scaled(*point, factor))
-                    .collect(),
+                controls: controls.iter().map(|point| point.scaled(factor)).collect(),
             },
             Self::Smooth {
                 relative,
@@ -448,7 +770,7 @@ impl ShapeCommand {
             } => Self::Smooth {
                 relative: *relative,
                 end: shape_position_scaled(*end, factor),
-                control: control.map(|point| shape_position_scaled(point, factor)),
+                control: control.map(|point| point.scaled(factor)),
             },
             Self::Arc {
                 relative,
@@ -474,6 +796,37 @@ fn shape_position_scaled(position: ShapePosition, factor: f32) -> ShapePosition 
     ShapePosition {
         x: position.x.scaled(factor),
         y: position.y.scaled(factor),
+    }
+}
+
+fn resolve_control_point(
+    control: ShapeControlPoint,
+    start: kurbo::Point,
+    end: kurbo::Point,
+    origin: Point,
+    size: Size,
+) -> kurbo::Point {
+    match control {
+        ShapeControlPoint::Absolute(position) => kurbo::Point::new(
+            f64::from(origin.x + position.x.resolve(size.width)),
+            f64::from(origin.y + position.y.resolve(size.height)),
+        ),
+        ShapeControlPoint::Relative(RelativeControlPoint {
+            point,
+            origin: base,
+        }) => {
+            let anchor = match base {
+                ControlOrigin::Start => start,
+                ControlOrigin::End => end,
+                ControlOrigin::Origin => {
+                    kurbo::Point::new(f64::from(origin.x), f64::from(origin.y))
+                }
+            };
+            kurbo::Point::new(
+                anchor.x + f64::from(point.x.resolve(size.width)),
+                anchor.y + f64::from(point.y.resolve(size.height)),
+            )
+        }
     }
 }
 
@@ -780,12 +1133,10 @@ impl BasicShape {
                         .max(cy)
                         .max(size.height - cy)
                         .max(0.0),
-                    ShapeRadius::Length(length) => match length {
-                        LengthPercentage::Px(value) => *value,
-                        LengthPercentage::Percent(value) => {
-                            (size.width.hypot(size.height) / 2.0_f32.sqrt()) * value / 100.0
-                        }
-                    },
+                    ShapeRadius::Length(length) => {
+                        let (px, percent) = length.components();
+                        px + (size.width.hypot(size.height) / 2.0_f32.sqrt()) * percent / 100.0
+                    }
                 };
                 ellipse_path(
                     origin.x + cx,
@@ -806,13 +1157,11 @@ impl BasicShape {
                     |radius: ShapeRadius, centered: f32, extent: f32, rx: bool| match radius {
                         ShapeRadius::ClosestSide => centered.min(extent - centered).max(0.0),
                         ShapeRadius::FarthestSide => centered.max(extent - centered).max(0.0),
-                        ShapeRadius::Length(length) => match length {
-                            LengthPercentage::Px(value) => value,
-                            LengthPercentage::Percent(value) => {
-                                let dimension = if rx { size.width } else { size.height };
-                                dimension * value / 100.0
-                            }
-                        },
+                        ShapeRadius::Length(length) => {
+                            let (px, percent) = length.components();
+                            let dimension = if rx { size.width } else { size.height };
+                            px + dimension * percent / 100.0
+                        }
                     };
                 let rx = resolve(*radius_x, cx, size.width, true);
                 let ry = resolve(*radius_y, cy, size.height, false);
@@ -942,17 +1291,18 @@ impl BasicShape {
                             end,
                             controls,
                         } => {
+                            let start = current;
                             let mut target = to_point(*end);
-                            let mut control_points: Vec<kurbo::Point> =
-                                controls.iter().map(|control| to_point(*control)).collect();
                             if *relative {
                                 target.x += current.x;
                                 target.y += current.y;
-                                for control in &mut control_points {
-                                    control.x += current.x;
-                                    control.y += current.y;
-                                }
                             }
+                            let control_points: Vec<kurbo::Point> = controls
+                                .iter()
+                                .map(|control| {
+                                    resolve_control_point(*control, start, target, origin, size)
+                                })
+                                .collect();
                             match control_points.as_slice() {
                                 [control] => path.quad_to(*control, target),
                                 [first, second] => path.curve_to(*first, *second, target),
@@ -966,38 +1316,31 @@ impl BasicShape {
                             end,
                             control,
                         } => {
+                            let start = current;
                             let mut target = to_point(*end);
                             if *relative {
                                 target.x += current.x;
                                 target.y += current.y;
                             }
-                            let (first, second) = match control {
+                            let reflected = last_control.map_or(current, |last| {
+                                kurbo::Point::new(
+                                    2.0 * current.x - last.x,
+                                    2.0 * current.y - last.y,
+                                )
+                            });
+                            match control {
                                 Some(control) => {
-                                    let mut control = to_point(*control);
-                                    if *relative {
-                                        control.x += current.x;
-                                        control.y += current.y;
-                                    }
-                                    let reflected = last_control.map_or(current, |last| {
-                                        kurbo::Point::new(
-                                            2.0 * current.x - last.x,
-                                            2.0 * current.y - last.y,
-                                        )
-                                    });
-                                    (reflected, control)
+                                    let control = resolve_control_point(
+                                        *control, start, target, origin, size,
+                                    );
+                                    path.curve_to(reflected, control, target);
+                                    last_control = Some(control);
                                 }
                                 None => {
-                                    let reflected = last_control.map_or(current, |last| {
-                                        kurbo::Point::new(
-                                            2.0 * current.x - last.x,
-                                            2.0 * current.y - last.y,
-                                        )
-                                    });
-                                    (reflected, reflected)
+                                    path.quad_to(reflected, target);
+                                    last_control = Some(reflected);
                                 }
-                            };
-                            path.curve_to(first, second, target);
-                            last_control = Some(second);
+                            }
                             current = target;
                         }
                         ShapeCommand::Arc {
@@ -1219,18 +1562,49 @@ fn split_commas(source: &str) -> Vec<&str> {
 fn words(source: &str) -> Vec<&str> {
     let mut tokens = Vec::new();
     let mut start = None;
+    let mut depth = 0usize;
+    let mut quote: Option<char> = None;
     for (index, character) in source.char_indices() {
-        if character.is_whitespace() || character == '/' {
-            if let Some(begin) = start.take() {
-                tokens.push(source[begin..index].trim());
+        if let Some(active) = quote {
+            start.get_or_insert(index);
+            if character == active {
+                quote = None;
             }
-            if character == '/' {
+            continue;
+        }
+        match character {
+            '"' | '\'' => {
+                quote = Some(character);
+                start.get_or_insert(index);
+            }
+            '(' => {
+                depth += 1;
+                start.get_or_insert(index);
+            }
+            ')' => {
+                depth = depth
+                    .checked_sub(1)
+                    .expect("basic shape parentheses balance");
+                start.get_or_insert(index);
+            }
+            '/' if depth == 0 => {
+                if let Some(begin) = start.take() {
+                    tokens.push(source[begin..index].trim());
+                }
                 tokens.push("/");
             }
-        } else {
-            start.get_or_insert(index);
+            character if character.is_whitespace() && depth == 0 => {
+                if let Some(begin) = start.take() {
+                    tokens.push(source[begin..index].trim());
+                }
+            }
+            _ => {
+                start.get_or_insert(index);
+            }
         }
     }
+    assert_eq!(depth, 0, "basic shape parentheses balance: {source:?}");
+    assert!(quote.is_none(), "basic shape quotes terminate: {source:?}");
     if let Some(begin) = start {
         tokens.push(source[begin..].trim());
     }
@@ -1545,6 +1919,50 @@ fn parse_direction(token: &str) -> bool {
     }
 }
 
+fn parse_control_point(tokens: &[&str], relative_end: bool) -> ShapeControlPoint {
+    let from = tokens.iter().position(|token| *token == "from");
+    match from {
+        Some(index) => {
+            assert_eq!(
+                index, 2,
+                "a relative control point declares two coordinates before from: {tokens:?}"
+            );
+            assert_eq!(
+                tokens.len(),
+                4,
+                "a relative control point declares one reference after from: {tokens:?}"
+            );
+            let point = zero_based_control_position(&tokens[..2]);
+            let origin = match tokens[3] {
+                "start" => ControlOrigin::Start,
+                "end" => ControlOrigin::End,
+                "origin" => ControlOrigin::Origin,
+                other => {
+                    panic!("a relative control point references start, end or origin: {other:?}")
+                }
+            };
+            ShapeControlPoint::Relative(RelativeControlPoint { point, origin })
+        }
+        None if relative_end => ShapeControlPoint::Relative(RelativeControlPoint {
+            point: zero_based_control_position(tokens),
+            origin: ControlOrigin::Start,
+        }),
+        None => ShapeControlPoint::Absolute(parse_position(tokens)),
+    }
+}
+
+fn zero_based_control_position(tokens: &[&str]) -> ShapePosition {
+    assert_eq!(
+        tokens.len(),
+        2,
+        "a coordinate pair declares two coordinates: {tokens:?}"
+    );
+    ShapePosition {
+        x: parse_length_percentage(tokens[0]),
+        y: parse_length_percentage(tokens[1]),
+    }
+}
+
 fn parse_axis_value(token: &str, horizontal: bool) -> LineAxisValue {
     match (horizontal, token) {
         (true, "left" | "x-start") | (false, "top" | "y-start") => LineAxisValue::Start,
@@ -1613,8 +2031,10 @@ fn parse_shape_command(source: &str) -> ShapeCommand {
                 groups.len() <= 2,
                 "curve declares one quadratic or two cubic control points"
             );
-            let controls: Vec<ShapePosition> =
-                groups.iter().map(|group| parse_position(group)).collect();
+            let controls: Vec<ShapeControlPoint> = groups
+                .iter()
+                .map(|group| parse_control_point(group, relative))
+                .collect();
             ShapeCommand::Curve {
                 relative,
                 end,
@@ -1628,7 +2048,7 @@ fn parse_shape_command(source: &str) -> ShapeCommand {
             let (end, control) = match with {
                 Some(index) => (
                     parse_position(&tokens[2..index]),
-                    Some(parse_position(&tokens[index + 1..])),
+                    Some(parse_control_point(&tokens[index + 1..], relative)),
                 ),
                 None => (parse_position(&tokens[2..]), None),
             };

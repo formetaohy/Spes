@@ -13,18 +13,20 @@ use crate::node::{
 use crate::popover::{PopoverPlacement, PopoverSpec};
 use crate::query::ContainerQuery;
 use crate::style::{
-    Align, AlignContent, AlignSelf, AnchorFunction, AnchorLength, AnchorSide, AnchorSize,
-    AnchorSizeFunction, Background, BackgroundLayer, BlendMode, BorderColors, BorderStyle,
-    BorderStyles, BoxShadow, BoxSizing, Clear, CursorStyle, Dimension, Direction, Display, Easing,
-    FieldSizing, FilterMatrix, FlexWrap, Float, FontFeature, FontStretch, FontStyle, FontVariation,
-    Gradient, GradientDirection, GradientKind, GradientStop, GridAutoFlow, GridAxisPlacement,
-    GridPlacement, GridRepeat, GridTemplateArea, GridTemplateAreas, GridTrack, GridTrackBreadth,
-    ImageBackground, ImageFit, Justify, LiveRegion, MaskMode, Overflow, OverscrollBehavior,
-    Position, Role, STYLE_PROPERTIES, ScrollSnapAlign, ScrollSnapAxis, ScrollSnapStrictness,
-    ScrollSnapType, SnapAlign, Spring, StateStyles, StepPosition, Style, StyleBinding, StyleLayer,
-    StylePatch, TextAlign, TextDecoration, TextDirection, TextOverflow, TextStylePatch,
-    TextTransform, TextWrap, Transition, UnderlineStyle, ViewTransitionSpec, VisualStylePatch,
-    is_style_property, is_text_style_property,
+    Align, AlignContent, AlignSelf, AnchorFunction, AnchorLength, AnchorScope, AnchorSide,
+    AnchorSize, AnchorSizeFunction, Background, BackgroundLayer, BlendMode, BorderColors,
+    BorderStyle, BorderStyles, BoxShadow, BoxSizing, Clear, CursorStyle, Dimension, Direction,
+    Display, Easing, FieldSizing, FilterMatrix, FlexWrap, Float, FontFeature, FontStretch,
+    FontStyle, FontVariation, Gradient, GradientDirection, GradientKind, GradientStop,
+    GridAutoFlow, GridAxisPlacement, GridPlacement, GridRepeat, GridTemplateArea,
+    GridTemplateAreas, GridTrack, GridTrackBreadth, ImageBackground, ImageFit, Justify, LineBreak,
+    LiveRegion, MaskMode, Overflow, OverflowWrap, OverscrollBehavior, Position, PositionArea,
+    PositionAreaAxis, PositionTryFallback, PositionTryOrder, PositionTryTactic, Role,
+    STYLE_PROPERTIES, ScrollSnapAlign, ScrollSnapAxis, ScrollSnapStrictness, ScrollSnapType,
+    SnapAlign, Spring, StateStyles, StepPosition, Style, StyleBinding, StyleLayer, StylePatch,
+    TextAlign, TextDecoration, TextDirection, TextIndent, TextOverflow, TextStylePatch,
+    TextTransform, TextWrap, Transition, TryTactic, UnderlineStyle, ViewTransitionSpec,
+    VisualStylePatch, WordBreak, is_style_property, is_text_style_property,
 };
 use crate::theme::{ColorScheme, ThemeSet};
 use crate::timer::TimerSpec;
@@ -2465,7 +2467,14 @@ pub(crate) fn apply_style_property(patch: &mut StylePatch, key: &str, value: &Va
             }
         }
         "padding" => patch.padding = Some(parse_edges(value)),
-        "margin" => patch.margin = Some(parse_edges(value)),
+        "margin" => {
+            let (edges, anchors) = parse_margin(value);
+            patch.margin = Some(edges);
+            patch.anchor_margin_top = Some(anchors[0].clone());
+            patch.anchor_margin_right = Some(anchors[1].clone());
+            patch.anchor_margin_bottom = Some(anchors[2].clone());
+            patch.anchor_margin_left = Some(anchors[3].clone());
+        }
         "border_width" => patch.border_width = Some(parse_edges(value)),
         "border_color" => patch.border_color = Some(parse_border_colors(value)),
         "border_style" => patch.border_style = Some(parse_border_styles(value)),
@@ -2492,6 +2501,21 @@ pub(crate) fn apply_style_property(patch: &mut StylePatch, key: &str, value: &Va
         }
         "anchor_name" => patch.anchor_names = Some(parse_anchor_names(value)),
         "position_anchor" => patch.position_anchor = Some(parse_position_anchor(value)),
+        "position_area" => patch.position_area = Some(parse_position_area_option(value)),
+        "anchor_scope" => patch.anchor_scope = Some(parse_anchor_scope(value)),
+        "position_try_fallbacks" => {
+            patch.position_try_fallbacks = Some(parse_position_try_fallbacks(value));
+        }
+        "position_try" => {
+            let (order, fallbacks) = parse_position_try(value);
+            if let Some(order) = order {
+                patch.position_try_order = Some(order);
+            }
+            patch.position_try_fallbacks = Some(fallbacks);
+        }
+        "position_try_order" => {
+            patch.position_try_order = Some(parse_position_try_order(parse_name_value(value)));
+        }
         "top" => {
             if anchor_text(value) {
                 patch.anchor_top = Some(parse_anchor_length(value));
@@ -2743,12 +2767,36 @@ pub(crate) fn apply_style_property(patch: &mut StylePatch, key: &str, value: &Va
             })
         }
         "text_transform" => {
-            patch.text_transform = Some(match parse_name_value(value) {
-                "none" => TextTransform::None,
-                "uppercase" => TextTransform::Uppercase,
-                "lowercase" => TextTransform::Lowercase,
-                "capitalize" => TextTransform::Capitalize,
-                other => panic!("unknown text_transform {other:?}"),
+            let tokens: Vec<&str> = parse_name_value(value).split_whitespace().collect();
+            patch.text_transform = Some(TextTransform::from_tokens(&tokens));
+        }
+        "text_indent" => patch.text_indent = Some(parse_text_indent(value)),
+        "overflow_wrap" => {
+            patch.overflow_wrap = Some(match parse_name_value(value) {
+                "auto" => OverflowWrap::Auto,
+                "normal" => OverflowWrap::Normal,
+                "anywhere" => OverflowWrap::Anywhere,
+                "break_word" | "break-word" => OverflowWrap::BreakWord,
+                other => panic!("unknown overflow_wrap {other:?}"),
+            })
+        }
+        "word_break" => {
+            patch.word_break = Some(match parse_name_value(value) {
+                "auto" => WordBreak::Auto,
+                "normal" => WordBreak::Normal,
+                "break_all" | "break-all" => WordBreak::BreakAll,
+                "keep_all" | "keep-all" => WordBreak::KeepAll,
+                other => panic!("unknown word_break {other:?}"),
+            })
+        }
+        "line_break" => {
+            patch.line_break = Some(match parse_name_value(value) {
+                "auto" => LineBreak::Auto,
+                "loose" => LineBreak::Loose,
+                "normal" => LineBreak::Normal,
+                "strict" => LineBreak::Strict,
+                "anywhere" => LineBreak::Anywhere,
+                other => panic!("unknown line_break {other:?}"),
             })
         }
         "text_direction" => {
@@ -4199,6 +4247,420 @@ fn parse_anchor_size_function(value: &Value) -> AnchorSizeFunction {
         anchor,
         size,
         fallback,
+    }
+}
+
+fn parse_position_area_option(value: &Value) -> Option<PositionArea> {
+    match value {
+        Value::Null => None,
+        Value::Text(text) if text.trim() == "none" => None,
+        Value::Text(text) => Some(parse_position_area(text)),
+        other => panic!("position_area is a position area value or none, found {other:?}"),
+    }
+}
+
+enum AreaSymbol {
+    Horizontal(PositionAreaAxis),
+    Vertical(PositionAreaAxis),
+    Start { span: bool },
+    End { span: bool },
+    Center,
+    SpanAll,
+}
+
+fn parse_area_symbol(token: &str) -> AreaSymbol {
+    let normalized = token.strip_prefix("span-").unwrap_or(token);
+    let span = token.starts_with("span-");
+    let stripped = normalized.strip_prefix("self-").unwrap_or(normalized);
+    match (span, stripped) {
+        (false, "center") => AreaSymbol::Center,
+        (_, "all") => AreaSymbol::SpanAll,
+        (false, "start") => AreaSymbol::Start { span: false },
+        (true, "start") => AreaSymbol::Start { span: true },
+        (false, "end") => AreaSymbol::End { span: false },
+        (true, "end") => AreaSymbol::End { span: true },
+        (false, "left" | "x-start" | "inline-start") => {
+            AreaSymbol::Horizontal(PositionAreaAxis::new(0, 1))
+        }
+        (true, "left" | "x-start" | "inline-start") => {
+            AreaSymbol::Horizontal(PositionAreaAxis::new(0, 2))
+        }
+        (false, "right" | "x-end" | "inline-end") => {
+            AreaSymbol::Horizontal(PositionAreaAxis::new(2, 3))
+        }
+        (true, "right" | "x-end" | "inline-end") => {
+            AreaSymbol::Horizontal(PositionAreaAxis::new(1, 3))
+        }
+        (false, "top" | "y-start" | "block-start") => {
+            AreaSymbol::Vertical(PositionAreaAxis::new(0, 1))
+        }
+        (true, "top" | "y-start" | "block-start") => {
+            AreaSymbol::Vertical(PositionAreaAxis::new(0, 2))
+        }
+        (false, "bottom" | "y-end" | "block-end") => {
+            AreaSymbol::Vertical(PositionAreaAxis::new(2, 3))
+        }
+        (true, "bottom" | "y-end" | "block-end") => {
+            AreaSymbol::Vertical(PositionAreaAxis::new(1, 3))
+        }
+        _ => panic!("unknown position_area keyword {token:?}"),
+    }
+}
+
+impl AreaSymbol {
+    fn on_axis(&self, horizontal: bool) -> PositionAreaAxis {
+        match *self {
+            Self::Horizontal(axis) if horizontal => axis,
+            Self::Vertical(axis) if !horizontal => axis,
+            Self::Start { span: false } => PositionAreaAxis::new(0, 1),
+            Self::Start { span: true } => PositionAreaAxis::new(0, 2),
+            Self::End { span: false } => PositionAreaAxis::new(2, 3),
+            Self::End { span: true } => PositionAreaAxis::new(1, 3),
+            Self::Center => PositionAreaAxis::new(1, 2),
+            Self::SpanAll => PositionAreaAxis::new(0, 3),
+            Self::Horizontal(_) | Self::Vertical(_) => {
+                panic!("a physical position_area keyword does not apply to the opposite axis")
+            }
+        }
+    }
+
+    fn physical_axis(&self) -> Option<bool> {
+        match self {
+            Self::Horizontal(_) => Some(true),
+            Self::Vertical(_) => Some(false),
+            _ => None,
+        }
+    }
+}
+
+fn parse_position_area(text: &str) -> PositionArea {
+    let tokens: Vec<&str> = text.split_whitespace().collect();
+    assert!(
+        (1..=2).contains(&tokens.len()),
+        "position_area declares one or two keywords: {text:?}"
+    );
+    let symbols: Vec<AreaSymbol> = tokens
+        .iter()
+        .map(|token| parse_area_symbol(token))
+        .collect();
+    if symbols.len() == 1 {
+        let symbol = &symbols[0];
+        return match symbol.physical_axis() {
+            Some(true) => PositionArea::new(symbol.on_axis(true), PositionAreaAxis::new(0, 3)),
+            Some(false) => PositionArea::new(PositionAreaAxis::new(0, 3), symbol.on_axis(false)),
+            None => PositionArea::new(symbol.on_axis(true), symbol.on_axis(false)),
+        };
+    }
+    let first = &symbols[0];
+    let second = &symbols[1];
+    let (horizontal, vertical) = match (first.physical_axis(), second.physical_axis()) {
+        (Some(true), Some(false)) => (first, second),
+        (Some(false), Some(true)) => (second, first),
+        (Some(true), Some(true)) | (Some(false), Some(false)) => {
+            panic!("position_area declares two keywords on the same axis: {text:?}");
+        }
+        (Some(true), None) => (first, second),
+        (None, Some(true)) => (second, first),
+        (Some(false), None) => (second, first),
+        (None, Some(false)) => (first, second),
+        (None, None) => (second, first),
+    };
+    PositionArea::new(horizontal.on_axis(true), vertical.on_axis(false))
+}
+
+fn parse_anchor_scope(value: &Value) -> AnchorScope {
+    match value {
+        Value::Null => AnchorScope::default(),
+        Value::Text(text) => {
+            let trimmed = text.trim();
+            if trimmed.is_empty() || trimmed == "none" {
+                return AnchorScope::default();
+            }
+            if trimmed == "all" {
+                return AnchorScope {
+                    all: true,
+                    names: Vec::new(),
+                };
+            }
+            let names = trimmed
+                .split(|character: char| character.is_whitespace() || character == ',')
+                .filter(|token| !token.is_empty())
+                .map(parse_anchor_name)
+                .collect();
+            AnchorScope { all: false, names }
+        }
+        Value::List(items) => {
+            let names = items
+                .iter()
+                .map(|item| parse_anchor_name(item.as_text().trim()))
+                .collect();
+            AnchorScope { all: false, names }
+        }
+        other => panic!("anchor_scope is none, all or anchor names, found {other:?}"),
+    }
+}
+
+fn parse_position_try_order(token: &str) -> PositionTryOrder {
+    match token {
+        "normal" => PositionTryOrder::Normal,
+        "most_width" | "most-width" => PositionTryOrder::MostWidth,
+        "most_height" | "most-height" => PositionTryOrder::MostHeight,
+        "most_inline_size" | "most-inline-size" => PositionTryOrder::MostInlineSize,
+        "most_block_size" | "most-block-size" => PositionTryOrder::MostBlockSize,
+        other => panic!("unknown position_try_order {other:?}"),
+    }
+}
+
+fn parse_position_try_tactic(token: &str) -> Option<PositionTryTactic> {
+    let mut tactic = PositionTryTactic::default();
+    let mut matched = false;
+    for part in token.split_whitespace() {
+        let operation = match part {
+            "flip-block" => TryTactic::FlipBlock,
+            "flip-inline" => TryTactic::FlipInline,
+            "flip-start" => TryTactic::FlipStart,
+            "flip-x" => TryTactic::FlipX,
+            "flip-y" => TryTactic::FlipY,
+            _ => return None,
+        };
+        tactic.operations.push(operation);
+        matched = true;
+    }
+    matched.then_some(tactic)
+}
+
+fn parse_position_try_entry(token: &str) -> PositionTryFallback {
+    let trimmed = token.trim();
+    assert!(!trimmed.is_empty(), "a position_try fallback is not empty");
+    if let Some(tactic) = parse_position_try_tactic(trimmed) {
+        assert!(
+            !tactic.is_empty(),
+            "a position_try tactic flips at least one axis"
+        );
+        return PositionTryFallback::Tactic(tactic);
+    }
+    assert!(
+        !trimmed
+            .split_whitespace()
+            .any(|part| part.starts_with("--")),
+        "position_try custom @position-try names are not supported: {trimmed:?}"
+    );
+    PositionTryFallback::Area(parse_position_area(trimmed))
+}
+
+fn parse_position_try_fallbacks(value: &Value) -> Vec<PositionTryFallback> {
+    match value {
+        Value::Null => Vec::new(),
+        Value::Text(text) => {
+            let trimmed = text.trim();
+            if trimmed.is_empty() || trimmed == "none" {
+                return Vec::new();
+            }
+            trimmed.split(',').map(parse_position_try_entry).collect()
+        }
+        Value::List(items) => {
+            let mut fallbacks = Vec::new();
+            for item in items {
+                let text = item.as_text();
+                if text.trim() == "none" {
+                    continue;
+                }
+                for part in text.split(',') {
+                    fallbacks.push(parse_position_try_entry(part));
+                }
+            }
+            fallbacks
+        }
+        other => panic!("position_try_fallbacks is a keyword list, found {other:?}"),
+    }
+}
+
+fn parse_position_try(value: &Value) -> (Option<PositionTryOrder>, Vec<PositionTryFallback>) {
+    let text = value.as_text().trim();
+    if text.is_empty() || text == "none" || text == "normal" {
+        return (
+            (text == "normal").then_some(PositionTryOrder::Normal),
+            Vec::new(),
+        );
+    }
+    let mut tokens = text.splitn(2, char::is_whitespace);
+    let first = tokens.next().expect("position_try declares a value");
+    if matches!(
+        first,
+        "normal"
+            | "most-width"
+            | "most-height"
+            | "most-inline-size"
+            | "most-block-size"
+            | "most_width"
+            | "most_height"
+            | "most_inline_size"
+            | "most_block_size"
+    ) {
+        let order = parse_position_try_order(first);
+        let rest = tokens.next().unwrap_or("none").trim();
+        return (
+            Some(order),
+            parse_position_try_fallbacks(&Value::Text(rest.to_string())),
+        );
+    }
+    (None, parse_position_try_fallbacks(value))
+}
+
+fn split_css_values(text: &str) -> Vec<&str> {
+    let mut values = Vec::new();
+    let mut depth = 0usize;
+    let mut start = None;
+    for (index, character) in text.char_indices() {
+        match character {
+            '(' => {
+                depth += 1;
+                start.get_or_insert(index);
+            }
+            ')' => {
+                depth = depth.checked_sub(1).expect("CSS value parentheses balance");
+                start.get_or_insert(index);
+            }
+            character if character.is_whitespace() && depth == 0 => {
+                if let Some(begin) = start.take() {
+                    values.push(text[begin..index].trim());
+                }
+            }
+            _ => {
+                start.get_or_insert(index);
+            }
+        }
+    }
+    assert_eq!(depth, 0, "CSS value parentheses balance: {text:?}");
+    if let Some(begin) = start {
+        values.push(text[begin..].trim());
+    }
+    values
+        .into_iter()
+        .filter(|value| !value.is_empty())
+        .collect()
+}
+
+fn parse_text_indent(value: &Value) -> TextIndent {
+    match value {
+        Value::Int(_) | Value::Float(_) => TextIndent {
+            amount: LengthPercentage::Px(parse_number(value)),
+            each_line: false,
+            hanging: false,
+        },
+        Value::Text(text) => {
+            let tokens = split_css_values(text);
+            assert!(
+                !tokens.is_empty(),
+                "text_indent declares a length or percentage"
+            );
+            let mut amount = None;
+            let mut each_line = false;
+            let mut hanging = false;
+            for token in tokens {
+                match token {
+                    "each-line" | "each_line" => {
+                        assert!(!each_line, "text_indent declares each-line once");
+                        each_line = true;
+                    }
+                    "hanging" => {
+                        assert!(!hanging, "text_indent declares hanging once");
+                        hanging = true;
+                    }
+                    length => {
+                        assert!(
+                            amount.is_none(),
+                            "text_indent declares one length or percentage"
+                        );
+                        amount = Some(
+                            LengthPercentage::parse(length)
+                                .unwrap_or_else(|| panic!("invalid text_indent {length:?}")),
+                        );
+                    }
+                }
+            }
+            TextIndent {
+                amount: amount.expect("text_indent declares a length or percentage"),
+                each_line,
+                hanging,
+            }
+        }
+        other => panic!("text_indent is a length or percentage, found {other:?}"),
+    }
+}
+
+fn parse_margin_edge(value: &Value) -> (f32, Option<AnchorLength>) {
+    match value {
+        Value::Int(_) | Value::Float(_) => (parse_number(value), None),
+        Value::Text(_) if anchor_text(value) => (0.0, Some(parse_anchor_length(value))),
+        other => panic!("a margin edge is a number or anchor function, found {other:?}"),
+    }
+}
+
+fn parse_margin(value: &Value) -> (Edges, [Option<AnchorLength>; 4]) {
+    let edges_from = |values: [f32; 4]| Edges::new(values[0], values[1], values[2], values[3]);
+    match value {
+        Value::Int(_) | Value::Float(_) => {
+            let edge = parse_number(value);
+            (Edges::all(edge), [None, None, None, None])
+        }
+        Value::Text(_) if anchor_text(value) => {
+            let anchor = parse_anchor_length(value);
+            (
+                Edges::ZERO,
+                [
+                    Some(anchor.clone()),
+                    Some(anchor.clone()),
+                    Some(anchor.clone()),
+                    Some(anchor),
+                ],
+            )
+        }
+        Value::List(items) if items.len() == 2 => {
+            let (vertical, vertical_anchor) = parse_margin_edge(&items[0]);
+            let (horizontal, horizontal_anchor) = parse_margin_edge(&items[1]);
+            (
+                edges_from([vertical, horizontal, vertical, horizontal]),
+                [
+                    vertical_anchor.clone(),
+                    horizontal_anchor.clone(),
+                    vertical_anchor,
+                    horizontal_anchor,
+                ],
+            )
+        }
+        Value::List(items) if items.len() == 4 => {
+            let parsed: Vec<(f32, Option<AnchorLength>)> =
+                items.iter().map(parse_margin_edge).collect();
+            (
+                edges_from([parsed[0].0, parsed[1].0, parsed[2].0, parsed[3].0]),
+                [
+                    parsed[0].1.clone(),
+                    parsed[1].1.clone(),
+                    parsed[2].1.clone(),
+                    parsed[3].1.clone(),
+                ],
+            )
+        }
+        Value::Table(table) => {
+            let mut values = [0.0_f32; 4];
+            let mut anchors: [Option<AnchorLength>; 4] = [None, None, None, None];
+            for key in table.keys() {
+                let index = match key.as_str() {
+                    "top" => 0,
+                    "right" => 1,
+                    "bottom" => 2,
+                    "left" => 3,
+                    other => panic!("unknown margin property {other:?}"),
+                };
+                let (edge, anchor) =
+                    parse_margin_edge(table.get(key).expect("the margin key came from the table"));
+                values[index] = edge;
+                anchors[index] = anchor;
+            }
+            (edges_from(values), anchors)
+        }
+        other => panic!("expected edges, found {other:?}"),
     }
 }
 

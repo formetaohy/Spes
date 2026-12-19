@@ -46,19 +46,20 @@ pub use range::NumericValue;
 pub use spes_locale::{Catalog, Locale};
 pub use stacking::{PaintStep, forms_stacking_context, paint_order, paint_steps};
 pub use style::{
-    Align, AlignContent, AlignSelf, AnchorFunction, AnchorLength, AnchorSide, AnchorSize,
-    AnchorSizeFunction, Background, BackgroundLayer, BlendMode, BorderColors, BorderStyle,
-    BorderStyles, BoxShadow, BoxSizing, Clear, CursorHotspot, CursorStyle, Dimension, Direction,
-    Display, Easing, FieldSizing, FilterMatrix, FlexWrap, Float, FontFeature, FontStretch,
-    FontStyle, FontVariation, Gradient, GradientDirection, GradientKind, GradientStop,
+    Align, AlignContent, AlignSelf, AnchorFunction, AnchorLength, AnchorScope, AnchorSide,
+    AnchorSize, AnchorSizeFunction, Background, BackgroundLayer, BlendMode, BorderColors,
+    BorderStyle, BorderStyles, BoxShadow, BoxSizing, Clear, CursorHotspot, CursorStyle, Dimension,
+    Direction, Display, Easing, FieldSizing, FilterMatrix, FlexWrap, Float, FontFeature,
+    FontStretch, FontStyle, FontVariation, Gradient, GradientDirection, GradientKind, GradientStop,
     GridAutoFlow, GridAxisPlacement, GridPlacement, GridRepeat, GridTemplateArea,
     GridTemplateAreas, GridTrack, GridTrackBreadth, ImageBackground, ImageFit, Insets, Justify,
-    LayoutAnchors, LiveRegion, MaskMode, Overflow, OverscrollBehavior, Position, Role,
-    ScrollSnapAlign, ScrollSnapAxis, ScrollSnapStrictness, ScrollSnapType, SnapAlign,
-    SortDirection, Spring, StateFlags, StateStyles, StepPosition, Style, StyleBinding, StyleLayer,
-    StylePatch, TextAlign, TextDecoration, TextDirection, TextOverflow, TextStyle, TextStylePatch,
-    TextTransform, TextWrap, Transition, UnderlineStyle, ViewTransitionSpec, VisualStyle,
-    VisualStylePatch,
+    LayoutAnchors, LineBreak, LiveRegion, MaskMode, Overflow, OverflowWrap, OverscrollBehavior,
+    Position, PositionArea, PositionAreaAxis, PositionTryFallback, PositionTryOrder,
+    PositionTryTactic, Role, ScrollSnapAlign, ScrollSnapAxis, ScrollSnapStrictness, ScrollSnapType,
+    SnapAlign, SortDirection, Spring, StateFlags, StateStyles, StepPosition, Style, StyleBinding,
+    StyleLayer, StylePatch, TextAlign, TextDecoration, TextDirection, TextIndent, TextOverflow,
+    TextStyle, TextStylePatch, TextTransform, TextWrap, Transition, TryTactic, UnderlineStyle,
+    ViewTransitionSpec, VisualStyle, VisualStylePatch, WordBreak,
 };
 pub use theme::{ColorScheme, ThemeSet};
 pub use timer::TimerSpec;

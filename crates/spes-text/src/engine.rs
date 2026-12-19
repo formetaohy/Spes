@@ -2,7 +2,7 @@ use fontique::{Collection, CollectionOptions, FontInfoOverride, SourceCache};
 use parley::setting::{FontFeature as ParleyFeature, FontVariation as ParleyVariation, Tag};
 use parley::style::{
     FontFamily, FontFeatures, FontStyle as ParleyStyle, FontVariations, FontWeight, FontWidth,
-    OverflowWrap, TextWrapMode, WordBreak,
+    OverflowWrap as ParleyOverflowWrap, TextWrapMode, WordBreak as ParleyWordBreak,
 };
 use parley::{
     Alignment, AlignmentOptions, BaseDirection, FontContext, Layout, LayoutContext, LineHeight,
@@ -151,50 +151,319 @@ impl FontVariation {
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
-pub enum TextTransform {
+pub struct TextTransform {
+    flags: u8,
+}
+
+impl TextTransform {
+    pub const NONE: Self = Self { flags: 0 };
+    pub const UPPERCASE: Self = Self { flags: 1 };
+    pub const LOWERCASE: Self = Self { flags: 2 };
+    pub const CAPITALIZE: Self = Self { flags: 4 };
+    pub const FULL_WIDTH: Self = Self { flags: 8 };
+    pub const FULL_SIZE_KANA: Self = Self { flags: 16 };
+
+    pub fn from_tokens(tokens: &[&str]) -> Self {
+        assert!(
+            !tokens.is_empty(),
+            "text_transform declares at least one keyword"
+        );
+        if tokens == ["none"] {
+            return Self::NONE;
+        }
+        let mut transform = Self::NONE;
+        for token in tokens {
+            let flag = match *token {
+                "uppercase" => Self::UPPERCASE.flags,
+                "lowercase" => Self::LOWERCASE.flags,
+                "capitalize" => Self::CAPITALIZE.flags,
+                "full-width" | "full_width" => Self::FULL_WIDTH.flags,
+                "full-size-kana" | "full_size_kana" => Self::FULL_SIZE_KANA.flags,
+                other => panic!("unknown text_transform {other:?}"),
+            };
+            if matches!(flag, 1 | 2 | 4) {
+                assert!(
+                    transform.flags & 7 == 0,
+                    "text_transform declares at most one case mapping"
+                );
+            }
+            transform.flags |= flag;
+        }
+        transform
+    }
+
+    pub fn is_none(self) -> bool {
+        self.flags == 0
+    }
+
+    pub fn uppercase(self) -> bool {
+        self.flags & 1 != 0
+    }
+
+    pub fn lowercase(self) -> bool {
+        self.flags & 2 != 0
+    }
+
+    pub fn capitalize(self) -> bool {
+        self.flags & 4 != 0
+    }
+
+    pub fn full_width(self) -> bool {
+        self.flags & 8 != 0
+    }
+
+    pub fn full_size_kana(self) -> bool {
+        self.flags & 16 != 0
+    }
+}
+
+impl std::ops::BitOr for TextTransform {
+    type Output = Self;
+
+    fn bitor(self, rhs: Self) -> Self::Output {
+        Self {
+            flags: self.flags | rhs.flags,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum TextOverflowWrap {
     #[default]
-    None,
-    Uppercase,
-    Lowercase,
-    Capitalize,
+    Auto,
+    Normal,
+    Anywhere,
+    BreakWord,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum TextWordBreak {
+    #[default]
+    Auto,
+    Normal,
+    BreakAll,
+    KeepAll,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum TextLineBreak {
+    #[default]
+    Auto,
+    Loose,
+    Normal,
+    Strict,
+    Anywhere,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct TextIndent {
+    pub amount: spes_geometry::LengthPercentage,
+    pub each_line: bool,
+    pub hanging: bool,
+}
+
+impl TextIndent {
+    pub const ZERO: Self = Self {
+        amount: spes_geometry::LengthPercentage::Px(0.0),
+        each_line: false,
+        hanging: false,
+    };
+}
+
+fn full_width_char(character: char) -> char {
+    match character {
+        ' ' => '\u{3000}',
+        '!'..='~' => char::from_u32(character as u32 + 0xFEE0)
+            .expect("the ASCII range maps into fullwidth forms"),
+        _ => match halfwidth_kana(character) {
+            Some(mapped) => mapped,
+            None => character,
+        },
+    }
+}
+
+fn full_size_kana_char(character: char) -> char {
+    match character {
+        'ぁ' => 'あ',
+        'ぃ' => 'い',
+        'ぅ' => 'う',
+        'ぇ' => 'え',
+        'ぉ' => 'お',
+        'っ' => 'つ',
+        'ゃ' => 'や',
+        'ゅ' => 'ゆ',
+        'ょ' => 'よ',
+        'ゎ' => 'わ',
+        'ゕ' => 'か',
+        'ゖ' => 'け',
+        'ァ' => 'ア',
+        'ィ' => 'イ',
+        'ゥ' => 'ウ',
+        'ェ' => 'エ',
+        'ォ' => 'オ',
+        'ッ' => 'ツ',
+        'ャ' => 'ヤ',
+        'ュ' => 'ユ',
+        'ョ' => 'ヨ',
+        'ヮ' => 'ワ',
+        'ヵ' => 'カ',
+        'ヶ' => 'ケ',
+        'ㇰ' => 'ク',
+        'ㇱ' => 'シ',
+        'ㇲ' => 'ス',
+        'ㇳ' => 'ト',
+        'ㇴ' => 'ヌ',
+        'ㇵ' => 'ハ',
+        'ㇶ' => 'ヒ',
+        'ㇷ' => 'フ',
+        'ㇸ' => 'ヘ',
+        'ㇹ' => 'ホ',
+        'ㇺ' => 'ム',
+        'ㇻ' => 'ラ',
+        'ㇼ' => 'リ',
+        'ㇽ' => 'ル',
+        'ㇾ' => 'レ',
+        'ㇿ' => 'ロ',
+        'ｧ' => 'ア',
+        'ｨ' => 'イ',
+        'ｩ' => 'ウ',
+        'ｪ' => 'エ',
+        'ｫ' => 'オ',
+        'ｬ' => 'ヤ',
+        'ｭ' => 'ユ',
+        'ｮ' => 'ヨ',
+        'ｯ' => 'ツ',
+        'ｰ' => 'ー',
+        other => other,
+    }
+}
+
+fn halfwidth_kana(character: char) -> Option<char> {
+    let mapped = match character {
+        '｡' => '。',
+        '｢' => '「',
+        '｣' => '」',
+        '､' => '、',
+        '･' => '・',
+        'ｦ' => 'ヲ',
+        'ｧ' => 'ァ',
+        'ｨ' => 'ィ',
+        'ｩ' => 'ゥ',
+        'ｪ' => 'ェ',
+        'ｫ' => 'ォ',
+        'ｬ' => 'ャ',
+        'ｭ' => 'ュ',
+        'ｮ' => 'ョ',
+        'ｯ' => 'ッ',
+        'ｰ' => 'ー',
+        'ｱ' => 'ア',
+        'ｲ' => 'イ',
+        'ｳ' => 'ウ',
+        'ｴ' => 'エ',
+        'ｵ' => 'オ',
+        'ｶ' => 'カ',
+        'ｷ' => 'キ',
+        'ｸ' => 'ク',
+        'ｹ' => 'ケ',
+        'ｺ' => 'コ',
+        'ｻ' => 'サ',
+        'ｼ' => 'シ',
+        'ｽ' => 'ス',
+        'ｾ' => 'セ',
+        'ｿ' => 'ソ',
+        'ﾀ' => 'タ',
+        'ﾁ' => 'チ',
+        'ﾂ' => 'ツ',
+        'ﾃ' => 'テ',
+        'ﾄ' => 'ト',
+        'ﾅ' => 'ナ',
+        'ﾆ' => 'ニ',
+        'ﾇ' => 'ヌ',
+        'ﾈ' => 'ネ',
+        'ﾉ' => 'ノ',
+        'ﾊ' => 'ハ',
+        'ﾋ' => 'ヒ',
+        'ﾌ' => 'フ',
+        'ﾍ' => 'ヘ',
+        'ﾎ' => 'ホ',
+        'ﾏ' => 'マ',
+        'ﾐ' => 'ミ',
+        'ﾑ' => 'ム',
+        'ﾒ' => 'メ',
+        'ﾓ' => 'モ',
+        'ﾔ' => 'ヤ',
+        'ﾕ' => 'ユ',
+        'ﾖ' => 'ヨ',
+        'ﾗ' => 'ラ',
+        'ﾘ' => 'リ',
+        'ﾙ' => 'ル',
+        'ﾚ' => 'レ',
+        'ﾛ' => 'ロ',
+        'ﾜ' => 'ワ',
+        'ﾝ' => 'ン',
+        'ﾞ' => '\u{3099}',
+        'ﾟ' => '\u{309A}',
+        _ => return None,
+    };
+    Some(mapped)
 }
 
 pub(crate) fn transform_text(text: &str, transform: TextTransform) -> String {
+    if transform.is_none() {
+        return text.to_string();
+    }
     let mut output = String::with_capacity(text.len());
     let mut at_word_start = true;
     for (_, grapheme) in text.grapheme_indices(true) {
-        match transform {
-            TextTransform::None => output.push_str(grapheme),
-            TextTransform::Uppercase => {
-                for character in grapheme.chars() {
-                    output.extend(character.to_uppercase());
-                }
-            }
-            TextTransform::Lowercase => {
-                for character in grapheme.chars() {
-                    output.extend(character.to_lowercase());
-                }
-            }
-            TextTransform::Capitalize => {
-                let mut upper = at_word_start;
-                for character in grapheme.chars() {
-                    if upper && character.is_alphabetic() {
-                        output.extend(character.to_uppercase());
-                        upper = false;
-                    } else {
-                        if character.is_alphabetic() {
-                            upper = false;
-                        }
-                        output.push(character);
-                    }
-                }
-                at_word_start = !grapheme
-                    .chars()
-                    .any(|character| character.is_alphanumeric());
-            }
-        }
+        transform_grapheme(grapheme, transform, &mut at_word_start, &mut output);
     }
     output
+}
+
+fn transform_grapheme(
+    grapheme: &str,
+    transform: TextTransform,
+    at_word_start: &mut bool,
+    output: &mut String,
+) {
+    let mut case_mapped = String::with_capacity(grapheme.len());
+    if transform.capitalize() {
+        let mut upper = *at_word_start;
+        for character in grapheme.chars() {
+            if upper && character.is_alphabetic() {
+                case_mapped.extend(character.to_uppercase());
+                upper = false;
+            } else {
+                if character.is_alphabetic() {
+                    upper = false;
+                }
+                case_mapped.push(character);
+            }
+        }
+        *at_word_start = !grapheme
+            .chars()
+            .any(|character| character.is_alphanumeric());
+    } else if transform.uppercase() {
+        for character in grapheme.chars() {
+            case_mapped.extend(character.to_uppercase());
+        }
+    } else if transform.lowercase() {
+        for character in grapheme.chars() {
+            case_mapped.extend(character.to_lowercase());
+        }
+    } else {
+        case_mapped.push_str(grapheme);
+    }
+    for character in case_mapped.chars() {
+        let mut mapped = character;
+        if transform.full_width() {
+            mapped = full_width_char(mapped);
+        }
+        if transform.full_size_kana() {
+            mapped = full_size_kana_char(mapped);
+        }
+        output.push(mapped);
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -207,7 +476,7 @@ pub(crate) struct TextDisplayMap {
 
 impl TextDisplayMap {
     pub fn new(content: &str, transform: TextTransform, masked: bool) -> Option<Self> {
-        if !masked && transform == TextTransform::None {
+        if !masked && transform.is_none() {
             return None;
         }
         let mut map = Self {
@@ -227,36 +496,7 @@ impl TextDisplayMap {
             for (index, grapheme) in content.grapheme_indices(true) {
                 map.orig_starts.push(index);
                 map.display_starts.push(map.display.len());
-                match transform {
-                    TextTransform::None => map.display.push_str(grapheme),
-                    TextTransform::Uppercase => {
-                        for character in grapheme.chars() {
-                            map.display.extend(character.to_uppercase());
-                        }
-                    }
-                    TextTransform::Lowercase => {
-                        for character in grapheme.chars() {
-                            map.display.extend(character.to_lowercase());
-                        }
-                    }
-                    TextTransform::Capitalize => {
-                        let mut upper = at_word_start;
-                        for character in grapheme.chars() {
-                            if upper && character.is_alphabetic() {
-                                map.display.extend(character.to_uppercase());
-                                upper = false;
-                            } else {
-                                if character.is_alphabetic() {
-                                    upper = false;
-                                }
-                                map.display.push(character);
-                            }
-                        }
-                        at_word_start = !grapheme
-                            .chars()
-                            .any(|character| character.is_alphanumeric());
-                    }
-                }
+                transform_grapheme(grapheme, transform, &mut at_word_start, &mut map.display);
             }
         }
         map.orig_starts.push(content.len());
@@ -321,6 +561,10 @@ pub struct TextFormat {
     pub letter_spacing: f32,
     pub word_spacing: f32,
     pub transform: TextTransform,
+    pub indent: TextIndent,
+    pub overflow_wrap: TextOverflowWrap,
+    pub word_break: TextWordBreak,
+    pub line_break: TextLineBreak,
 }
 
 impl Default for TextFormat {
@@ -342,7 +586,11 @@ impl Default for TextFormat {
             direction: TextDirection::Auto,
             letter_spacing: 0.0,
             word_spacing: 0.0,
-            transform: TextTransform::None,
+            transform: TextTransform::NONE,
+            indent: TextIndent::ZERO,
+            overflow_wrap: TextOverflowWrap::Auto,
+            word_break: TextWordBreak::Auto,
+            line_break: TextLineBreak::Auto,
         }
     }
 }
@@ -678,6 +926,13 @@ struct FormatKey {
     letter_spacing_bits: u32,
     word_spacing_bits: u32,
     transform: TextTransform,
+    indent_px_bits: u32,
+    indent_percent_bits: u32,
+    indent_each_line: bool,
+    indent_hanging: bool,
+    overflow_wrap: TextOverflowWrap,
+    word_break: TextWordBreak,
+    line_break: TextLineBreak,
 }
 
 impl FormatKey {
@@ -700,6 +955,13 @@ impl FormatKey {
             letter_spacing_bits: format.letter_spacing.to_bits(),
             word_spacing_bits: format.word_spacing.to_bits(),
             transform: format.transform,
+            indent_px_bits: format.indent.amount.components().0.to_bits(),
+            indent_percent_bits: format.indent.amount.components().1.to_bits(),
+            indent_each_line: format.indent.each_line,
+            indent_hanging: format.indent.hanging,
+            overflow_wrap: format.overflow_wrap,
+            word_break: format.word_break,
+            line_break: format.line_break,
         }
     }
 }
@@ -1348,6 +1610,24 @@ fn align_balanced_text(
     shaped.size.width = limit;
 }
 
+fn apply_paragraph_style(
+    layout: &mut Layout<ShapeBrush>,
+    format: &TextFormat,
+    max_width: Option<f32>,
+) {
+    let indent = format.indent;
+    let amount = indent.amount.resolve(max_width.unwrap_or(0.0));
+    if amount != 0.0 || indent.each_line || indent.hanging {
+        layout.set_text_indent(
+            amount,
+            parley::IndentOptions {
+                each_line: indent.each_line,
+                hanging: indent.hanging,
+            },
+        );
+    }
+}
+
 fn build_layout(
     font: &mut FontContext,
     layout_context: &mut LayoutContext<ShapeBrush>,
@@ -1355,6 +1635,7 @@ fn build_layout(
     max_width: Option<f32>,
 ) -> Layout<ShapeBrush> {
     let mut layout = build_raw_layout(font, layout_context, spans);
+    apply_paragraph_style(&mut layout, spans[0].1, max_width);
     layout.break_all_lines(max_width);
     layout
 }
@@ -1367,6 +1648,7 @@ fn build_limited_layout(
     max_lines: u32,
 ) -> Layout<ShapeBrush> {
     let mut layout = build_raw_layout(font, layout_context, spans);
+    apply_paragraph_style(&mut layout, spans[0].1, max_width);
     {
         let mut breaker = layout.break_lines();
         let advance = max_width.unwrap_or(f32::MAX);
@@ -1397,30 +1679,52 @@ fn push_defaults(builder: &mut parley::RangedBuilder<'_, ShapeBrush>, format: &T
     builder.push_default(StyleProperty::LineHeight(line_height(format)));
     builder.push_default(StyleProperty::LetterSpacing(format.letter_spacing));
     builder.push_default(StyleProperty::WordSpacing(format.word_spacing));
-    push_wrap_defaults(builder, format.wrap);
+    push_wrap_defaults(builder, format);
+    builder.push_default(StyleProperty::LineBreak(match format.line_break {
+        TextLineBreak::Auto | TextLineBreak::Strict => parley::style::LineBreak::Strict,
+        TextLineBreak::Loose => parley::style::LineBreak::Loose,
+        TextLineBreak::Normal => parley::style::LineBreak::Normal,
+        TextLineBreak::Anywhere => parley::style::LineBreak::Anywhere,
+    }));
     builder.push_default(StyleProperty::FontVariations(font_variations(format)));
     builder.push_default(StyleProperty::FontFeatures(font_features(format)));
     builder.push_default(StyleProperty::Brush(shape_brush(format, 0)));
 }
 
-fn push_wrap_defaults(builder: &mut parley::RangedBuilder<'_, ShapeBrush>, wrap: TextWrap) {
-    let (mode, word_break, overflow) = match wrap {
+fn push_wrap_defaults(builder: &mut parley::RangedBuilder<'_, ShapeBrush>, format: &TextFormat) {
+    let (mode, default_word_break, default_overflow) = match format.wrap {
         TextWrap::None => (
             TextWrapMode::NoWrap,
-            WordBreak::Normal,
-            OverflowWrap::Normal,
+            ParleyWordBreak::Normal,
+            ParleyOverflowWrap::Normal,
         ),
-        TextWrap::Word => (TextWrapMode::Wrap, WordBreak::Normal, OverflowWrap::Normal),
+        TextWrap::Word => (
+            TextWrapMode::Wrap,
+            ParleyWordBreak::Normal,
+            ParleyOverflowWrap::Normal,
+        ),
         TextWrap::Glyph => (
             TextWrapMode::Wrap,
-            WordBreak::BreakAll,
-            OverflowWrap::Normal,
+            ParleyWordBreak::BreakAll,
+            ParleyOverflowWrap::Normal,
         ),
         TextWrap::WordOrGlyph | TextWrap::Balance | TextWrap::Pretty => (
             TextWrapMode::Wrap,
-            WordBreak::Normal,
-            OverflowWrap::BreakWord,
+            ParleyWordBreak::Normal,
+            ParleyOverflowWrap::BreakWord,
         ),
+    };
+    let word_break = match format.word_break {
+        TextWordBreak::Auto => default_word_break,
+        TextWordBreak::Normal => ParleyWordBreak::Normal,
+        TextWordBreak::BreakAll => ParleyWordBreak::BreakAll,
+        TextWordBreak::KeepAll => ParleyWordBreak::KeepAll,
+    };
+    let overflow = match format.overflow_wrap {
+        TextOverflowWrap::Auto => default_overflow,
+        TextOverflowWrap::Normal => ParleyOverflowWrap::Normal,
+        TextOverflowWrap::Anywhere => ParleyOverflowWrap::Anywhere,
+        TextOverflowWrap::BreakWord => ParleyOverflowWrap::BreakWord,
     };
     builder.push_default(StyleProperty::TextWrapMode(mode));
     builder.push_default(StyleProperty::WordBreak(word_break));
@@ -1548,15 +1852,15 @@ fn shape_with(
 ) -> ShapedText {
     let transform = spans
         .first()
-        .map_or(TextTransform::None, |(_, format)| format.transform);
-    if transform == TextTransform::None {
+        .map_or(TextTransform::NONE, |(_, format)| format.transform);
+    if transform.is_none() {
         return shape_with_display(font, layout_context, spans, max_width, max_lines, overflow);
     }
     let owned: Vec<(String, TextFormat)> = spans
         .iter()
         .map(|(text, format)| {
             let mut format = (*format).clone();
-            format.transform = TextTransform::None;
+            format.transform = TextTransform::NONE;
             (transform_text(text, transform), format)
         })
         .collect();
@@ -2135,11 +2439,11 @@ mod tests {
         let mut engine = TextEngine::new();
         let plain = format(20.0);
         let upper = TextFormat {
-            transform: TextTransform::Uppercase,
+            transform: TextTransform::UPPERCASE,
             ..plain.clone()
         };
         let capitalize = TextFormat {
-            transform: TextTransform::Capitalize,
+            transform: TextTransform::CAPITALIZE,
             ..plain.clone()
         };
         let base = engine.shape("hello", &plain, None);
@@ -2162,5 +2466,118 @@ mod tests {
         editor.click(&mut engine, 199.0, layout.size.height * 0.5, 200.0);
         assert!(editor.selection_offsets().0 <= "aß".len());
         assert_eq!(editor.content(), "aß");
+    }
+
+    #[test]
+    fn text_transform_full_width_and_small_kana_compose() {
+        assert_eq!(transform_text("abc", TextTransform::UPPERCASE), "ABC");
+        let width = TextTransform::from_tokens(&["uppercase", "full-width"]);
+        assert_eq!(transform_text("abc 123", width), "ＡＢＣ　１２３");
+        let kana = TextTransform::from_tokens(&["full-size-kana"]);
+        assert_eq!(transform_text("ぁゃっァャッ", kana), "あやつアヤツ");
+        let half = TextTransform::from_tokens(&["full-width", "full-size-kana"]);
+        assert_eq!(transform_text("ｧｶｯ", half), "アカツ");
+        let capitalize = TextTransform::from_tokens(&["capitalize", "full-width"]);
+        assert_eq!(transform_text("hi there", capitalize), "Ｈｉ　Ｔｈｅｒｅ");
+    }
+
+    #[test]
+    fn text_indent_and_wrapping_properties_affect_line_layout() {
+        let mut engine = TextEngine::new();
+        let base = TextFormat {
+            size: 20.0,
+            wrap: TextWrap::Word,
+            ..TextFormat::default()
+        };
+        let indent = TextFormat {
+            indent: TextIndent {
+                amount: spes_geometry::LengthPercentage::Px(30.0),
+                each_line: false,
+                hanging: false,
+            },
+            ..base.clone()
+        };
+        let shaped = engine.shape("one two three four", &indent, Some(110.0));
+        assert!(shaped.lines.len() >= 2);
+        assert!(
+            shaped.lines[0].clusters[0].x > 25.0,
+            "first line indent {:?}",
+            shaped.lines[0].x
+        );
+        let continuation = shaped.lines[1].clusters[0].x;
+        assert!(
+            continuation < 5.0,
+            "continuation line starts at {continuation}"
+        );
+        let hanging = TextFormat {
+            indent: TextIndent {
+                amount: spes_geometry::LengthPercentage::Px(30.0),
+                each_line: true,
+                hanging: true,
+            },
+            ..base.clone()
+        };
+        let shaped = engine.shape(
+            "one two three four five six\nseven eight",
+            &hanging,
+            Some(110.0),
+        );
+        assert!(shaped.lines.len() >= 3);
+        let first_after_break = shaped.lines[1].clusters[0].x;
+        assert!(
+            first_after_break > 25.0,
+            "hanging continuation line starts at {first_after_break}"
+        );
+        let last_line = shaped.lines.last().unwrap();
+        assert!(
+            last_line.clusters[0].x < 5.0,
+            "hard break scope line starts at {}",
+            last_line.clusters[0].x
+        );
+        let each_line = TextFormat {
+            indent: TextIndent {
+                amount: spes_geometry::LengthPercentage::Px(30.0),
+                each_line: true,
+                hanging: false,
+            },
+            ..base.clone()
+        };
+        let shaped = engine.shape(
+            "one two three four five six\nseven",
+            &each_line,
+            Some(110.0),
+        );
+        assert!(
+            shaped
+                .lines
+                .last()
+                .is_some_and(|line| line.clusters[0].x > 25.0),
+            "each-line indents hard break starts: {:?}",
+            shaped
+                .lines
+                .iter()
+                .map(|line| line.clusters[0].x)
+                .collect::<Vec<_>>()
+        );
+
+        let nowrap_word = TextFormat {
+            wrap: TextWrap::Word,
+            overflow_wrap: TextOverflowWrap::Normal,
+            ..base.clone()
+        };
+        let unbroken = engine.shape("supercalifragilistic", &nowrap_word, Some(80.0));
+        assert_eq!(unbroken.lines.len(), 1);
+        let wrapped_word = TextFormat {
+            overflow_wrap: TextOverflowWrap::Anywhere,
+            ..nowrap_word.clone()
+        };
+        let wrapped = engine.shape("supercalifragilistic", &wrapped_word, Some(80.0));
+        assert!(wrapped.lines.len() > 1);
+        let break_all = TextFormat {
+            word_break: TextWordBreak::BreakAll,
+            ..nowrap_word
+        };
+        let broken = engine.shape("supercalifragilistic", &break_all, Some(80.0));
+        assert!(broken.lines.len() > 1);
     }
 }

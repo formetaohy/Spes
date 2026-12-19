@@ -896,3 +896,273 @@ fn zoom_transitions_scale_layout_and_descendants() {
     assert!((ui.rect(zoomed).unwrap().size.width - 100.0).abs() < 0.01);
     assert!((ui.rect(child).unwrap().size.width - 40.0).abs() < 0.01);
 }
+
+#[test]
+fn typography_wrapping_and_shape_math_extend_style_parsing() {
+    let source = r##"
+        [ui]
+        name = "root"
+        width = 300
+        height = 220
+        direction = "column"
+        align = "start"
+        gap = 4
+
+        [[ui.children]]
+        name = "styled"
+        width = 160
+        height = 50
+        text = "full-width small-kana wrapping indentation example"
+        font_size = 16
+        text_transform = "uppercase full-width"
+        text_indent = "12px hanging"
+        wrap = "word"
+        overflow_wrap = "anywhere"
+        word_break = "normal"
+        line_break = "loose"
+
+        [[ui.children]]
+        name = "shape_probe"
+        position = "absolute"
+        left = 20
+        top = 120
+        width = 200
+        height = 100
+        pointer = true
+        clip_path = "shape(from calc(10px + 10%) 0, curve by calc(80% - 10px) 0 with 50% -50% from start / 50% 0 from origin, close)"
+    "##;
+    let ui = Ui::from_toml(source, Size::new(300.0, 220.0));
+    let find = |ui: &Ui, name: &str| ui.document().find(name).unwrap();
+    let styled = find(&ui, "styled");
+    let resolved = ui.resolved(styled).unwrap();
+    assert!(resolved.style.text.transform.uppercase());
+    assert!(resolved.style.text.transform.full_width());
+    assert!(!resolved.style.text.transform.full_size_kana());
+    assert_eq!(resolved.style.text.indent.amount.components(), (12.0, 0.0));
+    assert!(resolved.style.text.indent.hanging);
+    assert_eq!(
+        resolved.style.text.overflow_wrap,
+        spes_document::OverflowWrap::Anywhere
+    );
+    assert_eq!(
+        resolved.style.text.word_break,
+        spes_document::WordBreak::Normal
+    );
+    assert_eq!(
+        resolved.style.text.line_break,
+        spes_document::LineBreak::Loose
+    );
+    let shape_probe = find(&ui, "shape_probe");
+    let resolved = ui.resolved(shape_probe).unwrap();
+    let rect = *ui.rect(shape_probe).unwrap();
+    let path = resolved
+        .style
+        .resolved_clip_path(rect)
+        .expect("the shape clip resolves");
+    let bounds = path.bounds();
+    assert!((bounds.origin.x - 30.0).abs() < 0.1, "{bounds:?}");
+    assert!((bounds.right() - 180.0).abs() < 0.1, "{bounds:?}");
+    assert!(bounds.origin.y < -1.0, "{bounds:?}");
+}
+
+#[test]
+fn position_area_fallbacks_margins_and_anchor_scope_layout() {
+    let source = r##"
+        [ui]
+        name = "root"
+        width = 400
+        height = 300
+
+        [[ui.children]]
+        name = "trigger"
+        position = "absolute"
+        left = 160
+        top = 20
+        width = 80
+        height = 30
+        anchor_name = "--trigger"
+
+        [[ui.children]]
+        name = "menu"
+        position = "absolute"
+        position_anchor = "--trigger"
+        position_area = "top"
+        margin = { bottom = 8 }
+        position_try_fallbacks = "flip-block"
+        width = 100
+        height = 40
+
+        [[ui.children]]
+        name = "menu_right"
+        position = "absolute"
+        position_anchor = "--trigger"
+        position_area = "bottom span-right"
+        margin = { top = 4 }
+        width = 80
+        height = 30
+
+        [[ui.children]]
+        name = "menu_centered"
+        position = "absolute"
+        position_anchor = "--trigger"
+        position_area = "bottom center"
+        width = "100%"
+        height = 10
+
+        [[ui.children]]
+        name = "margin_anchor"
+        position = "absolute"
+        left = 0
+        top = 0
+        width = 30
+        height = 20
+        margin = { top = "anchor(--trigger bottom)" }
+
+        [[ui.children]]
+        name = "panel_a"
+        position = "absolute"
+        left = 0
+        top = 150
+        width = 180
+        height = 100
+        anchor_scope = "--item"
+
+        [[ui.children.children]]
+        name = "trigger_a"
+        position = "absolute"
+        left = 20
+        top = 10
+        width = 60
+        height = 20
+        anchor_name = "--item"
+
+        [[ui.children.children]]
+        name = "menu_a"
+        position = "absolute"
+        position_anchor = "--item"
+        position_area = "bottom"
+        width = 40
+        height = 20
+
+        [[ui.children]]
+        name = "panel_b"
+        position = "absolute"
+        left = 200
+        top = 150
+        width = 180
+        height = 100
+        anchor_scope = "--item"
+
+        [[ui.children.children]]
+        name = "trigger_b"
+        position = "absolute"
+        left = 20
+        top = 10
+        width = 60
+        height = 20
+        anchor_name = "--item"
+
+        [[ui.children.children]]
+        name = "menu_b"
+        position = "absolute"
+        position_anchor = "--item"
+        position_area = "bottom"
+        width = 40
+        height = 20
+    "##;
+    let ui = Ui::from_toml(source, Size::new(400.0, 300.0));
+    let find = |name: &str| ui.document().find(name).unwrap();
+    let menu = *ui.rect(find("menu")).unwrap();
+    assert!((menu.origin.x - 150.0).abs() < 0.01, "{menu:?}");
+    assert!((menu.origin.y - 58.0).abs() < 0.01, "{menu:?}");
+    assert!((menu.size.width - 100.0).abs() < 0.01, "{menu:?}");
+    assert!((menu.size.height - 40.0).abs() < 0.01, "{menu:?}");
+    let menu_right = *ui.rect(find("menu_right")).unwrap();
+    assert!((menu_right.origin.x - 160.0).abs() < 0.01, "{menu_right:?}");
+    assert!((menu_right.origin.y - 54.0).abs() < 0.01, "{menu_right:?}");
+    assert!(
+        (menu_right.size.width - 80.0).abs() < 0.01,
+        "{menu_right:?}"
+    );
+    assert!(
+        (menu_right.size.height - 30.0).abs() < 0.01,
+        "{menu_right:?}"
+    );
+    let menu_centered = *ui.rect(find("menu_centered")).unwrap();
+    assert!(
+        (menu_centered.origin.x - 160.0).abs() < 0.01,
+        "{menu_centered:?}"
+    );
+    assert!(
+        (menu_centered.origin.y - 50.0).abs() < 0.01,
+        "{menu_centered:?}"
+    );
+    assert!(
+        (menu_centered.size.width - 80.0).abs() < 0.01,
+        "{menu_centered:?}"
+    );
+    assert!(
+        (menu_centered.size.height - 10.0).abs() < 0.01,
+        "{menu_centered:?}"
+    );
+    let margin_anchor = *ui.rect(find("margin_anchor")).unwrap();
+    assert!(
+        (margin_anchor.origin.x - 0.0).abs() < 0.01,
+        "{margin_anchor:?}"
+    );
+    assert!(
+        (margin_anchor.origin.y - 50.0).abs() < 0.01,
+        "{margin_anchor:?}"
+    );
+    let menu_a = *ui.rect(find("menu_a")).unwrap();
+    let menu_b = *ui.rect(find("menu_b")).unwrap();
+    assert!((menu_a.origin.x - 30.0).abs() < 0.01, "{menu_a:?}");
+    assert!((menu_a.origin.y - 180.0).abs() < 0.01, "{menu_a:?}");
+    assert!((menu_b.origin.x - 230.0).abs() < 0.01, "{menu_b:?}");
+    assert!((menu_b.origin.y - 180.0).abs() < 0.01, "{menu_b:?}");
+}
+
+#[test]
+fn position_try_order_sorts_fallbacks_by_available_space() {
+    let source = r##"
+        [ui]
+        name = "root"
+        width = 400
+        height = 300
+
+        [[ui.children]]
+        name = "trigger"
+        position = "absolute"
+        left = 100
+        top = 10
+        width = 60
+        height = 20
+        anchor_name = "--t2"
+
+        [[ui.children]]
+        name = "normal_menu"
+        position = "absolute"
+        position_anchor = "--t2"
+        position_area = "top"
+        position_try_fallbacks = "left, bottom"
+        width = 30
+        height = 30
+
+        [[ui.children]]
+        name = "wide_menu"
+        position = "absolute"
+        position_anchor = "--t2"
+        position_area = "top"
+        position_try = "most-width left, bottom"
+        width = 30
+        height = 30
+    "##;
+    let ui = Ui::from_toml(source, Size::new(400.0, 300.0));
+    let find = |name: &str| ui.document().find(name).unwrap();
+    let normal = *ui.rect(find("normal_menu")).unwrap();
+    assert!((normal.origin.x - 70.0).abs() < 0.01, "{normal:?}");
+    assert!((normal.origin.y - 5.0).abs() < 0.01, "{normal:?}");
+    let wide = *ui.rect(find("wide_menu")).unwrap();
+    assert!((wide.origin.x - 115.0).abs() < 0.01, "{wide:?}");
+    assert!((wide.origin.y - 30.0).abs() < 0.01, "{wide:?}");
+}

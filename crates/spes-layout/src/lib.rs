@@ -8,9 +8,11 @@ use spes_document::{
     FontStretch, FontStyle, GridAutoFlow as DocumentGridAutoFlow,
     GridAxisPlacement as DocumentGridAxisPlacement, GridPlacement as DocumentGridPlacement,
     GridRepeat, GridTemplateAreas as DocumentGridTemplateAreas, GridTrack, GridTrackBreadth,
-    Insets as DocumentInsets, Justify as DocumentJustify, NodeId, NodeKind,
-    Overflow as DocumentOverflow, Position as DocumentPosition, ResolvedNode, StuckState, Style,
-    TextAlign, TextDirection, TextStyle, TextStylePatch, TextTransform, TextWrap, UnderlineStyle,
+    Insets as DocumentInsets, Justify as DocumentJustify, LineBreak as DocumentLineBreak, NodeId,
+    NodeKind, Overflow as DocumentOverflow, OverflowWrap as DocumentOverflowWrap,
+    Position as DocumentPosition, PositionArea, PositionAreaAxis, PositionTryFallback,
+    PositionTryTactic, ResolvedNode, StuckState, Style, TextAlign, TextDirection, TextStyle,
+    TextStylePatch, TextWrap, TryTactic, UnderlineStyle, WordBreak as DocumentWordBreak,
 };
 use spes_geometry::{Edges, LengthPercentage as CssLength, Point, Rect, Size, Transform};
 use spes_text::{TextEngine, TextFormat, TextOverflow};
@@ -638,7 +640,11 @@ impl LayoutEngine {
             self.refresh_transforms(document, resolved);
             return &self.rects;
         }
-        let has_anchors = resolved.values().any(|node| !node.style.anchors.is_empty());
+        let has_anchors = resolved.values().any(|node| {
+            !node.style.anchors.is_empty()
+                || node.style.position_area.is_some()
+                || !node.style.position_try_fallbacks.is_empty()
+        });
         if has_anchors && !roots.contains(&root) {
             roots.push(root);
         }
@@ -700,9 +706,11 @@ impl LayoutEngine {
                 .into_iter()
                 .filter(|id| {
                     self.nodes.contains_key(id)
-                        && resolved
-                            .get(id)
-                            .is_some_and(|node| !node.style.anchors.is_empty())
+                        && resolved.get(id).is_some_and(|node| {
+                            !node.style.anchors.is_empty()
+                                || node.style.position_area.is_some()
+                                || !node.style.position_try_fallbacks.is_empty()
+                        })
                 })
                 .collect()
         } else {
@@ -1297,11 +1305,18 @@ enum AnchorProperty {
     Right,
     Bottom,
     Left,
+    MarginTop,
+    MarginRight,
+    MarginBottom,
+    MarginLeft,
 }
 
 impl AnchorProperty {
     fn horizontal(self) -> bool {
-        matches!(self, Self::Left | Self::Right)
+        matches!(
+            self,
+            Self::Left | Self::Right | Self::MarginLeft | Self::MarginRight
+        )
     }
 
     fn inset_from_end(self) -> bool {
@@ -1381,160 +1396,394 @@ fn anchor_world_rects(
     walk.rects
 }
 
-fn anchor_target(
-    explicit: Option<&str>,
-    style: &Style,
-    document: &Document,
-    resolved: &HashMap<NodeId, ResolvedNode>,
-) -> Option<NodeId> {
-    let name = explicit
-        .map(str::to_string)
-        .or_else(|| style.position_anchor.clone())?;
-    let mut found = None;
-    for id in document.preorder() {
-        if resolved
-            .get(&id)
-            .is_some_and(|node| node.style.anchor_names.contains(&name))
-        {
-            found = Some(id);
-        }
-    }
-    found
-}
-
 fn anchor_fallback(fallback: Option<CssLength>, extent: f32, message: &str) -> f32 {
     fallback
         .unwrap_or_else(|| panic!("{message}"))
         .resolve(extent)
 }
 
-fn resolve_anchor_function(
-    function: &AnchorFunction,
-    style: &Style,
-    property: AnchorProperty,
-    containing_block: Rect,
-    world: &HashMap<NodeId, Rect>,
-    document: &Document,
-    resolved: &HashMap<NodeId, ResolvedNode>,
-) -> f32 {
-    let horizontal = property.horizontal();
-    let extent = if horizontal {
-        containing_block.size.width
-    } else {
-        containing_block.size.height
-    };
-    let fallback = || {
-        anchor_fallback(
-            function.fallback,
-            extent,
-            "an anchor() function resolves its anchor or declares a fallback",
-        )
-    };
-    let Some(target) = anchor_target(function.anchor.as_deref(), style, document, resolved) else {
-        return fallback();
-    };
-    let compatible = match function.side {
-        AnchorSide::Percent(_) | AnchorSide::Center | AnchorSide::Start | AnchorSide::End => true,
-        AnchorSide::Left | AnchorSide::Right => horizontal,
-        AnchorSide::Top | AnchorSide::Bottom => !horizontal,
-    };
-    if !compatible {
-        return fallback();
+struct AnchorContext<'a> {
+    document: &'a Document,
+    resolved: &'a HashMap<NodeId, ResolvedNode>,
+    world: &'a HashMap<NodeId, Rect>,
+}
+
+impl AnchorContext<'_> {
+    fn target(&self, explicit: Option<&str>, style: &Style, requester: NodeId) -> Option<NodeId> {
+        let name = explicit
+            .map(str::to_string)
+            .or_else(|| style.position_anchor.clone())?;
+        let mut found = None;
+        for id in self.document.preorder() {
+            if !self.world.contains_key(&id) {
+                continue;
+            }
+            let Some(node) = self.resolved.get(&id) else {
+                continue;
+            };
+            if !node.style.anchor_names.contains(&name) {
+                continue;
+            }
+            if !self.in_scope(id, requester, &name) {
+                continue;
+            }
+            found = Some(id);
+        }
+        found
     }
-    let anchor_rect = *world
-        .get(&target)
-        .expect("an anchor target has a layout rect");
-    let (origin, anchor_origin, anchor_size) = if horizontal {
-        (
-            containing_block.origin.x,
-            anchor_rect.origin.x,
-            anchor_rect.size.width,
-        )
-    } else {
-        (
-            containing_block.origin.y,
-            anchor_rect.origin.y,
-            anchor_rect.size.height,
-        )
-    };
-    let start = anchor_origin - origin;
-    let point = match function.side {
-        AnchorSide::Top | AnchorSide::Left | AnchorSide::Start => start,
-        AnchorSide::Bottom | AnchorSide::Right | AnchorSide::End => start + anchor_size,
-        AnchorSide::Center => start + anchor_size * 0.5,
-        AnchorSide::Percent(percent) => start + anchor_size * percent / 100.0,
-    };
-    if property.inset_from_end() {
-        extent - point
-    } else {
-        point
+
+    fn in_scope(&self, anchor: NodeId, requester: NodeId, name: &str) -> bool {
+        let mut current = Some(anchor);
+        while let Some(id) = current {
+            if let Some(node) = self.resolved.get(&id)
+                && !node.style.anchor_scope.is_none()
+                && node.style.anchor_scope.matches(name)
+                && !self.is_descendant(requester, id)
+            {
+                return false;
+            }
+            current = self.document.node(id).parent();
+        }
+        true
+    }
+
+    fn is_descendant(&self, node: NodeId, ancestor: NodeId) -> bool {
+        let mut current = Some(node);
+        while let Some(id) = current {
+            if id == ancestor {
+                return true;
+            }
+            current = self.document.node(id).parent();
+        }
+        false
+    }
+
+    fn resolve_function(
+        &self,
+        function: &AnchorFunction,
+        style: &Style,
+        requester: NodeId,
+        property: AnchorProperty,
+        containing_block: Rect,
+    ) -> f32 {
+        let horizontal = property.horizontal();
+        let extent = if horizontal {
+            containing_block.size.width
+        } else {
+            containing_block.size.height
+        };
+        let fallback = || {
+            anchor_fallback(
+                function.fallback,
+                extent,
+                "an anchor() function resolves its anchor or declares a fallback",
+            )
+        };
+        let Some(target) = self.target(function.anchor.as_deref(), style, requester) else {
+            return fallback();
+        };
+        let compatible = match function.side {
+            AnchorSide::Percent(_) | AnchorSide::Center | AnchorSide::Start | AnchorSide::End => {
+                true
+            }
+            AnchorSide::Left | AnchorSide::Right => horizontal,
+            AnchorSide::Top | AnchorSide::Bottom => !horizontal,
+        };
+        if !compatible {
+            return fallback();
+        }
+        let anchor_rect = *self
+            .world
+            .get(&target)
+            .expect("an anchor target has a layout rect");
+        let (origin, anchor_origin, anchor_size) = if horizontal {
+            (
+                containing_block.origin.x,
+                anchor_rect.origin.x,
+                anchor_rect.size.width,
+            )
+        } else {
+            (
+                containing_block.origin.y,
+                anchor_rect.origin.y,
+                anchor_rect.size.height,
+            )
+        };
+        let start = anchor_origin - origin;
+        let point = match function.side {
+            AnchorSide::Top | AnchorSide::Left | AnchorSide::Start => start,
+            AnchorSide::Bottom | AnchorSide::Right | AnchorSide::End => start + anchor_size,
+            AnchorSide::Center => start + anchor_size * 0.5,
+            AnchorSide::Percent(percent) => start + anchor_size * percent / 100.0,
+        };
+        if property.inset_from_end() {
+            extent - point
+        } else {
+            point
+        }
+    }
+
+    fn resolve_size_function(
+        &self,
+        function: &AnchorSizeFunction,
+        style: &Style,
+        requester: NodeId,
+        horizontal: bool,
+        containing_block: Size,
+    ) -> f32 {
+        let extent = if horizontal {
+            containing_block.width
+        } else {
+            containing_block.height
+        };
+        let Some(target) = self.target(function.anchor.as_deref(), style, requester) else {
+            return anchor_fallback(
+                function.fallback,
+                extent,
+                "an anchor-size() function resolves its anchor or declares a fallback",
+            );
+        };
+        let anchor_rect = *self
+            .world
+            .get(&target)
+            .expect("an anchor target has a layout rect");
+        let size = function.size.unwrap_or(if horizontal {
+            AnchorSize::Width
+        } else {
+            AnchorSize::Height
+        });
+        if size.horizontal() {
+            anchor_rect.size.width
+        } else {
+            anchor_rect.size.height
+        }
+    }
+
+    fn resolve_length(
+        &self,
+        anchor: &AnchorLength,
+        style: &Style,
+        requester: NodeId,
+        property: AnchorProperty,
+        containing_block: Rect,
+    ) -> f32 {
+        match anchor {
+            AnchorLength::Anchor(function) => {
+                self.resolve_function(function, style, requester, property, containing_block)
+            }
+            AnchorLength::Size(function) => self.resolve_size_function(
+                function,
+                style,
+                requester,
+                property.horizontal(),
+                containing_block.size,
+            ),
+        }
     }
 }
 
-fn resolve_anchor_size_function(
-    function: &AnchorSizeFunction,
-    style: &Style,
-    horizontal: bool,
-    containing_block: Size,
-    world: &HashMap<NodeId, Rect>,
-    document: &Document,
-    resolved: &HashMap<NodeId, ResolvedNode>,
-) -> f32 {
-    let extent = if horizontal {
-        containing_block.width
+#[derive(Clone)]
+struct AreaCandidate {
+    area: PositionArea,
+    tactic: PositionTryTactic,
+}
+
+#[derive(Clone, Copy)]
+enum AreaAlignment {
+    Start,
+    Center,
+    End,
+    AnchorCenter,
+    Stretch,
+}
+
+fn default_area_alignment(axis: PositionAreaAxis) -> AreaAlignment {
+    if axis.center() || axis.span_all() {
+        AreaAlignment::AnchorCenter
+    } else if axis.start == 0 {
+        AreaAlignment::End
     } else {
-        containing_block.height
-    };
-    let Some(target) = anchor_target(function.anchor.as_deref(), style, document, resolved) else {
-        return anchor_fallback(
-            function.fallback,
-            extent,
-            "an anchor-size() function resolves its anchor or declares a fallback",
-        );
-    };
-    let anchor_rect = *world
-        .get(&target)
-        .expect("an anchor target has a layout rect");
-    let size = function.size.unwrap_or(if horizontal {
-        AnchorSize::Width
-    } else {
-        AnchorSize::Height
-    });
-    if size.horizontal() {
-        anchor_rect.size.width
-    } else {
-        anchor_rect.size.height
+        AreaAlignment::Start
     }
 }
 
-fn resolve_anchor_length(
-    anchor: &AnchorLength,
+fn resolve_area_alignment(
+    explicit: Option<DocumentAlignSelf>,
+    default: AreaAlignment,
+) -> AreaAlignment {
+    match explicit {
+        None | Some(DocumentAlignSelf::Auto) => default,
+        Some(DocumentAlignSelf::Start | DocumentAlignSelf::Baseline) => AreaAlignment::Start,
+        Some(DocumentAlignSelf::Center) => AreaAlignment::Center,
+        Some(DocumentAlignSelf::End) => AreaAlignment::End,
+        Some(DocumentAlignSelf::Stretch) => AreaAlignment::Stretch,
+    }
+}
+
+fn position_area_rect(area: PositionArea, containing_block: Rect, anchor: Rect) -> Rect {
+    let xs = [
+        containing_block.origin.x.min(anchor.origin.x),
+        anchor.origin.x,
+        anchor.right(),
+        containing_block.right().max(anchor.right()),
+    ];
+    let ys = [
+        containing_block.origin.y.min(anchor.origin.y),
+        anchor.origin.y,
+        anchor.bottom(),
+        containing_block.bottom().max(anchor.bottom()),
+    ];
+    let x0 = xs[area.columns.start as usize];
+    let x1 = xs[area.columns.end as usize];
+    let y0 = ys[area.rows.start as usize];
+    let y1 = ys[area.rows.end as usize];
+    Rect::new(x0, y0, (x1 - x0).max(0.0), (y1 - y0).max(0.0))
+}
+
+fn tactic_margins(mut margins: Edges, tactic: &PositionTryTactic) -> Edges {
+    for operation in &tactic.operations {
+        match operation {
+            TryTactic::FlipStart => {
+                std::mem::swap(&mut margins.top, &mut margins.left);
+                std::mem::swap(&mut margins.bottom, &mut margins.right);
+            }
+            TryTactic::FlipBlock | TryTactic::FlipY => {
+                std::mem::swap(&mut margins.top, &mut margins.bottom);
+            }
+            TryTactic::FlipInline | TryTactic::FlipX => {
+                std::mem::swap(&mut margins.left, &mut margins.right);
+            }
+        }
+    }
+    margins
+}
+
+fn place_area_axis(
+    area: (f32, f32),
+    anchor_center: f32,
+    size: f32,
+    margins: (f32, f32),
+    alignment: AreaAlignment,
+    auto_size: bool,
+) -> (f32, Option<f32>) {
+    let (area_start, area_end) = area;
+    let (margin_start, margin_end) = margins;
+    let available = (area_end - area_start).max(0.0);
+    match alignment {
+        AreaAlignment::Stretch if auto_size => {
+            let stretched = (available - margin_start - margin_end).max(0.0);
+            (area_start + margin_start, Some(stretched))
+        }
+        AreaAlignment::Stretch | AreaAlignment::Start => (area_start + margin_start, None),
+        AreaAlignment::End => (area_end - margin_end - size, None),
+        AreaAlignment::Center => {
+            let free = available - margin_start - margin_end - size;
+            (area_start + margin_start + free * 0.5, None)
+        }
+        AreaAlignment::AnchorCenter => (
+            anchor_center - (margin_start + size + margin_end) * 0.5 + margin_start,
+            None,
+        ),
+    }
+}
+
+fn compute_area_placement(
     style: &Style,
-    property: AnchorProperty,
+    base_margins: Edges,
+    candidate: &AreaCandidate,
     containing_block: Rect,
-    world: &HashMap<NodeId, Rect>,
-    document: &Document,
-    resolved: &HashMap<NodeId, ResolvedNode>,
-) -> f32 {
-    match anchor {
-        AnchorLength::Anchor(function) => resolve_anchor_function(
-            function,
-            style,
-            property,
-            containing_block,
-            world,
-            document,
-            resolved,
-        ),
-        AnchorLength::Size(function) => resolve_anchor_size_function(
-            function,
-            style,
-            property.horizontal(),
-            containing_block.size,
-            world,
-            document,
-            resolved,
-        ),
+    anchor_rect: Rect,
+    measured: Size,
+) -> (Rect, Edges, Option<f32>, Option<f32>) {
+    let area = position_area_rect(candidate.area, containing_block, anchor_rect);
+    let margins = tactic_margins(base_margins, &candidate.tactic);
+    let width = match style.width {
+        DocumentDimension::Percent(percent) => area.size.width * percent / 100.0,
+        _ => measured.width,
+    };
+    let height = match style.height {
+        DocumentDimension::Percent(percent) => area.size.height * percent / 100.0,
+        _ => measured.height,
+    };
+    let auto_width = matches!(style.width, DocumentDimension::Auto);
+    let auto_height = matches!(style.height, DocumentDimension::Auto);
+    let horizontal = resolve_area_alignment(
+        style.justify_self,
+        default_area_alignment(candidate.area.columns),
+    );
+    let vertical = resolve_area_alignment(
+        style.align_self,
+        default_area_alignment(candidate.area.rows),
+    );
+    let anchor_center_x = anchor_rect.origin.x + anchor_rect.size.width * 0.5;
+    let anchor_center_y = anchor_rect.origin.y + anchor_rect.size.height * 0.5;
+    let (x, stretched_width) = place_area_axis(
+        (area.origin.x, area.right()),
+        anchor_center_x,
+        width,
+        (margins.left, margins.right),
+        horizontal,
+        auto_width,
+    );
+    let (y, stretched_height) = place_area_axis(
+        (area.origin.y, area.bottom()),
+        anchor_center_y,
+        height,
+        (margins.top, margins.bottom),
+        vertical,
+        auto_height,
+    );
+    let final_width = stretched_width.unwrap_or(width);
+    let final_height = stretched_height.unwrap_or(height);
+    (
+        Rect::new(x, y, final_width, final_height),
+        margins,
+        stretched_width,
+        stretched_height,
+    )
+}
+
+fn area_placement_fits(rect: Rect, margins: Edges, containing_block: Rect) -> bool {
+    let epsilon = 0.01;
+    let left = rect.origin.x - margins.left;
+    let top = rect.origin.y - margins.top;
+    let right = rect.right() + margins.right;
+    let bottom = rect.bottom() + margins.bottom;
+    left >= containing_block.origin.x - epsilon
+        && top >= containing_block.origin.y - epsilon
+        && right <= containing_block.right() + epsilon
+        && bottom <= containing_block.bottom() + epsilon
+}
+
+fn apply_area_placement(
+    resolved_style: &mut TaffyStyle,
+    style: &Style,
+    containing_block: Rect,
+    placement: Rect,
+    stretched_width: Option<f32>,
+    stretched_height: Option<f32>,
+) {
+    resolved_style.inset.left =
+        LengthPercentageAuto::length(placement.origin.x - containing_block.origin.x);
+    resolved_style.inset.top =
+        LengthPercentageAuto::length(placement.origin.y - containing_block.origin.y);
+    resolved_style.inset.right = LengthPercentageAuto::auto();
+    resolved_style.inset.bottom = LengthPercentageAuto::auto();
+    resolved_style.margin = TaffyRect {
+        left: LengthPercentageAuto::length(0.0),
+        right: LengthPercentageAuto::length(0.0),
+        top: LengthPercentageAuto::length(0.0),
+        bottom: LengthPercentageAuto::length(0.0),
+    };
+    if let Some(width) = stretched_width {
+        resolved_style.size.width = Dimension::length(width);
+    } else if matches!(style.width, DocumentDimension::Percent(_)) {
+        resolved_style.size.width = Dimension::length(placement.size.width);
+    }
+    if let Some(height) = stretched_height {
+        resolved_style.size.height = Dimension::length(height);
+    } else if matches!(style.height, DocumentDimension::Percent(_)) {
+        resolved_style.size.height = Dimension::length(placement.size.height);
     }
 }
 
@@ -1572,7 +1821,13 @@ fn resolve_anchor_style(
     } else {
         parent_rect.inset(parent_border)
     };
+    let anchors_ctx = AnchorContext {
+        document,
+        resolved,
+        world,
+    };
     let mut resolved_style = base.clone();
+    let mut resolved_margins = style.margin;
     for (anchor, property) in [
         (style.anchors.top.as_ref(), AnchorProperty::Top),
         (style.anchors.right.as_ref(), AnchorProperty::Right),
@@ -1580,35 +1835,65 @@ fn resolve_anchor_style(
         (style.anchors.left.as_ref(), AnchorProperty::Left),
     ] {
         if let Some(anchor) = anchor {
-            let value = resolve_anchor_length(
-                anchor,
-                style,
-                property,
-                containing_block,
-                world,
-                document,
-                resolved,
-            );
+            let value = anchors_ctx.resolve_length(anchor, style, id, property, containing_block);
             let inset = LengthPercentageAuto::length(value);
             match property {
                 AnchorProperty::Top => resolved_style.inset.top = inset,
                 AnchorProperty::Right => resolved_style.inset.right = inset,
                 AnchorProperty::Bottom => resolved_style.inset.bottom = inset,
                 AnchorProperty::Left => resolved_style.inset.left = inset,
+                AnchorProperty::MarginTop
+                | AnchorProperty::MarginRight
+                | AnchorProperty::MarginBottom
+                | AnchorProperty::MarginLeft => unreachable!("insets resolve inset properties"),
+            }
+        }
+    }
+    for (anchor, property) in [
+        (style.anchors.margin_top.as_ref(), AnchorProperty::MarginTop),
+        (
+            style.anchors.margin_right.as_ref(),
+            AnchorProperty::MarginRight,
+        ),
+        (
+            style.anchors.margin_bottom.as_ref(),
+            AnchorProperty::MarginBottom,
+        ),
+        (
+            style.anchors.margin_left.as_ref(),
+            AnchorProperty::MarginLeft,
+        ),
+    ] {
+        if let Some(anchor) = anchor {
+            let value = anchors_ctx.resolve_length(anchor, style, id, property, containing_block);
+            let margin = LengthPercentageAuto::length(value);
+            match property {
+                AnchorProperty::MarginTop => {
+                    resolved_style.margin.top = margin;
+                    resolved_margins.top = value;
+                }
+                AnchorProperty::MarginRight => {
+                    resolved_style.margin.right = margin;
+                    resolved_margins.right = value;
+                }
+                AnchorProperty::MarginBottom => {
+                    resolved_style.margin.bottom = margin;
+                    resolved_margins.bottom = value;
+                }
+                AnchorProperty::MarginLeft => {
+                    resolved_style.margin.left = margin;
+                    resolved_margins.left = value;
+                }
+                AnchorProperty::Top
+                | AnchorProperty::Right
+                | AnchorProperty::Bottom
+                | AnchorProperty::Left => unreachable!("margins resolve margin properties"),
             }
         }
     }
     let size_extent = containing_block.size;
     let resolve_size = |function: &AnchorSizeFunction, horizontal: bool| {
-        resolve_anchor_size_function(
-            function,
-            style,
-            horizontal,
-            size_extent,
-            world,
-            document,
-            resolved,
-        )
+        anchors_ctx.resolve_size_function(function, style, id, horizontal, size_extent)
     };
     if let Some(function) = &style.anchors.width {
         resolved_style.size.width = Dimension::length(resolve_size(function, true));
@@ -1629,6 +1914,74 @@ fn resolve_anchor_style(
     if let Some(function) = &style.anchors.max_height {
         resolved_style.max_size.height =
             LengthPercentageAuto::length(resolve_size(function, false));
+    }
+    if let Some(primary) = style.position_area
+        && let Some(anchor_id) = anchors_ctx.target(None, style, id)
+        && let Some(anchor_rect) = world.get(&anchor_id).copied()
+    {
+        let mut candidates = vec![AreaCandidate {
+            area: primary,
+            tactic: PositionTryTactic::default(),
+        }];
+        for fallback in &style.position_try_fallbacks {
+            match fallback {
+                PositionTryFallback::Area(area) => candidates.push(AreaCandidate {
+                    area: *area,
+                    tactic: PositionTryTactic::default(),
+                }),
+                PositionTryFallback::Tactic(tactic) => candidates.push(AreaCandidate {
+                    area: tactic.apply(primary),
+                    tactic: tactic.clone(),
+                }),
+            }
+        }
+        if style.position_try_order.active() {
+            let horizontal = style.position_try_order.horizontal();
+            candidates.sort_by(|left, right| {
+                let left_rect = position_area_rect(left.area, containing_block, anchor_rect);
+                let right_rect = position_area_rect(right.area, containing_block, anchor_rect);
+                let left_metric = if horizontal {
+                    left_rect.size.width
+                } else {
+                    left_rect.size.height
+                };
+                let right_metric = if horizontal {
+                    right_rect.size.width
+                } else {
+                    right_rect.size.height
+                };
+                right_metric.total_cmp(&left_metric)
+            });
+        }
+        let measured = world.get(&id).map_or(Size::ZERO, |rect| rect.size);
+        let placements: Vec<_> = candidates
+            .iter()
+            .map(|candidate| {
+                compute_area_placement(
+                    style,
+                    resolved_margins,
+                    candidate,
+                    containing_block,
+                    anchor_rect,
+                    measured,
+                )
+            })
+            .collect();
+        let chosen = placements
+            .iter()
+            .position(|(rect, margins, _, _)| {
+                area_placement_fits(*rect, *margins, containing_block)
+            })
+            .unwrap_or(0);
+        let (placement, _, stretched_width, stretched_height) = placements[chosen];
+        apply_area_placement(
+            &mut resolved_style,
+            style,
+            containing_block,
+            placement,
+            stretched_width,
+            stretched_height,
+        );
     }
     resolved_style
 }
@@ -2377,16 +2730,20 @@ fn dimension(value: DocumentDimension) -> Dimension {
 }
 
 fn fallback_dimension(value: CssLength) -> Dimension {
-    match value {
-        CssLength::Px(value) => Dimension::length(value),
-        CssLength::Percent(value) => Dimension::percent(value / 100.0),
+    let (px, percent) = value.components();
+    if percent != 0.0 {
+        Dimension::percent(percent / 100.0)
+    } else {
+        Dimension::length(px)
     }
 }
 
 fn fallback_inset(value: CssLength) -> LengthPercentageAuto {
-    match value {
-        CssLength::Px(value) => LengthPercentageAuto::length(value),
-        CssLength::Percent(value) => LengthPercentageAuto::percent(value / 100.0),
+    let (px, percent) = value.components();
+    if percent == 0.0 {
+        LengthPercentageAuto::length(px)
+    } else {
+        LengthPercentageAuto::percent(percent / 100.0)
     }
 }
 
@@ -2481,12 +2838,27 @@ fn text_overflow(overflow: spes_document::TextOverflow) -> TextOverflow {
 }
 
 pub fn text_format(style: &TextStyle) -> TextFormat {
+    let mut transform_tokens = Vec::new();
+    if style.transform.uppercase() {
+        transform_tokens.push("uppercase");
+    }
+    if style.transform.lowercase() {
+        transform_tokens.push("lowercase");
+    }
+    if style.transform.capitalize() {
+        transform_tokens.push("capitalize");
+    }
+    if style.transform.full_width() {
+        transform_tokens.push("full-width");
+    }
+    if style.transform.full_size_kana() {
+        transform_tokens.push("full-size-kana");
+    }
     TextFormat {
-        transform: match style.transform {
-            TextTransform::None => spes_text::TextTransform::None,
-            TextTransform::Uppercase => spes_text::TextTransform::Uppercase,
-            TextTransform::Lowercase => spes_text::TextTransform::Lowercase,
-            TextTransform::Capitalize => spes_text::TextTransform::Capitalize,
+        transform: if transform_tokens.is_empty() {
+            spes_text::TextTransform::NONE
+        } else {
+            spes_text::TextTransform::from_tokens(&transform_tokens)
         },
         family: style.family.clone(),
         size: style.size,
@@ -2553,6 +2925,30 @@ pub fn text_format(style: &TextStyle) -> TextFormat {
         },
         letter_spacing: style.letter_spacing,
         word_spacing: style.word_spacing,
+        indent: spes_text::TextIndent {
+            amount: style.indent.amount,
+            each_line: style.indent.each_line,
+            hanging: style.indent.hanging,
+        },
+        overflow_wrap: match style.overflow_wrap {
+            DocumentOverflowWrap::Auto => spes_text::TextOverflowWrap::Auto,
+            DocumentOverflowWrap::Normal => spes_text::TextOverflowWrap::Normal,
+            DocumentOverflowWrap::Anywhere => spes_text::TextOverflowWrap::Anywhere,
+            DocumentOverflowWrap::BreakWord => spes_text::TextOverflowWrap::BreakWord,
+        },
+        word_break: match style.word_break {
+            DocumentWordBreak::Auto => spes_text::TextWordBreak::Auto,
+            DocumentWordBreak::Normal => spes_text::TextWordBreak::Normal,
+            DocumentWordBreak::BreakAll => spes_text::TextWordBreak::BreakAll,
+            DocumentWordBreak::KeepAll => spes_text::TextWordBreak::KeepAll,
+        },
+        line_break: match style.line_break {
+            DocumentLineBreak::Auto => spes_text::TextLineBreak::Auto,
+            DocumentLineBreak::Loose => spes_text::TextLineBreak::Loose,
+            DocumentLineBreak::Normal => spes_text::TextLineBreak::Normal,
+            DocumentLineBreak::Strict => spes_text::TextLineBreak::Strict,
+            DocumentLineBreak::Anywhere => spes_text::TextLineBreak::Anywhere,
+        },
     }
 }
 

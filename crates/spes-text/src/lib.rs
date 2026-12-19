@@ -15,8 +15,9 @@ pub use editor::{EditorLayout, EditorMotion, TextEditor};
 pub use engine::{
     FontFeature, FontStretch, FontStyle, FontVariation, GlyphContent, GlyphKey, GlyphRaster,
     PhysicalGlyph, ShapeRequest, ShapedDecoration, ShapedGlyph, ShapedText, TextAlign,
-    TextDecoration, TextDirection, TextEngine, TextFormat, TextFormatPatch, TextOverflow,
-    TextTransform, TextWrap, UnderlineStyle,
+    TextDecoration, TextDirection, TextEngine, TextFormat, TextFormatPatch, TextIndent,
+    TextLineBreak, TextOverflow, TextOverflowWrap, TextTransform, TextWordBreak, TextWrap,
+    UnderlineStyle,
 };
 pub use rich::{
     RichBlockKind, RichDocumentLayout, RichDocumentPos, RichLayoutRect, RichLeafLayout,
