@@ -248,7 +248,18 @@ fn value_table(table: &Table) -> BTreeMap<String, Value> {
 fn parse_window_spec(table: &Table) -> WindowSpec {
     for key in table.keys() {
         assert!(
-            matches!(key.as_str(), "title" | "icon"),
+            matches!(
+                key.as_str(),
+                "title"
+                    | "icon"
+                    | "min_width"
+                    | "min_height"
+                    | "max_width"
+                    | "max_height"
+                    | "resizable"
+                    | "always_on_top"
+                    | "on_close"
+            ),
             "unknown window property {key:?}"
         );
     }
@@ -262,6 +273,40 @@ fn parse_window_spec(table: &Table) -> WindowSpec {
         spec = spec.with_icon(
             icon.as_str()
                 .expect("window icon is an image resource name"),
+        );
+    }
+    let dimension = |key: &str| -> Option<f32> {
+        table.get(key).map(|value| match value {
+            Toml::Integer(value) => *value as f32,
+            Toml::Float(value) => *value as f32,
+            other => panic!("window {key} is a number, found {other:?}"),
+        })
+    };
+    match (dimension("min_width"), dimension("min_height")) {
+        (Some(width), Some(height)) => spec = spec.with_min_size(width, height),
+        (None, None) => {}
+        _ => panic!("window minimum size declares both min_width and min_height"),
+    }
+    match (dimension("max_width"), dimension("max_height")) {
+        (Some(width), Some(height)) => spec = spec.with_max_size(width, height),
+        (None, None) => {}
+        _ => panic!("window maximum size declares both max_width and max_height"),
+    }
+    if let Some(resizable) = table.get("resizable") {
+        spec = spec.with_resizable(resizable.as_bool().expect("window resizable is a bool"));
+    }
+    if let Some(always_on_top) = table.get("always_on_top") {
+        spec = spec.with_always_on_top(
+            always_on_top
+                .as_bool()
+                .expect("window always_on_top is a bool"),
+        );
+    }
+    if let Some(on_close) = table.get("on_close") {
+        spec = spec.with_close_action(
+            on_close
+                .as_str()
+                .expect("window on_close is an action name"),
         );
     }
     spec

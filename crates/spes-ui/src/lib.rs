@@ -69,6 +69,8 @@ pub struct Ui {
     document: Document,
     store: Store,
     history_pointers: HashSet<PointerId>,
+    edit_session: Option<NodeId>,
+    edit_session_serial: u64,
     resolved: HashMap<NodeId, ResolvedNode>,
     query_states: HashMap<NodeId, Vec<String>>,
     dependencies: DependencyIndex,
@@ -154,6 +156,8 @@ impl Ui {
             document,
             store: Store::new(data),
             history_pointers: HashSet::new(),
+            edit_session: None,
+            edit_session_serial: 0,
             resolved: HashMap::new(),
             query_states: HashMap::new(),
             dependencies: DependencyIndex::default(),
@@ -350,6 +354,7 @@ impl Ui {
         self.focused = None;
         self.focus_visible = false;
         self.focus_ring_dirty = false;
+        self.edit_session = None;
         self.active_modal = None;
         self.modal_focus.clear();
         self.clock.reset();
@@ -1857,6 +1862,7 @@ impl Ui {
         }
         let old = self.focused;
         self.cancel_preedit_for(old);
+        self.finish_edit_session();
         self.focused = target;
         self.focus_visible = target.is_some();
         if self.focused != old {
@@ -2102,6 +2108,14 @@ impl Ui {
     }
 
     fn commit_editor(&mut self, resources: &mut UiResources, id: NodeId) {
+        self.commit_editor_with(resources, id, true);
+    }
+
+    fn commit_editor_isolated(&mut self, resources: &mut UiResources, id: NodeId) {
+        self.commit_editor_with(resources, id, false);
+    }
+
+    fn commit_editor_with(&mut self, resources: &mut UiResources, id: NodeId, coalesce: bool) {
         let Some((content, runs)) = self
             .editors
             .get(&id)
@@ -2130,7 +2144,15 @@ impl Ui {
             .and_then(|template| template.single_binding())
             .expect("a text input binds a single data path");
         let path = resolve_path(binding, node.scope());
+        if coalesce {
+            let key = self.edit_history_key(id);
+            self.store.begin_coalesced_transaction("Edit text", key);
+        } else {
+            self.finish_edit_session();
+            self.store.begin_transaction("Edit text");
+        }
         let changed = self.store.set_exact(&path, Value::RichText(rich));
+        self.store.commit_transaction();
         if changed {
             self.events.push(UiEvent::TextChanged {
                 node: id,
@@ -2476,6 +2498,7 @@ impl Ui {
         if self.focused != focus || self.focus_visible != next_visible {
             let old = self.focused;
             self.cancel_preedit_for(old);
+            self.finish_edit_session();
             self.focused = focus;
             self.focus_visible = next_visible;
             self.focus_ring_dirty = true;
@@ -2517,6 +2540,7 @@ impl Ui {
         if self.focused != Some(next) || !self.focus_visible {
             let old = self.focused;
             self.cancel_preedit_for(old);
+            self.finish_edit_session();
             self.focused = Some(next);
             self.focus_visible = true;
             self.focus_ring_dirty = true;
@@ -2589,6 +2613,7 @@ impl Ui {
         let (_, next) = best?;
         let old = self.focused;
         self.cancel_preedit_for(old);
+        self.finish_edit_session();
         self.focused = Some(next);
         self.focus_visible = true;
         self.focus_ring_dirty = true;
@@ -2617,10 +2642,23 @@ impl Ui {
                 return ui.rich_cut_selection_with(resources, id);
             }
             ui.cancel_preedit_for(Some(id));
+            ui.finish_edit_session();
             let text = ui.editors.get_mut(&id)?.cut_selection()?;
-            ui.commit_editor(resources, id);
+            ui.commit_editor_isolated(resources, id);
             Some(text)
         })
+    }
+
+    fn edit_history_key(&mut self, id: NodeId) -> String {
+        if self.edit_session != Some(id) {
+            self.edit_session = Some(id);
+            self.edit_session_serial += 1;
+        }
+        format!("edit:{}:{}", id.as_u64(), self.edit_session_serial)
+    }
+
+    fn finish_edit_session(&mut self) {
+        self.edit_session = None;
     }
 
     pub fn undo(&mut self) -> bool {
@@ -2629,30 +2667,12 @@ impl Ui {
 
     fn undo_with(&mut self, resources: &mut UiResources) -> bool {
         self.update_with(resources);
-        if let Some(id) = self.focused.filter(|id| self.is_editable_enabled(*id)) {
-            if self.is_rich_node(id) {
-                let can_undo = self
-                    .rich_editors
-                    .get(&id)
-                    .is_some_and(RichTextEditor::can_undo);
-                if can_undo && self.rich_undo_with(resources, id) {
-                    return true;
-                }
-            } else {
-                let cancelled = self.cancel_preedit_for(Some(id));
-                let changed = self
-                    .editors
-                    .get_mut(&id)
-                    .is_some_and(|editor| editor.undo());
-                if changed {
-                    self.commit_editor(resources, id);
-                    return true;
-                }
-                if cancelled {
-                    self.refresh_editor_scene(resources);
-                    return false;
-                }
-            }
+        self.finish_edit_session();
+        if let Some(id) = self.focused.filter(|id| self.is_editable_enabled(*id))
+            && self.cancel_preedit_for(Some(id))
+        {
+            self.refresh_editor_scene(resources);
+            return false;
         }
         self.history_undo_with(resources)
     }
@@ -2676,37 +2696,24 @@ impl Ui {
     }
 
     pub fn can_undo(&self) -> bool {
-        if let Some(id) = self.focused.filter(|id| self.is_editable_enabled(*id)) {
-            if self.is_rich_node(id) {
-                if self
-                    .rich_editors
-                    .get(&id)
-                    .is_some_and(RichTextEditor::can_undo)
-                {
-                    return true;
-                }
-            } else if self.editors.get(&id).is_some_and(TextEditor::can_undo) {
-                return true;
-            }
-        }
         self.store.can_undo()
     }
 
     pub fn can_redo(&self) -> bool {
-        if let Some(id) = self.focused.filter(|id| self.is_editable_enabled(*id)) {
-            if self.is_rich_node(id) {
-                if self
-                    .rich_editors
-                    .get(&id)
-                    .is_some_and(RichTextEditor::can_redo)
-                {
-                    return true;
-                }
-            } else if self.editors.get(&id).is_some_and(TextEditor::can_redo) {
-                return true;
-            }
-        }
         self.store.can_redo()
+    }
+
+    pub fn undo_label(&self) -> Option<&str> {
+        self.store.undo_label()
+    }
+
+    pub fn redo_label(&self) -> Option<&str> {
+        self.store.redo_label()
+    }
+
+    pub fn clear_history(&mut self) {
+        self.edit_session = None;
+        self.store.clear_history();
     }
 
     pub fn redo(&mut self) -> bool {
@@ -2715,30 +2722,12 @@ impl Ui {
 
     fn redo_with(&mut self, resources: &mut UiResources) -> bool {
         self.update_with(resources);
-        if let Some(id) = self.focused.filter(|id| self.is_editable_enabled(*id)) {
-            if self.is_rich_node(id) {
-                let can_redo = self
-                    .rich_editors
-                    .get(&id)
-                    .is_some_and(RichTextEditor::can_redo);
-                if can_redo && self.rich_redo_with(resources, id) {
-                    return true;
-                }
-            } else {
-                let cancelled = self.cancel_preedit_for(Some(id));
-                let changed = self
-                    .editors
-                    .get_mut(&id)
-                    .is_some_and(|editor| editor.redo());
-                if changed {
-                    self.commit_editor(resources, id);
-                    return true;
-                }
-                if cancelled {
-                    self.refresh_editor_scene(resources);
-                    return false;
-                }
-            }
+        self.finish_edit_session();
+        if let Some(id) = self.focused.filter(|id| self.is_editable_enabled(*id))
+            && self.cancel_preedit_for(Some(id))
+        {
+            self.refresh_editor_scene(resources);
+            return false;
         }
         self.history_redo_with(resources)
     }
@@ -2757,6 +2746,7 @@ impl Ui {
             } else {
                 sanitize_single_line(text)
             };
+            ui.finish_edit_session();
             let changed = if let Some(editor) = ui.editors.get_mut(&id) {
                 if editor.has_preedit() {
                     editor.cancel_preedit();
@@ -2767,7 +2757,7 @@ impl Ui {
                 false
             };
             if changed {
-                ui.commit_editor(resources, id);
+                ui.commit_editor_isolated(resources, id);
             }
             changed
         })
@@ -2814,19 +2804,21 @@ impl Ui {
                 };
                 let spans = rich_text_to_editor_spans(&rich, &base);
                 ui.ime_preedit = None;
+                ui.finish_edit_session();
                 ui.editors.get_mut(&id).is_some_and(|editor| {
                     editor.cancel_preedit();
                     editor.insert_rich(&spans)
                 })
             } else {
                 ui.ime_preedit = None;
+                ui.finish_edit_session();
                 ui.editors.get_mut(&id).is_some_and(|editor| {
                     editor.cancel_preedit();
                     editor.insert(&plain)
                 })
             };
             if changed {
-                ui.commit_editor(resources, id);
+                ui.commit_editor_isolated(resources, id);
             } else {
                 ui.refresh_editor_scene(resources);
             }
@@ -2959,7 +2951,8 @@ impl Ui {
         if !editor.apply_patch(&converted) {
             return false;
         }
-        self.commit_editor(resources, id);
+        self.finish_edit_session();
+        self.commit_editor_isolated(resources, id);
         true
     }
 
@@ -3663,7 +3656,7 @@ impl Ui {
                 if let Some(editor) = ui.editors.get_mut(&id) {
                     editor.set_text(&mut resources.text, &text);
                 }
-                ui.commit_editor(resources, id);
+                ui.commit_editor_isolated(resources, id);
                 Some(UiEvent::TextChanged { node: id, text })
             }
             SemanticAction::Increment | SemanticAction::Decrement => {
@@ -3735,7 +3728,7 @@ impl Ui {
                     .expect("the edited field exists")
                     .content()
                     .to_string();
-                ui.commit_editor(resources, id);
+                ui.commit_editor_isolated(resources, id);
                 Some(UiEvent::TextChanged {
                     node: id,
                     text: content,
@@ -10153,6 +10146,77 @@ mod tests {
         assert!(!ui.can_undo());
         assert!(ui.redo());
         assert!((level(&ui) - 80.0).abs() < 1.0);
+    }
+
+    #[test]
+    fn unified_history_coalesces_text_sessions_and_runs_command_actions() {
+        let mut ui = Ui::from_toml(
+            r##"
+            [data]
+            note = "ab"
+            count = 0
+
+            [actions.bump]
+            add = { path = "count", by = 1 }
+
+            [menus.edit]
+            items = [
+                { label = "Undo", action = "undo", enabled = true },
+                { label = "Redo", action = "redo", enabled = true },
+            ]
+
+            [ui]
+            width = 240
+            height = 100
+
+            [[ui.children]]
+            name = "field"
+            role = "text_input"
+            text = "{note}"
+            width = 180
+            height = 30
+            pointer = true
+            focusable = true
+            "##,
+            Size::new(240.0, 100.0),
+        );
+        let field = ui.document().find("field").expect("the field exists");
+        ui.set_focus(Some(field));
+        let note = |ui: &Ui| {
+            ui.store()
+                .expect(&Path::parse("note"))
+                .as_text()
+                .to_string()
+        };
+        let count = |ui: &Ui| ui.store().expect(&Path::parse("count")).as_int();
+        for character in ["c", "d"] {
+            ui.key(KeyInput::new(
+                Key::Character(character.into()),
+                KeyState::Pressed,
+            ));
+        }
+        assert_eq!(note(&ui), "abcd");
+        assert_eq!(ui.undo_label(), Some("Edit text"));
+        assert!(ui.invoke_action("bump", Some(field)));
+        assert_eq!(count(&ui), 1);
+        let menu = ui.menu_state("edit").expect("the edit menu resolves");
+        let spes_document::ResolvedMenuEntry::Item(undo_item) = &menu.items[0] else {
+            panic!("the first edit entry is an item");
+        };
+        assert_eq!(undo_item.action, "undo");
+        assert!(ui.invoke_action("undo", None));
+        assert_eq!(count(&ui), 0);
+        assert_eq!(note(&ui), "abcd");
+        assert!(ui.invoke_action("redo", None));
+        assert_eq!(count(&ui), 1);
+        assert!(ui.undo());
+        assert_eq!(count(&ui), 0);
+        assert!(ui.undo());
+        assert_eq!(note(&ui), "ab");
+        assert!(ui.redo());
+        assert_eq!(note(&ui), "abcd");
+        assert!(ui.redo());
+        assert_eq!(count(&ui), 1);
     }
 
     #[test]

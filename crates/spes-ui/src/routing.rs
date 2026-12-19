@@ -1,7 +1,7 @@
 use super::{Ui, UiEvent, UiResources, sanitize_single_line};
 use crate::input::{Key, KeyInput, KeyState, Modifiers, NamedKey};
 use spes_data::{Path, Value};
-use spes_document::{ActionOp, NodeId};
+use spes_document::{ActionOp, Command, NodeId};
 use spes_text::{EditorMotion, RichTextEditor};
 
 enum EditableOutcome {
@@ -20,6 +20,19 @@ impl Ui {
         name: &str,
         target: Option<NodeId>,
     ) -> bool {
+        if !self.document.has_action(name) {
+            let command = Command::parse(name).unwrap_or_else(|| panic!("unknown action {name:?}"));
+            self.finish_edit_session();
+            let changed = match command {
+                Command::Undo => self.undo_with(resources),
+                Command::Redo => self.redo_with(resources),
+            };
+            self.events.push(UiEvent::Action {
+                name: name.to_string(),
+                target,
+            });
+            return changed;
+        }
         let operations = self
             .document
             .action(name)
@@ -34,6 +47,7 @@ impl Ui {
             self.document.node(id).scope().cloned()
         });
         let mut changed = false;
+        self.finish_edit_session();
         self.store.begin_transaction(name.to_string());
         for operation in &operations {
             if let ActionOp::Emit { machine, event } = operation {
@@ -435,6 +449,7 @@ impl Ui {
                     Key::Named(NamedKey::ArrowDown) => EditorMotion::Down,
                     _ => return EditableOutcome::Unhandled,
                 };
+                self.finish_edit_session();
                 if let Some(editor) = self.editors.get_mut(&id) {
                     editor.move_cursor(&mut resources.text, motion, input.modifiers.shift);
                 }
@@ -534,7 +549,8 @@ impl Ui {
             }
         });
         if changed {
-            self.rich_edit_finished(resources, id, true);
+            self.finish_edit_session();
+            self.commit_rich_editor_isolated(resources, id);
         }
     }
 
@@ -565,7 +581,8 @@ impl Ui {
                             .is_some_and(|editor| editor.indent_list_item())
                     };
                     if changed {
-                        self.rich_edit_finished(resources, id, true);
+                        self.finish_edit_session();
+                        self.commit_rich_editor_isolated(resources, id);
                     } else if cancelled {
                         self.refresh_editor_scene(resources);
                     }
@@ -674,6 +691,7 @@ impl Ui {
                     Key::Named(NamedKey::ArrowDown) => EditorMotion::Down,
                     _ => return EditableOutcome::Unhandled,
                 };
+                self.finish_edit_session();
                 self.rich_move_cursor(resources, id, motion, input.modifiers.shift);
                 EditableOutcome::Consumed(None)
             }
@@ -699,14 +717,14 @@ impl Ui {
                             }
                             'z' => {
                                 if input.modifiers.shift {
-                                    self.rich_redo_with(resources, id);
+                                    self.redo_with(resources);
                                 } else {
-                                    self.rich_undo_with(resources, id);
+                                    self.undo_with(resources);
                                 }
                                 return EditableOutcome::Consumed(None);
                             }
                             'y' => {
-                                self.rich_redo_with(resources, id);
+                                self.redo_with(resources);
                                 return EditableOutcome::Consumed(None);
                             }
                             _ => {}

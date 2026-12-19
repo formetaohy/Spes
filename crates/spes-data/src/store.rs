@@ -1,5 +1,6 @@
 use crate::path::Path;
 use crate::value::Value;
+use std::collections::HashMap;
 
 const HISTORY_LIMIT: usize = 256;
 
@@ -12,13 +13,15 @@ struct HistoryChange {
 
 struct HistoryEntry {
     label: String,
+    key: Option<String>,
     changes: Vec<HistoryChange>,
 }
 
 impl HistoryEntry {
-    fn new(label: String) -> Self {
+    fn new(label: String, key: Option<String>) -> Self {
         Self {
             label,
+            key,
             changes: Vec::new(),
         }
     }
@@ -35,6 +38,30 @@ impl HistoryEntry {
             before,
             after,
         });
+    }
+
+    fn merge(&mut self, next: HistoryEntry) {
+        let mut order = Vec::new();
+        let mut net: HashMap<Path, (Value, Value)> = HashMap::new();
+        for change in self.changes.drain(..).chain(next.changes) {
+            if let Some(entry) = net.get_mut(&change.path) {
+                entry.1 = change.after;
+                continue;
+            }
+            order.push(change.path.clone());
+            net.insert(change.path, (change.before, change.after));
+        }
+        self.changes = order
+            .into_iter()
+            .filter_map(|path| {
+                let (before, after) = net.remove(&path).expect("the merged path exists");
+                (before != after).then_some(HistoryChange {
+                    path,
+                    before,
+                    after,
+                })
+            })
+            .collect();
     }
 }
 
@@ -84,11 +111,30 @@ impl Store {
     }
 
     pub fn begin_transaction(&mut self, label: impl Into<String>) {
+        self.begin_with_key(label.into(), None);
+    }
+
+    pub fn begin_coalesced_transaction(
+        &mut self,
+        label: impl Into<String>,
+        key: impl Into<String>,
+    ) {
+        let key = key.into();
+        assert!(!key.is_empty(), "a history coalescing key is non-empty");
+        self.begin_with_key(label.into(), Some(key));
+    }
+
+    fn begin_with_key(&mut self, label: String, key: Option<String>) {
         match &mut self.transaction {
-            Some(transaction) => transaction.depth += 1,
+            Some(transaction) => {
+                transaction.depth += 1;
+                if transaction.entry.key.is_none() {
+                    transaction.entry.key = key;
+                }
+            }
             None => {
                 self.transaction = Some(Transaction {
-                    entry: HistoryEntry::new(label.into()),
+                    entry: HistoryEntry::new(label, key),
                     depth: 1,
                 });
             }
@@ -117,9 +163,26 @@ impl Store {
         if entry.changes.is_empty() {
             return;
         }
-        self.undo_stack.push(entry);
-        if self.undo_stack.len() > HISTORY_LIMIT {
-            self.undo_stack.remove(0);
+        let coalesces = entry.key.as_ref().is_some_and(|key| {
+            self.undo_stack.last().and_then(|last| last.key.as_ref()) == Some(key)
+        });
+        if coalesces {
+            self.undo_stack
+                .last_mut()
+                .expect("the coalesced history entry exists")
+                .merge(entry);
+            if self
+                .undo_stack
+                .last()
+                .is_some_and(|entry| entry.changes.is_empty())
+            {
+                self.undo_stack.pop();
+            }
+        } else {
+            self.undo_stack.push(entry);
+            if self.undo_stack.len() > HISTORY_LIMIT {
+                self.undo_stack.remove(0);
+            }
         }
         self.redo_stack.clear();
     }
@@ -155,6 +218,9 @@ impl Store {
             self.set_exact(&change.path, change.before.clone());
         }
         self.redo_stack.push(entry);
+        if let Some(last) = self.undo_stack.last_mut() {
+            last.key = None;
+        }
         Some(label)
     }
 
@@ -169,6 +235,9 @@ impl Store {
             self.set_exact(&change.path, change.after.clone());
         }
         self.undo_stack.push(entry);
+        if let Some(last) = self.undo_stack.last_mut() {
+            last.key = None;
+        }
         Some(label)
     }
 
@@ -406,5 +475,41 @@ mod tests {
         assert_eq!(store.expect(&tags), &original);
         assert_eq!(store.redo(), Some("reorder tags".into()));
         assert_ne!(store.expect(&tags), &original);
+    }
+
+    #[test]
+    fn coalesced_transactions_merge_until_a_barrier_or_rewind() {
+        let mut store = store();
+        let count = Path::parse("count");
+        let name = Path::parse("user.name");
+        store.begin_coalesced_transaction("Edit", "note:a");
+        assert!(store.set(&count, Value::Int(2)));
+        store.commit_transaction();
+        store.begin_coalesced_transaction("Edit", "note:a");
+        assert!(store.set(&count, Value::Int(3)));
+        assert!(store.set(&name, Value::Text("grace".into())));
+        store.commit_transaction();
+        assert_eq!(store.undo_label(), Some("Edit"));
+        assert_eq!(store.undo(), Some("Edit".into()));
+        assert_eq!(store.expect(&count).as_int(), 1);
+        assert_eq!(store.expect(&name).as_text(), "ada");
+        assert_eq!(store.redo(), Some("Edit".into()));
+        assert_eq!(store.expect(&count).as_int(), 3);
+        assert_eq!(store.expect(&name).as_text(), "grace");
+        store.begin_coalesced_transaction("Edit", "note:a");
+        assert!(store.set(&count, Value::Int(7)));
+        store.commit_transaction();
+        assert_eq!(store.undo(), Some("Edit".into()));
+        assert_eq!(store.expect(&count).as_int(), 3);
+        store.begin_transaction("Bump");
+        assert!(store.set(&count, Value::Int(4)));
+        store.commit_transaction();
+        store.begin_coalesced_transaction("Edit", "note:a");
+        assert!(store.set(&count, Value::Int(5)));
+        store.commit_transaction();
+        assert_eq!(store.undo(), Some("Edit".into()));
+        assert_eq!(store.expect(&count).as_int(), 4);
+        assert_eq!(store.undo(), Some("Bump".into()));
+        assert_eq!(store.expect(&count).as_int(), 3);
     }
 }

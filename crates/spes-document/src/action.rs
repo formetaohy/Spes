@@ -1,6 +1,29 @@
 use spes_data::{Path, Scope, Store, Value, resolve_path, resolve_value};
 use toml::Value as Toml;
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Command {
+    Undo,
+    Redo,
+}
+
+impl Command {
+    pub fn parse(name: &str) -> Option<Self> {
+        match name {
+            "undo" => Some(Self::Undo),
+            "redo" => Some(Self::Redo),
+            _ => None,
+        }
+    }
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Undo => "undo",
+            Self::Redo => "redo",
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub enum ValueExpr {
     Literal(Value),

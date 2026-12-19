@@ -65,6 +65,14 @@ impl Ui {
     }
 
     pub(crate) fn commit_rich_editor(&mut self, resources: &mut UiResources, id: NodeId) {
+        self.commit_rich_editor_with(resources, id, true);
+    }
+
+    pub(crate) fn commit_rich_editor_isolated(&mut self, resources: &mut UiResources, id: NodeId) {
+        self.commit_rich_editor_with(resources, id, false);
+    }
+
+    fn commit_rich_editor_with(&mut self, resources: &mut UiResources, id: NodeId, coalesce: bool) {
         let Some(document) = self
             .rich_editors
             .get(&id)
@@ -78,9 +86,18 @@ impl Ui {
             .and_then(|template| template.single_binding())
             .expect("a rich text input binds a single data path");
         let path = spes_data::resolve_path(binding, node.scope());
+        if coalesce {
+            let key = self.edit_history_key(id);
+            self.store
+                .begin_coalesced_transaction("Edit rich text", key);
+        } else {
+            self.finish_edit_session();
+            self.store.begin_transaction("Edit rich text");
+        }
         let changed = self
             .store
             .set_exact(&path, spes_data::Value::RichDocument(document.clone()));
+        self.store.commit_transaction();
         if changed {
             self.events.push(UiEvent::TextChanged {
                 node: id,
@@ -164,7 +181,7 @@ impl Ui {
             .document()
             != &previous;
         if document_changed {
-            self.commit_rich_editor(resources, id);
+            self.commit_rich_editor_isolated(resources, id);
         } else if changed {
             self.refresh_editor_scene(resources);
         }
@@ -229,6 +246,7 @@ impl Ui {
     where
         F: FnOnce(&mut RichTextEditor) -> bool,
     {
+        self.finish_edit_session();
         if self.cancel_preedit_for(Some(id)) {
             self.refresh_editor_scene(resources);
         }
@@ -241,7 +259,7 @@ impl Ui {
         let document_changed = editor.document() != &before_document;
         let selection_changed = editor.revision() != before_revision;
         if document_changed {
-            self.commit_rich_editor(resources, id);
+            self.commit_rich_editor_isolated(resources, id);
         } else if selection_changed {
             self.refresh_editor_scene(resources);
         }
@@ -317,6 +335,11 @@ impl Ui {
             {
                 return false;
             }
+            match command {
+                RichCommand::Undo => return ui.undo_with(resources),
+                RichCommand::Redo => return ui.redo_with(resources),
+                _ => {}
+            }
             ui.rich_apply_call(resources, node, |editor| match command {
                 RichCommand::SetBlock(kind) => editor.set_block_kind(kind),
                 RichCommand::SetAlignment(align) => editor.set_alignment(align),
@@ -334,8 +357,9 @@ impl Ui {
                 RichCommand::SetTableColumnAlignment(align) => {
                     editor.set_table_column_alignment(align)
                 }
-                RichCommand::Undo => editor.undo(),
-                RichCommand::Redo => editor.redo(),
+                RichCommand::Undo | RichCommand::Redo => {
+                    unreachable!("undo and redo route through unified history")
+                }
                 RichCommand::SelectAll => editor.select_all(),
             })
         })
@@ -362,7 +386,7 @@ impl Ui {
         let text = self.rich_editors.get_mut(&id)?.cut_selection();
         match text {
             Some(text) => {
-                self.commit_rich_editor(resources, id);
+                self.commit_rich_editor_isolated(resources, id);
                 Some(text)
             }
             None => {
@@ -388,6 +412,7 @@ impl Ui {
         data: &TransferData,
     ) -> bool {
         self.cancel_preedit_for(Some(id));
+        self.finish_edit_session();
         let Some(source) = data.document() else {
             self.refresh_editor_scene(resources);
             return false;
@@ -399,7 +424,11 @@ impl Ui {
                 editor.paste_document(&source)
             }
         });
-        self.rich_edit_finished(resources, id, changed);
+        if changed {
+            self.commit_rich_editor_isolated(resources, id);
+        } else {
+            self.refresh_editor_scene(resources);
+        }
         changed
     }
 
@@ -410,11 +439,16 @@ impl Ui {
         text: &str,
     ) -> bool {
         self.cancel_preedit_for(Some(id));
+        self.finish_edit_session();
         let changed = self
             .rich_editors
             .get_mut(&id)
             .is_some_and(|editor| editor.paste_text(text));
-        self.rich_edit_finished(resources, id, changed);
+        if changed {
+            self.commit_rich_editor_isolated(resources, id);
+        } else {
+            self.refresh_editor_scene(resources);
+        }
         changed
     }
 
@@ -428,34 +462,6 @@ impl Ui {
         true
     }
 
-    pub(crate) fn rich_undo_with(&mut self, resources: &mut UiResources, id: NodeId) -> bool {
-        let cancelled = self.cancel_preedit_for(Some(id));
-        let changed = self
-            .rich_editors
-            .get_mut(&id)
-            .is_some_and(|editor| editor.undo());
-        if changed {
-            self.commit_rich_editor(resources, id);
-        } else if cancelled {
-            self.refresh_editor_scene(resources);
-        }
-        changed
-    }
-
-    pub(crate) fn rich_redo_with(&mut self, resources: &mut UiResources, id: NodeId) -> bool {
-        let cancelled = self.cancel_preedit_for(Some(id));
-        let changed = self
-            .rich_editors
-            .get_mut(&id)
-            .is_some_and(|editor| editor.redo());
-        if changed {
-            self.commit_rich_editor(resources, id);
-        } else if cancelled {
-            self.refresh_editor_scene(resources);
-        }
-        changed
-    }
-
     pub(crate) fn rich_move_cursor(
         &mut self,
         resources: &mut UiResources,
@@ -463,6 +469,7 @@ impl Ui {
         motion: EditorMotion,
         extend: bool,
     ) -> bool {
+        self.finish_edit_session();
         let cancelled = self.cancel_preedit_for(Some(id));
         let Some(layout) = (|| {
             let editor = self.rich_editors.get(&id)?;
@@ -498,12 +505,13 @@ impl Ui {
         text: &str,
     ) -> bool {
         self.cancel_preedit_for(Some(id));
+        self.finish_edit_session();
         let document = document_from_plain(text);
         let Some(editor) = self.rich_editors.get_mut(&id) else {
             return false;
         };
         editor.set_document(document);
-        self.commit_rich_editor(resources, id);
+        self.commit_rich_editor_isolated(resources, id);
         true
     }
 
@@ -525,7 +533,7 @@ impl Ui {
             .get_mut(&id)
             .is_some_and(|editor| editor.insert_text(text));
         if changed {
-            self.commit_rich_editor(resources, id);
+            self.commit_rich_editor_isolated(resources, id);
         }
         self.rich_editor_value(id)
     }

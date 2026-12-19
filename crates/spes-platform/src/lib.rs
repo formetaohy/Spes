@@ -20,7 +20,7 @@ pub use schedule::FramePacer;
 use schedule::earliest_deadline;
 pub use shell::TrayOptions;
 pub use spes_image::ImageData;
-pub use state::{MonitorRect, WindowState, clamp_position};
+pub use state::{MonitorRect, WindowConstraints, WindowState, clamp_position};
 pub use system::{
     FileDialogFilter, FileDialogKind, FileDialogOptions, FileDialogResult, SystemError,
     SystemEvent, SystemRequestId,
@@ -110,6 +110,10 @@ pub mod automation {
             }));
             request
         }
+
+        pub fn inject_close_request(&self, view: ViewId) {
+            self.send(RuntimeEvent::RequestWindowClose(view));
+        }
     }
 }
 use spes_document::{NodeId, WindowAction};
@@ -127,7 +131,7 @@ use winit::dpi::{LogicalSize, PhysicalPosition, PhysicalSize};
 use winit::event::{ElementState, MouseButton, TouchPhase, WindowEvent};
 use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop, EventLoopProxy};
 use winit::keyboard::{Key as WinitKey, ModifiersState};
-use winit::window::{CursorIcon, Fullscreen, ResizeDirection, Window, WindowId};
+use winit::window::{CursorIcon, Fullscreen, ResizeDirection, Window, WindowId, WindowLevel};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct ViewId(u32);
@@ -158,6 +162,7 @@ pub struct WindowStatus {
     pub inner_size: PhysicalSize<u32>,
     pub position: Option<PhysicalPosition<i32>>,
     pub monitor: Option<MonitorStatus>,
+    pub constraints: WindowConstraints,
 }
 
 pub enum RuntimeEvent {
@@ -219,6 +224,8 @@ pub enum RuntimeEvent {
     Drag(DragEvent),
     Wake,
     #[cfg(feature = "automation")]
+    RequestWindowClose(ViewId),
+    #[cfg(feature = "automation")]
     InjectSurfaceFault {
         view: ViewId,
         fault: Option<automation::SurfaceFault>,
@@ -243,6 +250,7 @@ pub struct WindowOptions {
     pub state_file: Option<PathBuf>,
     pub reduce_motion: Option<bool>,
     pub chrome: WindowChrome,
+    pub constraints: WindowConstraints,
 }
 
 impl Default for WindowOptions {
@@ -258,6 +266,7 @@ impl Default for WindowOptions {
             state_file: None,
             reduce_motion: None,
             chrome: WindowChrome::default(),
+            constraints: WindowConstraints::default(),
         }
     }
 }
@@ -343,6 +352,8 @@ struct ViewEntry {
     pacer: FramePacer,
     occluded: bool,
     chrome: WindowChrome,
+    default_constraints: WindowConstraints,
+    constraints: WindowConstraints,
     title: String,
     title_override: Option<String>,
     icon: Option<ImageData>,
@@ -435,6 +446,62 @@ fn monitor_rects(event_loop: &ActiveEventLoop) -> Vec<MonitorRect> {
         .collect()
 }
 
+fn window_level(always_on_top: bool) -> WindowLevel {
+    if always_on_top {
+        WindowLevel::AlwaysOnTop
+    } else {
+        WindowLevel::Normal
+    }
+}
+
+fn apply_window_constraints(window: &Window, constraints: &WindowConstraints) {
+    window.set_resizable(constraints.resizable);
+    window.set_window_level(window_level(constraints.always_on_top));
+    window.set_min_inner_size(
+        constraints
+            .min_size
+            .map(|(width, height)| LogicalSize::new(f64::from(width), f64::from(height))),
+    );
+    window.set_max_inner_size(
+        constraints
+            .max_size
+            .map(|(width, height)| LogicalSize::new(f64::from(width), f64::from(height))),
+    );
+    if window.fullscreen().is_some() || window.is_minimized().unwrap_or(false) {
+        return;
+    }
+    let scale = window.scale_factor();
+    let physical = window.inner_size();
+    if physical.width == 0 || physical.height == 0 {
+        return;
+    }
+    let width = physical.width as f32 / scale as f32;
+    let height = physical.height as f32 / scale as f32;
+    let (clamped_width, clamped_height) = constraints.clamp(width, height);
+    if (clamped_width - width).abs() > 0.5 || (clamped_height - height).abs() > 0.5 {
+        let _ = window.request_inner_size(LogicalSize::new(
+            f64::from(clamped_width),
+            f64::from(clamped_height),
+        ));
+    }
+}
+
+fn effective_window_constraints(
+    defaults: &WindowConstraints,
+    spec: &spes_document::WindowSpec,
+) -> WindowConstraints {
+    WindowConstraints {
+        min_size: spec.min_size().or(defaults.min_size),
+        max_size: spec.max_size().or(defaults.max_size),
+        resizable: spec.resizable().unwrap_or(defaults.resizable),
+        always_on_top: spec.always_on_top().unwrap_or(defaults.always_on_top),
+        close_action: spec
+            .close_action()
+            .map(str::to_string)
+            .or_else(|| defaults.close_action.clone()),
+    }
+}
+
 fn persist_state(entry: &ViewEntry) {
     let Some(path) = &entry.state_file else {
         return;
@@ -507,15 +574,28 @@ impl<A: Application> Runtime<A> {
         {
             return false;
         }
-        let (title, icon) = {
+        let defaults = self
+            .views
+            .get(&id)
+            .expect("the window metadata view exists")
+            .default_constraints
+            .clone();
+        let (title, icon, next_constraints) = {
             let ui = self.application.ui(id);
-            (ui.window_title(), ui.window_icon())
+            let constraints = effective_window_constraints(&defaults, ui.document().window());
+            (ui.window_title(), ui.window_icon(), constraints)
         };
         let Some(entry) = self.views.get_mut(&id) else {
             return false;
         };
         entry.metadata_revision = Some(revision);
         let mut changed = false;
+        next_constraints.validate();
+        if entry.constraints != next_constraints {
+            apply_window_constraints(&entry.window, &next_constraints);
+            entry.constraints = next_constraints;
+            changed = true;
+        }
         let title = entry.title_override.clone().or(title);
         if let Some(title) = title
             && entry.title != title
@@ -563,6 +643,7 @@ impl<A: Application> Runtime<A> {
                 inner_size: window.inner_size(),
                 position: window.outer_position().ok(),
                 monitor,
+                constraints: entry.constraints.clone(),
             }
         };
         let changed = self
@@ -599,6 +680,7 @@ impl<A: Application> Runtime<A> {
             options.width > 0 && options.height > 0,
             "the window has a non-zero logical size"
         );
+        options.constraints.validate();
         let saved = options
             .state_file
             .as_ref()
@@ -607,16 +689,35 @@ impl<A: Application> Runtime<A> {
             || LogicalSize::new(f64::from(options.width), f64::from(options.height)),
             |state| state.logical_size,
         );
+        let (clamped_width, clamped_height) = options
+            .constraints
+            .clamp(logical.width as f32, logical.height as f32);
+        let logical = LogicalSize::new(f64::from(clamped_width), f64::from(clamped_height));
         let mut windowed_state = saved.clone().unwrap_or(WindowState {
             logical_size: logical,
             position: None,
             maximized: false,
         });
+        windowed_state.logical_size = logical;
         let mut attributes = Window::default_attributes()
             .with_title(options.title.clone())
             .with_inner_size(logical)
+            .with_resizable(options.constraints.resizable)
+            .with_window_level(window_level(options.constraints.always_on_top))
             .with_visible(false)
             .with_fullscreen(options.fullscreen.then_some(Fullscreen::Borderless(None)));
+        if let Some((min_width, min_height)) = options.constraints.min_size {
+            attributes = attributes.with_min_inner_size(LogicalSize::new(
+                f64::from(min_width),
+                f64::from(min_height),
+            ));
+        }
+        if let Some((max_width, max_height)) = options.constraints.max_size {
+            attributes = attributes.with_max_inner_size(LogicalSize::new(
+                f64::from(max_width),
+                f64::from(max_height),
+            ));
+        }
         if let Some(icon) = &options.icon {
             attributes = attributes.with_window_icon(Some(chrome::window_icon(icon)));
         }
@@ -712,6 +813,8 @@ impl<A: Application> Runtime<A> {
             pacer,
             occluded: false,
             chrome: options.chrome.clone(),
+            default_constraints: options.constraints.clone(),
+            constraints: options.constraints.clone(),
             title: options.title.clone(),
             title_override: None,
             icon: options.icon.clone(),
@@ -753,6 +856,27 @@ impl<A: Application> Runtime<A> {
         self.sync_accessibility(id);
         self.sync_window_status(id);
         window.request_redraw();
+    }
+
+    fn request_close(&mut self, event_loop: &ActiveEventLoop, id: ViewId) {
+        if !self.views.contains_key(&id) {
+            return;
+        }
+        let close_action = {
+            let ui = self.application.ui(id);
+            ui.document().window().close_action().map(str::to_string)
+        };
+        let close_action = close_action.or_else(|| {
+            self.views
+                .get(&id)
+                .and_then(|entry| entry.constraints.close_action.clone())
+        });
+        if let Some(action) = close_action {
+            self.application.ui(id).invoke_action(&action, None);
+            self.emit(id, None);
+            return;
+        }
+        self.close_view(event_loop, id);
     }
 
     fn close_view(&mut self, event_loop: &ActiveEventLoop, id: ViewId) {
@@ -1509,7 +1633,7 @@ impl<A: Application> Runtime<A> {
 
     fn resize_direction(&self, id: ViewId) -> Option<ResizeDirection> {
         let entry = self.views.get(&id)?;
-        if entry.chrome.decorations {
+        if entry.chrome.decorations || !entry.constraints.resizable {
             return None;
         }
         let size = entry.window.inner_size();
@@ -1604,6 +1728,7 @@ impl<A: Application> ApplicationHandler<RuntimeEvent> for Runtime<A> {
                 height,
             } => {
                 if let Some(entry) = self.views.get(&view) {
+                    let (width, height) = entry.constraints.clamp(width as f32, height as f32);
                     let _ = entry
                         .window
                         .request_inner_size(LogicalSize::new(f64::from(width), f64::from(height)));
@@ -1780,6 +1905,8 @@ impl<A: Application> ApplicationHandler<RuntimeEvent> for Runtime<A> {
             }
             RuntimeEvent::Drag(event) => self.handle_drag_event(event),
             #[cfg(feature = "automation")]
+            RuntimeEvent::RequestWindowClose(view) => self.request_close(event_loop, view),
+            #[cfg(feature = "automation")]
             RuntimeEvent::InjectSurfaceFault { view, fault } => {
                 if let Some(entry) = self.views.get_mut(&view) {
                     entry.injected_surface = fault;
@@ -1820,7 +1947,7 @@ impl<A: Application> ApplicationHandler<RuntimeEvent> for Runtime<A> {
         let window = Arc::clone(&entry.window);
         entry.accessibility.process_event(&window, &event);
         match event {
-            WindowEvent::CloseRequested => self.close_view(event_loop, id),
+            WindowEvent::CloseRequested => self.request_close(event_loop, id),
             WindowEvent::Resized(size) => {
                 if size.width > 0 && size.height > 0 {
                     let scale = window.scale_factor() as f32;
@@ -2022,7 +2149,7 @@ impl<A: Application> ApplicationHandler<RuntimeEvent> for Runtime<A> {
                             return;
                         }
                         WindowAction::Close => {
-                            self.close_view(event_loop, id);
+                            self.request_close(event_loop, id);
                             return;
                         }
                     }

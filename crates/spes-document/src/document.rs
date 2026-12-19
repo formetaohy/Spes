@@ -1,4 +1,4 @@
-use crate::action::{Action, ActionOp};
+use crate::action::{Action, ActionOp, Command};
 use crate::animation::Animation;
 use crate::machine::Machine;
 use crate::menu::{Menu, MenuEntry};
@@ -252,6 +252,10 @@ impl Document {
         self.actions.contains_key(name)
     }
 
+    pub fn has_action_or_command(&self, name: &str) -> bool {
+        self.has_action(name) || Command::parse(name).is_some()
+    }
+
     pub fn validate_interactions(&self) {
         fn check_variants(document: &Document, node: &Node, node_id: Option<NodeId>) {
             for name in node.variants().keys() {
@@ -339,19 +343,19 @@ impl Document {
             check_relations(document, node);
             if let Some(name) = node.on_click() {
                 assert!(
-                    document.has_action(name),
+                    document.has_action_or_command(name),
                     "the click handler {name:?} refers to an unknown action"
                 );
             }
             if let Some(name) = node.on_drop() {
                 assert!(
-                    document.has_action(name),
+                    document.has_action_or_command(name),
                     "the drop handler {name:?} refers to an unknown action"
                 );
             }
             if let Some(name) = node.on_change() {
                 assert!(
-                    document.has_action(name),
+                    document.has_action_or_command(name),
                     "the change handler {name:?} refers to an unknown action"
                 );
             }
@@ -363,7 +367,7 @@ impl Document {
             }
             for target in node.keymap().values() {
                 assert!(
-                    document.has_action(target),
+                    document.has_action_or_command(target),
                     "the key binding {target:?} refers to an unknown action"
                 );
             }
@@ -382,19 +386,19 @@ impl Document {
             check_relations(document, &template.node);
             if let Some(name) = template.node.on_click() {
                 assert!(
-                    document.has_action(name),
+                    document.has_action_or_command(name),
                     "the click handler {name:?} refers to an unknown action"
                 );
             }
             if let Some(name) = template.node.on_drop() {
                 assert!(
-                    document.has_action(name),
+                    document.has_action_or_command(name),
                     "the drop handler {name:?} refers to an unknown action"
                 );
             }
             if let Some(name) = template.node.on_change() {
                 assert!(
-                    document.has_action(name),
+                    document.has_action_or_command(name),
                     "the change handler {name:?} refers to an unknown action"
                 );
             }
@@ -406,7 +410,7 @@ impl Document {
                 );
                 if let Some(name) = popover.on_dismiss() {
                     assert!(
-                        document.has_action(name),
+                        document.has_action_or_command(name),
                         "the popover dismissal handler {name:?} refers to an unknown action"
                     );
                 }
@@ -419,7 +423,7 @@ impl Document {
             }
             for target in template.node.keymap().values() {
                 assert!(
-                    document.has_action(target),
+                    document.has_action_or_command(target),
                     "the key binding {target:?} refers to an unknown action"
                 );
             }
@@ -461,7 +465,7 @@ impl Document {
                 }
                 if let Some(name) = popover.on_dismiss() {
                     assert!(
-                        self.has_action(name),
+                        self.has_action_or_command(name),
                         "the popover dismissal handler {name:?} refers to an unknown action"
                     );
                 }
@@ -475,7 +479,7 @@ impl Document {
         }
         for target in self.keymap.values() {
             assert!(
-                self.has_action(target),
+                self.has_action_or_command(target),
                 "the keymap binding {target:?} refers to an unknown action"
             );
         }
@@ -485,12 +489,18 @@ impl Document {
                 "the application menu {name:?} is defined"
             );
         }
+        if let Some(name) = self.window.close_action() {
+            assert!(
+                self.has_action(name),
+                "the window close handler {name:?} refers to an unknown action"
+            );
+        }
         fn check_menu(document: &Document, menu: &Menu) {
             fn check_entries(document: &Document, entries: &[MenuEntry]) {
                 for entry in entries {
                     match entry {
                         MenuEntry::Item(item) => assert!(
-                            document.has_action(item.action()),
+                            document.has_action_or_command(item.action()),
                             "the menu action {:?} is defined",
                             item.action()
                         ),

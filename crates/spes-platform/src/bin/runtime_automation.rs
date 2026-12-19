@@ -7,7 +7,8 @@ use spes_platform::automation::{SurfaceFault, os_clipboard_available};
 use spes_platform::{
     Application, BackdropMaterial, ClipboardEvent, ClipboardRequestId, DragEvent, FileDialogResult,
     FrameOutcome, RuntimeContext, RuntimeEvent, SystemEvent, SystemRequestId, ThemePreference,
-    TrayOptions, ViewId, WindowChrome, WindowOptions, WindowStatus, native_app_menu_supported, run,
+    TrayOptions, ViewId, WindowChrome, WindowConstraints, WindowOptions, WindowStatus,
+    native_app_menu_supported, run,
 };
 use spes_render::{CapturedFrame, FrameStats};
 use spes_transfer::{DropEffect, TransferData, TransferFormats, TransferImage};
@@ -32,11 +33,19 @@ app_menu = "main"
 [window]
 title = "Spes {count}"
 icon = "app-icon"
+min_width = 480
+min_height = 360
+max_width = 900
+max_height = 720
+resizable = true
+always_on_top = false
+on_close = "close_guard"
 
 [data]
 count = 0
 dropped = false
 draft = "Hello world"
+close_guarded = false
 
 [data.note]
 blocks = [
@@ -61,6 +70,7 @@ blocks = [
 increment = { add = { path = "count", by = 1 } }
 add_five = { add = { path = "count", by = 5 } }
 drop_mark = { set = { path = "dropped", value = true } }
+close_guard = { set = { path = "close_guarded", value = true } }
 
 [animations.scrub]
 timeline = { kind = "scroll", container = "timeline_scroll", axis = "vertical" }
@@ -266,6 +276,8 @@ drop_mark = { set = { path = "dropped", value = true } }
 items = [
     { label = "Add Five", action = "add_five", enabled = true },
     { label = "Increment", action = "increment", shortcut = "Ctrl+I", enabled = true },
+    { label = "Undo", action = "undo", enabled = true },
+    { label = "Redo", action = "redo", enabled = true },
 ]
 
 [menus.tray]
@@ -279,7 +291,13 @@ width = 100
 height = 100
 "##;
 
-const SECONDARY_DOCUMENT: &str = r##"[ui]
+const SECONDARY_DOCUMENT: &str = r##"[data]
+total = 0
+
+[actions.bump]
+add = { path = "total", by = 1 }
+
+[ui]
 width = "100%"
 height = "100%"
 background = "#f2f2f2"
@@ -344,6 +362,9 @@ struct Automation {
     system_sent: Vec<SystemRequestId>,
     system_events: Vec<SystemEvent>,
     window_status: Option<WindowStatus>,
+    secondary_status: Option<WindowStatus>,
+    constraint_stage: u8,
+    history_before: i64,
     initial_size: Option<(u32, u32)>,
     fullscreen_frames: u32,
     file_path: PathBuf,
@@ -383,6 +404,9 @@ impl Automation {
             system_sent: Vec::new(),
             system_events: Vec::new(),
             window_status: None,
+            secondary_status: None,
+            constraint_stage: 0,
+            history_before: 0,
             initial_size: None,
             fullscreen_frames: 0,
             file_path,
@@ -431,6 +455,26 @@ impl Automation {
             .store()
             .expect(&Path::parse("dropped"))
             .as_bool()
+    }
+
+    fn close_guarded(&self, view: ViewId) -> bool {
+        self.views
+            .get(&view)
+            .expect("the view exists")
+            .ui
+            .store()
+            .expect(&Path::parse("close_guarded"))
+            .as_bool()
+    }
+
+    fn secondary_total(&self, view: ViewId) -> i64 {
+        self.views
+            .get(&view)
+            .expect("the secondary view exists")
+            .ui
+            .store()
+            .expect(&Path::parse("total"))
+            .as_int()
     }
 
     fn check_system_events(&mut self, view: ViewId) {
@@ -515,6 +559,12 @@ impl Automation {
                         status.title == "Spes 0" && status.icon == Some((16, 16))
                     }),
                     "the runtime applies the bound document title and icon on window creation",
+                );
+                self.check(
+                    self.window_status
+                        .as_ref()
+                        .is_some_and(|status| status.constraints == document_constraints()),
+                    "the runtime applies document window constraints and close interception",
                 );
                 context.request_capture(view);
                 self.capture_phase = 1;
@@ -701,6 +751,73 @@ impl Automation {
                     return;
                 }
                 let secondary = self.secondary.expect("the secondary view exists");
+                let Some(secondary_status) = self.secondary_status.clone() else {
+                    self.wait_redraw(context, view, "secondary window constraints");
+                    return;
+                };
+                self.check(
+                    secondary_status.constraints == secondary_constraints(),
+                    "the secondary window applies WindowOptions constraints",
+                );
+                let main_before = self.count(view);
+                let (
+                    after_two,
+                    secondary_undo,
+                    after_undo,
+                    secondary_redo,
+                    after_redo,
+                    secondary_undo_again,
+                    secondary_final,
+                ) = {
+                    let slot = self
+                        .views
+                        .get_mut(&secondary)
+                        .expect("the secondary view exists");
+                    slot.ui.invoke_action("bump", None);
+                    slot.ui.invoke_action("bump", None);
+                    let after_two = slot.ui.store().expect(&Path::parse("total")).as_int();
+                    let secondary_undo = slot.ui.undo();
+                    let after_undo = slot.ui.store().expect(&Path::parse("total")).as_int();
+                    let secondary_redo = slot.ui.redo();
+                    let after_redo = slot.ui.store().expect(&Path::parse("total")).as_int();
+                    let secondary_undo_again = slot.ui.undo();
+                    let secondary_final = slot.ui.store().expect(&Path::parse("total")).as_int();
+                    (
+                        after_two,
+                        secondary_undo,
+                        after_undo,
+                        secondary_redo,
+                        after_redo,
+                        secondary_undo_again,
+                        secondary_final,
+                    )
+                };
+                self.check(
+                    after_two == 2
+                        && secondary_undo
+                        && after_undo == 1
+                        && secondary_redo
+                        && after_redo == 2
+                        && secondary_undo_again
+                        && secondary_final == 1,
+                    "the secondary window keeps its own undo and redo history",
+                );
+                let (main_undo, main_redo, main_after) = {
+                    let slot = self.views.get_mut(&view).expect("the main view exists");
+                    let main_undo = slot.ui.undo();
+                    let main_redo = slot.ui.redo();
+                    let main_after = slot.ui.store().expect(&Path::parse("count")).as_int();
+                    (main_undo, main_redo, main_after)
+                };
+                let secondary_after_main = self.secondary_total(secondary);
+                self.check(
+                    main_undo && main_redo && main_after == main_before,
+                    "the main window undo and redo stay on its own history",
+                );
+                self.check(
+                    secondary_after_main == secondary_final,
+                    "the main window history does not cross into the secondary window",
+                );
                 let scheme = self
                     .views
                     .get(&secondary)
@@ -901,6 +1018,138 @@ impl Automation {
                     "the bound title remains synchronized after fullscreen transitions",
                 );
                 self.advance(18);
+                context.request_redraw(view);
+            }
+            18 => {
+                let Some(status) = self.window_status.clone() else {
+                    self.wait_redraw(context, view, "window constraint status");
+                    return;
+                };
+                let (width, height) = status_logical_size(&status);
+                match self.constraint_stage {
+                    0 => {
+                        self.constraint_stage = 1;
+                        self.attempts = 0;
+                        context.resize_window(view, 200, 100);
+                        context.request_redraw(view);
+                    }
+                    1 => {
+                        let height_ok = (356.0..=424.0).contains(&height);
+                        if (width - 480.0).abs() > 4.0 || !height_ok {
+                            self.wait_redraw(context, view, "minimum window size clamp");
+                            return;
+                        }
+                        self.check(
+                            (width - 480.0).abs() <= 4.0 && height_ok,
+                            "the window clamps programmatic resizes to its minimum size",
+                        );
+                        self.constraint_stage = 2;
+                        self.attempts = 0;
+                        context.resize_window(view, 2000, 2000);
+                        context.request_redraw(view);
+                    }
+                    2 => {
+                        let height_ok = (720.0..=784.0).contains(&height);
+                        if (width - 900.0).abs() > 4.0 || !height_ok {
+                            self.wait_redraw(context, view, "maximum window size clamp");
+                            return;
+                        }
+                        self.check(
+                            (width - 900.0).abs() <= 4.0 && height_ok,
+                            "the window clamps programmatic resizes to its maximum size",
+                        );
+                        self.constraint_stage = 3;
+                        self.attempts = 0;
+                        context.resize_window(view, 720, 560);
+                        context.request_redraw(view);
+                    }
+                    _ => {
+                        let height_ok = (560.0..=624.0).contains(&height);
+                        if (width - 720.0).abs() > 4.0 || !height_ok {
+                            self.wait_redraw(context, view, "restored constrained window size");
+                            return;
+                        }
+                        self.check(
+                            (width - 720.0).abs() <= 4.0 && height_ok,
+                            "the constrained window restores its requested size",
+                        );
+                        self.advance(19);
+                        context.request_redraw(view);
+                    }
+                }
+            }
+            19 => {
+                let before = self.count(view);
+                self.history_before = before;
+                let changed = self
+                    .views
+                    .get_mut(&view)
+                    .expect("the main view exists")
+                    .ui
+                    .invoke_action("increment", None);
+                self.check(changed, "the history probe action updates the store");
+                if native_app_menu_supported() {
+                    context.trigger_menu("app:main/2");
+                } else {
+                    self.views
+                        .get_mut(&view)
+                        .expect("the main view exists")
+                        .ui
+                        .invoke_action("undo", None);
+                }
+                self.advance(20);
+                context.request_redraw(view);
+            }
+            20 => {
+                if self.count(view) != self.history_before {
+                    self.wait_redraw(context, view, "undo command action");
+                    return;
+                }
+                self.check(
+                    self.count(view) == self.history_before,
+                    "the built-in undo action rewinds store history",
+                );
+                if native_app_menu_supported() {
+                    context.trigger_menu("app:main/3");
+                } else {
+                    self.views
+                        .get_mut(&view)
+                        .expect("the main view exists")
+                        .ui
+                        .invoke_action("redo", None);
+                }
+                self.advance(21);
+                context.request_redraw(view);
+            }
+            21 => {
+                if self.count(view) != self.history_before + 1 {
+                    self.wait_redraw(context, view, "redo command action");
+                    return;
+                }
+                self.check(
+                    self.count(view) == self.history_before + 1,
+                    "the built-in undo and redo menu commands rewind and replay store history",
+                );
+                context.inject_close_request(view);
+                self.advance(22);
+                context.request_redraw(view);
+            }
+            22 => {
+                if self.views.contains_key(&view) && !self.close_guarded(view) {
+                    self.wait_redraw(context, view, "close interception action");
+                    return;
+                }
+                let guarded = self.close_guarded(view);
+                let alive = self.views.contains_key(&view);
+                self.check(
+                    guarded,
+                    "the window close request dispatches its close interception action",
+                );
+                self.check(
+                    alive,
+                    "the intercepted window remains open after the close request",
+                );
+                self.advance(23);
                 context.close_window(view);
             }
             _ => {}
@@ -914,6 +1163,26 @@ fn tray_icon() -> ImageData {
         *pixel = [64, 148, 196, 255];
     }
     ImageData::new(16, 16, rgba)
+}
+
+fn document_constraints() -> WindowConstraints {
+    WindowConstraints {
+        min_size: Some((480.0, 360.0)),
+        max_size: Some((900.0, 720.0)),
+        resizable: true,
+        always_on_top: false,
+        close_action: Some("close_guard".to_string()),
+    }
+}
+
+fn secondary_constraints() -> WindowConstraints {
+    WindowConstraints {
+        min_size: Some((360.0, 240.0)),
+        max_size: Some((480.0, 360.0)),
+        resizable: false,
+        always_on_top: true,
+        close_action: None,
+    }
 }
 
 fn secondary_options() -> WindowOptions {
@@ -933,8 +1202,17 @@ fn secondary_options() -> WindowOptions {
             theme: ThemePreference::Light,
             ..WindowChrome::default()
         },
+        constraints: secondary_constraints(),
         ..WindowOptions::default()
     }
+}
+
+fn status_logical_size(status: &WindowStatus) -> (f32, f32) {
+    let scale = status.scale_factor as f32;
+    (
+        status.inner_size.width as f32 / scale,
+        status.inner_size.height as f32 / scale,
+    )
 }
 
 fn main_options() -> WindowOptions {
@@ -1035,6 +1313,9 @@ impl Application for Automation {
     fn window_state(&mut self, view: ViewId, status: &WindowStatus, _context: &mut RuntimeContext) {
         if self.main == Some(view) {
             self.window_status = Some(status.clone());
+        }
+        if self.secondary == Some(view) {
+            self.secondary_status = Some(status.clone());
         }
     }
 

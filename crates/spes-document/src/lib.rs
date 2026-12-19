@@ -15,7 +15,7 @@ mod theme;
 mod validation;
 mod window;
 
-pub use action::{Action, ActionOp, ValueExpr};
+pub use action::{Action, ActionOp, Command, ValueExpr};
 pub use animation::{
     Animation, AnimationGroup, AnimationTimeline, Keyframe, KeyframeTrack, TimelineAxis,
     TimelineRange,

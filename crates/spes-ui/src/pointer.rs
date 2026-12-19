@@ -457,6 +457,7 @@ impl Ui {
         resources: &mut UiResources,
         event: PointerEvent,
     ) -> PointerOutcome {
+        self.finish_edit_session();
         let hit = self.hit_test_current(event.position);
         let mut events = Vec::new();
         let is_touch = event.kind == PointerKind::Touch;

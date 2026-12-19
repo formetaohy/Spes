@@ -4,6 +4,67 @@ use winit::dpi::{LogicalSize, PhysicalPosition, PhysicalSize};
 
 const MIN_VISIBLE: i32 = 48;
 
+#[derive(Clone, Debug, PartialEq)]
+pub struct WindowConstraints {
+    pub min_size: Option<(f32, f32)>,
+    pub max_size: Option<(f32, f32)>,
+    pub resizable: bool,
+    pub always_on_top: bool,
+    pub close_action: Option<String>,
+}
+
+impl Default for WindowConstraints {
+    fn default() -> Self {
+        Self {
+            min_size: None,
+            max_size: None,
+            resizable: true,
+            always_on_top: false,
+            close_action: None,
+        }
+    }
+}
+
+impl WindowConstraints {
+    pub fn validate(&self) {
+        for (kind, size) in [("minimum", self.min_size), ("maximum", self.max_size)] {
+            if let Some((width, height)) = size {
+                assert!(
+                    width.is_finite() && width > 0.0 && height.is_finite() && height > 0.0,
+                    "a window {kind} size is a finite positive logical size"
+                );
+            }
+        }
+        if let (Some((min_width, min_height)), Some((max_width, max_height))) =
+            (self.min_size, self.max_size)
+        {
+            assert!(
+                min_width <= max_width && min_height <= max_height,
+                "a window maximum size is not smaller than its minimum size"
+            );
+        }
+        if let Some(action) = &self.close_action {
+            assert!(
+                !action.is_empty(),
+                "a window close handler names a non-empty action"
+            );
+        }
+    }
+
+    pub fn clamp(&self, width: f32, height: f32) -> (f32, f32) {
+        let (mut width, mut height) = (width, height);
+        if let Some((min_width, min_height)) = self.min_size {
+            width = width.max(min_width);
+            height = height.max(min_height);
+        }
+        if let Some((max_width, max_height)) = self.max_size {
+            width = width.min(max_width);
+            height = height.min(max_height);
+        }
+        (width, height)
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct MonitorRect {
     pub position: PhysicalPosition<i32>,
@@ -180,5 +241,20 @@ mod tests {
             PhysicalPosition::new(560, 240)
         );
         assert_eq!(clamp_position(offscreen, size, &[]), offscreen);
+    }
+
+    #[test]
+    fn window_constraints_validate_and_clamp_logical_sizes() {
+        let constraints = WindowConstraints {
+            min_size: Some((320.0, 200.0)),
+            max_size: Some((960.0, 720.0)),
+            resizable: false,
+            always_on_top: true,
+            close_action: Some("confirm".to_string()),
+        };
+        constraints.validate();
+        assert_eq!(constraints.clamp(200.0, 150.0), (320.0, 200.0));
+        assert_eq!(constraints.clamp(1280.0, 1024.0), (960.0, 720.0));
+        assert_eq!(constraints.clamp(640.0, 480.0), (640.0, 480.0));
     }
 }
