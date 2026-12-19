@@ -2873,7 +2873,7 @@ fn column_indicator_style(rect: Rect, color: Color) -> Style {
         },
         width: Dimension::Length(rect.size.width.max(1.0)),
         height: Dimension::Length(rect.size.height.max(1.0)),
-        background: Background::Solid(color),
+        background: Background::solid(color),
         radius: Corners::all(1.0),
         pointer: false,
         ..Style::default()

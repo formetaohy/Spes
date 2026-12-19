@@ -46,15 +46,16 @@ pub use range::NumericValue;
 pub use spes_locale::{Catalog, Locale};
 pub use stacking::{PaintStep, forms_stacking_context, paint_order, paint_steps};
 pub use style::{
-    Align, AlignContent, AlignSelf, Background, BlendMode, BorderColors, BorderStyle, BorderStyles,
-    BoxShadow, CursorHotspot, CursorStyle, Dimension, Direction, Display, Easing, FilterMatrix,
-    FlexWrap, FontFeature, FontStretch, FontStyle, FontVariation, Gradient, GradientDirection,
-    GradientKind, GradientStop, GridAutoFlow, GridAxisPlacement, GridPlacement, GridTrack,
-    GridTrackBreadth, ImageBackground, ImageFit, Insets, Justify, LiveRegion, MaskMode, Overflow,
-    OverscrollBehavior, Position, Role, ScrollSnapAlign, ScrollSnapAxis, ScrollSnapStrictness,
-    ScrollSnapType, SnapAlign, SortDirection, Spring, StateFlags, StateStyles, Style, StyleBinding,
-    StyleLayer, StylePatch, TextAlign, TextDecoration, TextDirection, TextOverflow, TextStyle,
-    TextStylePatch, TextWrap, Transition, UnderlineStyle, VisualStyle, VisualStylePatch,
+    Align, AlignContent, AlignSelf, Background, BackgroundLayer, BlendMode, BorderColors,
+    BorderStyle, BorderStyles, BoxShadow, BoxSizing, Clear, CursorHotspot, CursorStyle, Dimension,
+    Direction, Display, Easing, FilterMatrix, FlexWrap, Float, FontFeature, FontStretch, FontStyle,
+    FontVariation, Gradient, GradientDirection, GradientKind, GradientStop, GridAutoFlow,
+    GridAxisPlacement, GridPlacement, GridTrack, GridTrackBreadth, ImageBackground, ImageFit,
+    Insets, Justify, LiveRegion, MaskMode, Overflow, OverscrollBehavior, Position, Role,
+    ScrollSnapAlign, ScrollSnapAxis, ScrollSnapStrictness, ScrollSnapType, SnapAlign,
+    SortDirection, Spring, StateFlags, StateStyles, Style, StyleBinding, StyleLayer, StylePatch,
+    TextAlign, TextDecoration, TextDirection, TextOverflow, TextStyle, TextStylePatch, TextWrap,
+    Transition, UnderlineStyle, VisualStyle, VisualStylePatch,
 };
 pub use theme::{ColorScheme, ThemeSet};
 pub use timer::TimerSpec;

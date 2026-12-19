@@ -29,6 +29,10 @@ struct Instance {
     border_styles: u32,
     path_first: u32,
     path_count: u32,
+    border_gradient: u32,
+    pad0: u32,
+    pad1: u32,
+    pad2: u32,
     bounds: vec4<f32>,
     transform: vec4<f32>,
     translate: vec4<f32>,
@@ -588,6 +592,9 @@ fn fs_main(input: VertexOut) -> @location(0) vec4<f32> {
         } else if (inner_field.gradient.y >= 0.0) {
             border_color = instance.border_bottom;
             side = 2u;
+        }
+        if (instance.border_gradient != 0u) {
+            border_color = gradient_color(instance.border_gradient - 1u, local, instance.shape);
         }
         let inverse = instance.inverse;
         let local_pixel = max(

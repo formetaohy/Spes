@@ -1702,7 +1702,9 @@ impl Automation {
                     .clone(),
             )
         };
-        let is_green = |background: &spes_document::Background| matches!(background, spes_document::Background::Solid(color) if *color == Color::from_hex("#00ff00"));
+        let is_green = |background: &spes_document::Background| {
+            background.solid_color() == Some(Color::from_hex("#00ff00"))
+        };
         self.check(
             is_green(&viewport_background) == (viewport.width <= 680.0),
             "the viewport size query matches the live window width",

@@ -248,14 +248,14 @@ fn state_layer(background: Color) -> StateStyles {
     StateStyles {
         hover: Some(Box::new(StyleLayer {
             patch: StylePatch {
-                background: Some(Background::Solid(background)),
+                background: Some(Background::solid(background)),
                 ..StylePatch::default()
             },
             bindings: Vec::new(),
         })),
         focus: Some(Box::new(StyleLayer {
             patch: StylePatch {
-                background: Some(Background::Solid(background)),
+                background: Some(Background::solid(background)),
                 ..StylePatch::default()
             },
             bindings: Vec::new(),
@@ -336,7 +336,7 @@ fn add_icon(
         width: Dimension::Length(ICON_SIZE),
         height: Dimension::Length(ICON_SIZE),
         flex_shrink: 0.0,
-        background: Background::Image(ImageBackground {
+        background: Background::image(ImageBackground {
             source: icon.to_string(),
             fit: ImageFit::Contain,
             slice: Edges::ZERO,
@@ -383,7 +383,7 @@ fn build_panel(
         align: Align::Stretch,
         width: Dimension::Length(PANEL_WIDTH),
         height: Dimension::Length(height),
-        background: Background::Solid(palette.surface),
+        background: Background::solid(palette.surface),
         border_width: Edges::all(1.0),
         border_color: spes_document::BorderColors::all(palette.border),
         radius: Corners::all(8.0),
@@ -434,7 +434,7 @@ fn build_panel(
                     width: Dimension::Percent(100.0),
                     height: Dimension::Length(1.0),
                     margin: Edges::new(4.0, 0.0, 4.0, 0.0),
-                    background: Background::Solid(palette.border),
+                    background: Background::solid(palette.border),
                     flex_shrink: 0.0,
                     ..Style::default()
                 };
@@ -2168,7 +2168,7 @@ impl Ui {
                 left: Dimension::Length(0.0),
                 ..Insets::default()
             },
-            background: Background::Solid(palette.surface),
+            background: Background::solid(palette.surface),
             border_width: Edges::ZERO,
             overflow: Overflow::Hidden,
             pointer: false,
@@ -2190,7 +2190,7 @@ impl Ui {
                 left: Dimension::Length(0.0),
                 ..Insets::default()
             },
-            background: Background::Solid(palette.border),
+            background: Background::solid(palette.border),
             ..Style::default()
         };
         self.document.add_node(

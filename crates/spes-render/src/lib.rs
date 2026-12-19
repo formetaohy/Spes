@@ -2948,7 +2948,7 @@ mod tests {
     fn set_background(ui: &mut Ui, name: &str, color: Color) {
         let id = ui.document().find(name).expect("the styled node exists");
         let mut style = ui.document().node(id).style().clone();
-        style.background = spes_document::Background::Solid(color);
+        style.background = spes_document::Background::solid(color);
         ui.document_mut().set_style(id, style);
         ui.update();
     }
@@ -4725,6 +4725,69 @@ mod tests {
             assert!(
                 outside[0] < 40 && outside[1] < 40 && outside[2] < 40,
                 "clip path exterior on {backend:?}: {outside:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn renders_background_layers_and_gradient_borders() {
+        let source = r##"
+            [ui]
+            width = 160
+            height = 100
+            background = "#000000"
+
+            [[ui.children]]
+            name = "layers"
+            position = "absolute"
+            left = 10
+            top = 10
+            width = 60
+            height = 40
+            background = ["#00ff0080", "#ff0000"]
+
+            [[ui.children]]
+            name = "border"
+            position = "absolute"
+            left = 90
+            top = 10
+            width = 60
+            height = 60
+            background = "#000000"
+            border_width = 8
+            border_color = "#ffffff"
+            border_gradient = { from = "#ff0000", to = "#0000ff", direction = "vertical" }
+            "##;
+        for backend in Backend::ALL {
+            let Some(gpu) = open_backend(backend) else {
+                continue;
+            };
+            let mut ui = Ui::from_toml(source, Size::new(160.0, 100.0));
+            let pixels = render_ui(&mut ui, &gpu, 160, 100);
+            let layered = pixel(&pixels, 160, 40, 30);
+            assert!(
+                layered[0] > 120 && layered[1] > 120 && layered[2] < 50,
+                "layered background on {backend:?}: {layered:?}"
+            );
+            let top_border = pixel(&pixels, 160, 120, 14);
+            assert!(
+                top_border[0] > 200 && top_border[1] < 40 && top_border[2] < 130,
+                "gradient border top on {backend:?}: {top_border:?}"
+            );
+            let bottom_border = pixel(&pixels, 160, 120, 66);
+            assert!(
+                bottom_border[2] > 200 && bottom_border[0] < 130 && bottom_border[1] < 40,
+                "gradient border bottom on {backend:?}: {bottom_border:?}"
+            );
+            let middle_border = pixel(&pixels, 160, 92, 40);
+            assert!(
+                middle_border[0] > 60 && middle_border[2] > 60 && middle_border[1] < 40,
+                "gradient border middle on {backend:?}: {middle_border:?}"
+            );
+            let center = pixel(&pixels, 160, 120, 40);
+            assert!(
+                center[0] < 30 && center[1] < 30 && center[2] < 30,
+                "border center on {backend:?}: {center:?}"
             );
         }
     }

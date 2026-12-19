@@ -53,7 +53,7 @@ fn selection_handle_style() -> Style {
         radius: Corners::all(SELECTION_HANDLE_SIZE * 0.5),
         border_width: Edges::all(2.0),
         border_color: BorderColors::all(Color::WHITE),
-        background: Background::Solid(Color::from_rgba8(37, 99, 235, 255)),
+        background: Background::solid(Color::from_rgba8(37, 99, 235, 255)),
         pointer: true,
         cursor: CursorStyle::Pointer,
         focus_ring_width: 0.0,

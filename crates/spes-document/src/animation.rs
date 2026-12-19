@@ -461,7 +461,8 @@ mod tests {
 
     fn base() -> VisualStyle {
         VisualStyle {
-            background: Background::None,
+            background: Background::none(),
+            border_gradient: None,
             path: None,
             clip_path: None,
             mask: None,

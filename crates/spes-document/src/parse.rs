@@ -13,15 +13,16 @@ use crate::node::{
 use crate::popover::{PopoverPlacement, PopoverSpec};
 use crate::query::SizeQuery;
 use crate::style::{
-    Align, AlignContent, AlignSelf, Background, BlendMode, BorderColors, BorderStyle, BorderStyles,
-    BoxShadow, CursorStyle, Dimension, Direction, Display, Easing, FilterMatrix, FlexWrap,
-    FontFeature, FontStretch, FontStyle, FontVariation, Gradient, GradientDirection, GradientKind,
-    GradientStop, GridAutoFlow, GridAxisPlacement, GridPlacement, GridTrack, GridTrackBreadth,
-    ImageBackground, ImageFit, Justify, LiveRegion, MaskMode, Overflow, OverscrollBehavior,
-    Position, Role, STYLE_PROPERTIES, ScrollSnapAlign, ScrollSnapAxis, ScrollSnapStrictness,
-    ScrollSnapType, SnapAlign, Spring, StateStyles, Style, StyleBinding, StyleLayer, StylePatch,
-    TextAlign, TextDecoration, TextDirection, TextOverflow, TextStylePatch, TextWrap, Transition,
-    UnderlineStyle, VisualStylePatch, is_style_property, is_text_style_property,
+    Align, AlignContent, AlignSelf, Background, BackgroundLayer, BlendMode, BorderColors,
+    BorderStyle, BorderStyles, BoxShadow, BoxSizing, Clear, CursorStyle, Dimension, Direction,
+    Display, Easing, FilterMatrix, FlexWrap, Float, FontFeature, FontStretch, FontStyle,
+    FontVariation, Gradient, GradientDirection, GradientKind, GradientStop, GridAutoFlow,
+    GridAxisPlacement, GridPlacement, GridTrack, GridTrackBreadth, ImageBackground, ImageFit,
+    Justify, LiveRegion, MaskMode, Overflow, OverscrollBehavior, Position, Role, STYLE_PROPERTIES,
+    ScrollSnapAlign, ScrollSnapAxis, ScrollSnapStrictness, ScrollSnapType, SnapAlign, Spring,
+    StateStyles, Style, StyleBinding, StyleLayer, StylePatch, TextAlign, TextDecoration,
+    TextDirection, TextOverflow, TextStylePatch, TextWrap, Transition, UnderlineStyle,
+    VisualStylePatch, is_style_property, is_text_style_property,
 };
 use crate::theme::{ColorScheme, ThemeSet};
 use crate::timer::TimerSpec;
@@ -1222,6 +1223,10 @@ const NODE_KEYS: &[&str] = &[
     "justify_self",
     "flex_wrap",
     "flex_basis",
+    "flex_line_count",
+    "box_sizing",
+    "float",
+    "clear",
     "aspect_ratio",
     "gap",
     "row_gap",
@@ -1269,6 +1274,7 @@ const NODE_KEYS: &[&str] = &[
     "scroll_margin",
     "overscroll_behavior",
     "background",
+    "border_gradient",
     "path",
     "clip_path",
     "mask",
@@ -2270,10 +2276,45 @@ pub(crate) fn apply_style_property(patch: &mut StylePatch, key: &str, value: &Va
                 "nowrap" => FlexWrap::NoWrap,
                 "wrap" => FlexWrap::Wrap,
                 "wrap_reverse" => FlexWrap::WrapReverse,
+                "balance" => FlexWrap::Balance,
+                "balance_reverse" => FlexWrap::BalanceReverse,
                 other => panic!("unknown flex_wrap {other:?}"),
             })
         }
         "flex_basis" => patch.flex_basis = Some(parse_dimension(value)),
+        "flex_line_count" => {
+            let count = value.as_int();
+            assert!(
+                (1..=i64::from(u16::MAX)).contains(&count),
+                "flex_line_count is a positive integer"
+            );
+            patch.flex_line_count =
+                Some(u16::try_from(count).expect("flex_line_count fits in u16"));
+        }
+        "box_sizing" => {
+            patch.box_sizing = Some(match parse_name_value(value) {
+                "border_box" => BoxSizing::BorderBox,
+                "content_box" => BoxSizing::ContentBox,
+                other => panic!("unknown box_sizing {other:?}"),
+            })
+        }
+        "float" => {
+            patch.float = Some(match parse_name_value(value) {
+                "none" => Float::None,
+                "left" => Float::Left,
+                "right" => Float::Right,
+                other => panic!("unknown float {other:?}"),
+            })
+        }
+        "clear" => {
+            patch.clear = Some(match parse_name_value(value) {
+                "none" => Clear::None,
+                "left" => Clear::Left,
+                "right" => Clear::Right,
+                "both" => Clear::Both,
+                other => panic!("unknown clear {other:?}"),
+            })
+        }
         "aspect_ratio" => {
             let ratio = parse_number(value);
             assert!(
@@ -2439,6 +2480,9 @@ pub(crate) fn apply_style_property(patch: &mut StylePatch, key: &str, value: &Va
             })
         }
         "background" => patch.background = Some(parse_background(value)),
+        "border_gradient" => {
+            patch.border_gradient = Some(parse_optional_gradient(value, "border_gradient"));
+        }
         "path" => patch.path = Some(parse_path(value)),
         "clip_path" => patch.clip_path = Some(parse_path(value)),
         "mask" => patch.mask = Some(parse_mask(value)),
@@ -3035,6 +3079,7 @@ fn parse_animation(name: &str, table: &Table, stack: &mut Vec<String>) -> Animat
                     matches!(
                         key.as_str(),
                         "background"
+                            | "border_gradient"
                             | "path"
                             | "clip_path"
                             | "mask"
@@ -3501,18 +3546,60 @@ fn parse_dimension(value: &Value) -> Dimension {
     match value {
         Value::Int(_) | Value::Float(_) => Dimension::Length(parse_number(value)),
         Value::Text(text) => {
-            if text == "auto" {
-                Dimension::Auto
-            } else if let Some(number) = text.strip_suffix('%') {
-                Dimension::Percent(number.parse().expect("a percentage number"))
-            } else if let Some(number) = text.strip_suffix("px") {
-                Dimension::Length(number.parse().expect("a pixel number"))
-            } else {
-                panic!("unknown dimension {text:?}")
-            }
+            dimension_keyword(text).unwrap_or_else(|| panic!("unknown dimension {text:?}"))
         }
         other => panic!("expected a dimension, found {other:?}"),
     }
+}
+
+fn dimension_keyword(text: &str) -> Option<Dimension> {
+    let trimmed = text.trim();
+    match trimmed {
+        "auto" => return Some(Dimension::Auto),
+        "min_content" => return Some(Dimension::MinContent),
+        "max_content" => return Some(Dimension::MaxContent),
+        "fit_content" => return Some(Dimension::FitContent),
+        "stretch" => return Some(Dimension::Stretch),
+        "content" => return Some(Dimension::Content),
+        _ => {}
+    }
+    if let Some(number) = trimmed.strip_suffix('%') {
+        return Some(Dimension::Percent(
+            number.parse().expect("a percentage number"),
+        ));
+    }
+    if let Some(number) = trimmed.strip_suffix("px") {
+        return Some(Dimension::Length(number.parse().expect("a pixel number")));
+    }
+    if let Some(inner) = trimmed
+        .strip_prefix("fit_content(")
+        .and_then(|rest| rest.strip_suffix(')'))
+    {
+        let inner = inner.trim();
+        if let Some(number) = inner.strip_suffix('%') {
+            let limit: f32 = number.parse().expect("a fit_content percentage number");
+            assert!(
+                limit.is_finite() && limit >= 0.0,
+                "a fit_content percentage is finite and non-negative"
+            );
+            return Some(Dimension::FitContentPercent(limit));
+        }
+        if let Some(number) = inner.strip_suffix("px") {
+            let limit: f32 = number.parse().expect("a fit_content pixel number");
+            assert!(
+                limit.is_finite() && limit >= 0.0,
+                "a fit_content length is finite and non-negative"
+            );
+            return Some(Dimension::FitContentPx(limit));
+        }
+        let limit: f32 = inner.parse().expect("a fit_content length");
+        assert!(
+            limit.is_finite() && limit >= 0.0,
+            "a fit_content length is finite and non-negative"
+        );
+        return Some(Dimension::FitContentPx(limit));
+    }
+    None
 }
 
 fn parse_grid_tracks(value: &Value) -> Vec<GridTrack> {
@@ -3794,8 +3881,32 @@ fn parse_border_styles(value: &Value) -> BorderStyles {
 
 fn parse_background(value: &Value) -> Background {
     match value {
-        Value::Text(text) if text == "none" => Background::None,
-        Value::Text(_) => Background::Solid(parse_color(value)),
+        Value::List(items) => {
+            assert!(
+                !items.is_empty(),
+                "a background layer list declares at least one layer"
+            );
+            Background::from_layers(
+                items
+                    .iter()
+                    .map(|layer| match layer {
+                        Value::Text(text) if text == "none" => {
+                            panic!("a background layer list does not contain none")
+                        }
+                        other => parse_background_layer(other),
+                    })
+                    .collect(),
+            )
+        }
+        Value::Text(text) if text == "none" => Background::none(),
+        other => Background::from_layers(vec![parse_background_layer(other)]),
+    }
+}
+
+fn parse_background_layer(value: &Value) -> BackgroundLayer {
+    match value {
+        Value::Text(text) if text == "none" => panic!("a background layer is not none"),
+        Value::Text(_) => BackgroundLayer::Solid(parse_color(value)),
         Value::Table(table) => {
             if table.contains_key("image") || table.contains_key("source") {
                 parse_image_background(table)
@@ -3803,11 +3914,11 @@ fn parse_background(value: &Value) -> Background {
                 parse_gradient_background(table)
             }
         }
-        other => panic!("expected a background, found {other:?}"),
+        other => panic!("expected a background layer, found {other:?}"),
     }
 }
 
-fn parse_image_background(table: &BTreeMap<String, Value>) -> Background {
+fn parse_image_background(table: &BTreeMap<String, Value>) -> BackgroundLayer {
     for key in table.keys() {
         assert!(
             matches!(key.as_str(), "image" | "source" | "fit" | "slice"),
@@ -3839,19 +3950,23 @@ fn parse_image_background(table: &BTreeMap<String, Value>) -> Background {
         slice.top >= 0.0 && slice.right >= 0.0 && slice.bottom >= 0.0 && slice.left >= 0.0,
         "nine-slice insets are non-negative"
     );
-    Background::Image(ImageBackground { source, fit, slice })
+    BackgroundLayer::Image(ImageBackground { source, fit, slice })
 }
 
-fn parse_mask(value: &Value) -> Option<Gradient> {
+fn parse_optional_gradient(value: &Value, property: &str) -> Option<Gradient> {
     match value {
         Value::Text(text) if text == "none" => None,
         Value::Table(table) => Some(parse_gradient(table)),
-        other => panic!("expected a mask gradient or none, found {other:?}"),
+        other => panic!("expected a {property} gradient or none, found {other:?}"),
     }
 }
 
-fn parse_gradient_background(table: &BTreeMap<String, Value>) -> Background {
-    Background::Gradient(parse_gradient(table))
+fn parse_mask(value: &Value) -> Option<Gradient> {
+    parse_optional_gradient(value, "mask")
+}
+
+fn parse_gradient_background(table: &BTreeMap<String, Value>) -> BackgroundLayer {
+    BackgroundLayer::Gradient(parse_gradient(table))
 }
 
 fn parse_gradient(table: &BTreeMap<String, Value>) -> Gradient {

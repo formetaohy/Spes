@@ -157,7 +157,7 @@ impl Ui {
             width: Dimension::Length(width),
             height: Dimension::Length(height),
             padding: Edges::new(PADDING_Y, PADDING_X, PADDING_Y, PADDING_X),
-            background: Background::Solid(background),
+            background: Background::solid(background),
             radius: Corners::all(4.0),
             shadows: vec![BoxShadow {
                 x: 0.0,

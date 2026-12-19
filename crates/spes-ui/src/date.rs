@@ -172,7 +172,7 @@ fn hover_states(background: Color) -> StateStyles {
     StateStyles {
         hover: Some(Box::new(StyleLayer {
             patch: StylePatch {
-                background: Some(Background::Solid(background)),
+                background: Some(Background::solid(background)),
                 ..StylePatch::default()
             },
             bindings: Vec::new(),
@@ -302,7 +302,7 @@ fn build_overlay(
         height: Dimension::Length(HEIGHT),
         padding: Edges::all(PADDING),
         row_gap: Some(GAP),
-        background: Background::Solid(palette.surface),
+        background: Background::solid(palette.surface),
         border_width: Edges::all(1.0),
         border_color: BorderColors::all(palette.border),
         radius: Corners::all(10.0),
@@ -426,13 +426,13 @@ fn build_overlay(
             let in_month = date.month() == month && date.year() == year;
             let is_today = date == today;
             let background = if selected {
-                Background::Solid(palette.selected)
+                Background::solid(palette.selected)
             } else if is_active {
-                Background::Solid(palette.active)
+                Background::solid(palette.active)
             } else if is_today {
-                Background::Solid(palette.today)
+                Background::solid(palette.today)
             } else {
-                Background::None
+                Background::none()
             };
             let color = if !enabled {
                 palette.disabled
@@ -1215,18 +1215,23 @@ mod tests {
         ui.key(press(NamedKey::ArrowDown));
         assert!(ui.date_open());
         let panel = ui.date_overlay.as_ref().unwrap().panel;
-        let spes_document::Background::Solid(normal) = ui.resolved(panel).unwrap().style.background
-        else {
-            panic!("the calendar panel has a solid background");
-        };
+        let normal = ui
+            .resolved(panel)
+            .unwrap()
+            .style
+            .background
+            .solid_color()
+            .expect("the calendar panel has a solid background");
         assert!(normal.to_rgba8()[0] > 200);
         assert!(ui.set_high_contrast(true));
         let panel = ui.date_overlay.as_ref().unwrap().panel;
-        let spes_document::Background::Solid(contrast) =
-            ui.resolved(panel).unwrap().style.background
-        else {
-            panic!("the contrast calendar panel has a solid background");
-        };
+        let contrast = ui
+            .resolved(panel)
+            .unwrap()
+            .style
+            .background
+            .solid_color()
+            .expect("the contrast calendar panel has a solid background");
         assert_eq!(contrast.to_rgba8(), [0, 0, 0, 255]);
     }
 

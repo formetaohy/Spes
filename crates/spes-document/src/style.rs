@@ -63,6 +63,8 @@ pub enum FlexWrap {
     NoWrap,
     Wrap,
     WrapReverse,
+    Balance,
+    BalanceReverse,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -108,6 +110,13 @@ pub enum Dimension {
     Auto,
     Length(f32),
     Percent(f32),
+    MinContent,
+    MaxContent,
+    FitContent,
+    FitContentPx(f32),
+    FitContentPercent(f32),
+    Stretch,
+    Content,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -116,6 +125,30 @@ pub enum Position {
     Absolute,
     Fixed,
     Sticky,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum BoxSizing {
+    #[default]
+    BorderBox,
+    ContentBox,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Float {
+    #[default]
+    None,
+    Left,
+    Right,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Clear {
+    #[default]
+    None,
+    Left,
+    Right,
+    Both,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -244,11 +277,58 @@ pub struct ImageBackground {
 }
 
 #[derive(Clone, Debug, PartialEq)]
-pub enum Background {
-    None,
+pub enum BackgroundLayer {
     Solid(Color),
     Gradient(Gradient),
     Image(ImageBackground),
+}
+
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Background {
+    layers: Vec<BackgroundLayer>,
+}
+
+impl Background {
+    pub fn none() -> Self {
+        Self { layers: Vec::new() }
+    }
+
+    pub fn solid(color: Color) -> Self {
+        Self {
+            layers: vec![BackgroundLayer::Solid(color)],
+        }
+    }
+
+    pub fn gradient(gradient: Gradient) -> Self {
+        Self {
+            layers: vec![BackgroundLayer::Gradient(gradient)],
+        }
+    }
+
+    pub fn image(image: ImageBackground) -> Self {
+        Self {
+            layers: vec![BackgroundLayer::Image(image)],
+        }
+    }
+
+    pub fn from_layers(layers: Vec<BackgroundLayer>) -> Self {
+        Self { layers }
+    }
+
+    pub fn layers(&self) -> &[BackgroundLayer] {
+        &self.layers
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.layers.is_empty()
+    }
+
+    pub fn solid_color(&self) -> Option<Color> {
+        match self.layers.as_slice() {
+            [BackgroundLayer::Solid(color)] => Some(*color),
+            _ => None,
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1014,6 +1094,10 @@ pub struct Style {
     pub justify_self: Option<AlignSelf>,
     pub flex_wrap: FlexWrap,
     pub flex_basis: Dimension,
+    pub flex_line_count: u16,
+    pub box_sizing: BoxSizing,
+    pub float: Float,
+    pub clear: Clear,
     pub aspect_ratio: Option<f32>,
     pub gap: f32,
     pub row_gap: Option<f32>,
@@ -1055,6 +1139,7 @@ pub struct Style {
     pub scroll_margin: Edges,
     pub overscroll_behavior: OverscrollBehavior,
     pub background: Background,
+    pub border_gradient: Option<Gradient>,
     pub path: Option<PathData>,
     pub clip_path: Option<PathData>,
     pub mask: Option<Gradient>,
@@ -1157,6 +1242,10 @@ impl Default for Style {
             justify_self: None,
             flex_wrap: FlexWrap::NoWrap,
             flex_basis: Dimension::Auto,
+            flex_line_count: 1,
+            box_sizing: BoxSizing::BorderBox,
+            float: Float::None,
+            clear: Clear::None,
             aspect_ratio: None,
             gap: 0.0,
             row_gap: None,
@@ -1197,7 +1286,8 @@ impl Default for Style {
             scroll_padding: Edges::ZERO,
             scroll_margin: Edges::ZERO,
             overscroll_behavior: OverscrollBehavior::Auto,
-            background: Background::None,
+            background: Background::none(),
+            border_gradient: None,
             path: None,
             clip_path: None,
             mask: None,
@@ -1239,6 +1329,10 @@ pub struct StylePatch {
     pub justify_self: Option<AlignSelf>,
     pub flex_wrap: Option<FlexWrap>,
     pub flex_basis: Option<Dimension>,
+    pub flex_line_count: Option<u16>,
+    pub box_sizing: Option<BoxSizing>,
+    pub float: Option<Float>,
+    pub clear: Option<Clear>,
     pub aspect_ratio: Option<f32>,
     pub gap: Option<f32>,
     pub row_gap: Option<f32>,
@@ -1286,6 +1380,7 @@ pub struct StylePatch {
     pub scroll_margin: Option<Edges>,
     pub overscroll_behavior: Option<OverscrollBehavior>,
     pub background: Option<Background>,
+    pub border_gradient: Option<Option<Gradient>>,
     pub path: Option<Option<PathData>>,
     pub clip_path: Option<Option<PathData>>,
     pub mask: Option<Option<Gradient>>,
@@ -1359,6 +1454,18 @@ impl StylePatch {
         }
         if let Some(value) = self.flex_basis {
             style.flex_basis = value;
+        }
+        if let Some(value) = self.flex_line_count {
+            style.flex_line_count = value;
+        }
+        if let Some(value) = self.box_sizing {
+            style.box_sizing = value;
+        }
+        if let Some(value) = self.float {
+            style.float = value;
+        }
+        if let Some(value) = self.clear {
+            style.clear = value;
         }
         if let Some(value) = self.aspect_ratio {
             style.aspect_ratio = Some(value);
@@ -1500,6 +1607,9 @@ impl StylePatch {
         }
         if let Some(value) = &self.background {
             style.background = value.clone();
+        }
+        if let Some(value) = &self.border_gradient {
+            style.border_gradient = value.clone();
         }
         if let Some(value) = &self.path {
             style.path = value.clone();
@@ -1715,6 +1825,10 @@ pub const STYLE_PROPERTIES: &[&str] = &[
     "justify_self",
     "flex_wrap",
     "flex_basis",
+    "flex_line_count",
+    "box_sizing",
+    "float",
+    "clear",
     "aspect_ratio",
     "gap",
     "row_gap",
@@ -1762,6 +1876,7 @@ pub const STYLE_PROPERTIES: &[&str] = &[
     "scroll_margin",
     "overscroll_behavior",
     "background",
+    "border_gradient",
     "path",
     "clip_path",
     "mask",
@@ -1851,6 +1966,7 @@ pub struct StateStyles {
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct VisualStylePatch {
     pub background: Option<Background>,
+    pub border_gradient: Option<Option<Gradient>>,
     pub path: Option<Option<PathData>>,
     pub clip_path: Option<Option<PathData>>,
     pub mask: Option<Option<Gradient>>,
@@ -1878,6 +1994,7 @@ impl VisualStylePatch {
     pub fn from_style_patch(patch: &StylePatch) -> Self {
         Self {
             background: patch.background.clone(),
+            border_gradient: patch.border_gradient.clone(),
             path: patch.path.clone(),
             clip_path: patch.clip_path.clone(),
             mask: patch.mask.clone(),
@@ -1904,6 +2021,7 @@ impl VisualStylePatch {
 
     pub fn is_empty(&self) -> bool {
         self.background.is_none()
+            && self.border_gradient.is_none()
             && self.path.is_none()
             && self.clip_path.is_none()
             && self.mask.is_none()
@@ -1930,6 +2048,9 @@ impl VisualStylePatch {
     pub fn apply(&self, style: &mut VisualStyle) {
         if let Some(value) = &self.background {
             style.background = value.clone();
+        }
+        if let Some(value) = &self.border_gradient {
+            style.border_gradient = value.clone();
         }
         if let Some(value) = &self.path {
             style.path = value.clone();
@@ -2000,6 +2121,9 @@ impl VisualStylePatch {
         if let Some(value) = &other.background {
             self.background = Some(value.clone());
         }
+        if let Some(value) = &other.border_gradient {
+            self.border_gradient = Some(value.clone());
+        }
         if let Some(value) = &other.path {
             self.path = Some(value.clone());
         }
@@ -2068,6 +2192,10 @@ impl VisualStylePatch {
     pub fn capture(&self, style: &VisualStyle) -> Self {
         Self {
             background: self.background.as_ref().map(|_| style.background.clone()),
+            border_gradient: self
+                .border_gradient
+                .as_ref()
+                .map(|_| style.border_gradient.clone()),
             path: self.path.as_ref().map(|_| style.path.clone()),
             clip_path: self.clip_path.as_ref().map(|_| style.clip_path.clone()),
             mask: self.mask.as_ref().map(|_| style.mask.clone()),
@@ -2096,6 +2224,7 @@ impl VisualStylePatch {
 #[derive(Clone, Debug, PartialEq)]
 pub struct VisualStyle {
     pub background: Background,
+    pub border_gradient: Option<Gradient>,
     pub path: Option<PathData>,
     pub clip_path: Option<PathData>,
     pub mask: Option<Gradient>,
@@ -2123,6 +2252,7 @@ impl VisualStyle {
     pub fn of(style: &Style) -> Self {
         Self {
             background: style.background.clone(),
+            border_gradient: style.border_gradient.clone(),
             path: style.path.clone(),
             clip_path: style.clip_path.clone(),
             mask: style.mask.clone(),
@@ -2149,6 +2279,7 @@ impl VisualStyle {
 
     pub fn apply(&self, style: &mut Style) {
         style.background = self.background.clone();
+        style.border_gradient = self.border_gradient.clone();
         style.path = self.path.clone();
         style.clip_path = self.clip_path.clone();
         style.mask = self.mask.clone();
@@ -2175,6 +2306,7 @@ impl VisualStyle {
     pub fn lerp(&self, other: &Self, t: f32) -> Self {
         Self {
             background: lerp_background(&self.background, &other.background, t),
+            border_gradient: lerp_gradient_option(&self.border_gradient, &other.border_gradient, t),
             path: lerp_path(&self.path, &other.path, t),
             clip_path: lerp_path(&self.clip_path, &other.clip_path, t),
             mask: lerp_mask(&self.mask, &other.mask, t),
@@ -2275,38 +2407,82 @@ fn lerp_corners(a: Corners, b: Corners, t: f32) -> Corners {
 
 fn lerp_background(a: &Background, b: &Background, t: f32) -> Background {
     let color_t = t.clamp(0.0, 1.0);
-    match (a, b) {
-        (Background::None, Background::None) => Background::None,
-        (Background::Solid(from), Background::Solid(to)) => {
-            Background::Solid(from.lerp(*to, color_t))
+    let from = a.layers();
+    let to = b.layers();
+    let layers = (0..from.len().max(to.len()))
+        .filter_map(|index| lerp_background_layer(from.get(index), to.get(index), color_t))
+        .collect();
+    Background::from_layers(layers)
+}
+
+fn lerp_background_layer(
+    from: Option<&BackgroundLayer>,
+    to: Option<&BackgroundLayer>,
+    color_t: f32,
+) -> Option<BackgroundLayer> {
+    match (from, to) {
+        (None, None) => None,
+        (Some(BackgroundLayer::Solid(from)), Some(BackgroundLayer::Solid(to))) => {
+            Some(BackgroundLayer::Solid(from.lerp(*to, color_t)))
         }
-        (Background::None, Background::Solid(to)) => {
-            Background::Solid(to.with_alpha(to.a * color_t))
+        (None, Some(BackgroundLayer::Solid(to))) => {
+            Some(BackgroundLayer::Solid(to.with_alpha(to.a * color_t)))
         }
-        (Background::Solid(from), Background::None) => {
-            Background::Solid(from.with_alpha(from.a * (1.0 - color_t)))
+        (Some(BackgroundLayer::Solid(from)), None) => Some(BackgroundLayer::Solid(
+            from.with_alpha(from.a * (1.0 - color_t)),
+        )),
+        (None, Some(BackgroundLayer::Gradient(gradient))) => {
+            Some(BackgroundLayer::Gradient(fade_gradient(gradient, color_t)))
         }
-        (Background::None, Background::Gradient(gradient)) => {
-            Background::Gradient(fade_gradient(gradient, color_t))
-        }
-        (Background::Gradient(gradient), Background::None) => {
-            Background::Gradient(fade_gradient(gradient, 1.0 - color_t))
-        }
+        (Some(BackgroundLayer::Gradient(gradient)), None) => Some(BackgroundLayer::Gradient(
+            fade_gradient(gradient, 1.0 - color_t),
+        )),
         (
-            Background::Solid(_) | Background::Gradient(_),
-            Background::Solid(_) | Background::Gradient(_),
+            Some(BackgroundLayer::Solid(_) | BackgroundLayer::Gradient(_)),
+            Some(BackgroundLayer::Solid(_) | BackgroundLayer::Gradient(_)),
         ) => {
-            let a = as_gradient(a);
-            let b = as_gradient(b);
-            Background::Gradient(lerp_gradient(&a, &b, color_t))
+            let a = as_gradient(from.expect("the source layer exists"));
+            let b = as_gradient(to.expect("the target layer exists"));
+            Some(BackgroundLayer::Gradient(lerp_gradient(&a, &b, color_t)))
+        }
+        (Some(BackgroundLayer::Image(from)), Some(BackgroundLayer::Image(to))) => {
+            if from == to || color_t < 0.5 {
+                Some(BackgroundLayer::Image(from.clone()))
+            } else {
+                Some(BackgroundLayer::Image(to.clone()))
+            }
         }
         _ => {
             if color_t < 0.5 {
-                a.clone()
+                from.cloned()
             } else {
-                b.clone()
+                to.cloned()
             }
         }
+    }
+}
+
+fn lerp_gradient_option(
+    from: &Option<Gradient>,
+    to: &Option<Gradient>,
+    t: f32,
+) -> Option<Gradient> {
+    let color_t = t.clamp(0.0, 1.0);
+    match (from, to) {
+        (None, None) => None,
+        (None, Some(gradient)) => Some(fade_gradient(gradient, color_t)),
+        (Some(gradient), None) => Some(fade_gradient(gradient, 1.0 - color_t)),
+        (Some(from), Some(to)) => Some(lerp_gradient(
+            &GradientView {
+                stops: from.stops.clone(),
+                kind: from.kind,
+            },
+            &GradientView {
+                stops: to.stops.clone(),
+                kind: to.kind,
+            },
+            color_t,
+        )),
     }
 }
 
@@ -2362,9 +2538,9 @@ struct GradientView {
     kind: GradientKind,
 }
 
-fn as_gradient(background: &Background) -> GradientView {
+fn as_gradient(background: &BackgroundLayer) -> GradientView {
     match background {
-        Background::Solid(color) => GradientView {
+        BackgroundLayer::Solid(color) => GradientView {
             stops: vec![
                 GradientStop {
                     position: 0.0,
@@ -2377,11 +2553,11 @@ fn as_gradient(background: &Background) -> GradientView {
             ],
             kind: GradientKind::Linear(GradientDirection::Vertical),
         },
-        Background::Gradient(gradient) => GradientView {
+        BackgroundLayer::Gradient(gradient) => GradientView {
             stops: gradient.stops.clone(),
             kind: gradient.kind,
         },
-        _ => panic!("expected a solid or gradient background"),
+        BackgroundLayer::Image(_) => panic!("expected a solid or gradient background layer"),
     }
 }
 
@@ -2417,4 +2593,61 @@ fn sample_stops(stops: &[GradientStop], position: f32) -> Color {
         }
     }
     stops.last().expect("a gradient has stops").color
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn layered_backgrounds_and_border_gradient_interpolate() {
+        let bottom = BackgroundLayer::Solid(Color::from_hex("#0000ff"));
+        let from = Background::from_layers(vec![
+            BackgroundLayer::Solid(Color::from_hex("#ff0000")),
+            bottom.clone(),
+        ]);
+        let to = Background::from_layers(vec![
+            BackgroundLayer::Solid(Color::from_hex("#00ff00")),
+            bottom,
+        ]);
+        let mid = lerp_background(&from, &to, 0.5);
+        assert_eq!(mid.layers().len(), 2);
+        let BackgroundLayer::Solid(top) = mid.layers()[0] else {
+            panic!("the top layer stays solid");
+        };
+        assert_eq!(
+            top,
+            Color::from_hex("#ff0000").lerp(Color::from_hex("#00ff00"), 0.5)
+        );
+        let single = Background::solid(Color::from_hex("#ff0000"));
+        let grown = lerp_background(&single, &from, 0.5);
+        assert_eq!(grown.layers().len(), 2);
+        let BackgroundLayer::Solid(faded) = grown.layers()[1] else {
+            panic!("the second layer fades in");
+        };
+        assert!((faded.a - 0.5).abs() < 1e-6);
+
+        let gradient = Gradient {
+            stops: vec![
+                GradientStop {
+                    position: 0.0,
+                    color: Color::from_hex("#ff0000"),
+                },
+                GradientStop {
+                    position: 1.0,
+                    color: Color::from_hex("#0000ff"),
+                },
+            ],
+            kind: GradientKind::Linear(GradientDirection::Horizontal),
+        };
+        let faded = lerp_gradient_option(&Some(gradient), &None, 0.25)
+            .expect("fading a border gradient keeps it present");
+        assert!(
+            faded
+                .stops
+                .iter()
+                .all(|stop| (stop.color.a - 0.75).abs() < 1e-6)
+        );
+        assert!(lerp_gradient_option(&None, &None, 0.5).is_none());
+    }
 }

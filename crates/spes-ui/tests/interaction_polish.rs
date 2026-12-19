@@ -1,5 +1,5 @@
 use spes_data::{Path, Value};
-use spes_document::{Background, CursorStyle, NodeId, Role};
+use spes_document::{CursorStyle, NodeId, Role};
 use spes_geometry::{Point, Size};
 use spes_image::{ImageData, ImageSource};
 use spes_locale::Locale;
@@ -225,10 +225,13 @@ background = "#ffffff"
 "##;
 
 fn background(ui: &Ui, node: spes_document::NodeId) -> [u8; 4] {
-    match &ui.resolved(node).unwrap().style.background {
-        Background::Solid(color) => color.to_rgba8(),
-        other => panic!("expected a solid background, found {other:?}"),
-    }
+    ui.resolved(node)
+        .unwrap()
+        .style
+        .background
+        .solid_color()
+        .expect("expected a solid background")
+        .to_rgba8()
 }
 
 #[test]
@@ -295,4 +298,105 @@ fn drag_sources_carry_rtf_and_images_and_targets_style_dragover() {
         DropEffect::COPY
     );
     assert_eq!(background(&ui, target), [0, 0, 0, 255]);
+}
+
+#[test]
+fn layered_backgrounds_bind_and_gradient_borders_paint() {
+    let source = r##"
+        [data]
+        layers = ["#ff0000", "#0000ff"]
+
+        [ui]
+        width = 200
+        height = 120
+        background = "#000000"
+
+        [[ui.children]]
+        name = "layers"
+        position = "absolute"
+        left = 10
+        top = 10
+        width = 80
+        height = 40
+        background = "{layers}"
+        border_width = 4
+        border_gradient = { from = "#ff0000", to = "#0000ff", direction = "horizontal" }
+
+        [[ui.children]]
+        name = "inline"
+        position = "absolute"
+        left = 100
+        top = 10
+        width = 80
+        height = 40
+        background = [
+            { from = "#00ff00", to = "#00ff00" },
+            { from = "#0000ff", to = "#0000ff" },
+        ]
+        "##;
+    let mut ui = Ui::from_toml(source, Size::new(200.0, 120.0));
+    let layers_id = ui.document().find("layers").unwrap();
+    let layers = &ui.resolved(layers_id).unwrap().style;
+    assert_eq!(layers.background.layers().len(), 2);
+    assert_eq!(
+        layers.background.layers()[0],
+        spes_document::BackgroundLayer::Solid(spes_color::Color::from_hex("#ff0000"))
+    );
+    assert_eq!(
+        layers.background.layers()[1],
+        spes_document::BackgroundLayer::Solid(spes_color::Color::from_hex("#0000ff"))
+    );
+    assert!(layers.border_gradient.is_some());
+    let inline_id = ui.document().find("inline").unwrap();
+    assert_eq!(
+        ui.resolved(inline_id)
+            .unwrap()
+            .style
+            .background
+            .layers()
+            .len(),
+        2
+    );
+    let listed: Vec<_> = ui
+        .scene()
+        .instances()
+        .iter()
+        .filter(|instance| instance.rect == [10.0, 10.0, 80.0, 40.0])
+        .collect();
+    assert_eq!(listed.len(), 3);
+    assert_eq!(
+        listed
+            .iter()
+            .filter(|instance| instance.border_widths == [0.0; 4])
+            .count(),
+        2
+    );
+    let border = listed
+        .iter()
+        .find(|instance| instance.border_widths == [4.0; 4])
+        .expect("the gradient border instance exists");
+    assert!(border.border_gradient > 0);
+
+    ui.store_mut().set(
+        &Path::parse("layers"),
+        Value::List(vec![Value::Text("#00ff00".into())]),
+    );
+    ui.update();
+    assert_eq!(
+        ui.resolved(layers_id)
+            .unwrap()
+            .style
+            .background
+            .layers()
+            .len(),
+        1
+    );
+    assert_eq!(
+        ui.scene()
+            .instances()
+            .iter()
+            .filter(|instance| instance.rect == [10.0, 10.0, 80.0, 40.0])
+            .count(),
+        1
+    );
 }

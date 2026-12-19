@@ -1,7 +1,8 @@
 use spes_document::{
     Align as DocumentAlign, AlignContent as DocumentAlignContent, AlignSelf as DocumentAlignSelf,
-    Dimension as DocumentDimension, Direction as DocumentDirection, Display as DocumentDisplay,
-    Document, FlexWrap as DocumentFlexWrap, FontStretch, FontStyle,
+    BoxSizing as DocumentBoxSizing, Clear as DocumentClear, Dimension as DocumentDimension,
+    Direction as DocumentDirection, Display as DocumentDisplay, Document,
+    FlexWrap as DocumentFlexWrap, Float as DocumentFloat, FontStretch, FontStyle,
     GridAutoFlow as DocumentGridAutoFlow, GridAxisPlacement as DocumentGridAxisPlacement,
     GridPlacement as DocumentGridPlacement, GridTrack, GridTrackBreadth, Insets as DocumentInsets,
     Justify as DocumentJustify, NodeId, NodeKind, Overflow as DocumentOverflow,
@@ -16,8 +17,9 @@ use taffy::geometry::{
     Line as TaffyLine, Point as TaffyPoint, Rect as TaffyRect, Size as TaffySize,
 };
 use taffy::style::{
-    AlignContent as TaffyAlignContent, AlignItems as TaffyAlignItems, AvailableSpace, Dimension,
-    Direction as TaffyDirection, Display, FlexDirection, FlexWrap as TaffyFlexWrap,
+    AlignContent as TaffyAlignContent, AlignItems as TaffyAlignItems, AvailableSpace,
+    BoxSizing as TaffyBoxSizing, Clear as TaffyClear, Dimension, Direction as TaffyDirection,
+    Display, FlexDirection, FlexWrap as TaffyFlexWrap, Float as TaffyFloat,
     GridAutoFlow as TaffyGridAutoFlow, GridPlacement as TaffyGridPlacement, GridTemplateComponent,
     LengthPercentageAuto, MaxTrackSizingFunction, MinTrackSizingFunction, Overflow, Position,
     Style as TaffyStyle, TrackSizingFunction,
@@ -96,13 +98,31 @@ impl StyleTransform {
             + match self.origin_x {
                 DocumentDimension::Length(value) => value,
                 DocumentDimension::Percent(value) => rect.size.width * value / 100.0,
-                DocumentDimension::Auto => panic!("a transform origin is a length or percentage"),
+                DocumentDimension::Auto
+                | DocumentDimension::MinContent
+                | DocumentDimension::MaxContent
+                | DocumentDimension::FitContent
+                | DocumentDimension::FitContentPx(_)
+                | DocumentDimension::FitContentPercent(_)
+                | DocumentDimension::Stretch
+                | DocumentDimension::Content => {
+                    panic!("a transform origin is a length or percentage")
+                }
             };
         let origin_y = rect.origin.y
             + match self.origin_y {
                 DocumentDimension::Length(value) => value,
                 DocumentDimension::Percent(value) => rect.size.height * value / 100.0,
-                DocumentDimension::Auto => panic!("a transform origin is a length or percentage"),
+                DocumentDimension::Auto
+                | DocumentDimension::MinContent
+                | DocumentDimension::MaxContent
+                | DocumentDimension::FitContent
+                | DocumentDimension::FitContentPx(_)
+                | DocumentDimension::FitContentPercent(_)
+                | DocumentDimension::Stretch
+                | DocumentDimension::Content => {
+                    panic!("a transform origin is a length or percentage")
+                }
             };
         Transform::translation(self.translate_x, self.translate_y)
             * Transform::translation(origin_x, origin_y)
@@ -164,7 +184,14 @@ fn child_block(is_scroll: bool, rect: Rect, meta: &LayoutMeta, offset: Point, ra
 
 fn sticky_inset(value: DocumentDimension, extent: f32) -> Option<f32> {
     match value {
-        DocumentDimension::Auto => None,
+        DocumentDimension::Auto
+        | DocumentDimension::MinContent
+        | DocumentDimension::MaxContent
+        | DocumentDimension::FitContent
+        | DocumentDimension::FitContentPx(_)
+        | DocumentDimension::FitContentPercent(_)
+        | DocumentDimension::Stretch
+        | DocumentDimension::Content => None,
         DocumentDimension::Length(length) => Some(length),
         DocumentDimension::Percent(percent) => Some(percent / 100.0 * extent),
     }
@@ -1348,6 +1375,24 @@ fn taffy_style(style: &Style, visible: bool) -> TaffyStyle {
             DocumentFlexWrap::NoWrap => TaffyFlexWrap::NoWrap,
             DocumentFlexWrap::Wrap => TaffyFlexWrap::Wrap,
             DocumentFlexWrap::WrapReverse => TaffyFlexWrap::WrapReverse,
+            DocumentFlexWrap::Balance => TaffyFlexWrap::Balance,
+            DocumentFlexWrap::BalanceReverse => TaffyFlexWrap::BalanceReverse,
+        },
+        flex_line_count: style.flex_line_count,
+        box_sizing: match style.box_sizing {
+            DocumentBoxSizing::BorderBox => TaffyBoxSizing::BorderBox,
+            DocumentBoxSizing::ContentBox => TaffyBoxSizing::ContentBox,
+        },
+        float: match style.float {
+            DocumentFloat::None => TaffyFloat::None,
+            DocumentFloat::Left => TaffyFloat::Left,
+            DocumentFloat::Right => TaffyFloat::Right,
+        },
+        clear: match style.clear {
+            DocumentClear::None => TaffyClear::None,
+            DocumentClear::Left => TaffyClear::Left,
+            DocumentClear::Right => TaffyClear::Right,
+            DocumentClear::Both => TaffyClear::Both,
         },
         justify_content: content_align(style.justify),
         align_content: style
@@ -1567,6 +1612,15 @@ fn dimension(value: DocumentDimension) -> Dimension {
         DocumentDimension::Auto => Dimension::auto(),
         DocumentDimension::Length(length) => Dimension::length(length),
         DocumentDimension::Percent(percent) => Dimension::percent(percent / 100.0),
+        DocumentDimension::MinContent => Dimension::min_content(),
+        DocumentDimension::MaxContent => Dimension::max_content(),
+        DocumentDimension::FitContent => Dimension::fit_content(),
+        DocumentDimension::FitContentPx(limit) => Dimension::fit_content_px(limit),
+        DocumentDimension::FitContentPercent(limit) => {
+            Dimension::fit_content_percent(limit / 100.0)
+        }
+        DocumentDimension::Stretch => Dimension::stretch(),
+        DocumentDimension::Content => Dimension::content(),
     }
 }
 
@@ -1575,6 +1629,15 @@ fn dimension_auto(value: DocumentDimension) -> LengthPercentageAuto {
         DocumentDimension::Auto => LengthPercentageAuto::auto(),
         DocumentDimension::Length(length) => LengthPercentageAuto::length(length),
         DocumentDimension::Percent(percent) => LengthPercentageAuto::percent(percent / 100.0),
+        DocumentDimension::MinContent
+        | DocumentDimension::MaxContent
+        | DocumentDimension::FitContent
+        | DocumentDimension::FitContentPx(_)
+        | DocumentDimension::FitContentPercent(_)
+        | DocumentDimension::Stretch
+        | DocumentDimension::Content => {
+            panic!("an intrinsic dimension keyword applies to width, height or flex_basis")
+        }
     }
 }
 
@@ -1836,7 +1899,7 @@ mod tests {
         let first = document.find("first").unwrap();
         let second = document.find("second").unwrap();
         let mut style = resolved[&first].style.clone();
-        style.background = spes_document::Background::None;
+        style.background = spes_document::Background::none();
         resolved.get_mut(&first).unwrap().style = style;
         assert!(!layout.update_node(&resolved, first, false));
         assert!(!layout.node_dirty(first));
@@ -2110,5 +2173,212 @@ mod tests {
             layout.rect(fixed),
             Some(&Rect::new(250.0, 130.0, 40.0, 20.0))
         );
+    }
+
+    #[test]
+    fn box_sizing_float_clear_and_balanced_flex_layouts() {
+        let file = parse_document(
+            r##"
+            [ui]
+            name = "root"
+            width = 240
+            height = 400
+            display = "flex"
+            direction = "column"
+            align = "start"
+
+            [[ui.children]]
+            name = "content_box"
+            width = 80
+            height = 30
+            padding = { top = 10, right = 5, bottom = 10, left = 5 }
+            border_width = 4
+            box_sizing = "content_box"
+
+            [[ui.children]]
+            name = "border_box"
+            width = 80
+            height = 30
+            padding = { top = 10, right = 5, bottom = 10, left = 5 }
+            border_width = 4
+
+            [[ui.children]]
+            name = "block"
+            display = "block"
+            width = 200
+            height = 80
+
+            [[ui.children.children]]
+            name = "float"
+            float = "left"
+            width = 60
+            height = 40
+
+            [[ui.children.children]]
+            name = "flow"
+            width = 100
+            height = 20
+
+            [[ui.children.children]]
+            name = "cleared"
+            clear = "left"
+            width = 100
+            height = 20
+
+            [[ui.children]]
+            name = "balanced"
+            display = "flex"
+            width = 240
+            height = 80
+            flex_wrap = "balance"
+            align = "start"
+
+            [[ui.children.children]]
+            name = "item1"
+            width = 80
+            height = 20
+
+            [[ui.children.children]]
+            name = "item2"
+            width = 80
+            height = 20
+
+            [[ui.children.children]]
+            name = "item3"
+            width = 80
+            height = 20
+
+            [[ui.children.children]]
+            name = "item4"
+            width = 80
+            height = 20
+            "##,
+        );
+        let store = Store::new(file.data);
+        let resolved = file.document.resolve(&store);
+        let node = |name: &str| file.document.find(name).unwrap();
+        assert_eq!(
+            resolved[&node("content_box")].style.box_sizing,
+            spes_document::BoxSizing::ContentBox
+        );
+        assert_eq!(
+            resolved[&node("float")].style.float,
+            spes_document::Float::Left
+        );
+        assert_eq!(
+            resolved[&node("cleared")].style.clear,
+            spes_document::Clear::Left
+        );
+        assert_eq!(
+            resolved[&node("balanced")].style.flex_wrap,
+            spes_document::FlexWrap::Balance
+        );
+        let mut text = TextEngine::new();
+        let mut layout = LayoutEngine::new();
+        let rects = layout.rebuild(
+            &file.document,
+            &resolved,
+            &mut text,
+            Size::new(240.0, 400.0),
+        );
+        assert_eq!(rects[&node("content_box")].size, Size::new(98.0, 58.0));
+        assert_eq!(rects[&node("border_box")].size, Size::new(80.0, 30.0));
+        let block_rect = rects[&node("block")];
+        let float_rect = rects[&node("float")];
+        assert_eq!(float_rect.origin, block_rect.origin);
+        let flow_rect = rects[&node("flow")];
+        assert!(
+            flow_rect.origin.x >= block_rect.origin.x + float_rect.size.width
+                || flow_rect.origin.y >= float_rect.bottom(),
+            "flow block {flow_rect:?} avoids float {float_rect:?}"
+        );
+        let cleared_rect = rects[&node("cleared")];
+        assert!(
+            cleared_rect.origin.y >= float_rect.bottom(),
+            "cleared block {cleared_rect:?} sits below float {float_rect:?}"
+        );
+        let item1 = rects[&node("item1")];
+        let item2 = rects[&node("item2")];
+        let item3 = rects[&node("item3")];
+        let item4 = rects[&node("item4")];
+        assert_eq!(item1.origin.y, item2.origin.y);
+        assert_eq!(item3.origin.y, item4.origin.y);
+        assert!(item3.origin.y > item1.origin.y);
+    }
+
+    #[test]
+    fn intrinsic_dimension_keywords_resolve_to_content_sizes() {
+        let file = parse_document(
+            r##"
+            [ui]
+            name = "root"
+            width = 200
+            height = 120
+            display = "flex"
+            align = "start"
+
+            [[ui.children]]
+            name = "fit"
+            width = "fit_content(80px)"
+            text = "wrapping text that exceeds the fit content limit"
+            font_size = 16
+
+            [[ui.children]]
+            name = "fit_percent"
+            width = "fit_content(25%)"
+            text = "wrapping text that exceeds the fit content limit"
+            font_size = 16
+
+            [[ui.children]]
+            name = "min"
+            width = "min_content"
+            text = "alpha betagamma"
+            font_size = 16
+
+            [[ui.children]]
+            name = "max"
+            width = "max_content"
+            text = "alpha beta"
+            font_size = 16
+            "##,
+        );
+        let store = Store::new(file.data);
+        let resolved = file.document.resolve(&store);
+        let node = |name: &str| file.document.find(name).unwrap();
+        assert_eq!(
+            resolved[&node("fit")].style.width,
+            spes_document::Dimension::FitContentPx(80.0)
+        );
+        assert_eq!(
+            resolved[&node("fit_percent")].style.width,
+            spes_document::Dimension::FitContentPercent(25.0)
+        );
+        assert_eq!(
+            resolved[&node("min")].style.width,
+            spes_document::Dimension::MinContent
+        );
+        assert_eq!(
+            resolved[&node("max")].style.width,
+            spes_document::Dimension::MaxContent
+        );
+        let mut text = TextEngine::new();
+        let mut layout = LayoutEngine::new();
+        let rects = layout.rebuild(
+            &file.document,
+            &resolved,
+            &mut text,
+            Size::new(200.0, 120.0),
+        );
+        let fit = rects[&node("fit")];
+        assert!(fit.size.width > 0.0 && fit.size.width <= 80.0, "{fit:?}");
+        let fit_percent = rects[&node("fit_percent")];
+        assert!(
+            fit_percent.size.width > 0.0 && fit_percent.size.width <= 50.0,
+            "{fit_percent:?}"
+        );
+        let min = rects[&node("min")];
+        let max = rects[&node("max")];
+        assert!(min.size.width > 0.0 && max.size.width > 0.0);
+        assert!(max.size.width >= min.size.width, "{max:?} {min:?}");
     }
 }

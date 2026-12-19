@@ -1,9 +1,10 @@
 use bytemuck::{Pod, Zeroable};
 use spes_color::Color;
 use spes_document::{
-    Background, BlendMode, BorderColors, BorderStyle, BorderStyles, BoxShadow, Display, Document,
-    FilterMatrix, Gradient, GradientDirection, GradientKind, ImageBackground, ImageFit, MaskMode,
-    NodeId, NodeKind, Overflow, Position, ResolvedNode, ResolvedSpan, Style, TextOverflow,
+    BackgroundLayer, BlendMode, BorderColors, BorderStyle, BorderStyles, BoxShadow, Display,
+    Document, FilterMatrix, Gradient, GradientDirection, GradientKind, ImageBackground, ImageFit,
+    MaskMode, NodeId, NodeKind, Overflow, Position, ResolvedNode, ResolvedSpan, Style,
+    TextOverflow,
 };
 use spes_geometry::{Corners, Edges, PathData, PathStroke, Point, Rect, Size, Transform};
 use spes_image::{AtlasImage, ImageAtlas, ImageIntrinsic, ImageStore};
@@ -53,6 +54,8 @@ pub struct Instance {
     pub border_styles: u32,
     pub path_first: u32,
     pub path_count: u32,
+    pub border_gradient: u32,
+    pub pad: [u32; 3],
     pub bounds: [f32; 4],
     pub transform: [f32; 4],
     pub translate: [f32; 4],
@@ -418,6 +421,7 @@ struct LayerProps {
 struct DrawOp {
     instance: Instance,
     gradient: Option<Gradient>,
+    border_gradient: Option<Gradient>,
     path: Option<Rc<Vec<PathEdge>>>,
 }
 
@@ -1097,6 +1101,8 @@ impl Assembler<'_> {
                             border_styles: 0,
                             path_first: 0,
                             path_count: 0,
+                            border_gradient: 0,
+                            pad: [0; 3],
                             bounds: [0.0; 4],
                             transform: [1.0, 0.0, 0.0, 1.0],
                             translate: [0.0; 4],
@@ -1104,6 +1110,7 @@ impl Assembler<'_> {
                             inverse_translate: [0.0; 4],
                         },
                         gradient: None,
+                        border_gradient: None,
                         path: None,
                     });
                 }
@@ -1165,6 +1172,9 @@ impl Assembler<'_> {
             instance.inverse_translate = offset(inverse);
             if let Some(gradient) = &op.gradient {
                 instance.gradient = push_gradient(&mut self.scene, gradient);
+            }
+            if let Some(gradient) = &op.border_gradient {
+                instance.border_gradient = push_gradient(&mut self.scene, gradient);
             }
             self.scene.push(layer, instance);
         }
@@ -1347,22 +1357,23 @@ fn build_fragment(input: FragmentBuildInput<'_>) -> NodeFragment {
         let shape_bounds = style.shape_rect(rect);
         if !shape_bounds.is_empty() {
             let fill_edges = Rc::new(path_edges(path, rect.origin, tolerance));
-            match &style.background {
-                Background::None => {}
-                Background::Solid(color) => {
-                    builder.emit_path(rect, fill_edges, *color, None, shape_bounds);
-                }
-                Background::Gradient(gradient) => {
-                    builder.emit_path(
-                        rect,
-                        fill_edges,
-                        gradient.stops[0].color,
-                        Some(gradient.clone()),
-                        shape_bounds,
-                    );
-                }
-                Background::Image(_) => {
-                    panic!("an SVG path fill is a solid or gradient background");
+            for layer in style.background.layers().iter().rev() {
+                match layer {
+                    BackgroundLayer::Solid(color) => {
+                        builder.emit_path(rect, Rc::clone(&fill_edges), *color, None, shape_bounds);
+                    }
+                    BackgroundLayer::Gradient(gradient) => {
+                        builder.emit_path(
+                            rect,
+                            Rc::clone(&fill_edges),
+                            gradient.stops[0].color,
+                            Some(gradient.clone()),
+                            shape_bounds,
+                        );
+                    }
+                    BackgroundLayer::Image(_) => {
+                        panic!("an SVG path fill is a solid or gradient background");
+                    }
                 }
             }
             if has_border {
@@ -1380,7 +1391,11 @@ fn build_fragment(input: FragmentBuildInput<'_>) -> NodeFragment {
                 );
                 let width = style.border_width.top;
                 let color = style.border_color.top;
-                if width > 0.0 && color.a > 0.0 {
+                if width > 0.0 && (color.a > 0.0 || style.border_gradient.is_some()) {
+                    let first = style
+                        .border_gradient
+                        .as_ref()
+                        .map_or(color, |gradient| gradient.stops[0].color);
                     let outline = path.stroke(width, stroke_pattern(style.border_style.top));
                     let bounds = outline.bounds();
                     let world = Rect::new(
@@ -1390,7 +1405,7 @@ fn build_fragment(input: FragmentBuildInput<'_>) -> NodeFragment {
                         bounds.size.height,
                     );
                     let edges = Rc::new(path_edges(&outline, rect.origin, tolerance));
-                    builder.emit_path(rect, edges, color, None, world);
+                    builder.emit_path(rect, edges, first, style.border_gradient.clone(), world);
                 }
             }
         }
@@ -1400,24 +1415,78 @@ fn build_fragment(input: FragmentBuildInput<'_>) -> NodeFragment {
                 builder.emit_shadow(rect, style, shadow);
             }
         }
-        match &style.background {
-            Background::None => {
-                if has_border {
-                    builder.emit_rect(rect, style, None, None);
+        let layers = style.background.layers();
+        if layers.len() <= 1 {
+            match layers.first() {
+                None => {
+                    if has_border {
+                        builder.emit_rect(
+                            rect,
+                            style,
+                            None,
+                            None,
+                            style.border_gradient.clone(),
+                            true,
+                        );
+                    }
+                }
+                Some(BackgroundLayer::Solid(color)) => {
+                    builder.emit_rect(
+                        rect,
+                        style,
+                        Some(*color),
+                        None,
+                        style.border_gradient.clone(),
+                        true,
+                    );
+                }
+                Some(BackgroundLayer::Gradient(gradient)) => {
+                    let first = gradient.stops[0].color;
+                    builder.emit_rect(
+                        rect,
+                        style,
+                        Some(first),
+                        Some(gradient.clone()),
+                        style.border_gradient.clone(),
+                        true,
+                    );
+                }
+                Some(BackgroundLayer::Image(image)) => {
+                    builder.paint_image(rect, style, image);
+                    if has_border {
+                        builder.emit_rect(
+                            rect,
+                            style,
+                            None,
+                            None,
+                            style.border_gradient.clone(),
+                            true,
+                        );
+                    }
                 }
             }
-            Background::Solid(color) => {
-                builder.emit_rect(rect, style, Some(*color), None);
-            }
-            Background::Gradient(gradient) => {
-                let first = gradient.stops[0].color;
-                builder.emit_rect(rect, style, Some(first), Some(gradient.clone()));
-            }
-            Background::Image(image) => {
-                builder.paint_image(rect, style, image);
-                if has_border {
-                    builder.emit_rect(rect, style, None, None);
+        } else {
+            for layer in layers.iter().rev() {
+                match layer {
+                    BackgroundLayer::Solid(color) => {
+                        builder.emit_rect(rect, style, Some(*color), None, None, false);
+                    }
+                    BackgroundLayer::Gradient(gradient) => {
+                        let first = gradient.stops[0].color;
+                        builder.emit_rect(
+                            rect,
+                            style,
+                            Some(first),
+                            Some(gradient.clone()),
+                            None,
+                            false,
+                        );
+                    }
+                    BackgroundLayer::Image(image) => builder.paint_image(rect, style, image),
                 }
+            }
+            if has_border {
+                builder.emit_rect(rect, style, None, None, style.border_gradient.clone(), true);
             }
         }
         for shadow in &style.shadows {
@@ -1755,6 +1824,8 @@ impl FragmentBuilder<'_> {
                 border_styles: 0,
                 path_first: 0,
                 path_count: 0,
+                border_gradient: 0,
+                pad: [0; 3],
                 bounds: [0.0; 4],
                 transform: [1.0, 0.0, 0.0, 1.0],
                 translate: [0.0; 4],
@@ -1762,6 +1833,7 @@ impl FragmentBuilder<'_> {
                 inverse_translate: [0.0; 4],
             },
             gradient,
+            border_gradient: None,
             path: Some(edges),
         });
     }
@@ -1772,8 +1844,27 @@ impl FragmentBuilder<'_> {
         style: &Style,
         fill: Option<Color>,
         gradient: Option<Gradient>,
+        border_gradient: Option<Gradient>,
+        draw_border: bool,
     ) {
         let color = fill.unwrap_or(Color::TRANSPARENT).linear_array();
+        let border_widths = if draw_border {
+            border_widths(style)
+        } else {
+            [0.0; 4]
+        };
+        let border_colors = if draw_border {
+            [
+                style.border_color.top.linear_array(),
+                style.border_color.right.linear_array(),
+                style.border_color.bottom.linear_array(),
+                style.border_color.left.linear_array(),
+            ]
+        } else {
+            [[0.0; 4]; 4]
+        };
+        let border_styles = if draw_border { border_styles(style) } else { 0 };
+        let border_gradient = if draw_border { border_gradient } else { None };
         self.outer.push(DrawOp {
             instance: Instance {
                 rect: rect.as_array(),
@@ -1781,21 +1872,23 @@ impl FragmentBuilder<'_> {
                 clip: [0.0; 4],
                 radii: style.radius.as_array(),
                 color,
-                border_top: style.border_color.top.linear_array(),
-                border_right: style.border_color.right.linear_array(),
-                border_bottom: style.border_color.bottom.linear_array(),
-                border_left: style.border_color.left.linear_array(),
+                border_top: border_colors[0],
+                border_right: border_colors[1],
+                border_bottom: border_colors[2],
+                border_left: border_colors[3],
                 uv: [0.0; 4],
                 params: [0.0; 4],
-                border_widths: border_widths(style),
+                border_widths,
                 kind: KIND_RECT,
                 gradient: 0,
                 flags: 0,
                 clip_index: 0,
                 page: 0,
-                border_styles: border_styles(style),
+                border_styles,
                 path_first: 0,
                 path_count: 0,
+                border_gradient: 0,
+                pad: [0; 3],
                 bounds: [0.0; 4],
                 transform: [1.0, 0.0, 0.0, 1.0],
                 translate: [0.0; 4],
@@ -1803,6 +1896,7 @@ impl FragmentBuilder<'_> {
                 inverse_translate: [0.0; 4],
             },
             gradient,
+            border_gradient,
             path: None,
         });
     }
@@ -1856,6 +1950,8 @@ impl FragmentBuilder<'_> {
                 border_styles: 0,
                 path_first: 0,
                 path_count: 0,
+                border_gradient: 0,
+                pad: [0; 3],
                 bounds: [0.0; 4],
                 transform: [1.0, 0.0, 0.0, 1.0],
                 translate: [0.0; 4],
@@ -1863,6 +1959,7 @@ impl FragmentBuilder<'_> {
                 inverse_translate: [0.0; 4],
             },
             gradient: None,
+            border_gradient: None,
             path: None,
         });
     }
@@ -1897,6 +1994,8 @@ impl FragmentBuilder<'_> {
                 border_styles: 0,
                 path_first: 0,
                 path_count: 0,
+                border_gradient: 0,
+                pad: [0; 3],
                 bounds: [0.0; 4],
                 transform: [1.0, 0.0, 0.0, 1.0],
                 translate: [0.0; 4],
@@ -1904,6 +2003,7 @@ impl FragmentBuilder<'_> {
                 inverse_translate: [0.0; 4],
             },
             gradient: None,
+            border_gradient: None,
             path: None,
         });
     }
@@ -2076,6 +2176,8 @@ impl FragmentBuilder<'_> {
                 border_styles: 0,
                 path_first: 0,
                 path_count: 0,
+                border_gradient: 0,
+                pad: [0; 3],
                 bounds: [0.0; 4],
                 transform: [1.0, 0.0, 0.0, 1.0],
                 translate: [0.0; 4],
@@ -2083,6 +2185,7 @@ impl FragmentBuilder<'_> {
                 inverse_translate: [0.0; 4],
             },
             gradient: None,
+            border_gradient: None,
             path: None,
         });
     }
@@ -2375,6 +2478,8 @@ impl Brush<'_> {
                 border_styles: 0,
                 path_first: 0,
                 path_count: 0,
+                border_gradient: 0,
+                pad: [0; 3],
                 bounds: [0.0; 4],
                 transform: [1.0, 0.0, 0.0, 1.0],
                 translate: [0.0; 4],
@@ -2382,6 +2487,7 @@ impl Brush<'_> {
                 inverse_translate: [0.0; 4],
             },
             gradient: None,
+            border_gradient: None,
             path: None,
         });
     }
@@ -2409,6 +2515,8 @@ impl Brush<'_> {
                 border_styles: 0,
                 path_first: 0,
                 path_count: 0,
+                border_gradient: 0,
+                pad: [0; 3],
                 bounds: [0.0; 4],
                 transform: [1.0, 0.0, 0.0, 1.0],
                 translate: [0.0; 4],
@@ -2416,6 +2524,7 @@ impl Brush<'_> {
                 inverse_translate: [0.0; 4],
             },
             gradient: None,
+            border_gradient: None,
             path: None,
         });
     }
@@ -3202,7 +3311,7 @@ mod tests {
         let full = paint_fresh(&file.document, &resolved, &layout);
         assert_scene_matches(&painted, &full);
         resolved.get_mut(&inner).unwrap().style.background =
-            spes_document::Background::Solid(spes_color::Color::from_hex("#00ffff"));
+            spes_document::Background::solid(spes_color::Color::from_hex("#00ffff"));
         fixture.cache.invalidate(inner);
         let painted = fixture.paint(&resolved, &layout);
         let full = paint_fresh(&file.document, &resolved, &layout);

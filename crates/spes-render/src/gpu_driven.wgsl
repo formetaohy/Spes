@@ -29,6 +29,10 @@ struct Instance {
     border_styles: u32,
     path_first: u32,
     path_count: u32,
+    border_gradient: u32,
+    pad0: u32,
+    pad1: u32,
+    pad2: u32,
     bounds: vec4<f32>,
     transform: vec4<f32>,
     translate: vec4<f32>,
@@ -70,10 +74,16 @@ fn is_visible(index: u32) -> bool {
     if (instance.bounds.z <= 0.0 || instance.bounds.w <= 0.0) {
         return false;
     }
-    let border_visible = (instance.border_widths.x > 0.0 && instance.border_top.a > 0.0)
-        || (instance.border_widths.y > 0.0 && instance.border_right.a > 0.0)
-        || (instance.border_widths.z > 0.0 && instance.border_bottom.a > 0.0)
-        || (instance.border_widths.w > 0.0 && instance.border_left.a > 0.0);
+    let has_border = instance.border_widths.x > 0.0
+        || instance.border_widths.y > 0.0
+        || instance.border_widths.z > 0.0
+        || instance.border_widths.w > 0.0;
+    let border_visible = has_border
+        && (instance.border_gradient != 0u
+            || (instance.border_widths.x > 0.0 && instance.border_top.a > 0.0)
+            || (instance.border_widths.y > 0.0 && instance.border_right.a > 0.0)
+            || (instance.border_widths.z > 0.0 && instance.border_bottom.a > 0.0)
+            || (instance.border_widths.w > 0.0 && instance.border_left.a > 0.0));
     if (instance.kind == 0u || instance.kind == 5u) {
         if (instance.gradient == 0u && instance.color.a <= 0.0 && !border_visible) {
             return false;

@@ -4315,7 +4315,7 @@ impl Ui {
                             ..spes_document::Insets::default()
                         },
                         padding: Edges::new(6.0, 10.0, 6.0, 10.0),
-                        background: spes_document::Background::Solid(
+                        background: spes_document::Background::solid(
                             spes_color::Color::from_rgba8(0, 0, 0, 180),
                         ),
                         radius: Corners {
@@ -5530,10 +5530,11 @@ mod tests {
         let button = ui.document().find("button").unwrap();
         let background = |ui: &Ui| {
             let resolved = ui.resolved(button).unwrap();
-            match resolved.style.background {
-                spes_document::Background::Solid(color) => color,
-                _ => panic!("expected a solid background"),
-            }
+            resolved
+                .style
+                .background
+                .solid_color()
+                .expect("expected a solid background")
         };
         assert_eq!(background(&ui).to_rgba8()[0], 0);
         ui.pointer_move(Point::new(10.0, 10.0));
@@ -5586,9 +5587,14 @@ mod tests {
             "##;
         let mut ui = Ui::from_toml(source, Size::new(100.0, 100.0));
         let button = ui.document().find("button").unwrap();
-        let red = |ui: &Ui| match ui.resolved(button).unwrap().style.background {
-            spes_document::Background::Solid(color) => color.to_rgba8()[0],
-            _ => panic!("expected a solid background"),
+        let red = |ui: &Ui| {
+            ui.resolved(button)
+                .unwrap()
+                .style
+                .background
+                .solid_color()
+                .expect("expected a solid background")
+                .to_rgba8()[0]
         };
         ui.pointer_move(Point::new(10.0, 10.0));
         assert!(ui.is_animating());
@@ -5645,12 +5651,14 @@ mod tests {
             .find(|node| node.id == button)
             .unwrap();
         assert!(button_node.disabled);
-        match ui.resolved(button).unwrap().style.background {
-            spes_document::Background::Solid(color) => {
-                assert_eq!(color.to_rgba8()[0], 0x80);
-            }
-            _ => panic!("expected a solid background"),
-        }
+        let color = ui
+            .resolved(button)
+            .unwrap()
+            .style
+            .background
+            .solid_color()
+            .expect("expected a solid background");
+        assert_eq!(color.to_rgba8()[0], 0x80);
         ui.store_mut()
             .set(&Path::parse("locked"), Value::Bool(false));
         ui.update();
@@ -7368,9 +7376,14 @@ mod tests {
                     .is_some_and(|node| node.text.as_deref() == Some("Ada"))
             })
             .expect("the component prop renders the bound user name");
-        let background = |ui: &Ui, id| match ui.resolved(id).unwrap().style.background {
-            spes_document::Background::Solid(color) => color.to_rgba8(),
-            _ => panic!("expected a solid background"),
+        let background = |ui: &Ui, id| {
+            ui.resolved(id)
+                .unwrap()
+                .style
+                .background
+                .solid_color()
+                .expect("expected a solid background")
+                .to_rgba8()
         };
         assert_eq!(background(&ui, card), [0x11, 0x22, 0x33, 0xff]);
         assert_eq!(
@@ -7535,9 +7548,14 @@ mod tests {
         let root = ui.document().root();
         let panel = ui.document().find("panel").unwrap();
         assert_eq!(ui.rect(panel).unwrap().size.width, 40.0);
-        let background = |ui: &Ui| match ui.resolved(root).unwrap().style.background {
-            spes_document::Background::Solid(color) => color.to_rgba8(),
-            _ => panic!("expected a solid background"),
+        let background = |ui: &Ui| {
+            ui.resolved(root)
+                .unwrap()
+                .style
+                .background
+                .solid_color()
+                .expect("expected a solid background")
+                .to_rgba8()
         };
         assert_eq!(background(&ui), [0x10, 0x20, 0x30, 0xff]);
         ui.store_mut()
@@ -8326,11 +8344,11 @@ mod tests {
         assert_eq!(ui.rect(child).unwrap().size.width, 50.0);
         assert_eq!(
             ui.resolved(child).unwrap().style.background,
-            spes_document::Background::Solid(spes_color::Color::from_hex("#ff0000"))
+            spes_document::Background::solid(spes_color::Color::from_hex("#ff0000"))
         );
         assert_eq!(
             ui.resolved(hint).unwrap().style.background,
-            spes_document::Background::Solid(spes_color::Color::from_hex("#ff0000"))
+            spes_document::Background::solid(spes_color::Color::from_hex("#ff0000"))
         );
         ui.set_viewport(Size::new(171.0, 100.0));
         ui.update();
@@ -8340,18 +8358,18 @@ mod tests {
         assert_eq!(ui.rect(child).unwrap().size.width, 10.0);
         assert_eq!(
             ui.resolved(child).unwrap().style.background,
-            spes_document::Background::Solid(spes_color::Color::from_hex("#00ff00"))
+            spes_document::Background::solid(spes_color::Color::from_hex("#00ff00"))
         );
         assert_eq!(
             ui.resolved(hint).unwrap().style.background,
-            spes_document::Background::Solid(spes_color::Color::from_hex("#00ff00"))
+            spes_document::Background::solid(spes_color::Color::from_hex("#00ff00"))
         );
         ui.set_viewport(Size::new(200.0, 100.0));
         ui.update();
         assert_eq!(ui.rect(child).unwrap().size.width, 50.0);
         assert_eq!(
             ui.resolved(hint).unwrap().style.background,
-            spes_document::Background::Solid(spes_color::Color::from_hex("#ff0000"))
+            spes_document::Background::solid(spes_color::Color::from_hex("#ff0000"))
         );
     }
 
@@ -8797,12 +8815,14 @@ mod tests {
         assert!(!ui.is_animating());
         ui.pointer_move(Point::new(10.0, 30.0));
         assert_eq!(ui.hovered(), Some(button));
-        match ui.resolved(button).unwrap().style.background {
-            spes_document::Background::Solid(color) => {
-                assert_eq!(color.to_rgba8()[0], 255);
-            }
-            _ => panic!("expected a solid background"),
-        }
+        let color = ui
+            .resolved(button)
+            .unwrap()
+            .style
+            .background
+            .solid_color()
+            .expect("expected a solid background");
+        assert_eq!(color.to_rgba8()[0], 255);
         assert!(!ui.is_animating());
         let limit = ui.scroll_limit(viewport).unwrap();
         assert!(ui.scroll_at(Point::new(10.0, 50.0), Point::new(0.0, 1000.0)));
@@ -8936,18 +8956,24 @@ mod tests {
         let mut ui = Ui::from_toml(source, Size::new(40.0, 40.0));
         let root = ui.document().root();
         assert_eq!(ui.color_scheme(), ColorScheme::Light);
-        let spes_document::Background::Solid(color) = ui.resolved(root).unwrap().style.background
-        else {
-            panic!("the root theme background is solid");
-        };
+        let color = ui
+            .resolved(root)
+            .unwrap()
+            .style
+            .background
+            .solid_color()
+            .expect("the root theme background is solid");
         assert_eq!(color.to_rgba8(), [0x11, 0x22, 0x33, 0xff]);
         let generation = ui.generation();
         assert!(ui.set_color_scheme(ColorScheme::Dark));
         assert!(ui.generation() > generation);
-        let spes_document::Background::Solid(color) = ui.resolved(root).unwrap().style.background
-        else {
-            panic!("the dark theme background is solid");
-        };
+        let color = ui
+            .resolved(root)
+            .unwrap()
+            .style
+            .background
+            .solid_color()
+            .expect("the dark theme background is solid");
         assert_eq!(color.to_rgba8(), [0xff, 0xff, 0xff, 0xff]);
         assert!(!ui.set_color_scheme(ColorScheme::Dark));
     }
@@ -8975,12 +9001,13 @@ mod tests {
         let mut ui = Ui::from_toml(source, Size::new(40.0, 40.0));
         let root = ui.document().root();
         let accent = |ui: &Ui| {
-            let spes_document::Background::Solid(color) =
-                ui.resolved(root).unwrap().style.background
-            else {
-                panic!("the root theme background is solid");
-            };
-            color.to_rgba8()
+            ui.resolved(root)
+                .unwrap()
+                .style
+                .background
+                .solid_color()
+                .expect("the root theme background is solid")
+                .to_rgba8()
         };
         assert!(!ui.high_contrast());
         assert_eq!(accent(&ui), [0x11, 0x22, 0x33, 0xff]);
@@ -9767,10 +9794,18 @@ mod tests {
             .collect();
         assert!(menu_labels.contains(&"New".to_string()));
         assert!(ui.document().preorder().into_iter().any(|id| {
-            matches!(
-                &ui.resolved(id).expect("nodes resolve").style.background,
-                spes_document::Background::Image(image) if image.source == "new-icon"
-            )
+            ui.resolved(id)
+                .expect("nodes resolve")
+                .style
+                .background
+                .layers()
+                .iter()
+                .any(|layer| {
+                    matches!(
+                        layer,
+                        spes_document::BackgroundLayer::Image(image) if image.source == "new-icon"
+                    )
+                })
         }));
         let alt_n = KeyInput::new(Key::Character("n".into()), KeyState::Pressed).with_modifiers(
             Modifiers {

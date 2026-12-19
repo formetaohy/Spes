@@ -133,7 +133,7 @@ fn state_layer(background: Color) -> StateStyles {
     StateStyles {
         hover: Some(Box::new(StyleLayer {
             patch: StylePatch {
-                background: Some(Background::Solid(background)),
+                background: Some(Background::solid(background)),
                 ..StylePatch::default()
             },
             bindings: Vec::new(),
@@ -144,11 +144,11 @@ fn state_layer(background: Color) -> StateStyles {
 
 fn row_style(palette: &SelectPalette, enabled: bool, selected: bool, active: bool) -> Style {
     let background = if active {
-        Background::Solid(palette.active)
+        Background::solid(palette.active)
     } else if selected {
-        Background::Solid(palette.selected)
+        Background::solid(palette.selected)
     } else {
-        Background::None
+        Background::none()
     };
     Style {
         display: Display::Flex,
@@ -257,7 +257,7 @@ fn build_overlay(
         },
         width: Dimension::Length(width),
         height: Dimension::Length(height),
-        background: Background::Solid(palette.surface),
+        background: Background::solid(palette.surface),
         border_width: Edges::all(1.0),
         border_color: BorderColors::all(palette.border),
         radius: Corners::all(8.0),
